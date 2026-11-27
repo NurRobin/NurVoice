@@ -1,0 +1,235 @@
+<div align="center">
+
+<img src="dist/nurvoice.svg" width="88" alt="" />
+
+# nurvoice.
+
+**Local speech to text for Linux, plus an iPhone app that sends to your own PC.**
+
+**English** · [Deutsch](README.de.md)
+
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#install) [![Windows](https://img.shields.io/badge/windows-experimental-ff5500?style=flat-square)](#install) [![iPhone](https://img.shields.io/badge/iphone-build%20it%20yourself-121212?style=flat-square)](#iphone)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
+  <img src="docs/media/hero-light.webp" width="880" alt="Holding Ctrl+Meta+Space: a small pill shows the microphone level, then three dots, then PASTED, and the sentence appears in the text field. Then an iPhone records a note, it travels to the PC and opens there as a transcript with an AI summary." />
+</picture>
+
+[Install](#install) · [iPhone](#iphone) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Changelog](CHANGELOG.md)
+
+</div>
+
+## Why
+
+- Transcribes on your own computer
+- Works in any app, Wayland and X11
+- Keeps every recording, searchable
+- iPhone records, your PC transcribes
+- No account, no telemetry, GPL
+
+## How it works
+
+1. **Hold** <kbd>Ctrl</kbd> + <kbd>Super</kbd> + <kbd>Space</kbd>
+2. **Speak**
+3. **Let go**
+4. **Done:** the text is pasted and on the clipboard
+
+## Features
+
+**Dictation and memos.** Hold to dictate, tap twice for a memo.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/dictate-dark.webp" />
+  <img src="docs/media/dictate-light.webp" width="880" alt="The recording pill: level bars while holding the shortcut, walking dots while transcribing, PASTED, then a memo with a running clock." />
+</picture>
+
+**Archive.** Every recording with transcript, versions and tags. AI summaries if you want them.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/archive-dark.webp" />
+  <img src="docs/media/archive-light.webp" width="880" alt="The archive: a list of recordings, a memo with its AI summary and tasks, its transcript, then a conversation with speaker names." />
+</picture>
+
+<table>
+<tr>
+<td width="50%" valign="top"><b>Meetings.</b> Microphone plus desktop or one app, with speaker names.</td>
+<td width="50%" valign="top"><b>Models.</b> Whisper, Parakeet, Canary, Cohere. CPU, CUDA or Vulkan.</td>
+</tr>
+<tr>
+<td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/meeting-dark.webp" />
+  <img src="docs/media/meeting-light.webp" alt="A conversation transcript with the speakers Alex and Jordan and timestamps." />
+</picture>
+</td>
+<td width="50%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/models-dark.webp" />
+  <img src="docs/media/models-light.webp" alt="The models page in the settings: model cards with size, graphics memory, languages, license and maker." />
+</picture>
+</td>
+</tr>
+</table>
+
+## iPhone
+
+**Record anywhere, your PC transcribes.** At home over your network, away end-to-end encrypted.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/phone-dark.webp" />
+  <img src="docs/media/phone-light.webp" width="880" alt="The iPhone app: first start, comparing the pairing code, the record screen, a recording at 4:35, and the collection with the recordings on their way to the PC." />
+</picture>
+
+First version: build it yourself ([apps/ios](apps/ios/README.md)), TestFlight planned. Interface in German for now.
+
+<details>
+<summary><b>Pair the phone with your PC</b></summary>
+
+In `~/.config/nurvoice/config.toml`:
+
+```toml
+[node]
+enabled = true
+iroh = true      # reachable away from home through a relay
+```
+
+```sh
+systemctl --user restart nurvoiced
+nurvoicectl pair iphone      # QR code with a one-time code, valid 10 minutes
+```
+
+Away from home the phone uses an address you configure (a VPN, for example) or an end-to-end encrypted [iroh](https://www.iroh.computer/) connection through a relay. Optional and self-hosted: [NurVoice Connect](deploy/connect) for push wake-ups and background uploads; it only sees ciphertext. Details in [docs/security.md](docs/security.md).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/iphone-dark.webp" />
+  <img src="docs/media/iphone-light.webp" width="880" alt="Four iPhone screens: comparing the pairing code, the record screen, a long note recording at 4:34, and the collection with uploads and transcripts." />
+</picture>
+
+</details>
+
+## Install
+
+Packages are on the [releases page](https://github.com/NurRobin/NurVoice/releases), with `SHA256SUMS`.
+
+| Platform | Package | Status |
+|---|---|---|
+| Debian, Ubuntu | `nurvoice_*.deb` | used daily (KDE Plasma, Wayland) |
+| Arch Linux | `nurvoice-*.pkg.tar.zst` or `PKGBUILD` | used daily |
+| Other Linux | `NurVoice-*.AppImage` | used daily |
+| GNOME, X11 sessions | any of the above | automated tests only |
+| Windows 10/11 | `*-untested-Setup.exe` or `.zip` | experimental, never run on real hardware |
+| iPhone | build it yourself | first version |
+| macOS | | not supported |
+
+Linux: x86-64, glibc 2.39+ (Ubuntu 24.04, Debian 13, current Arch/Fedora), PipeWire, systemd. No graphics card needed.
+
+<details>
+<summary><b>Install commands</b></summary>
+
+```sh
+sudo apt install ./nurvoice_*.deb                          # Debian, Ubuntu
+sudo pacman -U nurvoice-*.pkg.tar.zst                      # Arch (or makepkg -si with PKGBUILD, nurvoice.install and the source archive)
+chmod +x NurVoice-*.AppImage && ./NurVoice-*.AppImage install   # AppImage
+```
+
+**Keyboard access (Linux).** The shortcuts read `/dev/input`, pasting uses `/dev/uinput`. The packages grant both to the group `nurvoice`:
+
+```sh
+sudo usermod -aG nurvoice "$USER"          # then log in again
+systemctl --user enable --now nurvoiced
+```
+
+Key presses are passed on and never stored; the service lets go of the keyboards while the screen is locked. On a shared computer, members of the group can read what others type. AppImage or source build: `./NurVoice.AppImage keyboard-access | sudo bash -s -- "$USER"`, or the rule in `packaging/linux/70-nurvoice.rules`.
+
+**Windows.** Run the setup, or unpack the zip and run `powershell -ExecutionPolicy Bypass -File .\install.ps1`. Installs for your user without administrator rights; the programs are not signed, so SmartScreen may ask once.
+
+**Graphics cards.** With NVIDIA, a CUDA build runs Whisper faster (CUDA 13). The ONNX models stay on the processor unless a self-test finds the graphics card faster (needs cuDNN 9: `NURVOICE_ONNX_GPU=1 scripts/install.sh`). A model needs 0.5 to 3 GB of disk and memory.
+
+</details>
+
+## First steps
+
+Open NurVoice; the setup assistant picks the microphone and downloads a model.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/welcome-dark.webp" />
+  <img src="docs/media/welcome-light.webp" width="640" alt="The setup assistant: welcome to nurvoice, interface language, the three shortcuts as key caps." />
+</picture>
+
+| Shortcut | Does |
+|---|---|
+| Hold <kbd>Ctrl</kbd> + <kbd>Super</kbd> + <kbd>Space</kbd> | dictate into the focused window |
+| Tap it twice | start a memo, press once more to stop |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Super</kbd> + <kbd>Space</kbd> | start or stop a meeting |
+
+Shortcuts can be changed in the settings. Record other people only with their consent.
+
+## What leaves your computer
+
+| What | When |
+|---|---|
+| Audio of your recordings | never (transcribed locally) |
+| Phone recordings | to your own PC only, directly or end-to-end encrypted |
+| Speech model download (Hugging Face) | when you pick a model |
+| Transcripts of memos and meetings | only if you switch on AI summaries, to the provider you choose (local works too) |
+| Version check (GitHub) | only if you allow it; never for packages |
+| Diagnostics | only as a zip you send yourself |
+
+No account, no telemetry, no crash upload. What each program can reach: [docs/security.md](docs/security.md).
+
+<details>
+<summary><b>Rights, data folders, uninstall</b></summary>
+
+- **Rights:** keyboard (above), microphone and computer sound only while recording, clipboard and the focused window for pasting, network only for the table above.
+- **Data:** settings in `~/.config/nurvoice/config.toml`, recordings, transcripts and models in `~/.local/share/nurvoice`, log in `journalctl --user -u nurvoiced`. Windows: `%APPDATA%\NurVoice` and `%LOCALAPPDATA%\NurVoice`.
+- **Uninstall:** `sudo apt remove nurvoice`, `sudo pacman -R nurvoice`, `./NurVoice-*.AppImage uninstall`, `scripts/uninstall.sh`, or Settings > Apps on Windows. Package managers keep your recordings; delete the folders above to remove them.
+
+</details>
+
+## Building from source
+
+Needs Rust (stable), CMake, Clang, pkg-config and the development files of PipeWire, D-Bus, xkbcommon, Wayland, fontconfig and OpenSSL.
+
+```sh
+sudo apt install build-essential cmake clang libclang-dev pkg-config libssl-dev \
+  libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev libxkbcommon-dev \
+  libwayland-dev libfontconfig1-dev libfreetype-dev
+packaging/linux/build.sh                                            # CPU build
+NURVOICE_ASR_FEATURES=cuda,onnx,ort-cuda packaging/linux/build.sh   # NVIDIA build
+cargo test --workspace
+packaging/deb/build-deb.sh && packaging/appimage/build-appimage.sh  # target/packages
+```
+
+`scripts/install.sh` and `scripts/install-ui.sh` install into `~/.local` instead. iPhone: [apps/ios/README.md](apps/ios/README.md). Server and Connect: [`deploy/`](deploy). After a dependency change, `scripts/licenses.sh` renews `THIRD-PARTY-LICENSES.md`.
+
+<details>
+<summary><b>Translating</b></summary>
+
+English is the source, German ships with the app. For a language `xx`, copy `crates/nurvoice-ui/lang/de/LC_MESSAGES/nurvoice-ui.po` to `lang/xx/…` and `crates/nurvoice-base/lang/de.po` to `xx.po`, translate every `msgstr` and keep placeholders like `{}` and `{name}`. Register it in `CATALOGS` and `TABLES` (`crates/nurvoice-base/src/i18n.rs`), in `OBERFLAECHE` (`crates/nurvoice-ui/src/main.rs`) and in the language row of `crates/nurvoice-ui/ui/app.slint`. `cargo test --workspace` checks the files.
+
+</details>
+
+## Contributing
+
+Reports, translations, tests on other desktops and code are welcome: [CONTRIBUTING.md](CONTRIBUTING.md). Security problems: [SECURITY.md](SECURITY.md). [Code of conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+GPL-3.0-or-later ([LICENSE](LICENSE)). Fonts Archivo and Doto: SIL OFL. Compiled-in libraries: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+
+<details>
+<summary><b>Speech model licenses</b></summary>
+
+Models are downloaded separately and keep their own licenses.
+
+| Model | License | Made by |
+|---|---|---|
+| Whisper (turbo, small) | MIT | OpenAI, converted by the ggml authors |
+| Silero VAD | MIT | Silero Team |
+| Parakeet TDT 0.6B v3, Canary 1B v2 | CC-BY-4.0 | NVIDIA, ONNX (int8) by a third party |
+| Streaming Sortformer 4spk v2 (speakers) | CC-BY-4.0 | NVIDIA, ONNX by a third party |
+| Cohere Transcribe | Apache-2.0 | Cohere Labs, ONNX (int8) by a third party |
+
+NVIDIA's cuDNN is under NVIDIA's license and not part of NurVoice.
+
+</details>

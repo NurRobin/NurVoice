@@ -1,0 +1,9 @@
+accel-test.wav: the sentence the acceleration self-test (Request::AccelTest)
+transcribes, built into nurvoiced. 16 kHz mono, 16 bit, 5.4 s.
+
+Text: Please remind me to call the dentist tomorrow morning and buy fresh bread on the way home.
+
+Synthetic speech, no recording of a person: generated on 2026-11-14 with the
+Kokoro-82M text-to-speech model (hexgrad/Kokoro-82M, Apache-2.0), voice
+af_heart, speed 1.0, then converted with ffmpeg (silence trimmed, 0.3 s lead-in,
+0.4 s tail, 16 kHz mono s16).

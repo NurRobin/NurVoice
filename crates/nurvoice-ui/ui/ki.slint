@@ -1,0 +1,594 @@
+// AI titles and summaries: the form state lives in the global `Ki`, the form
+// itself is `KiEinrichtung`. The settings show it under "KI FÜR NOTIZEN"; a
+// step of the setup assistant can show the same component, since both read
+// the one global and src/ki.rs binds its callbacks once.
+
+import { T, Label, Led, Leise, Schalter, Optionen, EZeile, Regler, Eingabe, Taste } from "bausteine.slint";
+
+export global Ki {
+    // opt-in: off until the user switches it on; off greys out everything below
+    in-out property <bool> an;
+    // provider presets, then "EIGENER ANBIETER"; -1: nothing chosen yet
+    in property <[string]> vorlagen;
+    in property <int> vorlage: -1;
+    in property <bool> gewaehlt;
+    in property <bool> eigener;
+    // 0 OpenAI-compatible, 1 Anthropic-compatible, 2 program
+    in property <int> art: -1;
+    in property <bool> programm;
+    in-out property <string> url;
+    in property <string> url-platzhalter;
+    in-out property <string> befehl;
+    in-out property <string> argumente;
+    // typed in, stored in the keyring on SPEICHERN, never in the config
+    in-out property <string> schluessel;
+    in property <bool> braucht-schluessel;
+    in property <string> schluessel-hinweis;
+    in-out property <string> titel-modell;
+    in-out property <string> zusammenfassung-modell;
+    // from MODELLE LADEN
+    in property <[string]> modelle;
+    in property <string> modelle-hinweis;
+    in property <bool> laedt;
+    in-out property <string> titel-prompt;
+    in-out property <string> zusammenfassung-prompt;
+    in-out property <float> mindestwoerter: 150;
+    // connection test: "" | "laeuft" | "gut" | "fehler"
+    in property <string> test;
+    // sample title, or what went wrong
+    in property <string> test-text;
+    in property <string> test-zeit;
+    in property <string> fehler;
+    in property <bool> geaendert;
+    in property <bool> speichert;
+    // open model lists and prompts
+    in-out property <bool> titel-liste-offen;
+    in-out property <bool> zusammenfassung-liste-offen;
+    in-out property <bool> prompts-offen;
+
+    callback schalten(bool);
+    callback vorlage-waehlen(int);
+    callback art-waehlen(int);
+    // a text field or the slider changed
+    callback bearbeitet();
+    // "titel" | "zusammenfassung"
+    callback standard-prompt(string);
+    callback testen();
+    callback modelle-laden();
+    callback speichern();
+    callback verwerfen();
+}
+
+// a framed text input; `verdeckt` masks it (API keys), `mehrzeilig` for prompts
+export component Feld inherits Rectangle {
+    in-out property <string> text;
+    in property <string> platzhalter;
+    in property <bool> enabled: true;
+    in property <bool> verdeckt;
+    in property <bool> mehrzeilig;
+    callback bearbeitet();
+    min-height: mehrzeilig ? max(110px, ti.preferred-height + 20px) : 36px;
+    horizontal-stretch: 1;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: ti.has-focus ? T.ink : T.rule;
+    background: enabled ? T.paper : T.sunken;
+    clip: true;
+    ti := TextInput {
+        x: 12px;
+        y: root.mehrzeilig ? 10px : 0;
+        width: parent.width - 24px;
+        height: root.mehrzeilig ? parent.height - 20px : parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        read-only: !root.enabled;
+        input-type: root.verdeckt ? InputType.password : InputType.text;
+        single-line: !root.mehrzeilig;
+        wrap: root.mehrzeilig ? TextWrap.word-wrap : TextWrap.no-wrap;
+        vertical-alignment: root.mehrzeilig ? TextVerticalAlignment.top : TextVerticalAlignment.center;
+        font-size: root.mehrzeilig ? 14px : 15px;
+        font-weight: 300;
+        color: root.enabled ? T.ink : T.faint;
+        selection-background-color: T.signal;
+        selection-foreground-color: #121212;
+        edited => {
+            root.bearbeitet();
+        }
+        changed has-focus => {
+            Eingabe.schreibt = self.has-focus;
+        }
+    }
+
+    if root.text == "": Text {
+        x: 12px;
+        y: root.mehrzeilig ? 10px : 0;
+        width: parent.width - 24px;
+        height: root.mehrzeilig ? self.preferred-height : parent.height;
+        text: root.platzhalter;
+        font-size: root.mehrzeilig ? 14px : 15px;
+        font-weight: 300;
+        color: T.faint;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// a setting whose control needs the full width: name and hint, the control below
+component BreiteZeile inherits VerticalLayout {
+    in property <string> titel;
+    in property <string> hinweis;
+    in property <bool> trenner: true;
+    padding-top: 18px;
+    padding-bottom: trenner ? 0 : 18px;
+    spacing: 10px;
+    VerticalLayout {
+        spacing: 5px;
+        Text {
+            text: root.titel;
+            font-size: 17px;
+            font-weight: 350;
+            color: T.ink;
+        }
+
+        if root.hinweis != "": Text {
+            text: root.hinweis;
+            font-size: 13px;
+            color: T.faint;
+            wrap: word-wrap;
+        }
+    }
+
+    @children
+    if root.trenner: VerticalLayout {
+        padding-top: 8px;
+        Rectangle {
+            height: 1px;
+            background: T.rule;
+        }
+    }
+}
+
+// a model: typed freely, or picked from the provider's list
+component ModellWahl inherits VerticalLayout {
+    in-out property <string> text;
+    in property <[string]> modelle;
+    in property <bool> enabled;
+    in property <bool> liste;
+    in property <string> platzhalter;
+    in-out property <bool> offen;
+    callback gewaehlt();
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 18px;
+        Feld {
+            text <=> root.text;
+            enabled: root.enabled;
+            platzhalter: root.platzhalter;
+            bearbeitet => {
+                root.gewaehlt();
+            }
+        }
+
+        if root.liste: Leise {
+            text: root.offen ? @tr("HIDE") : @tr("LIST ({})", root.modelle.length);
+            enabled: root.enabled && root.modelle.length > 0;
+            clicked => {
+                root.offen = !root.offen;
+            }
+        }
+    }
+
+    if root.liste && root.offen && root.modelle.length > 0: Rectangle {
+        height: min(208px, root.modelle.length * 26px + 12px);
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: T.rule;
+        background: T.paper;
+        Flickable {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            content-height: root.modelle.length * 26px + 12px;
+            for m[i] in root.modelle: Rectangle {
+                x: 0;
+                y: 6px + i * 26px;
+                height: 26px;
+                background: zeile-ta.has-hover ? T.sunken : transparent;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    spacing: 9px;
+                    VerticalLayout {
+                        alignment: center;
+                        Led {
+                            farbe: m == root.text ? T.signal : transparent;
+                            border-width: 1px;
+                            border-color: m == root.text ? T.signal : T.led;
+                        }
+                    }
+
+                    Text {
+                        text: m;
+                        font-size: 14px;
+                        color: m == root.text ? T.ink : T.muted;
+                        vertical-alignment: center;
+                    }
+                }
+
+                zeile-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.text = m;
+                        root.offen = false;
+                        root.gewaehlt();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// a prompt with its RESET action (back to the default prompt)
+component PromptFeld inherits VerticalLayout {
+    in property <string> titel;
+    in-out property <string> text;
+    in property <bool> enabled;
+    callback standard();
+    callback bearbeitet();
+    spacing: 8px;
+    HorizontalLayout {
+        Label {
+            text: root.titel;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        Leise {
+            text: @tr("RESET");
+            enabled: root.enabled;
+            clicked => {
+                root.standard();
+            }
+        }
+    }
+
+    Feld {
+        text <=> root.text;
+        mehrzeilig: true;
+        enabled: root.enabled;
+        bearbeitet => {
+            root.bearbeitet();
+        }
+    }
+}
+
+// the whole AI setup; every row below the switch is greyed out while it is off.
+// In the setup assistant the question JA/NEIN stands in for the switch and
+// FERTIG saves, so `im-assistenten` leaves out the switch and SPEICHERN.
+export component KiEinrichtung inherits VerticalLayout {
+    in property <bool> im-assistenten;
+    property <bool> aktiv: Ki.an;
+    property <bool> felder: Ki.an && Ki.gewaehlt;
+
+    if !root.im-assistenten: EZeile {
+        titel: @tr("ai titles and summaries");
+        hinweis: @tr("sends the transcripts of memos and conversations to the provider. never snippets.");
+        HorizontalLayout {
+            alignment: end;
+            Schalter {
+                an: Ki.an;
+                umschalten => {
+                    Ki.schalten(!Ki.an);
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        VerticalLayout {
+        EZeile {
+            titel: @tr("provider");
+            VerticalLayout {
+                spacing: 2px;
+                for v[i] in Ki.vorlagen: Optionen {
+                    alignment: start;
+                    optionen: [v];
+                    gewaehlt: i == Ki.vorlage ? 0 : -1;
+                    enabled: root.aktiv;
+                    waehlen => {
+                        Ki.vorlage-waehlen(i);
+                    }
+                }
+            }
+        }
+
+        // full width: a hint wrapped in EZeile's narrow column is not counted in the
+        // height of the block, so the rows below would slide into the next ones
+        if Ki.eigener: BreiteZeile {
+            titel: @tr("type");
+            hinweis: Ki.programm ? @tr("prompt and transcript on stdin, answer as json on stdout.") : Ki.art == 1 ? @tr("endpoint /v1/messages") : @tr("endpoint /v1/chat/completions");
+            Optionen {
+                alignment: start;
+                optionen: [@tr("OPENAI-COMPATIBLE"), @tr("ANTHROPIC-COMPATIBLE"), @tr("PROGRAM")];
+                gewaehlt: Ki.art;
+                enabled: root.aktiv;
+                waehlen(i) => {
+                    Ki.art-waehlen(i);
+                }
+            }
+        }
+
+        if Ki.gewaehlt && !Ki.programm: BreiteZeile {
+            titel: @tr("address");
+            Feld {
+                text <=> Ki.url;
+                platzhalter: Ki.url-platzhalter;
+                enabled: root.felder;
+                bearbeitet => {
+                    Ki.bearbeitet();
+                }
+            }
+        }
+
+        if Ki.gewaehlt && Ki.programm: BreiteZeile {
+            titel: @tr("program and arguments");
+            hinweis: @tr("started without a shell. {{model}} stands for the model.");
+            Feld {
+                text <=> Ki.befehl;
+                platzhalter: @tr("e.g. claude");
+                enabled: root.felder;
+                bearbeitet => {
+                    Ki.bearbeitet();
+                }
+            }
+
+            Feld {
+                text <=> Ki.argumente;
+                platzhalter: @tr("e.g. -p --output-format json --model {{model}}");
+                enabled: root.felder;
+                bearbeitet => {
+                    Ki.bearbeitet();
+                }
+            }
+        }
+
+        if Ki.gewaehlt && Ki.braucht-schluessel: BreiteZeile {
+            titel: @tr("api key");
+            hinweis: Ki.schluessel-hinweis;
+            Feld {
+                text <=> Ki.schluessel;
+                verdeckt: true;
+                platzhalter: @tr("paste key");
+                enabled: root.felder;
+                bearbeitet => {
+                    Ki.bearbeitet();
+                }
+            }
+        }
+
+        if Ki.gewaehlt: EZeile {
+            titel: @tr("connection");
+            HorizontalLayout {
+                alignment: end;
+                spacing: 24px;
+                if !Ki.programm: Leise {
+                    text: Ki.laedt ? @tr("LOADING …") : @tr("LOAD MODELS");
+                    mit-led: true;
+                    aktiv: Ki.laedt;
+                    led-zustand: Ki.laedt ? "lauf" : "";
+                    enabled: root.felder && !Ki.laedt;
+                    clicked => {
+                        Ki.modelle-laden();
+                    }
+                }
+                Leise {
+                    text: Ki.test == "laeuft" ? @tr("WAITING") : @tr("TEST");
+                    mit-led: true;
+                    aktiv: Ki.test == "laeuft";
+                    led-zustand: Ki.test == "laeuft" ? "lauf" : "";
+                    enabled: root.felder && Ki.test != "laeuft";
+                    clicked => {
+                        Ki.testen();
+                    }
+                }
+            }
+        }
+
+        if Ki.gewaehlt && (Ki.test == "gut" || Ki.test == "fehler"): HorizontalLayout {
+            padding-bottom: 18px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 7px;
+                Led {
+                    farbe: Ki.test == "gut" ? T.gruen : T.signal;
+                    zustand: Ki.test == "fehler" ? "blinkt" : "";
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: Ki.test == "gut" ? "„" + Ki.test-text + "“" : Ki.test-text;
+                    font-size: Ki.test == "gut" ? 19px : 15px;
+                    font-weight: 300;
+                    color: T.ink;
+                    wrap: word-wrap;
+                }
+
+                Label {
+                    text: Ki.test == "gut" ? @tr("SAMPLE TITLE · ANSWER IN {}", Ki.test-zeit) : @tr("TEST FAILED");
+                    color: Ki.test == "gut" ? T.faint : T.signal;
+                }
+            }
+        }
+
+        if Ki.gewaehlt && Ki.modelle-hinweis != "": HorizontalLayout {
+            padding-top: 10px;
+            Text {
+                text: Ki.modelle-hinweis;
+                font-size: 13px;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+        }
+
+        if Ki.gewaehlt: BreiteZeile {
+            titel: @tr("model for titles");
+            hinweis: @tr("a small model is enough.");
+            ModellWahl {
+                text <=> Ki.titel-modell;
+                modelle: Ki.modelle;
+                enabled: root.felder;
+                liste: !Ki.programm;
+                offen <=> Ki.titel-liste-offen;
+                platzhalter: Ki.programm ? @tr("e.g. haiku") : @tr("e.g. claude-haiku-5-5");
+                gewaehlt => {
+                    Ki.bearbeitet();
+                }
+            }
+        }
+
+        if Ki.gewaehlt: BreiteZeile {
+            titel: @tr("model for summaries");
+            hinweis: @tr("empty: the same as for titles.");
+            ModellWahl {
+                text <=> Ki.zusammenfassung-modell;
+                modelle: Ki.modelle;
+                enabled: root.felder;
+                liste: !Ki.programm;
+                offen <=> Ki.zusammenfassung-liste-offen;
+                platzhalter: Ki.programm ? @tr("e.g. sonnet") : @tr("e.g. claude-sonnet-5-5");
+                gewaehlt => {
+                    Ki.bearbeitet();
+                }
+            }
+        }
+
+        if Ki.gewaehlt: EZeile {
+            titel: @tr("prompts");
+            hinweis: Ki.prompts-offen ? @tr("{{language}} is your language, {{glossary}} your own words. the service adds the json format.") : "";
+            trenner: !Ki.prompts-offen;
+            Leise {
+                text: Ki.prompts-offen ? @tr("COLLAPSE") : @tr("EDIT");
+                enabled: root.aktiv;
+                clicked => {
+                    Ki.prompts-offen = !Ki.prompts-offen;
+                }
+            }
+        }
+
+        if Ki.gewaehlt && Ki.prompts-offen: VerticalLayout {
+            spacing: 18px;
+            padding-bottom: 18px;
+            PromptFeld {
+                titel: @tr("TITLE");
+                text <=> Ki.titel-prompt;
+                enabled: root.felder;
+                standard => {
+                    Ki.standard-prompt("titel");
+                }
+                bearbeitet => {
+                    Ki.bearbeitet();
+                }
+            }
+
+            PromptFeld {
+                titel: @tr("SUMMARY");
+                text <=> Ki.zusammenfassung-prompt;
+                enabled: root.felder;
+                standard => {
+                    Ki.standard-prompt("zusammenfassung");
+                }
+                bearbeitet => {
+                    Ki.bearbeitet();
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: T.rule;
+            }
+        }
+
+        if Ki.gewaehlt: EZeile {
+            titel: @tr("summarize from");
+            hinweis: @tr("shorter recordings only get a title.");
+            trenner: false;
+            Text {
+                text: Ki.mindestwoerter < 1 ? @tr("ALWAYS") : @tr("{} WORDS", round(Ki.mindestwoerter));
+                font-family: "Doto";
+                font-weight: 700;
+                font-size: 22px;
+                color: T.ink;
+                horizontal-alignment: right;
+            }
+        }
+
+        if Ki.gewaehlt: Regler {
+            minimum: 0;
+            maximum: 600;
+            schritt: 25;
+            wert <=> Ki.mindestwoerter;
+            enabled: root.felder;
+            links: @tr("ALWAYS");
+            rechts: @tr("{} WORDS", 600);
+            marken: [{ wert: 150, text: "150" }, { wert: 300, text: "300" }];
+            losgelassen => {
+                Ki.bearbeitet();
+            }
+        }
+        }
+
+        // switched off: faded towards the paper by a cover on top (no
+        // `opacity`, see Led); the controls are disabled themselves
+        Rectangle {
+            background: T.paper.transparentize(root.aktiv ? 1 : 0.45);
+            visible: !root.aktiv;
+        }
+    }
+
+    if Ki.fehler != "": Text {
+        text: Ki.fehler;
+        font-size: 13px;
+        color: T.signal;
+        wrap: word-wrap;
+    }
+
+    if !root.im-assistenten: HorizontalLayout {
+        padding-top: 18px;
+        spacing: 24px;
+        alignment: end;
+        if Ki.geaendert: Label {
+            text: @tr("NOT SAVED");
+            color: T.signal;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        Leise {
+            text: @tr("DISCARD");
+            enabled: Ki.geaendert && !Ki.speichert;
+            clicked => {
+                Ki.verwerfen();
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Taste {
+                eins: Ki.speichert ? @tr("SAVING …") : @tr("SAVE");
+                signal: true;
+                enabled: Ki.geaendert && !Ki.speichert;
+                // the saved sound comes once it is stored
+                klang: "";
+                clicked => {
+                    Ki.speichern();
+                }
+            }
+        }
+    }
+}

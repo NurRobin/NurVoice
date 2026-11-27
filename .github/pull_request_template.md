@@ -1,0 +1,7 @@
+<!-- What changes, and why. Link the issue it fixes ("Fixes #12"). -->
+
+**Checked**
+
+- [ ] `cargo test --workspace --exclude nurvoice-asr` and `cargo clippy --workspace --exclude nurvoice-asr -- -D warnings`
+- [ ] new interface texts have their German translation in the `.po` files
+- [ ] tried by hand on: <!-- desktop / system -->

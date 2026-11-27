@@ -1,0 +1,67 @@
+# NurVoice Connect on a VPS behind a reverse proxy. No secrets in here.
+# install.sh writes the host's proxy address (NVC_PROXY) into trusted_proxies.
+# Check:  docker compose run --rm connect --config /etc/nurvoice-connect/connect.toml --check
+
+listen = "0.0.0.0:8080"
+data_dir = "/var/lib/nurvoice-connect"
+# The reverse proxy in front appends the real peer as the last X-Forwarded-For entry.
+# It reaches the container through the published 127.0.0.1 ports, so the
+# connection arrives from the gateway of the compose network (first address
+# of the fixed subnet in compose.yaml), and only that address is trusted.
+# Limit: every process in the host's host network that reaches 127.0.0.1:18740
+# arrives from the same gateway and can therefore choose its rate-limit
+# bucket. That only concerns software on the host itself (host processes and
+# containers with network_mode host), not the internet; containers in their
+# own networks do not reach the host's 127.0.0.1.
+trust_forwarded_for = true
+trusted_proxies = ["10.212.41.1/32"]
+
+[limits]
+per_ip_per_minute = 120
+per_ip_burst = 60
+
+[push]
+# [push.apns] comes from install.sh when site.env names an APNs key;
+# without it: disabled mode, registrations and wakes are accepted and
+# logged, nothing is sent to Apple.
+enabled = true
+limit_per_hour = 60
+burst = 10
+register_per_ip_per_hour = 30
+topics = []
+
+[attest]
+mode = "off"
+app_ids = []
+allow_development = false
+
+[relay]
+enabled = true
+# Captive portal probe only; with TLS the relay itself answers on https_bind.
+http_bind = "0.0.0.0:3340"
+quic_bind = "0.0.0.0:7842"
+access = "everyone"
+endpoints = []
+# Throttled: a shared host, not a public relay network.
+max_clients = 2000
+max_connections_per_endpoint = 4
+rx_bytes_per_second = 1048576
+rx_burst_bytes = 4194304
+
+[relay.tls]
+# The certificate the reverse proxy serves for the same name, copied in by
+# nurvoice-connect-cert.service whenever the proxy renews it.
+mode = "manual"
+https_bind = "0.0.0.0:3443"
+cert_path = "/etc/nurvoice-connect/tls/fullchain.pem"
+key_path = "/etc/nurvoice-connect/tls/key.pem"
+
+[bridge]
+# Encrypted mailboxes for uploads and results while the phone can only use
+# HTTPS (iOS in the background). Sized for a shared host: about 5 GB at most.
+enabled = true
+max_object_bytes = 268435456      # 256 MiB, about 4 h of speech
+max_mailbox_bytes = 1073741824    # 1 GiB per node or app mailbox
+max_total_bytes = 5368709120      # 5 GiB in all
+max_bytes_per_ip = 1073741824     # 1 GiB per client address within ttl_hours
+ttl_hours = 72

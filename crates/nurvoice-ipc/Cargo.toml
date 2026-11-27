@@ -1,0 +1,30 @@
+[package]
+name = "nurvoice-ipc"
+description = "Local-socket transport for the NurVoice IPC protocol: sync client and server, nurvoicectl"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Pure Rust like nurvoice-base, so the UI can use the client and every target
+# type-checks from Linux. No tokio: the server is one blocking thread per
+# connection, which keeps an idle daemon at zero wakeups.
+[dependencies]
+nurvoice-base = { path = "../nurvoice-base", default-features = false }
+interprocess = "2.4.8"
+serde_json = "1"
+log = "0.4"
+# the pairing QR code of `nurvoicectl pair` in the terminal (MIT, no dependencies)
+qrcodegen = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# SID, security descriptor and owner check of the named pipe
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[[bin]]
+name = "nurvoicectl"
+path = "src/bin/nurvoicectl.rs"

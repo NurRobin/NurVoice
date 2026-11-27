@@ -1,0 +1,341 @@
+//! NurVoice Connect: the small optional service for what a phone cannot do
+//! alone, without accounts and without content.
+//!
+//! - Push gateway (`/connect/v1/push/...`): APNs token -> anonymous handle,
+//!   content-free pushes on a node's request.
+//! - iroh relay (feature `relay`): the stock relay on its own ports.
+//! - Bridge (feature `bridge`, off in the config by default): mailboxes for
+//!   end-to-end encrypted objects with long-poll.
+//!
+//! Wire types come from `nurvoice_proto::connect`; errors are
+//! `nurvoice_proto::api::ErrorBody`.
+
+pub mod apns;
+pub mod attest;
+#[cfg(feature = "bridge")]
+pub mod bridge;
+pub mod config;
+pub mod http;
+pub mod limit;
+pub mod push;
+#[cfg(feature = "relay")]
+pub mod relay;
+pub mod server;
+pub mod store;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use nurvoice_proto::endpoints::{CONNECT_PUSH_REGISTER, CONNECT_PUSH_WAKE};
+
+use crate::config::{AttestMode, Config};
+use crate::http::{HttpResult, client_ip, guard};
+use crate::limit::{IpKey, RateLimiter};
+use crate::push::PushService;
+
+/// Largest JSON body on the push endpoints.
+const PUSH_BODY_LIMIT: usize = 16 * 1024;
+
+/// Makes ring the process-wide rustls provider (iroh-relay and reqwest
+/// look it up).
+pub fn install_crypto() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+pub struct AppState {
+    /// Proxies whose `X-Forwarded-For` counts; empty: none.
+    pub trusted_proxies: Vec<config::IpCidr>,
+    pub per_ip: RateLimiter<IpKey>,
+    /// Open requests per client address.
+    pub in_flight: Arc<server::Counter>,
+    pub push: Option<Arc<PushService>>,
+    #[cfg(feature = "bridge")]
+    pub bridge: Option<Arc<bridge::Bridge>>,
+}
+
+pub type Shared = Arc<AppState>;
+
+impl AppState {
+    /// Builds the state from the configuration: opens the database, loads the
+    /// APNs key (or chooses "disabled"), the attestation verifier and the
+    /// bridge store.
+    pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+        let push = if cfg.push.enabled {
+            let store = store::Store::open(&cfg.db_path())?;
+            let sender: Box<dyn apns::PushSender> = match &cfg.push.apns {
+                Some(a) => {
+                    if cfg.push.topics.is_empty() {
+                        tracing::warn!(
+                            "push.topics is empty: this gateway signs pushes for any app of the APNs key's team; name the bundle ids it serves"
+                        );
+                    }
+                    Box::new(apns::ApnsSender::new(a)?)
+                }
+                None => {
+                    tracing::warn!("no [push.apns] key configured: push runs in disabled mode");
+                    Box::new(apns::DisabledSender)
+                }
+            };
+            Some(Arc::new(PushService::new(
+                &cfg.push,
+                store,
+                sender,
+                cfg.attest.mode,
+                attest_verifier(cfg)?,
+                cfg.limits.max_tracked,
+            )))
+        } else {
+            None
+        };
+        #[cfg(feature = "bridge")]
+        let bridge = if cfg.bridge.enabled {
+            Some(Arc::new(bridge::Bridge::open(
+                cfg.bridge_dir(),
+                cfg.bridge.clone(),
+            )?))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "bridge"))]
+        if cfg.bridge.enabled {
+            anyhow::bail!("bridge.enabled, but this build has no bridge feature");
+        }
+        Ok(Self {
+            trusted_proxies: cfg.forwarded_for_from(),
+            per_ip: RateLimiter::new(
+                cfg.limits.per_ip_per_minute,
+                Duration::from_secs(60),
+                cfg.limits.per_ip_burst,
+                cfg.limits.max_tracked,
+            ),
+            in_flight: server::Counter::new(server::REQUESTS_PER_CLIENT),
+            push,
+            #[cfg(feature = "bridge")]
+            bridge,
+        })
+    }
+}
+
+fn attest_verifier(cfg: &Config) -> anyhow::Result<Option<Box<dyn attest::AttestationVerifier>>> {
+    if cfg.attest.mode == AttestMode::Off {
+        return Ok(None);
+    }
+    let v = match &cfg.attest.root_ca_path {
+        Some(p) => attest::AppAttest::new(
+            &std::fs::read(p)?,
+            &cfg.attest.app_ids,
+            cfg.attest.allow_development,
+        )?,
+        None => attest::AppAttest::apple(&cfg.attest.app_ids, cfg.attest.allow_development)?,
+    };
+    Ok(Some(Box::new(v)))
+}
+
+/// The HTTP API of push and bridge.
+pub fn router(state: Shared) -> Router {
+    let mut r = Router::new().route("/health", get(health));
+    if state.push.is_some() {
+        let push = Router::new()
+            .route(
+                CONNECT_PUSH_REGISTER,
+                post(push_register).delete(push_unregister),
+            )
+            .route(CONNECT_PUSH_WAKE, post(push_wake))
+            .layer(DefaultBodyLimit::max(PUSH_BODY_LIMIT));
+        r = r.merge(push);
+    }
+    #[cfg(feature = "bridge")]
+    if state.bridge.is_some() {
+        r = r.merge(bridge_routes::routes(&state));
+    }
+    r.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        server::bound_requests,
+    ))
+    .with_state(state)
+}
+
+/// Serves the HTTP API on `listener` until `shutdown` resolves, with the
+/// limits of [`server::Limits::default`].
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: Shared,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let trusted = state.trusted_proxies.clone();
+    server::serve_with(
+        listener,
+        router(state),
+        shutdown,
+        server::Limits::default(),
+        trusted,
+    )
+    .await
+}
+
+async fn health(State(s): State<Shared>) -> impl IntoResponse {
+    #[cfg(feature = "bridge")]
+    let bridge = s.bridge.is_some();
+    #[cfg(not(feature = "bridge"))]
+    let bridge = false;
+    let push = match &s.push {
+        None => "off",
+        Some(p) if p.sender.enabled() => "enabled",
+        Some(_) => "disabled",
+    };
+    axum::Json(serde_json::json!({
+        "service": "nurvoice-connect",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": nurvoice_proto::PROTOCOL_VERSION,
+        "push": push,
+        "bridge": bridge,
+    }))
+}
+
+fn push_of(s: &AppState) -> &Arc<PushService> {
+    s.push.as_ref().expect("push routes exist only with push")
+}
+
+async fn push_register(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResult<Response> {
+    let ip = client_ip(peer, &headers, &s.trusted_proxies);
+    guard(&s.per_ip, ip)?;
+    let r = push_of(&s).register(IpKey::from(ip), &body)?;
+    Ok((StatusCode::OK, axum::Json(r)).into_response())
+}
+
+async fn push_unregister(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> HttpResult<StatusCode> {
+    guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+    push_of(&s).unregister(&headers)
+}
+
+async fn push_wake(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResult<Response> {
+    guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+    let r = push_of(&s).wake(&body).await?;
+    Ok(axum::Json(r).into_response())
+}
+
+#[cfg(feature = "bridge")]
+mod bridge_routes {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::{Path, Query};
+    use axum::http::header::CONTENT_LENGTH;
+    use nurvoice_proto::endpoints::{BRIDGE_GATEWAY_KEY, CONNECT_BRIDGE_PREFIX};
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    pub struct Wait {
+        wait: Option<u32>,
+    }
+
+    /// Every bridge answer, refusals included, names the gateway's key: a
+    /// mailbox owner computes its access proof against it.
+    async fn with_gateway_key(
+        State(s): State<Shared>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> Response {
+        let mut resp = next.run(req).await;
+        let hex: String = bridge_of(&s).gateway_key().iter().map(|b| format!("{b:02x}")).collect();
+        if let Ok(v) = axum::http::HeaderValue::from_str(&hex) {
+            resp.headers_mut().insert(BRIDGE_GATEWAY_KEY, v);
+        }
+        resp
+    }
+
+    pub fn routes(state: &Shared) -> Router<Shared> {
+        let object = format!("{CONNECT_BRIDGE_PREFIX}{{mailbox}}/{{object}}");
+        let mailbox = format!("{CONNECT_BRIDGE_PREFIX}{{mailbox}}");
+        Router::new()
+            .route(
+                &object,
+                get(get_object).put(put_object).delete(delete_object),
+            )
+            .route(&mailbox, get(list))
+            .route(&format!("{mailbox}/"), get(list))
+            .layer(DefaultBodyLimit::disable())
+            .layer(axum::middleware::from_fn_with_state(state.clone(), with_gateway_key))
+    }
+
+    fn bridge_of(s: &AppState) -> &Arc<bridge::Bridge> {
+        s.bridge
+            .as_ref()
+            .expect("bridge routes exist only with the bridge")
+    }
+
+    async fn put_object(
+        State(s): State<Shared>,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        Path((mailbox, object)): Path<(String, String)>,
+        headers: HeaderMap,
+        body: Body,
+    ) -> HttpResult<StatusCode> {
+        let ip = client_ip(peer, &headers, &s.trusted_proxies);
+        guard(&s.per_ip, ip)?;
+        let len = headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        bridge_of(&s)
+            .put(IpKey::from(ip), &mailbox, &object, len, body)
+            .await
+    }
+
+    async fn get_object(
+        State(s): State<Shared>,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        Path((mailbox, object)): Path<(String, String)>,
+        Query(q): Query<Wait>,
+        headers: HeaderMap,
+    ) -> HttpResult<Response> {
+        guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+        bridge_of(&s).authorize(&mailbox, &headers)?;
+        bridge_of(&s).get(&mailbox, &object, q.wait).await
+    }
+
+    async fn delete_object(
+        State(s): State<Shared>,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        Path((mailbox, object)): Path<(String, String)>,
+        headers: HeaderMap,
+    ) -> HttpResult<StatusCode> {
+        guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+        bridge_of(&s).authorize(&mailbox, &headers)?;
+        bridge_of(&s).delete(&mailbox, &object).await
+    }
+
+    async fn list(
+        State(s): State<Shared>,
+        ConnectInfo(peer): ConnectInfo<SocketAddr>,
+        Path(mailbox): Path<String>,
+        Query(q): Query<Wait>,
+        headers: HeaderMap,
+    ) -> HttpResult<Response> {
+        guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+        bridge_of(&s).authorize(&mailbox, &headers)?;
+        let l = bridge_of(&s).list(&mailbox, q.wait).await?;
+        Ok(axum::Json(l).into_response())
+    }
+}
+

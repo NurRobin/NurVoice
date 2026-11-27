@@ -1,0 +1,9 @@
+[Unit]
+Description=NurVoice Connect: copy the renewed TLS certificate to the relay
+After=docker.service
+
+[Service]
+Type=oneshot
+# NVC_DOMAIN, NVC_CERT_FILE, NVC_KEY_FILE
+EnvironmentFile=/srv/nurvoice-connect/site.env
+ExecStart=/srv/nurvoice-connect/bin/nurvoice-connect-cert.sh

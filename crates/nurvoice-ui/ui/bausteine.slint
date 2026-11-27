@@ -1,0 +1,1068 @@
+// Building blocks of the Panel look, shared by the app window and by
+// parts that more than one screen uses (the AI setup in ki.slint, the setup
+// assistant): colours, timing, labels, LEDs, keys, switches, choices,
+// setting rows, sections and the slider.
+//
+// Motion budget: every transition is finite (T.druck, T.schnell, T.dur).
+// Anything that keeps moving hangs on a state that ends by itself and runs
+// in steps on a 300 ms timer whose `running` follows that state; at rest
+// nothing moves and no timer runs. T.bewegt false ("weniger bewegung")
+// turns transitions off and lets moving LEDs stand.
+
+import "../fonts/Archivo-200.ttf";
+import "../fonts/Archivo-250.ttf";
+import "../fonts/Archivo-300.ttf";
+import "../fonts/Archivo-350.ttf";
+import "../fonts/Archivo-450.ttf";
+import "../fonts/ArchivoWide-560.ttf";
+import "../fonts/Doto-700.ttf";
+
+export global T {
+    in-out property <bool> dunkel: false;
+    out property <color> canvas: dunkel ? #111111 : #eeeeec;
+    out property <color> paper: dunkel ? #191919 : #ffffff;
+    out property <color> sunken: dunkel ? #222221 : #e2e2df;
+    out property <color> ink: dunkel ? #ededea : #121212;
+    out property <color> muted: dunkel ? #a3a39f : #5f5f5c;
+    out property <color> faint: dunkel ? #6f6f6b : #8c8c88;
+    out property <color> rule: dunkel ? #2e2e2c : #d4d4d0;
+    out property <color> led: dunkel ? #4a4a47 : #b3b3ae;
+    out property <color> signal: #ff5500;
+    out property <color> gelb: #ffc300;
+    out property <color> gruen: #00a35c;
+
+    // false: "weniger bewegung", no transitions and no showing off
+    in-out property <bool> bewegt: true;
+    // press, hover and colour, sheets and steps
+    out property <duration> druck: 70ms;
+    out property <duration> schnell: 120ms;
+    out property <duration> dur: 260ms;
+
+    // type scale: page title (s-titel), group title (s-gruppe, wide capitals
+    // in ink over a heavy rule), setting name (s-text), its hint (s-fein)
+    out property <length> s-titel: 40px;
+    out property <length> s-gross: 22px;
+    out property <length> s-text: 17px;
+    out property <length> s-klein: 15px;
+    out property <length> s-gruppe: 12px;
+    out property <length> s-fein: 13px;
+    out property <length> s-label: 11px;
+}
+
+// the one curve of every transition (kept out of T, which Rust sees and
+// which cannot carry an easing)
+export global Bewegung {
+    out property <easing> kurve: cubic-bezier(0.2, 0, 0, 1);
+}
+
+// Feedback sounds (src/sound.rs): `spiel` plays a clip by its name; the
+// setting lives here so every part can reach it. `waehlen`: 0 off, then the
+// volumes from quiet to loud.
+export global Klang {
+    in property <bool> an: true;
+    in property <int> stufe;
+    callback spiel(string);
+    callback waehlen(int);
+}
+
+// Confirmation at the place of the click: `ort` names what just worked
+// ("kopieren", or the config key of a setting). The window clears it after
+// a moment.
+export global Rueck {
+    in-out property <string> ort;
+}
+
+// true while a text field has the keyboard: Return and Escape belong to it
+export global Eingabe {
+    in-out property <bool> schreibt;
+}
+
+export component Label inherits Text {
+    font-family: "Archivo Wide";
+    font-weight: 560;
+    font-size: T.s-label;
+    letter-spacing: 0.66px;
+    color: T.faint;
+    vertical-alignment: center;
+    horizontal-stretch: 0;
+}
+
+// An LED with a behaviour. `zustand`: "" stands, "atmet" breathes in eight
+// steps (something records), "blinkt" flashes three times and then stands
+// (an error). Moving LEDs run on a 300 ms timer that stops with the state.
+export component Led inherits Rectangle {
+    in property <string> zustand;
+    // its colour; `deck` below 1 dims it (a disabled button, a fading row)
+    in property <color> farbe: T.led;
+    in property <float> deck: 1;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    property <int> stufe;
+    changed zustand => {
+        self.stufe = 0;
+    }
+    Timer {
+        interval: 300ms;
+        running: T.bewegt && (root.zustand == "atmet" || (root.zustand == "blinkt" && root.stufe < 6));
+        triggered => {
+            root.stufe = root.zustand == "atmet" ? Math.mod(root.stufe + 1, 8) : root.stufe + 1;
+        }
+    }
+
+    // brightness as the colour's alpha, not `opacity` (which the software
+    // renderer mixes wrongly on elements with children)
+    property <float> hell: !T.bewegt ? 1
+        : root.zustand == "atmet" ? 0.3 + 0.7 * abs(4 - root.stufe) / 4
+        : root.zustand == "blinkt" && root.stufe < 6 ? (Math.mod(root.stufe, 2) == 0 ? 0.12 : 1)
+        : 1;
+    background: root.farbe.transparentize(1 - root.hell * root.deck);
+}
+
+// three LEDs, one lit, walking while `an`: something works or waits
+export component Lauflicht inherits HorizontalLayout {
+    in property <bool> an;
+    in property <color> farbe: T.gelb;
+    in property <float> deck: 1;
+    spacing: 4px;
+    property <int> stufe;
+    Timer {
+        interval: 300ms;
+        running: root.an && T.bewegt;
+        triggered => {
+            root.stufe = Math.mod(root.stufe + 1, 3);
+        }
+    }
+
+    for i in 3: VerticalLayout {
+        alignment: center;
+        Led {
+            farbe: !root.an ? T.led : !T.bewegt || i == root.stufe ? root.farbe : T.led;
+            deck: root.deck;
+        }
+    }
+}
+
+// keyboard focus: an orange 2px frame, 3px outside its parent
+export component Fokusrahmen inherits Rectangle {
+    in property <bool> zeigen;
+    visible: self.zeigen;
+    Rectangle {
+        x: -5px;
+        y: -5px;
+        width: parent.width + 10px;
+        height: parent.height + 10px;
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: T.signal;
+    }
+}
+
+// Takes keyboard focus by Tab (not by clicks) and fires `ausloesen` on
+// Return or Space; `zeigen` is true while the focus came from the keyboard.
+export component Fokus inherits FocusScope {
+    out property <bool> zeigen: self.has-focus && self.tastatur;
+    property <bool> tastatur;
+    callback ausloesen();
+    focus-on-click: false;
+    focus-gained(r) => {
+        self.tastatur = r != FocusReason.pointer-click;
+    }
+    key-pressed(e) => {
+        if (e.text == Key.Return || e.text == " ") && !e.modifiers.control && !e.modifiers.alt {
+            root.ausloesen();
+            return accept;
+        }
+        reject
+    }
+}
+
+// A text button: hovering draws a line under the word from the left,
+// pressing puts the word on a sunken field.
+export component Leise inherits Rectangle {
+    in property <string> text;
+    in property <bool> aktiv;
+    in property <bool> mit-led;
+    in property <bool> enabled: true;
+    in property <bool> warnend;
+    // what the LED does (see Led); "lauf" walks three LEDs: it works or waits
+    in property <string> led-zustand;
+    // the click's sound; "" when the caller plays its own
+    in property <string> klang: "press";
+    // a small triangle after the word: 1 points up, -1 down (a list that opens)
+    in property <int> pfeil;
+    callback clicked;
+    min-height: 22px;
+    horizontal-stretch: 0;
+    // disabled: every colour at 35 % (its parts do not overlap)
+    property <float> deck: root.enabled ? 1 : 0.35;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.ausloesen();
+    }
+    property <bool> drueckt: ta.pressed && root.enabled;
+    property <bool> ueber: ta.has-hover && root.enabled;
+
+    function ausloesen() {
+        if root.enabled {
+            if root.klang != "" {
+                Klang.spiel(root.klang);
+            }
+            root.clicked();
+        }
+    }
+
+    Rectangle {
+        x: wort.x - 4px;
+        y: (parent.height - 20px) / 2;
+        width: wort.width + 8px;
+        height: 20px;
+        border-radius: 2px;
+        background: root.drueckt ? T.sunken : transparent;
+        animate background {
+            duration: T.druck;
+            enabled: T.bewegt;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 7px;
+        if mit-led && root.led-zustand != "lauf": VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: aktiv ? T.signal : transparent;
+                deck: root.deck;
+                zustand: root.led-zustand;
+            }
+        }
+        if mit-led && root.led-zustand == "lauf": Lauflicht {
+            an: true;
+            deck: root.deck;
+        }
+        wort := Label {
+            text: root.text;
+            color: (root.warnend ? T.signal : root.aktiv || root.ueber || root.drueckt ? T.ink : T.faint).transparentize(1 - root.deck);
+            animate color {
+                duration: T.schnell;
+                enabled: T.bewegt;
+            }
+        }
+        // drawn, not a glyph: the embedded fonts have no ▴▾
+        if root.pfeil != 0: VerticalLayout {
+            alignment: center;
+            Path {
+                width: 7px;
+                height: 4px;
+                viewbox-width: 7;
+                viewbox-height: 4;
+                commands: root.pfeil > 0 ? "M 0 4 L 3.5 0 L 7 4 Z" : "M 0 0 L 3.5 4 L 7 0 Z";
+                fill: wort.color;
+            }
+        }
+    }
+
+    Rectangle {
+        x: wort.x;
+        y: (parent.height + 13px) / 2;
+        width: root.ueber && !root.drueckt ? wort.width : 0;
+        height: 1px;
+        background: root.warnend ? T.signal : T.ink;
+        animate width {
+            duration: T.schnell;
+            easing: Bewegung.kurve;
+            enabled: T.bewegt;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.ausloesen();
+        }
+    }
+
+    fs := Fokus {
+        enabled: root.enabled;
+        ausloesen => {
+            root.ausloesen();
+        }
+    }
+
+    // tight around LED and word, whatever height the row gives the button
+    Rectangle {
+        x: -2px;
+        y: (parent.height - 20px) / 2;
+        width: wort.x + wort.width + 4px;
+        height: 20px;
+        Fokusrahmen {
+            zeigen: fs.zeigen;
+        }
+    }
+}
+
+// Leise as a drawn sign (a path on 16×16) instead of a word, where the bar
+// has no room for the word; `text` is what a screen reader says.
+export component Zeichen inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    // filled parts of the sign, drawn over `icon`
+    in property <string> flaeche;
+    callback clicked;
+    width: 24px;
+    min-height: 22px;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.ausloesen();
+    }
+    property <bool> drueckt: ta.pressed;
+    property <color> farbe: ta.has-hover || root.drueckt ? T.ink : T.faint;
+    animate farbe {
+        duration: T.schnell;
+        enabled: T.bewegt;
+    }
+
+    function ausloesen() {
+        Klang.spiel("press");
+        root.clicked();
+    }
+
+    Rectangle {
+        y: (parent.height - 24px) / 2;
+        height: 24px;
+        border-radius: 2px;
+        background: root.drueckt ? T.sunken : transparent;
+        animate background {
+            duration: T.druck;
+            enabled: T.bewegt;
+        }
+        Fokusrahmen {
+            zeigen: fs.zeigen;
+        }
+    }
+
+    Path {
+        x: 4px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.icon;
+        stroke: root.farbe;
+        stroke-width: 1.4px;
+        fill: transparent;
+    }
+
+    if root.flaeche != "": Path {
+        x: 4px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.flaeche;
+        fill: root.farbe;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.ausloesen();
+        }
+    }
+
+    fs := Fokus {
+        ausloesen => {
+            root.ausloesen();
+        }
+    }
+}
+
+// A cap on its base: the cap stands `hub` above an ink base and sinks onto
+// it while `unten`. The children go onto the cap.
+export component Hub inherits Rectangle {
+    in property <bool> unten;
+    in property <length> hub: 3px;
+    in property <color> sockel: T.ink;
+    in property <color> kappe: T.paper;
+    in property <color> rand: T.ink;
+    Rectangle {
+        y: root.hub;
+        height: root.height - root.hub;
+        border-radius: 3px;
+        background: root.sockel;
+    }
+
+    Rectangle {
+        y: root.unten ? root.hub : 0px;
+        height: root.height - root.hub;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.rand;
+        background: root.kappe;
+        animate y {
+            duration: T.druck;
+            easing: ease-out;
+            enabled: T.bewegt;
+        }
+        animate background, border-color {
+            duration: T.druck;
+            enabled: T.bewegt;
+        }
+        @children
+    }
+}
+
+// one key of a chord, drawn as a key cap on its base; `unten` shows it
+// pressed, `leer` stands in for no key (no base)
+export component Kappe inherits Rectangle {
+    in property <string> text;
+    in property <bool> leer;
+    in property <bool> unten;
+    in property <length> hoch: 28px;
+    in property <length> schrift: T.s-label;
+    height: root.hoch + 3px;
+    width: max(root.hoch + 4px, t.preferred-width + max(18px, root.hoch * 0.5));
+    Hub {
+        width: parent.width;
+        height: parent.height;
+        unten: root.unten && !root.leer;
+        sockel: root.leer ? transparent : T.ink;
+        kappe: root.leer ? transparent : root.unten ? T.ink : T.paper;
+        rand: root.leer ? T.led : T.ink;
+        t := Label {
+            width: parent.width;
+            height: parent.height;
+            text: root.text;
+            font-size: root.schrift;
+            horizontal-alignment: center;
+            color: root.leer ? T.faint : root.unten ? T.paper : T.ink;
+        }
+    }
+}
+
+// A key on its base. Two lines (`zwei`) for the player keys, one line with
+// the return sign (`eingabe`, drawn) for the primary action. `signal` is the
+// orange key. `quittung` replaces the label for a moment after the action
+// worked ("KOPIERT"): green LED and green base.
+export component Taste inherits Rectangle {
+    in property <string> eins;
+    in property <string> zwei;
+    in property <bool> eingabe;
+    in property <bool> signal;
+    in property <bool> enabled: true;
+    in property <string> quittung;
+    in property <string> klang: "press";
+    callback clicked;
+    property <bool> zweizeilig: root.zwei != "";
+    property <bool> unten: (ta.pressed || fs.haelt) && root.enabled;
+    property <bool> quittiert: root.quittung != "";
+    // disabled: every colour 40 % of the way from the paper, as if the key
+    // were faded over it (its cap covers its base, so no alpha)
+    property <float> deck: root.enabled ? 1 : 0.4;
+    pure function blass(c: color) -> color {
+        return c.mix(T.paper, root.deck);
+    }
+    property <color> schrift: blass(root.unten ? T.paper : root.signal && !root.quittiert ? #121212 : T.ink);
+    width: root.zweizeilig ? 92px : max(116px, mass.preferred-width + (root.eingabe ? 18px : 0px) + 46px);
+    height: (root.zweizeilig ? 58px : 40px) + 3px;
+    accessible-role: button;
+    accessible-label: root.eins;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.ausloesen();
+    }
+
+    function ausloesen() {
+        if root.enabled {
+            if root.klang != "" {
+                Klang.spiel(root.klang);
+            }
+            root.clicked();
+        }
+    }
+
+    // measures the one-line label, which sits in a conditional branch
+    mass := Label {
+        visible: false;
+        width: 0;
+        text: root.quittiert ? root.quittung + "XX" : root.eins;
+    }
+
+    Hub {
+        width: parent.width;
+        height: parent.height;
+        unten: root.unten;
+        sockel: blass(root.quittiert ? T.gruen : T.ink);
+        rand: blass(root.quittiert ? T.gruen : root.signal ? T.signal : T.ink);
+        kappe: blass(root.unten ? T.ink : root.signal && !root.quittiert ? T.signal : ta.has-hover && root.enabled ? T.canvas : T.paper);
+        if root.zweizeilig: VerticalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 8px;
+            HorizontalLayout {
+                spacing: 6px;
+                if root.quittiert: VerticalLayout {
+                    alignment: center;
+                    Led {
+                        farbe: T.gruen;
+                    }
+                }
+                Label {
+                    text: root.quittiert ? root.quittung : root.eins;
+                    vertical-alignment: top;
+                    color: root.schrift;
+                }
+            }
+
+            Rectangle { }
+
+            Rectangle {
+                height: 1px;
+                background: blass(root.signal && !root.quittiert ? #12121240 : T.rule);
+            }
+
+            Text {
+                height: 18px;
+                text: root.zwei;
+                font-size: T.s-label;
+                vertical-alignment: center;
+                color: blass(root.unten ? T.paper : root.signal && !root.quittiert ? #12121290 : T.faint);
+            }
+        }
+        if !root.zweizeilig: HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 14px;
+            spacing: 8px;
+            if root.quittiert: VerticalLayout {
+                alignment: center;
+                Led {
+                    farbe: T.gruen;
+                }
+            }
+            Label {
+                horizontal-stretch: 1;
+                text: root.quittiert ? root.quittung : root.eins;
+                color: root.schrift;
+            }
+
+            // ↵, drawn: the embedded fonts have no such glyph
+            if root.eingabe: VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 10px;
+                    height: 8px;
+                    viewbox-width: 10;
+                    viewbox-height: 8;
+                    commands: "M 9.5 0 L 9.5 5 L 1.5 5 M 4 2.5 L 1.5 5 L 4 7.5";
+                    stroke: blass(root.unten ? T.paper : root.signal ? #121212a0 : T.faint);
+                    stroke-width: 1.2px;
+                }
+            }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.ausloesen();
+        }
+    }
+
+    fs := Fokus {
+        enabled: root.enabled;
+        // the key goes down while Return or Space is held
+        property <bool> haelt;
+        ausloesen => {
+            self.haelt = true;
+            root.ausloesen();
+        }
+        key-released(e) => {
+            self.haelt = false;
+            reject
+        }
+        focus-lost => {
+            self.haelt = false;
+        }
+    }
+
+    Fokusrahmen {
+        zeigen: fs.zeigen;
+    }
+}
+
+export component Schalter inherits Rectangle {
+    in property <bool> an;
+    callback umschalten;
+    // the state before the click: the sound plays after the change, so
+    // switching the sounds themselves on is heard and off is not
+    property <bool> war;
+    property <bool> ueber: ta.has-hover;
+    property <bool> drueckt: ta.pressed;
+    width: 44px;
+    height: 22px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: an ? T.signal : ueber ? T.muted : T.ink;
+    background: an ? T.signal : T.paper;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.an;
+    accessible-action-default => {
+        root.schalten();
+    }
+    animate background, border-color {
+        duration: T.schnell;
+        enabled: T.bewegt;
+    }
+
+    function schalten() {
+        root.war = root.an;
+        root.umschalten();
+        Klang.spiel(root.war ? "toggle_off" : "toggle_on");
+    }
+
+    // the knob leans towards the other side on hover and widens when pressed
+    Rectangle {
+        property <length> breit: root.drueckt ? 20px : 16px;
+        property <length> lehnt: root.ueber && !root.drueckt ? 2px : 0px;
+        x: root.an ? parent.width - self.width - 3px - self.lehnt : 3px + self.lehnt;
+        y: 3px;
+        width: self.breit;
+        height: parent.height - 6px;
+        border-radius: 2px;
+        background: root.an ? #121212 : T.ink;
+        animate x, width {
+            duration: 140ms;
+            easing: Bewegung.kurve;
+            enabled: T.bewegt;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.schalten();
+        }
+    }
+
+    fs := Fokus {
+        ausloesen => {
+            root.schalten();
+        }
+    }
+
+    Fokusrahmen {
+        zeigen: fs.zeigen;
+    }
+}
+
+// radio choices in a row, LED marks the chosen one
+export component Optionen inherits HorizontalLayout {
+    in property <[string]> optionen;
+    in property <int> gewaehlt;
+    in property <bool> enabled: true;
+    callback waehlen(int);
+    spacing: 20px;
+    alignment: end;
+    for o[i] in root.optionen: Rectangle {
+        property <bool> dran: i == root.gewaehlt;
+        property <bool> ueber: ta.has-hover && root.enabled;
+        horizontal-stretch: 0;
+        width: zeile.preferred-width;
+        height: 26px;
+        accessible-role: radio-button;
+        accessible-label: o;
+        accessible-checkable: true;
+        accessible-checked: self.dran;
+        accessible-enabled: root.enabled;
+        accessible-action-default => {
+            root.waehlen(i);
+            Klang.spiel("press");
+        }
+        zeile := HorizontalLayout {
+            spacing: 7px;
+            VerticalLayout {
+                alignment: center;
+                Led {
+                    farbe: dran ? T.signal : ta.pressed ? T.ink : transparent;
+                    border-width: 1px;
+                    border-color: dran ? T.signal : ueber ? T.ink : T.led;
+                    animate background, border-color {
+                        duration: T.druck;
+                        enabled: T.bewegt;
+                    }
+                }
+            }
+
+            Label {
+                text: o;
+                color: dran || ueber ? T.ink : T.faint;
+                animate color {
+                    duration: T.schnell;
+                    enabled: T.bewegt;
+                }
+            }
+        }
+
+        ta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => {
+                root.waehlen(i);
+                // after the choice, so a new volume is heard at once
+                Klang.spiel("press");
+            }
+        }
+
+        fs := Fokus {
+            enabled: root.enabled;
+            ausloesen => {
+                root.waehlen(i);
+                Klang.spiel("press");
+            }
+        }
+
+        Fokusrahmen {
+            zeigen: fs.zeigen;
+        }
+    }
+}
+
+// "SAVED" with a green LED that slides in next to a setting that just
+// took effect
+export component Quittung inherits Rectangle {
+    in property <string> text: @tr("SAVED");
+    property <bool> da;
+    init => {
+        self.da = true;
+    }
+    width: zeile.preferred-width + 8px;
+    height: 18px;
+    // fades in through its colours' alpha (see Led)
+    property <float> sicht: root.da ? 1 : 0;
+    animate sicht {
+        duration: T.dur;
+        easing: Bewegung.kurve;
+        enabled: T.bewegt;
+    }
+    zeile := HorizontalLayout {
+        x: root.da ? 0px : -8px;
+        animate x {
+            duration: T.dur;
+            easing: Bewegung.kurve;
+            enabled: T.bewegt;
+        }
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: T.gruen;
+                deck: root.sicht;
+            }
+        }
+
+        Label {
+            text: root.text;
+            color: T.ink.transparentize(1 - root.sicht);
+        }
+    }
+}
+
+// A setting: name and plain explanation left, control right. `schluessel`
+// is the config key the control writes; the row confirms when it took effect.
+export component EZeile inherits VerticalLayout {
+    in property <string> titel;
+    in property <string> hinweis;
+    in property <bool> trenner: true;
+    in property <string> schluessel;
+    HorizontalLayout {
+        padding-top: 18px;
+        padding-bottom: 18px;
+        spacing: 40px;
+        // A wrapping text that shares a row reports one line's height and its
+        // whole width to the layouts above it; outside a layout it gets its
+        // real width, and the row its real height.
+        Rectangle {
+            horizontal-stretch: 1;
+            // room for a short title; a long one wraps
+            min-width: 80px;
+            min-height: links.preferred-height;
+            links := VerticalLayout {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: self.preferred-height;
+                spacing: 5px;
+                HorizontalLayout {
+                    spacing: 14px;
+                    Text {
+                        horizontal-stretch: 0;
+                        text: root.titel;
+                        font-size: T.s-text;
+                        font-weight: 350;
+                        color: T.ink;
+                        wrap: word-wrap;
+                    }
+
+                    if root.schluessel != "" && Rueck.ort == root.schluessel: Quittung { }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                if root.hinweis != "": Text {
+                    text: root.hinweis;
+                    font-size: T.s-fein;
+                    color: T.faint;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+
+    if root.trenner: Rectangle {
+        height: 1px;
+        background: T.rule;
+    }
+}
+
+// A group of settings: its title in wide capitals over a 2px rule, with
+// room above it; `erster` for the first group under a page title.
+export component Abschnitt inherits VerticalLayout {
+    in property <string> titel;
+    in property <bool> erster;
+    padding-top: root.erster ? 36px : 64px;
+    HorizontalLayout {
+        height: 30px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                background: T.ink;
+            }
+        }
+
+        Label {
+            text: root.titel;
+            color: T.ink;
+            font-size: T.s-gruppe;
+            letter-spacing: 1.1px;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    Rectangle {
+        height: 2px;
+        background: T.ink;
+    }
+
+    @children
+}
+
+// progress through steps as a band of strokes: done in ink, the current one
+// orange; a stroke fills from the left when it becomes current
+export component Band inherits HorizontalLayout {
+    in property <int> anzahl;
+    in property <int> nr;
+    spacing: 4px;
+    for i in root.anzahl: VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 24px;
+            height: 4px;
+            background: T.sunken;
+            Rectangle {
+                x: 0;
+                height: parent.height;
+                width: i <= root.nr ? parent.width : 0;
+                background: i == root.nr ? T.signal : T.ink;
+                animate width, background {
+                    duration: T.dur;
+                    easing: Bewegung.kurve;
+                    enabled: T.bewegt;
+                }
+            }
+        }
+    }
+}
+
+export struct Marke {
+    wert: float,
+    text: string,
+    signal: bool,
+}
+
+// slider: orange fill up to the value, marks with labels above the track,
+// range labels below; `losgelassen` fires once when the pointer lets go.
+// With the keyboard focus the arrow keys move it by one step.
+export component Regler inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in property <float> schritt: 0.1;
+    in-out property <float> wert;
+    in property <[Marke]> marken;
+    in property <string> links;
+    in property <string> rechts;
+    in property <bool> enabled: true;
+    callback gezogen(float);
+    callback losgelassen(float);
+    height: 62px;
+    accessible-role: slider;
+    accessible-value: root.wert;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.schritt;
+    property <length> rand: 8px;
+    property <length> bahn: self.width - 2 * rand;
+    property <float> spanne: max(0.0001, maximum - minimum);
+    property <float> anteil: clamp((wert - minimum) / spanne, 0, 1);
+    property <length> spur-y: 30px;
+    property <bool> greift: ta.pressed;
+
+    function setze(x: length) {
+        root.wert = clamp(minimum + round((x - rand) / bahn * spanne / schritt) * schritt, minimum, maximum);
+        root.gezogen(root.wert);
+    }
+
+    function schiebe(n: float) {
+        root.wert = clamp(root.wert + n * root.schritt, root.minimum, root.maximum);
+        root.gezogen(root.wert);
+        root.losgelassen(root.wert);
+    }
+
+    Rectangle {
+        x: rand;
+        y: spur-y - 1px;
+        width: bahn;
+        height: 2px;
+        background: T.rule;
+    }
+
+    Rectangle {
+        x: rand;
+        y: spur-y - 1px;
+        width: bahn * anteil;
+        height: 2px;
+        background: T.signal;
+    }
+
+    for m in root.marken: Rectangle {
+        property <length> mx: rand + bahn * clamp((m.wert - minimum) / spanne, 0, 1);
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        Rectangle {
+            x: mx;
+            y: spur-y - 8px;
+            width: 1px;
+            height: 16px;
+            background: m.signal ? T.signal : T.faint;
+        }
+
+        l := Label {
+            x: clamp(mx - self.preferred-width / 2, 0, root.width - self.preferred-width);
+            y: 0;
+            height: 14px;
+            text: m.text;
+            font-size: 10px;
+            color: m.signal ? T.signal : T.faint;
+        }
+    }
+
+    griff := Rectangle {
+        x: rand + bahn * anteil - 7px;
+        y: spur-y - 11px;
+        width: 14px;
+        height: 22px;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: T.ink;
+        background: root.greift ? T.ink : ta.has-hover && root.enabled ? T.sunken : T.paper;
+        animate background {
+            duration: T.schnell;
+            enabled: T.bewegt;
+        }
+        Rectangle {
+            width: 1px;
+            height: 10px;
+            background: root.greift ? T.paper : T.ink;
+        }
+
+        Fokusrahmen {
+            zeigen: fs.zeigen;
+        }
+    }
+
+    Label {
+        x: 0;
+        y: spur-y + 16px;
+        height: 14px;
+        text: root.links;
+        font-size: 10px;
+    }
+
+    Label {
+        x: root.width - self.preferred-width;
+        y: spur-y + 16px;
+        height: 14px;
+        text: root.rechts;
+        font-size: 10px;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                root.setze(self.mouse-x);
+            }
+            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                root.losgelassen(root.wert);
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.setze(self.mouse-x);
+            }
+        }
+    }
+
+    fs := FocusScope {
+        out property <bool> zeigen: self.has-focus && self.tastatur;
+        property <bool> tastatur;
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-gained(r) => {
+            self.tastatur = r != FocusReason.pointer-click;
+        }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow || e.text == Key.DownArrow {
+                root.schiebe(-1);
+                return accept;
+            }
+            if e.text == Key.RightArrow || e.text == Key.UpArrow {
+                root.schiebe(1);
+                return accept;
+            }
+            reject
+        }
+    }
+}

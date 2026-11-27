@@ -1,0 +1,2899 @@
+// The main window: the list first (aufnahmen, schnipsel, notizen); an entry
+// slides in from the right as a sheet: a recording with überblick,
+// transkript, its own notiz and the player, or a free notiz on its own.
+
+import { T, Label, Led, Leise, Zeichen, Schalter, Kappe, Optionen, EZeile, Abschnitt, Marke, Regler, Klang, Taste, Rueck, Lauflicht, Bewegung, Fokus, Fokusrahmen } from "bausteine.slint";
+import { Ki, KiEinrichtung } from "ki.slint";
+import { KuerzelTafel, Pegelspur, Karte, Modellkarte, Buehne } from "teile.slint";
+import { Assistent, AssistentBogen, Posten } from "assistent.slint";
+import { Raster, Woerter, Wort, Anleitung, Zugriff, Rechte } from "eigenes.slint";
+import { Gespraech, GespraechSeite, GespraechLeiste, Sprecherzeilen, Sprecherzeile, SprecherNamen, Stimme, GespraechEinst, Gemerkt } from "gespraech.slint";
+import { Daten, DatenSeite, Ort, Rueckfrage } from "daten.slint";
+import { Neuheit, NeuheitZeile, NeuheitSeite, UpdVersion } from "neuheit.slint";
+import { Lizenzen, LizenzZeile, LizenzenSeite } from "lizenzen.slint";
+import { Feedback, FeedbackSeite } from "feedback.slint";
+import { Geraete, GeraeteSeite, GeraetZeile, AbgleichZeile, NetzZeile } from "geraete.slint";
+
+export { T, Marke, Ki, Karte, Assistent, Posten, Klang, Gespraech, Sprecherzeile, Stimme, Gemerkt, Daten, Ort, Rechte, Neuheit, UpdVersion, Lizenzen, LizenzZeile, Feedback, Geraete, GeraetZeile, AbgleichZeile, NetzZeile }
+
+
+export struct Zeile {
+    kopf: bool,
+    text: string,
+    id: int,
+    uhr: string,
+    titel: string,
+    satz: string,
+    marken: string,
+    rechts: string,
+    wartet: bool,
+    // the service transcribes it right now
+    erkennt: bool,
+    leer: bool,
+    markiert: bool,
+    // arrived since the list was drawn last: it slides in
+    neu: bool,
+    // a recording of the daemon: it can be deleted from the row
+    loeschbar: bool,
+}
+
+export struct Fassung {
+    text: string,
+    aktiv: bool,
+}
+
+
+component Eintrag inherits Rectangle {
+    in property <Zeile> zeile;
+    in property <bool> kompakt;
+    callback oeffnen(int);
+    callback loeschen(int);
+    background: ta.has-hover ? T.sunken : transparent;
+    HorizontalLayout {
+        spacing: 20px;
+        Text {
+            width: 56px;
+            text: root.zeile.uhr;
+            font-size: 13px;
+            color: T.faint;
+            vertical-alignment: center;
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 10px;
+            if root.zeile.titel != "": Text {
+                text: root.zeile.titel;
+                font-size: root.kompakt ? 15px : 17px;
+                font-weight: 450;
+                color: T.ink;
+                vertical-alignment: center;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.zeile.satz;
+                overflow: elide;
+                font-size: root.kompakt ? 15px : 17px;
+                font-weight: 300;
+                color: root.zeile.titel != "" || root.zeile.leer ? T.faint : T.ink;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.kompakt: Text {
+            text: root.zeile.marken;
+            font-size: 13px;
+            color: T.faint;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            min-width: 76px;
+            horizontal-stretch: 0;
+            alignment: end;
+            spacing: 6px;
+            if root.zeile.wartet && !root.zeile.erkennt: VerticalLayout {
+                alignment: center;
+                Led {
+                    farbe: T.gelb;
+                }
+            }
+            if root.zeile.wartet && !root.zeile.erkennt: Label {
+                text: @tr("WAITING");
+                color: T.faint;
+            }
+            // walks while the service works on this row, stands otherwise
+            if root.zeile.erkennt: Lauflicht {
+                an: true;
+            }
+            if root.zeile.erkennt: Label {
+                text: @tr("RECOGNIZING");
+                color: T.ink;
+            }
+            if !root.zeile.wartet && !root.zeile.erkennt: Text {
+                text: root.zeile.rechts;
+                font-size: 13px;
+                color: T.faint;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.zeile.markiert: Rectangle {
+        x: -16px;
+        y: (parent.height - 8px) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: T.signal;
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: T.rule;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.oeffnen(root.zeile.id);
+        }
+        // on hover, over the right column: delete, after a question
+        if ta.has-hover && root.zeile.loeschbar: Rectangle {
+            x: parent.width - 76px;
+            width: 76px;
+            background: T.sunken;
+            HorizontalLayout {
+                alignment: end;
+                VerticalLayout {
+                    alignment: center;
+                    Leise {
+                        text: @tr("DELETE");
+                        warnend: true;
+                        clicked => {
+                            root.loeschen(root.zeile.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Seite {
+    name: string,
+    titel: string,
+    icon: string,
+}
+
+// one page in the rail of the settings: number, icon, name; the LED marks
+// the page shown
+component LeistenPunkt inherits Rectangle {
+    in property <int> nr;
+    in property <string> name;
+    in property <string> icon;
+    in property <bool> aktiv;
+    in property <bool> fokus;
+    callback gewaehlt;
+    height: 44px;
+    accessible-role: tab;
+    accessible-label: root.name;
+    accessible-action-default => {
+        root.gewaehlt();
+    }
+    property <bool> ueber: ta.has-hover;
+    property <color> farbe: root.aktiv || root.ueber ? T.ink : T.faint;
+    Rectangle {
+        x: 12px;
+        width: parent.width - 24px;
+        border-radius: 2px;
+        background: root.aktiv ? T.sunken : transparent;
+        animate background {
+            duration: T.schnell;
+            enabled: T.bewegt;
+        }
+        Fokusrahmen {
+            zeigen: root.fokus;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 26px;
+        padding-right: 26px;
+        spacing: 12px;
+        Label {
+            width: 16px;
+            text: (root.nr < 10 ? "0" : "") + root.nr;
+            font-size: 10px;
+            color: root.aktiv ? T.ink : T.faint;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                commands: root.icon;
+                stroke: root.farbe;
+                stroke-width: 1.4px;
+                fill: transparent;
+            }
+        }
+
+        Label {
+            horizontal-stretch: 1;
+            text: root.name;
+            overflow: elide;
+            color: root.farbe;
+            animate color {
+                duration: T.schnell;
+                enabled: T.bewegt;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: root.aktiv ? T.signal : transparent;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            Klang.spiel("press");
+            root.gewaehlt();
+        }
+    }
+}
+
+// The rail of the settings: one entry per page. With the keyboard focus the
+// arrow keys move up and down; the frame shows once the keyboard is used.
+component Leiste inherits Rectangle {
+    in property <[Seite]> seiten;
+    in property <int> seite;
+    callback waehlen(int);
+    // wide enough for the longest page name (RECOGNITION, ERKENNUNG) next to
+    // number, icon and LED; narrower, the name pushes the LED onto the edge
+    width: 240px;
+
+    public function fokus() {
+        fs.benutzt = false;
+        fs.focus();
+    }
+
+    fs := FocusScope {
+        property <bool> benutzt;
+        focus-on-click: false;
+        focus-gained(r) => {
+            self.benutzt = r == FocusReason.tab-navigation;
+        }
+        focus-lost => {
+            self.benutzt = false;
+        }
+        key-pressed(e) => {
+            if e.modifiers.control || e.modifiers.alt {
+                return reject;
+            }
+            if e.text == Key.UpArrow {
+                self.benutzt = true;
+                if root.seite > 0 {
+                    root.waehlen(root.seite - 1);
+                }
+                return accept;
+            }
+            if e.text == Key.DownArrow {
+                self.benutzt = true;
+                if root.seite + 1 < root.seiten.length {
+                    root.waehlen(root.seite + 1);
+                }
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // the page shown stays in view, whatever chose it
+    function zeigen() {
+        // entries are 44px high, 2px apart, below 30px of space
+        let oben = 30px + root.seite * 46px;
+        let unten = oben + 44px + 12px;
+        if oben - 12px + fl.content-y < 0 {
+            fl.content-y = min(0, -(oben - 12px));
+        } else if unten + fl.content-y > fl.height {
+            fl.content-y = max(fl.height - fl.content-height, fl.height - unten);
+        }
+    }
+    changed seite => {
+        root.zeigen();
+    }
+    changed height => {
+        root.zeigen();
+    }
+
+    // scrolls in a low window instead of pushing the sheet past its frame
+    fl := Flickable {
+        max-height: 100000px;
+        content-width: self.width;
+        VerticalLayout {
+            padding-top: 30px;
+            padding-bottom: 12px;
+            alignment: start;
+            spacing: 2px;
+            for s[i] in root.seiten: LeistenPunkt {
+                nr: i + 1;
+                name: s.name;
+                icon: s.icon;
+                aktiv: i == root.seite;
+                fokus: fs.has-focus && fs.benutzt && i == root.seite;
+                gewaehlt => {
+                    root.waehlen(i);
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "nurvoice.";
+    icon: @image-url("../../../dist/nurvoice.svg");
+    preferred-width: 1360px;
+    preferred-height: 820px;
+    min-width: 960px;
+    min-height: 560px;
+    background: T.canvas;
+    default-font-family: "Archivo";
+    default-font-weight: 350;
+
+    // list
+    in property <[Zeile]> zeilen;
+    in property <[string]> tags;
+    in-out property <string> tag-filter;
+    in property <string> sort-text: @tr("NEWEST FIRST");
+    in property <string> bereich: "aufnahmen";
+    in property <int> wartend: 0;
+
+    // sheet
+    in property <bool> offen;
+    // memo, meeting, snippet or notiz (a free note)
+    in property <string> d-art;
+    in property <string> d-meta;
+    in property <string> d-titel;
+    in property <bool> d-zeige-titel;
+    in property <string> d-tags;
+    // the tags as typed into the field: "arbeit umzug"
+    in property <string> d-tags-roh;
+    // the tags field is open
+    in-out property <bool> d-tags-offen;
+    // path of the recording's note inside the note folder; "" without one
+    in property <string> d-notiz-datei;
+    // KEEP AS NOTE: a schnipsel of the daemon while the note folder runs
+    in property <bool> d-behaltbar;
+    in property <string> d-text;
+    // a gespräch's transcript as speaker lines; empty for everything else
+    in property <[Sprecherzeile]> d-zeilen;
+    in property <string> d-ueberblick;
+    // AI notes: "" (schnipsel, notiz, older recordings), "off", "queued", "running", "done", "failed"
+    in property <string> d-ki-status;
+    in property <string> d-ki-fehler;
+    in property <[string]> d-aktionen;
+    in property <[string]> d-fragen;
+    // shown when there is no überblick
+    in property <string> d-ueberblick-leer;
+    // NEU ZUSAMMENFASSEN: only for memos and gespräche while AI notes are on
+    in property <bool> d-ki-knopf;
+    in property <bool> d-ki-frei: true;
+    // seconds the AI notes run; counts on here while the sheet is open
+    in-out property <int> d-ki-sekunden;
+    in-out property <string> d-notiz;
+    in property <string> d-index;
+    in property <bool> d-kann-vor;
+    in property <bool> d-kann-nach;
+    in property <[float]> d-peaks;
+    in property <float> d-pos;
+    in property <bool> d-spielt;
+    in property <string> d-zeit;
+    // the recording has no title; d-titel then holds the placeholder text
+    in property <bool> d-ohne-titel;
+    in-out property <string> d-reiter: "transkript";
+    in property <[Fassung]> d-fassungen;
+    // "TRANSCRIBE NOW", "NEW VERSION" or what runs (translated by the caller); "" hides it
+    in property <string> d-transkribieren;
+    // the action is "new version" (another installed model can be picked)
+    in property <bool> d-neue-fassung;
+    in property <bool> d-transkribieren-frei: true;
+    // installed speech models for NEUE FASSUNG; shown from two on
+    in property <[string]> d-modelle;
+    in-out property <int> d-modell;
+    // title of the free note a quote can go to besides this recording's own one
+    in property <string> letzte-notiz;
+    // the open recording is the daemon's: it can be deleted and exported
+    in property <bool> d-loeschbar;
+
+    // the question before a deletion (Rueckfrage): "" closed, else what it
+    // is about ("eine", "alles", "absturz"); `frage-wort` must be typed first
+    in property <string> frage;
+    in property <string> frage-titel;
+    in property <string> frage-text;
+    in property <string> frage-wort;
+    in property <string> frage-ja;
+    in property <string> frage-zwei;
+    // "ja", "zwei" or "nein"
+    callback frage-antwort(string);
+    // delete a recording, after the question; -1: the open or marked one
+    callback loeschen(int);
+    // the open recording into the export folder (settings page "daten")
+    callback exportieren();
+    // the open recording's tags, as typed ("arbeit, #umzug")
+    callback tags-setzen(string);
+    // the open schnipsel into the note folder
+    callback als-notiz();
+    // the open recording's note file
+    callback notiz-datei-oeffnen();
+
+    // the message at the bottom; `toast-fehler` stays until clicked
+    in-out property <string> toast;
+    in property <bool> toast-fehler;
+    // the service in the top bar: "bereit", "nimmt-auf", "erkennt", "aus",
+    // "modell" (no speech model on disk), "tasten" (runs, but the shortcuts
+    // do not work)
+    in property <string> dienst-zustand: "bereit";
+    in property <string> dienst-text: @tr("READY");
+
+    // settings sheet
+    in-out property <bool> einstellungen-offen;
+    in property <[string]> e-snippet-kappen;
+    in property <[string]> e-memo-kappen;
+    // empty: no gespräch shortcut
+    in property <[string]> e-gespraech-kappen;
+    // gesture per shortcut (0 halten, 1 tipp, 2 zweimal tippen): schnipsel, memo, gespräch
+    in property <[int]> e-gesten: [0, 2, 1];
+    // the settings page shown, an index into `einst-seiten`
+    in-out property <int> e-seite;
+    // shortcut preset: 0 STANDARD, 1 EIGENE (changing a row also ends there)
+    in property <int> e-vorlage;
+    // "snippet", "memo" or "meeting" while a new chord is awaited
+    in property <string> e-faengt;
+    in property <string> e-kuerzel-hinweis;
+    in property <bool> e-einfuegen;
+    in property <int> e-einfuegen-mit;
+    in property <bool> e-memo-kopieren;
+    in property <int> e-memo-sofort;
+    // languages of the active model, "automatic" first
+    in property <[string]> e-sprachen;
+    in property <int> e-sprache;
+    // interface language: 0 system, 1 english, 2 deutsch
+    in property <int> e-oberflaeche;
+    in-out property <bool> sprachen-offen;
+    in property <[Wort]> e-woerter;
+    callback e-wort-neu(string, string);
+    callback e-wort-loeschen(int);
+    // what the active model does with the language setting
+    in property <string> e-sprache-hinweis;
+    // speech models: catalog entries, then own files from the model directory
+    in property <[Karte]> e-karten;
+    in property <string> e-modell-hinweis;
+    // Whisper through Vulkan (AMD, Intel): shown when possible or switched on
+    in property <bool> e-vulkan-zeigen;
+    in property <bool> e-vulkan;
+    in property <string> e-vulkan-hinweis;
+    in property <bool> e-onnx-gpu-zeigen;
+    in property <bool> e-onnx-gpu;
+    in property <string> e-onnx-gpu-hinweis;
+    // action "laden" | "abbrechen" | "verwenden" | "loeschen" on card i
+    callback e-modell(string, int);
+    callback e-modell-ordner();
+    in property <[string]> e-mikros;
+    in property <int> e-mikro;
+    // free VRAM a long recording waits for, in GB, on a slider up to the card's size
+    in-out property <float> e-vram-gb;
+    in property <float> e-vram-max;
+    in property <string> e-gpu;
+    in property <[Marke]> e-vram-marken;
+    in property <string> e-vram-warnung;
+    in-out property <float> e-gain;
+    in property <bool> e-entrauschen;
+    // mic test: "" | "laeuft" | "erkennt" | "fertig" | "fehler"
+    in property <string> e-test;
+    in property <float> e-test-pegel;
+    // the mic test's level track (Pegelspur): the last values and the peak
+    in property <[float]> e-test-spur;
+    in property <string> e-test-spitze;
+    in property <string> e-test-zeit;
+    in property <string> e-test-text;
+    in property <string> e-test-urteil;
+    in property <bool> e-test-gut;
+    in property <string> e-test-werte;
+    pure callback e-zahl(string, float) -> string;
+    callback e-regler(string, float);
+    callback e-test-start();
+    callback e-test-stop();
+    callback e-test-hoeren();
+    in property <bool> e-anzeige;
+    in property <bool> e-tray;
+    in property <bool> e-mitteilungen;
+    in property <bool> e-autostart;
+    in property <bool> e-dienst-an;
+    in property <string> e-dienst;
+    // running and the hotkeys work
+    in property <bool> e-dienst-ok;
+    in property <string> e-dienst-hinweis;
+    // no permission for the input devices: show the guide button
+    in property <bool> e-rechte-fehlen;
+    // the service has no speech model on disk
+    in property <bool> e-modell-fehlt;
+    // the settings found a graphics card
+    in property <bool> e-gpu-da: true;
+    in property <string> e-anleitung;
+    in-out property <bool> anleitung-offen;
+    callback e-oeffnen();
+    callback e-wahl(string, int);
+    callback e-schalter(string, bool);
+    // the empty list acts the gestures out by itself on the very first start only
+    in property <bool> vorfuehrung: true;
+    callback vorfuehrung-gezeigt();
+    callback e-kuerzel(string);
+    // the gesture of a shortcut row ("snippet", "memo", "meeting")
+    callback e-geste(string, int);
+    callback e-neustart();
+
+    callback oeffnen(int);
+    callback schliessen();
+    callback blaettern(int);
+    callback bereich-waehlen(string);
+    callback suche(string);
+    // the list was scrolled near its end: the next page of rows
+    callback liste-ende();
+    callback tag-waehlen(string);
+    callback sortieren();
+    callback play(bool);
+    callback kopieren(bool);
+    // target: "eigene" (this recording's note), "letzte" (letzte-notiz) or "neu"
+    callback zitieren(int, int, string);
+    callback fassung-waehlen(int);
+    callback transkribieren();
+    callback alle-jetzt();
+    callback neu-zusammenfassen();
+    callback ki-abbrechen();
+    callback neue-notiz();
+    callback markieren(int);
+    callback oeffne-markiert();
+
+    property <length> rand: 28px;
+    Timer {
+        interval: 1s;
+        running: root.offen && root.d-ki-status == "running";
+        triggered => {
+            root.d-ki-sekunden += 1;
+        }
+    }
+    // tab change in the sheet: the new tab moves in from the side it lies on
+    property <int> reiter-nr: root.d-reiter == "ueberblick" ? 0 : root.d-reiter == "transkript" ? 1 : 2;
+    property <int> reiter-vorige: root.reiter-nr;
+    property <float> reiter-richtung: 1;
+    property <bool> reiter-da: true;
+    changed d-reiter => {
+        root.reiter-richtung = root.reiter-nr >= root.reiter-vorige ? 1 : -1;
+        root.reiter-vorige = root.reiter-nr;
+        if T.bewegt {
+            root.reiter-da = false;
+        }
+    }
+    Timer {
+        interval: 1ms;
+        running: !root.reiter-da;
+        triggered => {
+            root.reiter-da = true;
+        }
+    }
+    property <length> rand-links: max(64px, min(140px, root.width * 9%));
+    // the top bar folds up in a narrow window: icons for settings and the
+    // theme, the green LED without READY, a problem's text as its button,
+    // and when even that does not fit, no wordmark
+    property <bool> kopf-warnt: root.dienst-zustand == "aus" || root.dienst-zustand == "tasten" || root.dienst-zustand == "modell";
+    property <bool> kopf-kompakt: root.width < (root.kopf-warnt ? 1320px : 1140px) + (root.wartend > 0 ? 120px : 0);
+    property <bool> kopf-ohne-logo: root.kopf-kompakt && root.width < (root.kopf-warnt ? 1060px : 860px) + (root.wartend > 0 ? 40px : 0);
+    // the open recording's bar, narrow: arrows alone to leaf through
+    property <bool> blatt-kompakt: root.width < 1200px;
+    // what the problem in the top bar asks for
+    function kopf-beheben() {
+        if root.dienst-zustand == "aus" {
+            root.e-neustart();
+        } else if root.dienst-zustand == "modell" {
+            root.e-seite = 3;
+            root.e-oeffnen();
+        } else if root.e-rechte-fehlen {
+            root.anleitung-offen = true;
+        } else {
+            root.e-seite = 7;
+            root.e-oeffnen();
+        }
+    }
+
+    // settings pages: name in the rail, page title, icon (a path on 16×16)
+    property <[Seite]> einst-seiten: [
+        { name: @tr("RECORDING"), titel: @tr("recording."), icon: "M2.5 3.5 H13.5 V10.5 H2.5 Z M2.5 13.5 H13.5" },
+        { name: @tr("MICROPHONE"), titel: @tr("microphone."), icon: "M6 1.5 H10 V9 H6 Z M3.5 7.5 V8.5 C3.5 11 5.5 12.5 8 12.5 C10.5 12.5 12.5 11 12.5 8.5 V7.5 M8 12.5 V15" },
+        { name: @tr("RECOGNITION"), titel: @tr("recognition."), icon: "M2 7 V9 M5 4.5 V11.5 M8 2 V14 M11 5 V11 M14 6.5 V9.5" },
+        { name: @tr("MODELS"), titel: @tr("models."), icon: "M3.5 3.5 H12.5 V12.5 H3.5 Z M6.5 6.5 H9.5 V9.5 H6.5 Z M6 1 V3.5 M10 1 V3.5 M6 12.5 V15 M10 12.5 V15" },
+        { name: @tr("AI"), titel: @tr("ai for notes."), icon: "M8 1.5 L9.6 6.4 L14.5 8 L9.6 9.6 L8 14.5 L6.4 9.6 L1.5 8 L6.4 6.4 Z" },
+        { name: @tr("SOUND"), titel: @tr("sound."), icon: "M2 6 H5 L9 2.5 V13.5 L5 10 H2 Z M11.5 5.5 C13 7 13 9 11.5 10.5" },
+        { name: @tr("DISPLAY"), titel: @tr("display."), icon: "M1.5 2.5 H14.5 V11 H1.5 Z M5.5 14 H10.5" },
+        { name: @tr("SERVICE"), titel: @tr("service."), icon: "M8 1.5 V7.5 M4.6 4 C2.4 5.6 1.9 8.8 3.6 11 C5.4 13.3 8.8 13.6 11 11.8 C13.4 9.8 13.6 6.2 11.4 4" },
+        { name: @tr("DEVICES"), titel: @tr("devices."), icon: "M1.5 2.5 H10.5 V9.5 H1.5 Z M4 12.5 H8 M6 9.5 V12.5 M11.5 6 H14.5 V13.5 H11.5 Z" },
+        { name: @tr("DATA"), titel: @tr("my data."), icon: "M2.5 3.5 C2.5 1.5 13.5 1.5 13.5 3.5 V12.5 C13.5 14.5 2.5 14.5 2.5 12.5 Z M2.5 3.5 C2.5 5.5 13.5 5.5 13.5 3.5 M2.5 8 C2.5 10 13.5 10 13.5 8" },
+        { name: @tr("UPDATES"), titel: @tr("updates."), icon: "M8 2 V11 M4 7.5 L8 11.5 L12 7.5 M2.5 14 H13.5" },
+        { name: @tr("LICENSES"), titel: @tr("licenses."), icon: "M3.5 1.5 H10 L12.5 4 V14.5 H3.5 Z M6 7 H10 M6 9.5 H10 M6 12 H8.5" },
+        { name: @tr("REPORT"), titel: @tr("feedback."), icon: "M2 2.5 H14 V11 H7 L4 14 V11 H2 Z M5 5.5 H11 M5 8 H9" },
+    ];
+    // the page "devices" is on screen; its timers run only then
+    property <bool> geraete-da: root.einstellungen-offen && root.e-seite == 8;
+    changed geraete-da => {
+        Geraete.sichtbar = root.geraete-da;
+    }
+    // page change in the settings: the new page moves in from the side it lies on
+    property <int> seite-vorige: root.e-seite;
+    property <float> seite-richtung: 1;
+    property <bool> seite-da: true;
+    changed e-seite => {
+        root.seite-richtung = root.e-seite >= root.seite-vorige ? 1 : -1;
+        root.seite-vorige = root.e-seite;
+        einst.content-y = 0;
+        if T.bewegt {
+            root.seite-da = false;
+        }
+    }
+    Timer {
+        interval: 1ms;
+        running: !root.seite-da;
+        triggered => {
+            root.seite-da = true;
+        }
+    }
+
+    public function notiz-fokus() {
+        notiz-eingabe.focus();
+        notiz-eingabe.set-selection-offsets(999999, 999999);
+    }
+    // the settings page of the AI notes
+    public function zu-ki() {
+        root.e-seite = 4;
+    }
+    // the keyboard goes to the rail of the settings: arrows switch the pages
+    public function einst-fokus() {
+        leiste.fokus();
+    }
+    public function liste-fokus() {
+        tasten.focus();
+    }
+    // confirms at the place of the click: KOPIERT on the key, GESPEICHERT
+    // next to a setting (`ort` is "kopieren" or the setting's config key)
+    public function quittiere(ort: string) {
+        Rueck.ort = ort;
+        quittung.restart();
+    }
+
+    quittung := Timer {
+        interval: 1200ms;
+        running: Rueck.ort != "";
+        triggered => {
+            Rueck.ort = "";
+        }
+    }
+
+    tasten := FocusScope {
+        key-pressed(e) => {
+            // the question has the keyboard while it is open
+            if root.frage != "" {
+                return reject;
+            }
+            // the assistant's fields take their keys themselves; the list's
+            // shortcuts stay off meanwhile
+            if Assistent.offen {
+                return reject;
+            }
+            if Gespraech.offen {
+                if e.text == Key.Escape || e.text == Key.Backspace {
+                    Gespraech.schliessen();
+                    return accept;
+                }
+                if e.text == Key.Return && !Gespraech.wartet {
+                    if Gespraech.laeuft {
+                        Gespraech.stop();
+                    } else {
+                        Gespraech.start();
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            if root.einstellungen-offen {
+                if e.text == Key.Escape || e.text == Key.Backspace {
+                    root.einstellungen-offen = false;
+                    return accept;
+                }
+                // Ctrl+Tab walks the pages, like the areas of the list
+                if e.text == Key.Tab && e.modifiers.control {
+                    root.e-seite = Math.mod(root.e-seite + 1, root.einst-seiten.length);
+                    return accept;
+                }
+                if e.text == Key.Backtab && e.modifiers.control {
+                    root.e-seite = Math.mod(root.e-seite + root.einst-seiten.length - 1, root.einst-seiten.length);
+                    return accept;
+                }
+                return reject;
+            }
+            if e.text == "," {
+                root.e-oeffnen();
+                return accept;
+            }
+            if root.offen {
+                if e.text == Key.Escape || e.text == Key.Backspace {
+                    root.schliessen();
+                    return accept;
+                }
+                if e.text == Key.LeftArrow || e.text == Key.UpArrow {
+                    root.blaettern(-1);
+                    return accept;
+                }
+                if e.text == Key.RightArrow || e.text == Key.DownArrow {
+                    root.blaettern(1);
+                    return accept;
+                }
+                if e.text == " " {
+                    root.play(e.modifiers.shift);
+                    return accept;
+                }
+                if e.text == Key.Return {
+                    root.kopieren(e.modifiers.shift);
+                    return accept;
+                }
+                if e.text == Key.Delete && root.d-loeschbar {
+                    root.loeschen(-1);
+                    return accept;
+                }
+                return reject;
+            }
+            if e.text == Key.DownArrow {
+                root.markieren(1);
+                return accept;
+            }
+            if e.text == Key.UpArrow {
+                root.markieren(-1);
+                return accept;
+            }
+            if e.text == Key.Return {
+                root.oeffne-markiert();
+                return accept;
+            }
+            if e.text == Key.Delete {
+                root.loeschen(-1);
+                return accept;
+            }
+            if e.text == "/" {
+                suche-eingabe.focus();
+                return accept;
+            }
+            // Tab moves the keyboard focus over the buttons; with Ctrl it
+            // switches the areas
+            if e.text == Key.Tab && e.modifiers.control {
+                root.bereich-waehlen(root.bereich == "aufnahmen" ? "schnipsel" : root.bereich == "schnipsel" ? "notizen" : "aufnahmen");
+                return accept;
+            }
+            if e.text == "n" {
+                root.neue-notiz();
+                return accept;
+            }
+            if e.text == "g" {
+                Gespraech.oeffnen();
+                return accept;
+            }
+            reject
+        }
+
+        // ------------------------------------------------------------ liste
+        // hidden once a sheet or the assistant covers it, so Tab only walks
+        // over what can be seen
+        Rectangle {
+            visible: !Assistent.offen && (schleier.deck < 0.9 && einst-schleier.deck < 0.9 && gespraech-schleier.deck < 0.9);
+            // placed, so the window's size does not follow the top bar, which folds by the window's width
+            VerticalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                HorizontalLayout {
+                    height: 70px;
+                    padding-left: 48px;
+                    padding-right: 48px;
+                    padding-top: 6px;
+                    spacing: root.kopf-kompakt ? 18px : 24px;
+                    if !root.kopf-ohne-logo: Text {
+                        text: "nurvoice.";
+                        horizontal-stretch: 0;
+                        font-size: 22px;
+                        font-weight: 200;
+                        color: T.ink;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        padding-left: root.kopf-ohne-logo ? 0 : 24px;
+                        spacing: 22px;
+                        Leise {
+                            text: @tr("RECORDINGS");
+                            mit-led: true;
+                            aktiv: root.bereich == "aufnahmen";
+                            clicked => {
+                                root.bereich-waehlen("aufnahmen");
+                            }
+                        }
+
+                        Leise {
+                            text: @tr("SNIPPETS");
+                            mit-led: true;
+                            aktiv: root.bereich == "schnipsel";
+                            clicked => {
+                                root.bereich-waehlen("schnipsel");
+                            }
+                        }
+
+                        Leise {
+                            text: @tr("NOTES");
+                            mit-led: true;
+                            aktiv: root.bereich == "notizen";
+                            clicked => {
+                                root.bereich-waehlen("notizen");
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    // queued recordings wait for an idle GPU; a click starts them now
+                    if root.wartend > 0: HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 7px;
+                        VerticalLayout {
+                            alignment: center;
+                            Led {
+                                farbe: T.gelb;
+                            }
+                        }
+
+                        Label {
+                            // narrow, the yellow LED and the count
+                            text: root.kopf-kompakt ? "" + root.wartend : @tr("{} WAITING", root.wartend);
+                            accessible-role: button;
+                            accessible-label: @tr("{} WAITING", root.wartend);
+                            accessible-action-default => {
+                                root.alle-jetzt();
+                            }
+                            color: wa.has-hover ? T.ink : T.faint;
+                            wa := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.alle-jetzt();
+                                }
+                            }
+                        }
+                    }
+                    // narrow, a problem's text is its own button (start, guide, models)
+                    if root.kopf-kompakt && root.kopf-warnt: Leise {
+                        text: root.dienst-text;
+                        mit-led: true;
+                        aktiv: true;
+                        warnend: true;
+                        led-zustand: "blinkt";
+                        clicked => {
+                            root.kopf-beheben();
+                        }
+                    }
+                    if !root.kopf-kompakt || !root.kopf-warnt: HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 7px;
+                        if root.dienst-zustand == "erkennt": Lauflicht {
+                            an: true;
+                        }
+                        if root.dienst-zustand != "erkennt": VerticalLayout {
+                            alignment: center;
+                            Led {
+                                accessible-role: text;
+                                accessible-label: root.dienst-text;
+                                farbe: root.dienst-zustand == "bereit" ? T.gruen : T.signal;
+                                // under the open meeting sheet nobody sees it move; a moving LED redraws the window
+                                zustand: Gespraech.offen ? "" : root.dienst-zustand == "nimmt-auf" ? "atmet" : root.kopf-warnt ? "blinkt" : "";
+                            }
+                        }
+                        // narrow, the green LED alone says ready
+                        if !root.kopf-kompakt || root.dienst-zustand != "bereit": Label {
+                            text: root.dienst-text;
+                            color: root.dienst-zustand == "bereit" ? T.muted : T.ink;
+                        }
+
+                        if root.dienst-zustand == "aus": Leise {
+                            text: @tr("START");
+                            clicked => {
+                                root.e-neustart();
+                            }
+                        }
+
+                        if root.dienst-zustand == "modell": Leise {
+                            text: @tr("MODELS");
+                            warnend: true;
+                            clicked => {
+                                root.kopf-beheben();
+                            }
+                        }
+
+                        if root.dienst-zustand == "tasten" && root.e-rechte-fehlen: Leise {
+                            text: @tr("HOW TO");
+                            warnend: true;
+                            clicked => {
+                                root.anleitung-offen = true;
+                            }
+                        }
+                    }
+
+                    Leise {
+                        text: @tr("CONVERSATION");
+                        mit-led: true;
+                        aktiv: Gespraech.laeuft;
+                        led-zustand: Gespraech.laeuft && !Gespraech.offen ? "atmet" : "";
+                        clicked => {
+                            Gespraech.oeffnen();
+                        }
+                    }
+
+                    if !root.kopf-kompakt: Leise {
+                        text: @tr("SETTINGS");
+                        clicked => {
+                            root.e-oeffnen();
+                        }
+                    }
+
+                    if !root.kopf-kompakt: Leise {
+                        text: T.dunkel ? @tr("LIGHT") : @tr("DARK");
+                        clicked => {
+                            T.dunkel = !T.dunkel;
+                        }
+                    }
+
+                    if root.kopf-kompakt: HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 6px;
+                        Zeichen {
+                            text: @tr("SETTINGS");
+                            icon: "M1.5 4.5 H14.5 M1.5 11.5 H14.5 M5.5 2 V7 M10.5 9 V14";
+                            clicked => {
+                                root.e-oeffnen();
+                            }
+                        }
+
+                        Zeichen {
+                            text: T.dunkel ? @tr("LIGHT") : @tr("DARK");
+                            icon: "M8 2 A6 6 0 1 1 8 14 A6 6 0 1 1 8 2 Z";
+                            flaeche: "M8 2 A6 6 0 0 0 8 14 Z";
+                            clicked => {
+                                T.dunkel = !T.dunkel;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 40px;
+                    padding-left: 48px;
+                    padding-right: 48px;
+                    padding-bottom: 12px;
+                    spacing: 24px;
+                    HorizontalLayout {
+                        width: 320px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Led {
+                                farbe: suche-eingabe.has-focus ? T.signal : T.led;
+                            }
+                        }
+
+                        Rectangle {
+                            suche-eingabe := TextInput {
+                                font-size: 15px;
+                                font-weight: 300;
+                                color: T.ink;
+                                selection-background-color: T.signal;
+                                selection-foreground-color: #121212;
+                                vertical-alignment: center;
+                                edited => {
+                                    root.suche(self.text);
+                                }
+                                key-pressed(e) => {
+                                    if e.text == Key.Escape {
+                                        tasten.focus();
+                                        return accept;
+                                    }
+                                    if e.text == Key.Return {
+                                        tasten.focus();
+                                        root.oeffne-markiert();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+
+                            if suche-eingabe.text == "": Text {
+                                x: 0;
+                                text: @tr("search.");
+                                font-size: 15px;
+                                font-weight: 300;
+                                color: T.faint;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 16px;
+                        for t in root.tags: Leise {
+                            text: "#" + t;
+                            aktiv: root.tag-filter == t;
+                            clicked => {
+                                root.tag-waehlen(t);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    Leise {
+                        text: @tr("+ NEW NOTE");
+                        clicked => {
+                            root.neue-notiz();
+                        }
+                    }
+
+                    Leise {
+                        text: root.sort-text;
+                        clicked => {
+                            root.sortieren();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: T.rule;
+                }
+
+                // a newer version is out (only after the user said yes to looking)
+                if Neuheit.version != "": VerticalLayout {
+                    NeuheitZeile { }
+                    Rectangle {
+                        height: 1px;
+                        background: T.rule;
+                    }
+                }
+
+                liste := Flickable {
+                    vertical-stretch: 1;
+                    // otherwise the content height becomes the window's maximum height
+                    max-height: 100000px;
+                    content-width: self.width;
+                    changed content-y => {
+                        if self.content-height + self.content-y < self.height + 900px {
+                            root.liste-ende();
+                        }
+                    }
+                    property <length> innen: min(984px, self.width - 96px);
+                    VerticalLayout {
+                        x: (liste.width - liste.innen) / 2;
+                        width: liste.innen;
+                        alignment: start;
+                        padding-bottom: 48px;
+                        // nothing here yet: the gesture that fills this area; with a
+                        // filter: what was searched and the way back
+                        if root.zeilen.length == 0 && (suche-eingabe.text != "" || root.tag-filter != ""): HorizontalLayout {
+                            padding-top: 44px;
+                            spacing: 24px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: @tr("nothing found.");
+                                font-size: T.s-gross;
+                                font-weight: 300;
+                                color: T.muted;
+                                vertical-alignment: center;
+                            }
+
+                            Leise {
+                                text: @tr("RESET");
+                                clicked => {
+                                    suche-eingabe.text = "";
+                                    root.suche("");
+                                    if root.tag-filter != "" {
+                                        root.tag-waehlen(root.tag-filter);
+                                    }
+                                }
+                            }
+                        }
+                        if root.zeilen.length == 0 && suche-eingabe.text == "" && root.tag-filter == "": VerticalLayout {
+                            padding-top: 44px;
+                            spacing: 24px;
+                            Text {
+                                text: root.bereich == "schnipsel" ? @tr("no snippets yet.") : root.bereich == "notizen" ? @tr("no notes yet.") : @tr("no recordings yet.");
+                                font-size: T.s-titel;
+                                font-weight: 200;
+                                letter-spacing: -0.8px;
+                                color: T.ink;
+                            }
+
+                            // notes come from the keyboard: the key that starts one, on the stage's ground
+                            if root.bereich == "notizen": Rectangle {
+                                height: 120px;
+                                border-radius: 3px;
+                                border-width: 1px;
+                                border-color: T.rule;
+                                background: T.canvas;
+                                accessible-role: button;
+                                accessible-label: @tr("+ NEW NOTE");
+                                accessible-action-default => {
+                                    root.neue-notiz();
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.neue-notiz();
+                                    }
+                                }
+
+                                nf := Fokus {
+                                    ausloesen => {
+                                        root.neue-notiz();
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 24px;
+                                    spacing: 18px;
+                                    alignment: start;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Kappe {
+                                            text: "N";
+                                            hoch: 40px;
+                                            schrift: 12px;
+                                        }
+                                    }
+
+                                    Label {
+                                        text: @tr("N STARTS A NEW NOTE");
+                                        color: T.muted;
+                                    }
+                                }
+
+                                Fokusrahmen {
+                                    zeigen: nf.zeigen;
+                                }
+                            }
+                            // one stage per list: a shared one kept the gesture it last showed
+                            // (memo, 2× tap) when switching to schnipsel
+                            if root.bereich == "schnipsel": Buehne {
+                                snippet: root.e-snippet-kappen;
+                                memo: root.e-memo-kappen;
+                                gesten: root.e-gesten;
+                                gespraech: root.e-gespraech-kappen;
+                                folge: [0];
+                                von-selbst: root.vorfuehrung;
+                                gezeigt => {
+                                    root.vorfuehrung-gezeigt();
+                                }
+                            }
+                            if root.bereich != "notizen" && root.bereich != "schnipsel": Buehne {
+                                snippet: root.e-snippet-kappen;
+                                memo: root.e-memo-kappen;
+                                gesten: root.e-gesten;
+                                gespraech: root.e-gespraech-kappen;
+                                folge: root.e-gespraech-kappen.length > 0 ? [1, 2] : [1];
+                                von-selbst: root.vorfuehrung;
+                                gezeigt => {
+                                    root.vorfuehrung-gezeigt();
+                                }
+                            }
+                        }
+                        for z in root.zeilen: Rectangle {
+                            property <length> voll: z.kopf ? 60px : (root.bereich == "schnipsel" ? 44px : 54px);
+                            // a new row opens its place from nothing
+                            property <bool> offen: !z.neu || !T.bewegt;
+                            // one tick later, so the height sees 0 first
+                            Timer {
+                                interval: 1ms;
+                                running: !parent.offen;
+                                triggered => {
+                                    parent.offen = true;
+                                }
+                            }
+                            height: self.offen ? self.voll : 0px;
+                            clip: z.neu;
+                            animate height {
+                                duration: T.dur;
+                                easing: Bewegung.kurve;
+                                enabled: T.bewegt;
+                            }
+                            if z.kopf: Label {
+                                x: 0;
+                                y: parent.height - 30px;
+                                height: 22px;
+                                text: z.text;
+                            }
+                            if z.kopf: Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                background: T.rule;
+                            }
+                            if !z.kopf: Eintrag {
+                                width: parent.width;
+                                // full height while its place opens: it slides down into it
+                                y: parent.height - parent.voll;
+                                height: parent.voll;
+                                zeile: z;
+                                kompakt: root.bereich == "schnipsel";
+                                oeffnen(id) => {
+                                    root.oeffnen(id);
+                                }
+                                loeschen(id) => {
+                                    root.loeschen(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------- schleier und blatt
+        schleier := Rectangle {
+            // cover strength as the colour's alpha (no `opacity`, see Led)
+            property <float> deck: root.offen ? 0.94 : 0;
+            animate deck { duration: T.dur; easing: cubic-bezier(0.2, 0, 0, 1); }
+            background: T.canvas.transparentize(1 - self.deck);
+            visible: self.deck > 0.001;
+            TouchArea {
+                clicked => {
+                    root.schliessen();
+                }
+            }
+        }
+
+        Rectangle {
+            x: root.offen ? root.rand-links : root.width + 4px;
+            animate x { duration: T.dur; easing: cubic-bezier(0.2, 0, 0, 1); }
+            y: root.rand;
+            // 2px wider than the window so the right border sits outside
+            width: root.width - root.rand-links + 2px;
+            height: root.height - 2 * root.rand;
+            visible: self.x < root.width;
+            background: T.paper;
+            border-width: 2px;
+            border-color: T.ink;
+
+            VerticalLayout {
+                padding: 2px;
+                padding-right: 4px;
+                HorizontalLayout {
+                    height: 58px;
+                    padding-left: 40px;
+                    padding-right: 40px;
+                    spacing: root.blatt-kompakt ? 18px : 24px;
+                    Leise {
+                        text: @tr("← BACK");
+                        clicked => {
+                            root.schliessen();
+                        }
+                    }
+
+                    // takes the room the buttons leave and shortens itself
+                    Label {
+                        text: root.d-meta;
+                        horizontal-stretch: 1;
+                        min-width: 0;
+                        overflow: elide;
+                    }
+
+                    if root.d-behaltbar && root.d-notiz-datei == "": Leise {
+                        text: @tr("KEEP AS NOTE");
+                        clicked => {
+                            root.als-notiz();
+                        }
+                    }
+
+                    if root.d-notiz-datei != "": Leise {
+                        text: @tr("OPEN NOTE");
+                        clicked => {
+                            root.notiz-datei-oeffnen();
+                        }
+                    }
+
+                    if root.d-loeschbar: Leise {
+                        text: Daten.export-laeuft ? @tr("EXPORTING …") : @tr("EXPORT");
+                        enabled: !Daten.export-laeuft;
+                        clicked => {
+                            root.exportieren();
+                        }
+                    }
+
+                    if root.d-loeschbar: Leise {
+                        text: @tr("DELETE");
+                        warnend: true;
+                        clicked => {
+                            root.loeschen(-1);
+                        }
+                    }
+
+                    if root.d-loeschbar: Rectangle {
+                        width: 1px;
+                        height: 18px;
+                        y: (parent.height - self.height) / 2;
+                        background: T.rule;
+                    }
+
+                    Leise {
+                        text: root.blatt-kompakt ? "‹" : @tr("‹ PREVIOUS");
+                        accessible-label: @tr("‹ PREVIOUS");
+                        min-width: 20px;
+                        enabled: root.d-kann-vor;
+                        clicked => {
+                            root.blaettern(-1);
+                        }
+                    }
+
+                    Label {
+                        text: root.d-index;
+                    }
+
+                    Leise {
+                        text: root.blatt-kompakt ? "›" : @tr("NEXT ›");
+                        accessible-label: @tr("NEXT ›");
+                        min-width: 20px;
+                        enabled: root.d-kann-nach;
+                        clicked => {
+                            root.blaettern(1);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: T.rule;
+                }
+
+                blatt-text := Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    property <length> spalte: min(760px, self.width - 80px);
+                    VerticalLayout {
+                        x: (blatt-text.width - blatt-text.spalte) / 2;
+                        width: blatt-text.spalte;
+                        alignment: start;
+                        padding-top: 44px;
+                        padding-bottom: 64px;
+                        spacing: 0;
+                        if root.d-zeige-titel: Text {
+                            text: root.d-titel;
+                            font-size: 40px;
+                            font-weight: 200;
+                            letter-spacing: -0.8px;
+                            wrap: word-wrap;
+                            color: root.d-ohne-titel ? T.faint : T.ink;
+                        }
+                        HorizontalLayout {
+                            padding-top: 10px;
+                            padding-bottom: 22px;
+                            spacing: 22px;
+                            if !root.d-tags-offen: Rectangle {
+                                horizontal-stretch: 0;
+                                min-width: tags-text.preferred-width;
+                                tags-text := Text {
+                                    text: root.d-tags != "" ? root.d-tags : root.d-loeschbar ? @tr("+ TAGS") : "";
+                                    font-size: 14px;
+                                    color: tags-ta.has-hover && root.d-loeschbar ? T.ink : T.faint;
+                                    vertical-alignment: center;
+                                }
+
+                                tags-ta := TouchArea {
+                                    mouse-cursor: root.d-loeschbar ? pointer : default;
+                                    clicked => {
+                                        if root.d-loeschbar {
+                                            root.d-tags-offen = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.d-tags-offen: Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                border-radius: 3px;
+                                border-width: 1px;
+                                border-color: tags-eingabe.has-focus ? T.ink : T.rule;
+                                background: T.paper;
+                                clip: true;
+                                tags-eingabe := TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: root.d-tags-roh;
+                                    single-line: true;
+                                    vertical-alignment: center;
+                                    font-size: 14px;
+                                    font-weight: 300;
+                                    color: T.ink;
+                                    selection-background-color: T.signal;
+                                    selection-foreground-color: #121212;
+                                    init => {
+                                        self.focus();
+                                        self.set-selection-offsets(999999, 999999);
+                                    }
+                                    accepted => {
+                                        root.tags-setzen(self.text);
+                                        root.d-tags-offen = false;
+                                        tasten.focus();
+                                    }
+                                    key-pressed(e) => {
+                                        if e.text == Key.Escape {
+                                            root.d-tags-offen = false;
+                                            tasten.focus();
+                                            return accept;
+                                        }
+                                        reject
+                                    }
+                                }
+
+                                if tags-eingabe.text == "": Text {
+                                    x: 10px;
+                                    text: @tr("tags, separated by spaces. enter saves.");
+                                    font-size: 14px;
+                                    font-weight: 300;
+                                    color: T.faint;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            if !root.d-tags-offen: Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            if root.d-art == "memo" || root.d-art == "meeting": Leise {
+                                text: @tr("OVERVIEW");
+                                mit-led: true;
+                                aktiv: root.d-reiter == "ueberblick";
+                                clicked => {
+                                    root.d-reiter = "ueberblick";
+                                }
+                            }
+                            if root.d-art != "notiz": Leise {
+                                text: @tr("TRANSCRIPT");
+                                mit-led: true;
+                                aktiv: root.d-reiter == "transkript";
+                                clicked => {
+                                    root.d-reiter = "transkript";
+                                }
+                            }
+
+                            if root.d-art != "snippet": Leise {
+                                text: @tr("NOTE");
+                                mit-led: true;
+                                aktiv: root.d-reiter == "notiz";
+                                clicked => {
+                                    root.d-reiter = "notiz";
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: T.ink;
+                        }
+
+                        Rectangle {
+                            height: 20px;
+                        }
+
+                        // the tabs' content: a new tab comes in from its side
+                        Rectangle {
+                            height: reiter-inhalt.preferred-height;
+                            reiter-inhalt := VerticalLayout {
+                                property <length> versatz;
+                                x: self.versatz;
+                                width: parent.width;
+                                alignment: start;
+                                // fades in under a cover in the sheet's colour (no `opacity`, see Led)
+                                property <float> deckel;
+                                states [
+                                    weg when !root.reiter-da: {
+                                        versatz: 18px * root.reiter-richtung;
+                                        deckel: 1;
+                                        out {
+                                            animate versatz, deckel {
+                                                duration: T.dur;
+                                                easing: Bewegung.kurve;
+                                            }
+                                        }
+                                    }
+                                ]
+                                // AI notes: status, überblick, action items, open questions
+                                if root.d-reiter == "ueberblick": VerticalLayout {
+                                    alignment: start;
+                                    spacing: 0;
+                                    if root.d-ki-status == "queued" || root.d-ki-status == "running" || root.d-ki-status == "done" || root.d-ki-status == "failed": HorizontalLayout {
+                                        padding-bottom: 20px;
+                                        spacing: 9px;
+                                        if root.d-ki-status == "queued" || root.d-ki-status == "running": Lauflicht {
+                                            an: true;
+                                        }
+                                        if root.d-ki-status == "done" || root.d-ki-status == "failed": VerticalLayout {
+                                            alignment: center;
+                                            Led {
+                                                farbe: root.d-ki-status == "done" ? T.gruen : T.signal;
+                                                zustand: root.d-ki-status == "failed" ? "blinkt" : "";
+                                            }
+                                        }
+
+                                        Label {
+                                            text: root.d-ki-status == "queued" ? @tr("AI QUEUED") : root.d-ki-status == "running" ? @tr("AI SUMMARIZING … {}", Math.floor(root.d-ki-sekunden / 60) + ":" + (Math.mod(root.d-ki-sekunden, 60) < 10 ? "0" : "") + Math.mod(root.d-ki-sekunden, 60)) : root.d-ki-status == "done" ? @tr("BY AI") : @tr("AI ERROR");
+                                            color: root.d-ki-status == "failed" ? T.signal : T.muted;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        if root.d-ki-knopf && (root.d-ki-status == "queued" || root.d-ki-status == "running"): Leise {
+                                            text: @tr("CANCEL");
+                                            clicked => {
+                                                root.ki-abbrechen();
+                                            }
+                                        }
+                                    }
+                                    if root.d-ki-status == "failed" && root.d-ki-fehler != "": Text {
+                                        text: root.d-ki-fehler;
+                                        font-size: 15px;
+                                        color: T.signal;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.d-ki-status == "failed" && root.d-ki-fehler != "": Rectangle {
+                                        height: 20px;
+                                    }
+                                    if root.d-ueberblick != "": Text {
+                                        text: root.d-ueberblick;
+                                        wrap: word-wrap;
+                                        font-size: 18px;
+                                        font-weight: 300;
+                                        line-height-factor: 1.2;
+                                        color: T.ink;
+                                    }
+                                    if root.d-ueberblick == "" && root.d-ueberblick-leer != "": Text {
+                                        text: root.d-ueberblick-leer;
+                                        wrap: word-wrap;
+                                        font-size: 18px;
+                                        font-weight: 300;
+                                        color: T.faint;
+                                    }
+                                    if root.d-aktionen.length > 0: VerticalLayout {
+                                        padding-top: 36px;
+                                        spacing: 10px;
+                                        Label {
+                                            text: @tr("TASKS");
+                                        }
+
+                                        Rectangle {
+                                            height: 1px;
+                                            background: T.rule;
+                                        }
+
+                                        for a in root.d-aktionen: HorizontalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                alignment: start;
+                                                padding-top: 8px;
+                                                Rectangle {
+                                                    width: 8px;
+                                                    height: 8px;
+                                                    border-radius: 1px;
+                                                    border-width: 1px;
+                                                    border-color: T.ink;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: a;
+                                                wrap: word-wrap;
+                                                font-size: 17px;
+                                                font-weight: 300;
+                                                color: T.ink;
+                                            }
+                                        }
+                                    }
+                                    if root.d-fragen.length > 0: VerticalLayout {
+                                        padding-top: 36px;
+                                        spacing: 10px;
+                                        Label {
+                                            text: @tr("OPEN QUESTIONS");
+                                        }
+
+                                        Rectangle {
+                                            height: 1px;
+                                            background: T.rule;
+                                        }
+
+                                        for f in root.d-fragen: HorizontalLayout {
+                                            spacing: 12px;
+                                            Text {
+                                                width: 8px;
+                                                text: "?";
+                                                font-size: 17px;
+                                                font-weight: 450;
+                                                color: T.signal;
+                                            }
+
+                                            Text {
+                                                text: f;
+                                                wrap: word-wrap;
+                                                font-size: 17px;
+                                                font-weight: 300;
+                                                color: T.ink;
+                                            }
+                                        }
+                                    }
+                                    if root.d-ki-knopf: HorizontalLayout {
+                                        padding-top: 36px;
+                                        Leise {
+                                            text: root.d-ki-frei ? @tr("SUMMARIZE AGAIN") : @tr("SUMMARIZING");
+                                            mit-led: true;
+                                            aktiv: !root.d-ki-frei;
+                                            led-zustand: root.d-ki-frei ? "" : "lauf";
+                                            enabled: root.d-ki-frei;
+                                            clicked => {
+                                                root.neu-zusammenfassen();
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+
+                                // the speakers of a gespräch: names, and a clip of each voice
+                                if root.d-reiter == "transkript" && root.d-art == "meeting" && Gespraech.stimmen.length > 0: SprecherNamen { }
+                                // transcript: read-only but selectable; right click quotes into the note
+                                if root.d-reiter == "transkript" && root.d-zeilen.length > 0: Sprecherzeilen {
+                                    zeilen: root.d-zeilen;
+                                    mit-notiz: root.d-art != "snippet";
+                                    letzte-notiz: root.letzte-notiz;
+                                    zitieren(a, b, ziel) => {
+                                        root.zitieren(a, b, ziel);
+                                    }
+                                    kopieren => {
+                                        root.kopieren(false);
+                                    }
+                                }
+                                ContextMenuArea {
+                                    visible: root.d-reiter == "transkript" && root.d-zeilen.length == 0;
+                                    height: root.d-reiter == "transkript" && root.d-zeilen.length == 0 ? transkript.preferred-height : 0;
+                                    Menu {
+                                        if root.d-art != "snippet": MenuItem {
+                                            title: @tr("To this recording's note");
+                                            activated => {
+                                                root.zitieren(transkript.anchor-position-byte-offset, transkript.cursor-position-byte-offset, "eigene");
+                                            }
+                                        }
+                                        if root.letzte-notiz != "": MenuItem {
+                                            title: @tr("To note “{}”", root.letzte-notiz);
+                                            activated => {
+                                                root.zitieren(transkript.anchor-position-byte-offset, transkript.cursor-position-byte-offset, "letzte");
+                                            }
+                                        }
+                                        MenuItem {
+                                            title: @tr("To a new note");
+                                            activated => {
+                                                root.zitieren(transkript.anchor-position-byte-offset, transkript.cursor-position-byte-offset, "neu");
+                                            }
+                                        }
+                                        MenuSeparator { }
+
+                                        MenuItem {
+                                            title: @tr("Copy");
+                                            activated => {
+                                                transkript.copy();
+                                            }
+                                        }
+                                    }
+
+                                    transkript := TextInput {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        text: root.d-text;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        font-size: 22px;
+                                        font-weight: 300;
+                                        line-height-factor: 1.18;
+                                        color: T.ink;
+                                        selection-background-color: T.signal;
+                                        selection-foreground-color: #121212;
+                                        key-pressed(e) => {
+                                            if e.text == Key.Escape {
+                                                root.schliessen();
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                    }
+                                }
+
+                                // queued: skip the wait for an idle GPU; done: one more transcription run
+                                if root.d-reiter == "transkript" && root.d-transkribieren != "": HorizontalLayout {
+                                    padding-top: 28px;
+                                    Leise {
+                                        text: root.d-transkribieren;
+                                        mit-led: true;
+                                        aktiv: !root.d-transkribieren-frei;
+                                        led-zustand: root.d-transkribieren-frei ? "" : "lauf";
+                                        enabled: root.d-transkribieren-frei;
+                                        clicked => {
+                                            root.transkribieren();
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+
+                                // NEUE FASSUNG with another installed model
+                                if root.d-reiter == "transkript" && root.d-neue-fassung && root.d-modelle.length > 1: HorizontalLayout {
+                                    padding-top: 12px;
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        alignment: start;
+                                        Label {
+                                            text: @tr("WITH MODEL");
+                                            height: 26px;
+                                        }
+                                    }
+
+                                    // one model per line, so many models never widen the column
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        for m[i] in root.d-modelle: Optionen {
+                                            alignment: start;
+                                            optionen: [m];
+                                            gewaehlt: i == root.d-modell ? 0 : -1;
+                                            waehlen => {
+                                                root.d-modell = i;
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+
+                                // every transcription run is kept; the newest is current, older ones can be taken back
+                                if root.d-reiter == "transkript" && root.d-fassungen.length > 0: VerticalLayout {
+                                    padding-top: 40px;
+                                    spacing: 6px;
+                                    Rectangle {
+                                        height: 1px;
+                                        background: T.rule;
+                                    }
+
+                                    Label {
+                                        text: @tr("VERSIONS");
+                                    }
+
+                                    for f[i] in root.d-fassungen: Rectangle {
+                                        height: 24px;
+                                        HorizontalLayout {
+                                            spacing: 9px;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Led {
+                                                    farbe: f.aktiv ? T.signal : transparent;
+                                                    border-width: 1px;
+                                                    border-color: f.aktiv ? T.signal : T.led;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: f.text;
+                                                font-size: 13px;
+                                                color: f.aktiv || fa.has-hover ? T.ink : T.muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        fa := TouchArea {
+                                            mouse-cursor: f.aktiv ? default : pointer;
+                                            clicked => {
+                                                root.fassung-waehlen(i);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // own note: plain Markdown source, quotes come in as "> " blocks
+                                Rectangle {
+                                    visible: root.d-reiter == "notiz";
+                                    height: root.d-reiter == "notiz" ? max(320px, notiz-eingabe.preferred-height + 8px) : 0;
+                                    notiz-eingabe := TextInput {
+                                        y: 0;
+                                        height: parent.height;
+                                        text <=> root.d-notiz;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        font-size: 18px;
+                                        font-weight: 300;
+                                        line-height-factor: 1.2;
+                                        color: T.ink;
+                                        selection-background-color: T.signal;
+                                        selection-foreground-color: #121212;
+                                        key-pressed(e) => {
+                                            if e.text == Key.Escape {
+                                                tasten.focus();
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                    }
+
+                                    if root.d-notiz == "": Text {
+                                        y: 0;
+                                        text: root.d-art == "notiz" ? @tr("first line is the title.") : @tr("your note. quote by right-clicking the transcript.");
+                                        font-size: 18px;
+                                        font-weight: 300;
+                                        color: T.faint;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: T.paper.transparentize(1 - reiter-inhalt.deckel);
+                                visible: reiter-inhalt.deckel > 0.001;
+                            }
+                        }
+                    }
+                }
+
+                if root.d-art != "notiz": Rectangle {
+                    height: 1px;
+                    background: T.rule;
+                }
+
+                if root.d-art != "notiz": HorizontalLayout {
+                    padding-left: 40px;
+                    padding-right: 40px;
+                    padding-top: 16px;
+                    padding-bottom: 20px;
+                    spacing: 24px;
+                    Text {
+                        width: 72px;
+                        text: root.d-zeit;
+                        font-family: "Doto";
+                        font-weight: 700;
+                        font-size: 16px;
+                        color: T.muted;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        property <int> n: root.d-peaks.length;
+                        property <float> gespielt: root.d-pos * self.n;
+                        // the bars of the level track and the pill: 4 px, 1 px corners, centred
+                        for p[i] in root.d-peaks: Rectangle {
+                            x: i * parent.width / parent.n;
+                            width: max(1px, min(4px, parent.width / parent.n - 2px));
+                            height: max(2px, p * 28px);
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 1px;
+                            background: i < parent.gespielt ? T.signal : T.ink.transparentize(0.78);
+                        }
+                    }
+
+                    Taste {
+                        eins: root.d-spielt ? @tr("STOP") : @tr("PLAY");
+                        zwei: @tr("from the start");
+                        clicked => {
+                            root.play(false);
+                        }
+                    }
+
+                    Taste {
+                        eins: @tr("COPY");
+                        zwei: @tr("with times");
+                        signal: true;
+                        quittung: Rueck.ort == "kopieren" ? @tr("COPIED") : "";
+                        clicked => {
+                            root.kopieren(false);
+                        }
+                    }
+                }
+            }
+        }
+
+
+        // ------------------------------------------------ einstellungen
+        einst-schleier := Rectangle {
+            // cover strength as the colour's alpha (no `opacity`, see Led)
+            property <float> deck: root.einstellungen-offen ? 0.94 : 0;
+            animate deck { duration: T.dur; easing: cubic-bezier(0.2, 0, 0, 1); }
+            background: T.canvas.transparentize(1 - self.deck);
+            visible: self.deck > 0.001;
+            TouchArea {
+                clicked => {
+                    root.einstellungen-offen = false;
+                }
+            }
+        }
+
+        Rectangle {
+            x: root.einstellungen-offen ? root.rand-links : root.width + 4px;
+            animate x { duration: T.dur; easing: cubic-bezier(0.2, 0, 0, 1); }
+            y: root.rand;
+            width: root.width - root.rand-links + 2px;
+            height: root.height - 2 * root.rand;
+            visible: self.x < root.width;
+            background: T.paper;
+            border-width: 2px;
+            border-color: T.ink;
+            // swallow clicks so they do not reach the scrim
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 2px;
+                padding-right: 4px;
+                HorizontalLayout {
+                    height: 58px;
+                    padding-left: 40px;
+                    padding-right: 40px;
+                    spacing: 24px;
+                    Leise {
+                        text: @tr("← BACK");
+                        clicked => {
+                            root.einstellungen-offen = false;
+                        }
+                    }
+
+                    Label {
+                        text: @tr("SETTINGS");
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 7px;
+                        VerticalLayout {
+                            alignment: center;
+                            Led {
+                                farbe: root.e-dienst-ok ? T.gruen : T.signal;
+                            }
+                        }
+
+                        Label {
+                            text: root.e-dienst;
+                            color: T.muted;
+                        }
+
+                        if root.e-rechte-fehlen: Leise {
+                            text: @tr("HOW TO");
+                            warnend: true;
+                            clicked => {
+                                root.anleitung-offen = true;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: T.rule;
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+                    leiste := Leiste {
+                        seiten: root.einst-seiten;
+                        seite: root.e-seite;
+                        waehlen(i) => {
+                            root.e-seite = i;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        background: T.rule;
+                    }
+
+                    einst := Flickable {
+                        horizontal-stretch: 1;
+                        max-height: 100000px;
+                        content-width: self.width;
+                        property <length> spalte: min(720px, self.width - 96px);
+                        // the page: a new one comes in from the side it lies on
+                        VerticalLayout {
+                            x: (einst.width - einst.spalte) / 2;
+                            width: einst.spalte;
+                            alignment: start;
+                            Rectangle {
+                                height: seite-inhalt.preferred-height;
+                                seite-inhalt := VerticalLayout {
+                                    property <length> versatz;
+                                    x: self.versatz;
+                                    width: parent.width;
+                                    alignment: start;
+                                    padding-top: 40px;
+                                    padding-bottom: 72px;
+                                    // fades in under a cover in the sheet's colour (no `opacity`, see Led)
+                                    property <float> deckel;
+                                    states [
+                                        weg when !root.seite-da: {
+                                            versatz: 18px * root.seite-richtung;
+                                            deckel: 1;
+                                            out {
+                                                animate versatz, deckel {
+                                                    duration: T.dur;
+                                                    easing: Bewegung.kurve;
+                                                }
+                                            }
+                                        }
+                                    ]
+                                    Label {
+                                        text: (root.e-seite < 9 ? "0" : "") + (root.e-seite + 1) + " / " + (root.einst-seiten.length < 10 ? "0" : "") + root.einst-seiten.length;
+                                        height: 24px;
+                                        vertical-alignment: top;
+                                    }
+
+                                    Text {
+                                        text: root.einst-seiten[root.e-seite].titel;
+                                        font-size: T.s-titel;
+                                        font-weight: 200;
+                                        letter-spacing: -0.8px;
+                                        color: T.ink;
+                                    }
+
+                                    // ------------------------------------ aufnahme
+                                    if root.e-seite == 0: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("SHORTCUTS");
+                                            erster: true;
+                                            KuerzelTafel {
+                                                vorlage: root.e-vorlage;
+                                                snippet: root.e-snippet-kappen;
+                                                memo: root.e-memo-kappen;
+                                                gespraech: root.e-gespraech-kappen;
+                                                gesten: root.e-gesten;
+                                                faengt: root.e-faengt;
+                                                hinweis: root.e-kuerzel-hinweis;
+                                                vorlage-waehlen(i) => {
+                                                    root.e-wahl("vorlage", i);
+                                                }
+                                                aendern(w) => {
+                                                    root.e-kuerzel(w);
+                                                }
+                                                geste(w, i) => {
+                                                    root.e-geste(w, i);
+                                                }
+                                                gespraech-aus => {
+                                                    root.e-kuerzel("meeting-aus");
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("SNIPPET");
+                                            EZeile {
+                                                titel: @tr("paste directly");
+                                                schluessel: "snippet_paste";
+                                                hinweis: @tr("the text always lands in the clipboard too.");
+                                                trenner: root.e-einfuegen;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-einfuegen;
+                                                        umschalten => {
+                                                            root.e-schalter("snippet_paste", !root.e-einfuegen);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if root.e-einfuegen: EZeile {
+                                                titel: @tr("paste with");
+                                                schluessel: "paste_keys";
+                                                hinweis: @tr("terminals usually need ctrl+shift+v.");
+                                                trenner: false;
+                                                Optionen {
+                                                    optionen: [@tr("CTRL+V"), @tr("CTRL+SHIFT+V"), @tr("SHIFT+INSERT")];
+                                                    gewaehlt: root.e-einfuegen-mit;
+                                                    waehlen(i) => {
+                                                        root.e-wahl("paste_keys", i);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("MEMO");
+                                            EZeile {
+                                                titel: @tr("memo to the clipboard");
+                                                schluessel: "memo_clipboard";
+                                                hinweis: @tr("only memos transcribed right away.");
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-memo-kopieren;
+                                                        umschalten => {
+                                                            root.e-schalter("memo_clipboard", !root.e-memo-kopieren);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("CONVERSATION");
+                                            GespraechEinst { }
+                                        }
+                                    }
+
+                                    // ------------------------------------ mikrofon
+                                    if root.e-seite == 1: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("INPUT");
+                                            erster: true;
+                                            EZeile {
+                                                titel: @tr("microphone");
+                                                schluessel: "mic";
+                                                trenner: false;
+                                                VerticalLayout {
+                                                    spacing: 2px;
+                                                    for m[i] in root.e-mikros: Optionen {
+                                                        alignment: start;
+                                                        optionen: [m];
+                                                        gewaehlt: i == root.e-mikro ? 0 : -1;
+                                                        waehlen => {
+                                                            root.e-wahl("mic", i);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("SIGNAL");
+                                            EZeile {
+                                                titel: @tr("gain");
+                                                schluessel: "mic_gain_db";
+                                                trenner: false;
+                                                Text {
+                                                    text: root.e-zahl("db", root.e-gain);
+                                                    font-family: "Doto";
+                                                    font-weight: 700;
+                                                    font-size: 26px;
+                                                    color: T.ink;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+
+                                            Regler {
+                                                minimum: 0;
+                                                maximum: 24;
+                                                schritt: 1;
+                                                wert <=> root.e-gain;
+                                                links: @tr("OFF");
+                                                rechts: "+24 DB";
+                                                marken: [{ wert: 6, text: "+6" }, { wert: 12, text: "+12" }, { wert: 18, text: "+18" }];
+                                                losgelassen(v) => {
+                                                    root.e-regler("mic_gain_db", v);
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                height: 6px;
+                                            }
+
+                                            Rectangle {
+                                                height: 1px;
+                                                background: T.rule;
+                                            }
+
+                                            EZeile {
+                                                titel: @tr("noise suppression");
+                                                schluessel: "mic_denoise";
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-entrauschen;
+                                                        umschalten => {
+                                                            root.e-schalter("mic_denoise", !root.e-entrauschen);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("CHECK");
+                                            EZeile {
+                                                titel: @tr("microphone test");
+                                                hinweis: root.e-test == "laeuft" ? @tr("say a sentence.") : root.e-test == "erkennt" ? @tr("recognizing …") : "";
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    spacing: 24px;
+                                                    if root.e-test == "fertig": Leise {
+                                                        text: @tr("LISTEN");
+                                                        clicked => {
+                                                            root.e-test-hoeren();
+                                                        }
+                                                    }
+                                                    Leise {
+                                                        text: root.e-test == "laeuft" ? @tr("STOP") : root.e-test == "erkennt" ? @tr("WAITING") : root.e-test == "" ? @tr("TEST") : @tr("AGAIN");
+                                                        mit-led: true;
+                                                        aktiv: root.e-test == "laeuft";
+                                                        led-zustand: root.e-test == "laeuft" ? "atmet" : root.e-test == "erkennt" ? "lauf" : "";
+                                                        enabled: root.e-test != "erkennt";
+                                                        clicked => {
+                                                            if root.e-test == "laeuft" {
+                                                                root.e-test-stop();
+                                                            } else {
+                                                                root.e-test-start();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            if root.e-test == "laeuft" || root.e-test == "erkennt": HorizontalLayout {
+                                                padding-bottom: 18px;
+                                                spacing: 16px;
+                                                Pegelspur {
+                                                    werte: root.e-test-spur;
+                                                    spitze: root.e-test-spitze;
+                                                }
+
+                                                Text {
+                                                    text: root.e-test-zeit;
+                                                    font-family: "Doto";
+                                                    font-weight: 700;
+                                                    font-size: 16px;
+                                                    color: T.muted;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            if root.e-test == "fertig" || root.e-test == "fehler": VerticalLayout {
+                                                padding-bottom: 18px;
+                                                spacing: 10px;
+                                                if root.e-test-text != "": Text {
+                                                    text: @tr("“{}”", root.e-test-text);
+                                                    font-size: 19px;
+                                                    font-weight: 300;
+                                                    color: T.ink;
+                                                    wrap: word-wrap;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 9px;
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        Led {
+                                                            farbe: root.e-test-gut ? T.gruen : T.signal;
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        text: root.e-test-urteil;
+                                                        font-size: 15px;
+                                                        color: T.ink;
+                                                        vertical-alignment: center;
+                                                        wrap: word-wrap;
+                                                    }
+                                                }
+
+                                                if root.e-test-werte != "": Label {
+                                                    text: root.e-test-werte;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // ------------------------------------ erkennung
+                                    if root.e-seite == 2: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("LANGUAGE");
+                                            erster: true;
+                                            EZeile {
+                                                titel: @tr("language");
+                                                schluessel: "language";
+                                                hinweis: root.e-sprache-hinweis;
+                                                trenner: false;
+                                                Leise {
+                                                    text: root.e-sprachen[root.e-sprache];
+                                                    pfeil: root.sprachen-offen ? 1 : -1;
+                                                    aktiv: true;
+                                                    clicked => {
+                                                        root.sprachen-offen = !root.sprachen-offen;
+                                                    }
+                                                }
+                                            }
+
+                                            if root.sprachen-offen: VerticalLayout {
+                                                padding-bottom: 8px;
+                                                Raster {
+                                                    optionen: root.e-sprachen;
+                                                    gewaehlt: root.e-sprache;
+                                                    waehlen(i) => {
+                                                        root.sprachen-offen = false;
+                                                        root.e-wahl("language", i);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("OWN WORDS");
+                                            Woerter {
+                                                woerter: root.e-woerter;
+                                                hinzufuegen(falsch, richtig) => {
+                                                    root.e-wort-neu(falsch, richtig);
+                                                }
+                                                loeschen(i) => {
+                                                    root.e-wort-loeschen(i);
+                                                }
+                                            }
+                                        }
+
+                                        // without a graphics card nothing waits for one
+                                        if root.e-gpu-da: Abschnitt {
+                                            titel: @tr("LONG RECORDINGS");
+                                            EZeile {
+                                                titel: @tr("transcribe right away up to");
+                                                schluessel: "memo_now_max_secs";
+                                                hinweis: @tr("longer ones wait until the graphics card is free.");
+                                                Optionen {
+                                                    optionen: ["1 MIN", "3 MIN", "10 MIN", @tr("ALWAYS")];
+                                                    gewaehlt: root.e-memo-sofort;
+                                                    waehlen(i) => {
+                                                        root.e-wahl("memo_now_max_secs", i);
+                                                    }
+                                                }
+                                            }
+
+                                            EZeile {
+                                                titel: @tr("free graphics memory");
+                                                schluessel: "gpu_min_free_vram_mb";
+                                                hinweis: @tr("this much has to be free. {}", root.e-gpu);
+                                                trenner: false;
+                                                Text {
+                                                    text: root.e-zahl("gb", root.e-vram-gb);
+                                                    font-family: "Doto";
+                                                    font-weight: 700;
+                                                    font-size: 26px;
+                                                    color: T.ink;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+
+                                            Regler {
+                                                minimum: 0.5;
+                                                maximum: root.e-vram-max;
+                                                schritt: 0.25;
+                                                wert <=> root.e-vram-gb;
+                                                marken: root.e-vram-marken;
+                                                links: @tr("0.5 GB");
+                                                rechts: root.e-zahl("gb", root.e-vram-max);
+                                                losgelassen(v) => {
+                                                    root.e-regler("gpu_min_free_vram_mb", v);
+                                                }
+                                            }
+
+                                            if root.e-vram-warnung != "": Text {
+                                                text: root.e-vram-warnung;
+                                                font-size: 13px;
+                                                color: T.signal;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    // ------------------------------------ modelle
+                                    if root.e-seite == 3: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("SPEECH MODEL");
+                                            erster: true;
+                                            EZeile {
+                                                titel: @tr("model");
+                                                hinweis: root.e-modell-hinweis;
+                                                trenner: false;
+                                                Leise {
+                                                    text: @tr("OPEN FOLDER");
+                                                    clicked => {
+                                                        root.e-modell-ordner();
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                spacing: 10px;
+                                                for k[i] in root.e-karten: Modellkarte {
+                                                    k: k;
+                                                    aktion(a) => {
+                                                        root.e-modell(a, i);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.e-vulkan-zeigen: Abschnitt {
+                                            titel: @tr("GRAPHICS CARD");
+                                            EZeile {
+                                                titel: @tr("graphics card via vulkan");
+                                                schluessel: "vulkan";
+                                                hinweis: root.e-vulkan-hinweis;
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-vulkan;
+                                                        umschalten => {
+                                                            root.e-schalter("vulkan", !root.e-vulkan);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.e-onnx-gpu-zeigen: Abschnitt {
+                                            titel: @tr("GRAPHICS CARD");
+                                            EZeile {
+                                                titel: @tr("parakeet, canary and cohere on the graphics card");
+                                                schluessel: "onnx_gpu";
+                                                hinweis: root.e-onnx-gpu-hinweis;
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-onnx-gpu;
+                                                        umschalten => {
+                                                            root.e-schalter("onnx_gpu", !root.e-onnx-gpu);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // ------------------------------------ ki
+                                    if root.e-seite == 4: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("SUMMARIES");
+                                            erster: true;
+                                            KiEinrichtung { }
+                                        }
+                                    }
+
+                                    // ------------------------------------ klang
+                                    if root.e-seite == 5: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("FEEDBACK");
+                                            erster: true;
+                                            EZeile {
+                                                titel: @tr("volume");
+                                                schluessel: "sounds";
+                                                trenner: false;
+                                                Optionen {
+                                                    optionen: [@tr("OFF"), @tr("LOW"), @tr("MEDIUM"), @tr("HIGH")];
+                                                    gewaehlt: Klang.an ? Klang.stufe + 1 : 0;
+                                                    waehlen(i) => {
+                                                        Klang.waehlen(i);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // ------------------------------------ anzeige
+                                    if root.e-seite == 6: VerticalLayout {
+                                        Abschnitt {
+                                            titel: @tr("LANGUAGE");
+                                            erster: true;
+                                            EZeile {
+                                                titel: @tr("interface");
+                                                schluessel: "ui_language";
+                                                trenner: false;
+                                                Optionen {
+                                                    optionen: [@tr("SYSTEM"), "ENGLISH", "DEUTSCH"];
+                                                    gewaehlt: root.e-oberflaeche;
+                                                    waehlen(i) => {
+                                                        root.e-wahl("ui_language", i);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("NOTICES");
+                                            EZeile {
+                                                titel: @tr("recording indicator");
+                                                schluessel: "overlay";
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-anzeige;
+                                                        umschalten => {
+                                                            root.e-schalter("overlay", !root.e-anzeige);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            EZeile {
+                                                titel: @tr("tray symbol");
+                                                schluessel: "tray";
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-tray;
+                                                        umschalten => {
+                                                            root.e-schalter("tray", !root.e-tray);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            EZeile {
+                                                titel: @tr("notifications");
+                                                schluessel: "notify";
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-mitteilungen;
+                                                        umschalten => {
+                                                            root.e-schalter("notify", !root.e-mitteilungen);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("MOTION");
+                                            EZeile {
+                                                titel: @tr("reduce motion");
+                                                schluessel: "reduce_motion";
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: !T.bewegt;
+                                                        umschalten => {
+                                                            root.e-schalter("reduce_motion", T.bewegt);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // ------------------------------------ dienst
+                                    if root.e-seite == 7: VerticalLayout {
+                                        if root.e-modell-fehlt: Abschnitt {
+                                            titel: @tr("NO SPEECH MODEL");
+                                            erster: true;
+                                            EZeile {
+                                                titel: @tr("speech model");
+                                                trenner: false;
+                                                Leise {
+                                                    text: @tr("MODELS");
+                                                    warnend: true;
+                                                    clicked => {
+                                                        root.e-seite = 3;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.e-rechte-fehlen: Abschnitt {
+                                            titel: @tr("NO KEYBOARD ACCESS");
+                                            erster: !root.e-modell-fehlt;
+                                            Zugriff {
+                                                padding-top: 12px;
+                                                befehle: root.e-anleitung;
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("BACKGROUND");
+                                            erster: !root.e-rechte-fehlen && !root.e-modell-fehlt;
+                                            EZeile {
+                                                titel: @tr("start at login");
+                                                schluessel: "autostart";
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Schalter {
+                                                        an: root.e-autostart;
+                                                        umschalten => {
+                                                            root.e-schalter("autostart", !root.e-autostart);
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            EZeile {
+                                                titel: @tr("service");
+                                                hinweis: root.e-dienst-hinweis;
+                                                trenner: false;
+                                                HorizontalLayout {
+                                                    alignment: end;
+                                                    Leise {
+                                                        text: root.e-dienst-an ? @tr("RESTART") : @tr("START");
+                                                        clicked => {
+                                                            root.e-neustart();
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Abschnitt {
+                                            titel: @tr("SETUP");
+                                            EZeile {
+                                                titel: @tr("guided setup");
+                                                trenner: false;
+                                                Leise {
+                                                    text: @tr("START");
+                                                    clicked => {
+                                                        root.einstellungen-offen = false;
+                                                        Assistent.oeffnen();
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                    }
+
+                                    // ----------------------------------- geräte
+                                    if root.e-seite == 8: GeraeteSeite { }
+
+                                    // ------------------------------------ daten
+                                    if root.e-seite == 9: DatenSeite { }
+
+                                    // ----------------------------------- updates
+                                    if root.e-seite == 10: NeuheitSeite { }
+
+                                    // ---------------------------------- lizenzen
+                                    if root.e-seite == 11: LizenzenSeite { }
+
+                                    // ---------------------------------- feedback
+                                    if root.e-seite == 12: FeedbackSeite { }
+                                }
+
+                                Rectangle {
+                                    background: T.paper.transparentize(1 - seite-inhalt.deckel);
+                                    visible: seite-inhalt.deckel > 0.001;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------- gespräch
+        gespraech-schleier := Rectangle {
+            // cover strength as the colour's alpha (no `opacity`, see Led)
+            property <float> deck: Gespraech.offen ? 0.94 : 0;
+            animate deck { duration: T.dur; easing: cubic-bezier(0.2, 0, 0, 1); }
+            background: T.canvas.transparentize(1 - self.deck);
+            visible: self.deck > 0.001;
+            TouchArea {
+                clicked => {
+                    Gespraech.schliessen();
+                }
+            }
+        }
+
+        Rectangle {
+            x: Gespraech.offen ? root.rand-links : root.width + 4px;
+            animate x { duration: T.dur; easing: cubic-bezier(0.2, 0, 0, 1); }
+            y: root.rand;
+            width: root.width - root.rand-links + 2px;
+            height: root.height - 2 * root.rand;
+            visible: self.x < root.width;
+            background: T.paper;
+            border-width: 2px;
+            border-color: T.ink;
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 2px;
+                padding-right: 4px;
+                HorizontalLayout {
+                    height: 58px;
+                    padding-left: 40px;
+                    padding-right: 40px;
+                    spacing: 24px;
+                    Leise {
+                        text: @tr("← BACK");
+                        clicked => {
+                            Gespraech.schliessen();
+                        }
+                    }
+
+                    Label {
+                        text: @tr("CONVERSATION");
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 7px;
+                        VerticalLayout {
+                            alignment: center;
+                            Led {
+                                farbe: root.dienst-zustand == "aus" ? T.signal : T.gruen;
+                            }
+                        }
+
+                        Label {
+                            text: root.dienst-zustand == "aus" ? @tr("SERVICE OFF") : @tr("SERVICE READY");
+                            color: T.muted;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: T.rule;
+                }
+
+                gespraech-blatt := Flickable {
+                    vertical-stretch: 1;
+                    max-height: 100000px;
+                    content-width: self.width;
+                    property <length> spalte: min(720px, self.width - 96px);
+                    GespraechSeite {
+                        x: (gespraech-blatt.width - gespraech-blatt.spalte) / 2;
+                        width: gespraech-blatt.spalte;
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: T.rule;
+                }
+
+                GespraechLeiste { }
+            }
+        }
+
+        if Assistent.offen: AssistentBogen {
+            width: root.width;
+            height: root.height;
+            karten: root.e-karten;
+            test: root.e-test;
+            test-pegel: root.e-test-pegel;
+            test-spur: root.e-test-spur;
+            test-spitze: root.e-test-spitze;
+            test-zeit: root.e-test-zeit;
+            test-text: root.e-test-text;
+            test-urteil: root.e-test-urteil;
+            test-gut: root.e-test-gut;
+            test-werte: root.e-test-werte;
+        }
+
+        if root.anleitung-offen: Anleitung {
+            width: root.width;
+            height: root.height;
+            befehle: root.e-anleitung;
+            schliessen => {
+                root.anleitung-offen = false;
+            }
+        }
+
+        if root.frage != "": Rueckfrage {
+            width: root.width;
+            height: root.height;
+            titel: root.frage-titel;
+            text: root.frage-text;
+            wort: root.frage-wort;
+            ja-text: root.frage-ja;
+            zwei-text: root.frage-zwei;
+            init => {
+                self.fokus();
+            }
+            ja => {
+                root.frage-antwort("ja");
+            }
+            zwei => {
+                root.frage-antwort("zwei");
+            }
+            nein => {
+                root.frage-antwort("nein");
+            }
+        }
+
+        // the message slides up and fades; green when something is done,
+        // orange for an error, which stays until it is clicked
+        meldung := Rectangle {
+            property <bool> da: root.toast != "";
+            property <string> zuletzt;
+            property <bool> fehler;
+            changed da => {
+                if self.da {
+                    self.zuletzt = root.toast;
+                    self.fehler = root.toast-fehler;
+                }
+            }
+            x: (root.width - self.width) / 2;
+            y: root.height - 120px + (self.da ? 0px : 8px);
+            width: meldung-text.preferred-width + 44px;
+            height: 34px;
+            border-radius: 3px;
+            // fades through its colours' alpha (no `opacity`, see Led)
+            property <float> sicht: self.da ? 1 : 0;
+            background: T.ink.transparentize(1 - self.sicht);
+            visible: self.sicht > 0.001;
+            animate y, sicht {
+                duration: self.da ? T.schnell : T.dur;
+                easing: Bewegung.kurve;
+                enabled: T.bewegt;
+            }
+            TouchArea {
+                enabled: meldung.da;
+                clicked => {
+                    root.toast = "";
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Led {
+                        farbe: meldung.fehler ? T.signal : T.gruen;
+                        deck: meldung.sicht;
+                    }
+                }
+
+                meldung-text := Label {
+                    text: meldung.da ? root.toast : meldung.zuletzt;
+                    color: T.paper.transparentize(1 - meldung.sicht);
+                }
+            }
+        }
+    }
+}

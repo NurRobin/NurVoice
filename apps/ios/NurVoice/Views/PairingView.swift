@@ -1,0 +1,490 @@
+import AVFoundation
+import NurVoiceDesign
+import NurVoiceKit
+import SwiftUI
+import UserNotifications
+
+/// The pairing sheet (`.large`): the modem, step by step.
+struct PairingSheet: View {
+    let initialCode: String?
+
+    var body: some View {
+        NavigationStack { PairingView(initialCode: initialCode) }
+            .presentationDetents([.large])
+    }
+}
+
+/// Pairing with a node as the modem: the display says what it sees (the
+/// camera, then the PC's name and the code big, then LINK OK) and the lamp
+/// row STROM · KAMERA · CODE · LINK · GEPRÜFT lights up step by step; a
+/// failure turns the lamp where it hung orange. Three steps: scan the QR
+/// code the PC shows (or type the code), compare the code with the PC's,
+/// then the notification permission. The ticket carries the addresses,
+/// the certificate fingerprint, the iroh id and a one-time code the core
+/// trades at the PC for this phone's own token; no account is involved.
+struct PairingView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.haptikAn) private var haptikAn
+    let initialCode: String?
+
+    enum Schritt: Int { case scannen = 0, vergleichen, mitteilungen, fertig }
+
+    @State private var schritt = Self.ersterSchritt
+    @State private var code = ""
+    @State private var preview: PairedNode?
+    @State private var paired: PairedNode?
+    @State private var error: String?
+    /// The lamp where the last attempt failed.
+    @State private var fehlerBei: ModemLampen.Stand?
+    @State private var pairing = false
+    @State private var details = false
+    @State private var eingeben = false
+    @State private var kameraVerweigert = false
+
+    /// The code on the table came with a `nurvoice://pair/` link (a web
+    /// page, another app, a QR code read by the camera app), not from this
+    /// sheet's own scanner or field: nobody saw where it was shown.
+    private var vonLink: Bool {
+        guard let c = initialCode else { return false }
+        return code == c
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Display { anzeige }
+                    .frame(height: 176)
+                Lampenreihe(lampen)
+                switch schritt {
+                case .scannen: scannen
+                case .vergleichen: vergleichen
+                case .mitteilungen, .fertig: EmptyView()
+                }
+            }
+            .padding(.horizontal, T.Raum.rand)
+            .padding(.top, 4)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .safeAreaInset(edge: .bottom) { unten }
+        .background(T.canvas)
+        .interactiveDismissDisabled(pairing)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(role: .close) { dismiss() }
+                    .disabled(pairing)
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                let n = min(schritt.rawValue, 2)
+                HStack(spacing: 10) {
+                    Band(fertig: n, jetzt: schritt == .fertig ? nil : n, gesamt: 3)
+                    Anzeige("\(min(schritt.rawValue + 1, 3))/3", .s, farbe: T.muted,
+                            gesprochen: "Schritt \(min(schritt.rawValue + 1, 3)) von 3")
+                }
+                .padding(.horizontal, 6)
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .onAppear {
+            kameraVerweigert = [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .video))
+            #if DEBUG
+            if SampleData.active == .koppeln, preview == nil {
+                preview = SampleData.node
+                schritt = .vergleichen
+            }
+            if SampleData.active == .gekoppelt {
+                paired = SampleData.node
+                schritt = .fertig
+            }
+            #endif
+            if let c = initialCode, preview == nil {
+                code = c
+                check()
+            }
+        }
+    }
+
+    private static var ersterSchritt: Schritt {
+        #if DEBUG
+        if SampleData.active == .koppeln { return .vergleichen }
+        if SampleData.active == .gekoppelt { return .fertig }
+        #endif
+        return .scannen
+    }
+
+    // MARK: display and lamps
+
+    private var lampen: [Lampe] {
+        switch schritt {
+        case .scannen:
+            if kameraVerweigert { return ModemLampen.reihe(an: .strom, fehlerBei: fehlerBei ?? .kamera) }
+            return ModemLampen.reihe(an: .strom, wartet: fehlerBei == nil ? .kamera : nil, fehlerBei: fehlerBei)
+        case .vergleichen:
+            return ModemLampen.reihe(an: .code, wartet: fehlerBei == nil ? .link : nil, fehlerBei: fehlerBei)
+        case .mitteilungen, .fertig:
+            return ModemLampen.reihe(an: .geprueft)
+        }
+    }
+
+    @ViewBuilder
+    private var anzeige: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ModemKopf()
+            Spacer(minLength: 6)
+            switch schritt {
+            case .scannen:
+                if let error {
+                    PagerZeile("kein link", groesse: 34, farbe: T.signal)
+                    fehlerText(error)
+                } else {
+                    PagerZeile(kameraVerweigert ? "code?" : "scannt", groesse: 40, cursor: true)
+                    Beschriftung(kameraVerweigert ? "kamera aus" : "qr-code am pc", farbe: T.ink)
+                        .padding(.top, 8)
+                }
+            case .vergleichen:
+                if let node = preview {
+                    PagerZeile(node.name, groesse: 22)
+                    if let fp = node.tlsSha256, let g = Self.gruppen(fp) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("\(g[0]) \(g[1])")
+                            Text("\(g[2]) \(g[3])")
+                        }
+                        .font(.custom(Schrift.doto, size: 34, relativeTo: .title))
+                        .foregroundStyle(T.gelb)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .padding(.top, 4)
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Vergleichscode " + g.joined().map { String($0) }.joined(separator: " "))
+                    } else {
+                        Beschriftung("kein zertifikat · iroh", farbe: T.ink).padding(.top, 8)
+                    }
+                    if let error {
+                        fehlerText(error)
+                    } else {
+                        Beschriftung("gleicher code am pc?", farbe: T.ink)
+                            .padding(.top, 8)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                }
+            case .mitteilungen, .fertig:
+                PagerZeile("link ok", groesse: 46, farbe: T.gruen)
+                Beschriftung("\(paired?.name ?? "pc") · \(model.route?.wort ?? "gekoppelt")", farbe: T.ink)
+                    .padding(.top, 10)
+            }
+            Spacer(minLength: 6)
+        }
+    }
+
+    private func fehlerText(_ text: String) -> some View {
+        Text(text)
+            .nvStil(.fein)
+            .foregroundStyle(T.signal)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 6)
+    }
+
+    // MARK: step 1: scan
+
+    private var scannen: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if kameraVerweigert {
+                Taste("kamera erlauben", breit: true) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            } else {
+                QRScannerView { scanned in
+                    code = scanned
+                    check()
+                }
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: T.Radius.karte))
+                .overlay(RoundedRectangle(cornerRadius: T.Radius.karte).strokeBorder(T.ink, lineWidth: 1))
+                .accessibilityLabel("Kamera für den QR-Code")
+            }
+            if eingeben || kameraVerweigert {
+                TextField("NV1…", text: $code, axis: .vertical)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .font(.body.monospaced())
+                    .foregroundStyle(T.ink)
+                    .padding(.vertical, 12)
+                    .overlay(alignment: .bottom) { Linie() }
+                    .onSubmit { check() }
+                Taste("prüfen") { check() }
+                    .disabled(!PairingCode.looksLikeTicket(code))
+            } else {
+                Button("code eingeben") { withAnimation(T.kurve(T.dauer)) { eingeben = true } }
+                    .buttonStyle(.textknopf)
+            }
+        }
+    }
+
+    // MARK: step 2: compare
+
+    @ViewBuilder
+    private var vergleichen: some View {
+        if let node = preview {
+            VStack(alignment: .leading, spacing: 0) {
+                if vonLink {
+                    Beschriftung("link von außen · code am pc prüfen", farbe: T.signal)
+                        .frame(minHeight: T.treffer, alignment: .leading)
+                        .accessibilityLabel("Dieser Code kam über einen Link von außen. Nur koppeln, wenn der PC denselben Code zeigt.")
+                }
+                Button {
+                    withAnimation(T.kurve(T.dauer)) { details.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Beschriftung("details", farbe: T.ink)
+                        Image(systemName: details ? "arrowtriangle.up.fill" : "arrowtriangle.down.fill")
+                            .font(.system(size: 6))
+                            .foregroundStyle(T.ink)
+                        Spacer()
+                        Beschriftung(rollen(node))
+                    }
+                    .frame(minHeight: T.treffer)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(details ? "offen" : "zu")
+                if details {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(node.addrs, id: \.self) { detailZeile("adresse", $0) }
+                        if let fp = node.tlsSha256 { detailZeile("zertifikat", Fingerprint.normalize(fp) ?? fp) }
+                        if let id = node.irohId { detailZeile("iroh", id) }
+                        detailZeile("brücke", node.bridge ? "ja" : "nein")
+                    }
+                    .transition(.opacity)
+                }
+            }
+        }
+    }
+
+    private func detailZeile(_ label: String, _ wert: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Beschriftung(label)
+            Text(wert)
+                .font(.footnote.monospaced())
+                .foregroundStyle(T.muted)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: keys at the bottom
+
+    @ViewBuilder
+    private var unten: some View {
+        VStack(spacing: 6) {
+            switch schritt {
+            case .scannen:
+                EmptyView()
+            case .vergleichen:
+                Taste(pairing ? "kopple …" : "koppeln", art: .primary, breit: true, hoehe: 47) { pair() }
+                    .disabled(pairing)
+                Button("code stimmt nicht") { verwerfen() }
+                    .buttonStyle(.textknopf(.warnung))
+                    .disabled(pairing)
+            case .mitteilungen:
+                Taste("mitteilungen erlauben", art: .primary, breit: true, hoehe: 47) {
+                    Task {
+                        await model.requestNotifications()
+                        weiter(.fertig)
+                    }
+                }
+                Button("später") { weiter(.fertig) }
+                    .buttonStyle(.textknopf(.leise))
+            case .fertig:
+                Taste("aufnehmen", art: .primary, led: Led(.aus), breit: true, hoehe: 47) {
+                    model.tab = .record
+                    dismiss()
+                }
+            }
+        }
+        .padding(.horizontal, T.Raum.rand)
+        .padding(.top, 8)
+        .background(T.canvas)
+    }
+
+    // MARK: actions
+
+    private func weiter(_ s: Schritt) {
+        withAnimation(T.kurve(T.dauer)) { schritt = s }
+    }
+
+    private func melde(_ h: Haptik) {
+        HaptikGeber.shared.spiele(h, an: haptikAn)
+    }
+
+    private func check() {
+        error = nil
+        fehlerBei = nil
+        guard PairingCode.looksLikeTicket(code) else {
+            error = "Das ist kein NurVoice-Kopplungscode."
+            fehlerBei = .kamera
+            melde(.fehler)
+            return
+        }
+        // a link may only bring a one-time code, which the PC itself has to
+        // take; a ready token would pair with a node nobody is sitting at
+        if vonLink, PairingCode.carriesToken(code) {
+            code = ""
+            error = "Dieser Link koppelt ohne den PC. QR-Code direkt am PC scannen."
+            fehlerBei = .code
+            melde(.fehler)
+            return
+        }
+        do {
+            preview = try previewPairing(code: code)
+            // from a link: addresses and certificate in sight at once
+            details = vonLink
+            weiter(.vergleichen)
+        } catch {
+            self.error = userMessage(error)
+            fehlerBei = .code
+            melde(.fehler)
+        }
+    }
+
+    /// The codes differ: nothing is paired, back to scanning.
+    private func verwerfen() {
+        preview = nil
+        code = ""
+        error = "Nicht gekoppelt: der Code stimmt nicht. QR-Code direkt am PC neu scannen."
+        fehlerBei = .code
+        melde(.fehler)
+        weiter(.scannen)
+    }
+
+    private func pair() {
+        pairing = true
+        error = nil
+        fehlerBei = nil
+        Task {
+            defer { pairing = false }
+            switch await model.pair(code: code, askNotifications: false) {
+            case .success(let node):
+                paired = node
+                let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+                weiter(status == .notDetermined ? .mitteilungen : .fertig)
+            case .failure(let e):
+                error = userMessage(e)
+                fehlerBei = .link
+                melde(.fehler)
+            }
+        }
+    }
+
+    private func rollen(_ node: PairedNode) -> String {
+        var teile = node.roles.map { r -> String in
+            switch r {
+            case .collection: "sammlung"
+            case .compute: "rechner"
+            case .router: "verteiler"
+            }
+        }
+        if node.irohId != nil { teile.append("iroh") }
+        if node.bridge { teile.append("brücke") }
+        return teile.joined(separator: " · ")
+    }
+
+    /// The first 16 digits of the certificate fingerprint in four groups,
+    /// capitals; the first two groups are the short form the PC shows.
+    static func gruppen(_ fingerprint: String) -> [String]? {
+        guard let hex = Fingerprint.normalize(fingerprint) else { return nil }
+        let s = Array(hex.uppercased().prefix(16))
+        return stride(from: 0, to: 16, by: 4).map { String(s[$0..<$0 + 4]) }
+    }
+}
+
+/// Camera preview that reports the first QR code it reads.
+struct QRScannerView: UIViewControllerRepresentable {
+    let onCode: (String) -> Void
+
+    func makeUIViewController(context: Context) -> ScannerController {
+        let c = ScannerController()
+        c.onCode = onCode
+        return c
+    }
+
+    func updateUIViewController(_ controller: ScannerController, context: Context) {}
+
+    final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+        var onCode: ((String) -> Void)?
+        private let session = AVCaptureSession()
+        private var preview: AVCaptureVideoPreviewLayer?
+        private var reported = false
+        private static let sessionQueue = DispatchQueue(label: "nurvoice.camera")
+
+        /// The capture session starts and stops on its own queue (both block).
+        private struct SessionRef: @unchecked Sendable { let session: AVCaptureSession }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .black
+            Task { await setUp() }
+        }
+
+        private func setUp() async {
+            guard await AVCaptureDevice.requestAccess(for: .video),
+                  let camera = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: camera),
+                  session.canAddInput(input) else {
+                showMessage("Kamera nicht verfügbar. Gib den Code von Hand ein.")
+                return
+            }
+            session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            guard session.canAddOutput(output) else { return }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            output.metadataObjectTypes = [.qr]
+            let layer = AVCaptureVideoPreviewLayer(session: session)
+            layer.videoGravity = .resizeAspectFill
+            layer.frame = view.bounds
+            view.layer.addSublayer(layer)
+            preview = layer
+            let s = SessionRef(session: session)
+            Self.sessionQueue.async { s.session.startRunning() }
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            preview?.frame = view.bounds
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            let s = SessionRef(session: session)
+            Self.sessionQueue.async { s.session.stopRunning() }
+        }
+
+        nonisolated func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput objects: [AVMetadataObject],
+                                        from connection: AVCaptureConnection) {
+            let value = objects.compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }.first
+            guard let value else { return }
+            MainActor.assumeIsolated {
+                guard !reported, PairingCode.looksLikeTicket(value) else { return }
+                reported = true
+                HaptikGeber.shared.spiele(.lampe, an: AppModel.shared.settings.haptics)
+                onCode?(value)
+            }
+        }
+
+        private func showMessage(_ text: String) {
+            let label = UILabel()
+            label.text = text
+            label.textColor = .white
+            label.numberOfLines = 0
+            label.textAlignment = .center
+            label.frame = view.bounds.insetBy(dx: 16, dy: 16)
+            label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(label)
+        }
+    }
+}

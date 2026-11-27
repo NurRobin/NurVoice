@@ -1,0 +1,3 @@
+// Icon of the Windows programs (Explorer, Start menu shortcut, Apps list,
+// task bar); rendered from dist/nurvoice.svg.
+1 ICON "nurvoice.ico"

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=NurVoice
+GenericName=Recordings and notes
+GenericName[de]=Aufnahmen und Notizen
+Comment=Recordings, snippets and notes of NurVoice
+Comment[de]=Aufnahmen, Schnipsel und Notizen von NurVoice
+Exec=nurvoice-ui
+Icon=nurvoice
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=dictation;transcript;whisper;memo;conversation;note;snippet;voice;
+Keywords[de]=diktat;transkript;whisper;memo;gespräch;notiz;schnipsel;voice;
+StartupWMClass=nurvoice
+SingleMainWindow=true

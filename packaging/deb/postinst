@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers /usr/lib/sysusers.d/nurvoice.conf || true
+    elif ! getent group nurvoice >/dev/null; then
+        addgroup --system nurvoice
+    fi
+    modprobe uinput 2>/dev/null || true
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || true
+        udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc || true
+    fi
+    cat <<'MSG'
+NurVoice: the app asks once for keyboard access (SET UP, needs an admin
+password). Or by hand:   sudo /usr/lib/nurvoice/nurvoice-keyboard-access "$USER"
+Then start the service:   systemctl --user enable --now nurvoiced
+MSG
+fi
+exit 0

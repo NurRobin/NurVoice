@@ -1,0 +1,30 @@
+post_install() {
+  modprobe uinput 2>/dev/null || true
+  udevadm control --reload-rules 2>/dev/null || true
+  udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc 2>/dev/null || true
+  cat <<'MSG'
+NurVoice: the app asks once for keyboard access (SET UP, needs an admin
+password). Or by hand:   sudo /usr/lib/nurvoice/nurvoice-keyboard-access "$USER"
+Then start the service:   systemctl --user enable --now nurvoiced
+MSG
+}
+
+post_upgrade() {
+  udevadm control --reload-rules 2>/dev/null || true
+}
+
+post_remove() {
+  # the rule is gone, but the ACLs it and nurvoice-keyboard-access set stay
+  # on the device nodes until they are created again; take them back now
+  local members d u
+  members=$(getent group nurvoice | cut -d: -f4 | tr ',' ' ')
+  for d in /dev/uinput /dev/input/event*; do
+    [ -c "$d" ] || continue
+    setfacl -x g:nurvoice "$d" 2>/dev/null || true
+    for u in $members; do setfacl -x "u:$u" "$d" 2>/dev/null || true; done
+  done
+  udevadm control --reload-rules 2>/dev/null || true
+  # gives the seat's user back what uaccess rules grant
+  udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc 2>/dev/null || true
+  echo "NurVoice: the group nurvoice stays; remove it with: groupdel nurvoice"
+}

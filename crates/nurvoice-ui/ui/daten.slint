@@ -1,0 +1,565 @@
+// The settings page "daten": the note folder (on, place, audio), where
+// everything lies and how much room it takes, what leaves the computer, how long schnipsel keep their audio,
+// remembered names, export, the diagnostics bundle and deleting everything.
+// The state lives in the global `Daten`; src/daten.rs fills it and binds the
+// callbacks. `Rueckfrage` is the dialog every deletion goes through.
+
+import { T, Label, Leise, Optionen, EZeile, Abschnitt, Eingabe, Fokusrahmen, Schalter } from "bausteine.slint";
+import { GemerkteNamen } from "gespraech.slint";
+
+// one storage place: what it is, where it lies, how much it holds
+export struct Ort {
+    name: string,
+    pfad: string,
+    // "1.2 GB"; "" while it is counted
+    groesse: string,
+    // the place exists and can be opened in the file manager
+    oeffnen: bool,
+}
+
+export global Daten {
+    in property <[Ort]> orte;
+    // one sentence per thing that may leave the computer
+    in property <[string]> verlaesst;
+    // retention of schnipsel audio: 0 never, 1 7 days, 2 30 days, 3 90 days
+    in property <int> aufbewahrung;
+    in property <string> aufbewahrung-hinweis;
+    // the folder an export goes into
+    in-out property <string> export-ziel;
+    in property <bool> export-laeuft;
+    // what the last export wrote; "" before one
+    in property <string> export-text;
+    in property <bool> export-fertig;
+    in property <bool> diagnose-laeuft;
+    // the path of the last bundle; "" before one
+    in property <string> diagnose-pfad;
+    // an unseen crash report: when, which program, the message
+    in property <string> absturz;
+    // how many recordings "delete all" would take
+    in property <int> anzahl;
+    // the note folder: on, where, audio copied; `notiz-laeuft` while the
+    // service switches it; `notiz-hinweis` what happened last ("" none)
+    in property <bool> notiz-an;
+    in property <string> notiz-pfad;
+    in property <bool> notiz-audio: true;
+    in property <bool> notiz-laeuft;
+    in property <string> notiz-hinweis;
+    in property <bool> notiz-fehler;
+
+    callback ort-oeffnen(int);
+    callback aufbewahrung-waehlen(int);
+    callback exportieren();
+    callback export-oeffnen();
+    callback diagnose();
+    callback diagnose-oeffnen();
+    callback absturz-ansehen();
+    callback absturz-verwerfen();
+    callback alles-loeschen();
+    callback notiz-schalten();
+    callback notiz-aendern();
+    callback notiz-oeffnen();
+    callback notiz-audio-schalten();
+}
+
+// a path that may be long: in the hint's size, cut at the start
+component Pfad inherits Text {
+    font-size: T.s-fein;
+    color: T.faint;
+    overflow: elide;
+    wrap: no-wrap;
+}
+
+export component DatenSeite inherits VerticalLayout {
+    Abschnitt {
+        titel: @tr("NOTE FOLDER");
+        erster: true;
+        EZeile {
+            titel: @tr("memos and conversations as notes");
+            schluessel: "vault";
+            hinweis: @tr("one markdown file each with its audio; obsidian opens the folder as a vault. snippets only when you keep one as a note.");
+            HorizontalLayout {
+                alignment: end;
+                Schalter {
+                    an: Daten.notiz-an;
+                    umschalten => {
+                        if !Daten.notiz-laeuft {
+                            Daten.notiz-schalten();
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 24px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0;
+                spacing: 4px;
+                Text {
+                    text: @tr("place");
+                    font-size: T.s-text;
+                    font-weight: 350;
+                    color: T.ink;
+                }
+
+                Pfad {
+                    text: Daten.notiz-pfad;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Leise {
+                    text: Daten.notiz-laeuft ? @tr("SWITCHING …") : @tr("CHANGE");
+                    enabled: !Daten.notiz-laeuft;
+                    clicked => {
+                        Daten.notiz-aendern();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                width: 80px;
+                Leise {
+                    text: @tr("OPEN");
+                    enabled: Daten.notiz-an;
+                    clicked => {
+                        Daten.notiz-oeffnen();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: T.rule;
+        }
+
+        EZeile {
+            titel: @tr("copy audio");
+            schluessel: "vault_audio";
+            hinweis: @tr("off: notes hold only text; the audio stays in the archive. applies to notes written from now on.");
+            trenner: Daten.notiz-hinweis != "";
+            HorizontalLayout {
+                alignment: end;
+                Schalter {
+                    an: Daten.notiz-audio;
+                    umschalten => {
+                        if !Daten.notiz-laeuft {
+                            Daten.notiz-audio-schalten();
+                        }
+                    }
+                }
+            }
+        }
+
+        if Daten.notiz-hinweis != "": VerticalLayout {
+            padding-top: 12px;
+            Text {
+                text: Daten.notiz-hinweis;
+                font-size: T.s-fein;
+                color: Daten.notiz-fehler ? T.signal : T.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("STORAGE");
+        for o[i] in Daten.orte: VerticalLayout {
+            HorizontalLayout {
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 24px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    spacing: 4px;
+                    Text {
+                        text: o.name;
+                        font-size: T.s-text;
+                        font-weight: 350;
+                        color: T.ink;
+                    }
+
+                    Pfad {
+                        text: o.pfad;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 0;
+                    text: o.groesse;
+                    font-size: T.s-klein;
+                    color: T.muted;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    width: 80px;
+                    if o.oeffnen: Leise {
+                        text: @tr("OPEN");
+                        clicked => {
+                            Daten.ort-oeffnen(i);
+                        }
+                    }
+                }
+            }
+
+            if i + 1 < Daten.orte.length: Rectangle {
+                height: 1px;
+                background: T.rule;
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("WHAT LEAVES THIS COMPUTER");
+        VerticalLayout {
+            padding-top: 14px;
+            spacing: 10px;
+            for z in Daten.verlaesst: HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 0;
+                    text: "—";
+                    font-size: T.s-klein;
+                    color: T.faint;
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: z;
+                    font-size: T.s-klein;
+                    font-weight: 300;
+                    color: T.ink;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("KEEP AUDIO");
+        EZeile {
+            titel: @tr("snippet audio");
+            schluessel: "snippet_audio_days";
+            hinweis: Daten.aufbewahrung-hinweis;
+            trenner: false;
+            Optionen {
+                optionen: [@tr("FOREVER"), @tr("7 DAYS"), @tr("30 DAYS"), @tr("90 DAYS")];
+                gewaehlt: Daten.aufbewahrung;
+                waehlen(i) => {
+                    Daten.aufbewahrung-waehlen(i);
+                }
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("REMEMBERED NAMES");
+        GemerkteNamen { }
+    }
+
+    Abschnitt {
+        titel: @tr("EXPORT");
+        EZeile {
+            titel: @tr("all recordings");
+            hinweis: @tr("as markdown notes with their audio, in a new folder. one recording: export in its sheet.");
+            trenner: false;
+            Leise {
+                text: Daten.export-laeuft ? @tr("EXPORTING …") : @tr("EXPORT ALL");
+                enabled: !Daten.export-laeuft && Daten.anzahl > 0;
+                clicked => {
+                    Daten.exportieren();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 16px;
+            padding-bottom: 6px;
+            Label {
+                text: @tr("INTO");
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                height: 36px;
+                horizontal-stretch: 1;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: ziel.has-focus ? T.ink : T.rule;
+                background: T.paper;
+                clip: true;
+                ziel := TextInput {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height;
+                    text <=> Daten.export-ziel;
+                    single-line: true;
+                    vertical-alignment: center;
+                    font-size: 15px;
+                    font-weight: 300;
+                    color: T.ink;
+                    selection-background-color: T.signal;
+                    selection-foreground-color: #121212;
+                    changed has-focus => {
+                        Eingabe.schreibt = self.has-focus;
+                    }
+                }
+            }
+        }
+
+        if Daten.export-text != "": HorizontalLayout {
+            padding-top: 6px;
+            spacing: 16px;
+            Text {
+                horizontal-stretch: 1;
+                text: Daten.export-text;
+                font-size: T.s-fein;
+                color: Daten.export-fertig ? T.muted : T.signal;
+                wrap: word-wrap;
+            }
+
+            if Daten.export-fertig: Leise {
+                text: @tr("OPEN");
+                clicked => {
+                    Daten.export-oeffnen();
+                }
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("DIAGNOSTICS");
+        if Daten.absturz != "": VerticalLayout {
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 8px;
+            Label {
+                text: @tr("CRASH REPORT");
+                color: T.signal;
+            }
+
+            Text {
+                text: Daten.absturz;
+                font-size: T.s-klein;
+                font-weight: 300;
+                color: T.ink;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 24px;
+                alignment: start;
+                Leise {
+                    text: @tr("VIEW");
+                    clicked => {
+                        Daten.absturz-ansehen();
+                    }
+                }
+
+                Leise {
+                    text: @tr("DISMISS");
+                    clicked => {
+                        Daten.absturz-verwerfen();
+                    }
+                }
+            }
+        }
+
+        EZeile {
+            titel: @tr("diagnostics bundle");
+            hinweis: @tr("a zip for passing on: version, system, status, settings without keys or replacements, the last log lines, crash reports, graphics card, microphones and models. never in it: audio, transcripts, notes, keys. nothing is sent; you pass the file on yourself.");
+            trenner: Daten.diagnose-pfad == "";
+            Leise {
+                text: Daten.diagnose-laeuft ? @tr("SAVING …") : @tr("SAVE");
+                enabled: !Daten.diagnose-laeuft;
+                clicked => {
+                    Daten.diagnose();
+                }
+            }
+        }
+
+        if Daten.diagnose-pfad != "": VerticalLayout {
+            padding-bottom: 14px;
+            HorizontalLayout {
+                spacing: 16px;
+                Pfad {
+                    horizontal-stretch: 1;
+                    text: Daten.diagnose-pfad;
+                    color: T.muted;
+                    vertical-alignment: center;
+                }
+
+                Leise {
+                    text: @tr("SHOW");
+                    clicked => {
+                        Daten.diagnose-oeffnen();
+                    }
+                }
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("DELETE");
+        EZeile {
+            titel: @tr("delete all recordings");
+            hinweis: @tr("into the trash, on your other devices too; their notes in the note folder go. settings and models stay.");
+            trenner: false;
+            Leise {
+                text: @tr("DELETE ALL …");
+                warnend: true;
+                enabled: Daten.anzahl > 0;
+                clicked => {
+                    Daten.alles-loeschen();
+                }
+            }
+        }
+    }
+}
+
+// A question over the window before something is deleted. `wort`: the word
+// to type before `ja` works ("" for none). `zwei`: a second, milder choice
+// next to `ja` ("" hides it). Escape or a click outside answers no.
+export component Rueckfrage inherits Rectangle {
+    in property <string> titel;
+    in property <string> text;
+    in property <string> wort;
+    in property <string> ja-text;
+    in property <string> zwei-text;
+    callback ja();
+    callback zwei();
+    callback nein();
+    // what was typed so far
+    property <string> eingabe;
+    property <bool> frei: root.wort == "" || root.eingabe.to-uppercase() == root.wort;
+    background: T.dunkel ? #000000b0 : #12121260;
+
+    // the keys go to the question; with a word to type, its field takes them
+    public function fokus() {
+        if root.wort == "" {
+            tasten.focus();
+        }
+    }
+
+    // keys the text field leaves alone (Escape, Return without it) come here
+    tasten := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.nein();
+                return accept;
+            }
+            if e.text == Key.Return && root.frei {
+                root.ja();
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            clicked => {
+                root.nein();
+            }
+        }
+
+    Rectangle {
+        width: min(560px, root.width - 40px);
+        height: inhalt.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 3px;
+        background: T.paper;
+        TouchArea { }
+
+        inhalt := VerticalLayout {
+            padding: 28px;
+            spacing: 16px;
+            Label {
+                text: root.titel;
+                color: T.signal;
+            }
+
+            Text {
+                text: root.text;
+                font-size: T.s-klein;
+                font-weight: 300;
+                color: T.ink;
+                wrap: word-wrap;
+            }
+
+            if root.wort != "": VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: @tr("type {} to confirm.", root.wort);
+                    font-size: T.s-fein;
+                    color: T.muted;
+                }
+
+                Rectangle {
+                    height: 36px;
+                    border-radius: 3px;
+                    border-width: 1px;
+                    border-color: root.frei ? T.signal : T.ink;
+                    background: T.paper;
+                    clip: true;
+                    getippt := TextInput {
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text <=> root.eingabe;
+                        single-line: true;
+                        vertical-alignment: center;
+                        font-size: 15px;
+                        color: T.ink;
+                        init => {
+                            self.focus();
+                        }
+                        selection-background-color: T.signal;
+                        selection-foreground-color: #121212;
+                        accessible-label: root.wort;
+                        accepted => {
+                            if root.frei {
+                                root.ja();
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 28px;
+                Leise {
+                    text: @tr("CANCEL");
+                    clicked => {
+                        root.nein();
+                    }
+                }
+
+                if root.zwei-text != "": Leise {
+                    text: root.zwei-text;
+                    clicked => {
+                        root.zwei();
+                    }
+                }
+
+                Leise {
+                    text: root.ja-text;
+                    warnend: true;
+                    enabled: root.frei;
+                    clicked => {
+                        root.ja();
+                    }
+                }
+            }
+        }
+    }
+    }
+}

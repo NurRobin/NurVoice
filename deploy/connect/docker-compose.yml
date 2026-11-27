@@ -1,0 +1,55 @@
+# NurVoice Connect on a small host, sealed off: its own network, no other
+# networks attached, unprivileged user, read-only root file system.
+#
+#   cp connect.example.toml connect.toml   # adjust
+#   docker compose up -d --build
+#
+# A reverse proxy on the host terminates TLS and forwards
+#   https://<connect-host>/connect/...  -> 127.0.0.1:8080
+#   https://<relay-host>/               -> 127.0.0.1:3340 (WebSocket upgrade)
+# and sets X-Forwarded-For. To count clients by that header, set
+# trust_forwarded_for = true and trusted_proxies to the gateway of the
+# compose network in connect.toml (`docker network inspect`), or give the
+# network a fixed subnet and trust only its gateway address (/32).
+
+services:
+  connect:
+    build:
+      context: ../..
+      dockerfile: deploy/connect/Dockerfile
+    image: nurvoice-connect:local
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 256
+    # RUST_LOG replaces the program's default filter (own crates at info,
+    # iroh and other dependencies at warn); set it only to look closer
+    volumes:
+      - ./connect.toml:/etc/nurvoice-connect/connect.toml:ro
+      - connect-data:/var/lib/nurvoice-connect
+    # APNs signing key, only for the App Store app's own gateway; then enable
+    # [push.apns] in connect.toml with key_path = "/run/secrets/apns_key.p8".
+    # secrets:
+    #   - apns_key.p8
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:3340:3340"
+      # relay with its own TLS and QUIC address discovery instead:
+      # - "443:443"
+      # - "80:3340"
+      # - "7842:7842/udp"
+    networks: [connect]
+
+networks:
+  connect:
+    driver: bridge
+
+volumes:
+  connect-data:
+
+# secrets:
+#   apns_key.p8:
+#     file: ./secrets/apns_key.p8

@@ -1,0 +1,10 @@
+# NurVoice reads keyboards to recognise its shortcuts and writes to
+# /dev/uinput to paste and to pass grabbed keys on. Members of the group
+# "nurvoice" get read and write access to these devices and to nothing else:
+#   sudo usermod -aG nurvoice "$USER"   (then log out and back in)
+# Group ACLs leave the devices' owner, group and mode as they are, so other
+# rules (input group, uaccess) keep working.
+ACTION=="remove", GOTO="nurvoice_end"
+SUBSYSTEM=="misc", KERNEL=="uinput", RUN+="/usr/bin/setfacl -m g:nurvoice:rw $devnode"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/usr/bin/setfacl -m g:nurvoice:rw $devnode"
+LABEL="nurvoice_end"

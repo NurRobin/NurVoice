@@ -1,0 +1,103 @@
+#!/bin/sh
+# Entry point of the NurVoice AppImage.
+#   NurVoice.AppImage              open the app
+#   NurVoice.AppImage install      set up service, launcher entry and icon for this user
+#   NurVoice.AppImage uninstall    remove them again (archive, models and settings stay)
+#   NurVoice.AppImage udev-rule    print the udev rule for keyboard access
+#   NurVoice.AppImage keyboard-access  print the script that sets up keyboard access
+#   NurVoice.AppImage keyboard-revoke  print the script that takes keyboard access back
+#   NurVoice.AppImage daemon       run the service (started by the user unit)
+#   NurVoice.AppImage ctl ARGS     nurvoicectl
+#   NurVoice.AppImage --version    the version of the app
+here=$(dirname "$(readlink -f "$0")")
+lib=$here/usr/lib/nurvoice
+self=${APPIMAGE:-$here/AppRun}
+unit=$HOME/.config/systemd/user/nurvoiced.service
+autostart=${XDG_CONFIG_HOME:-$HOME/.config}/autostart/nurvoiced.desktop
+apps=$HOME/.local/share/applications
+icon=$HOME/.local/share/icons/hicolor/scalable/apps/nurvoice.svg
+# where earlier versions kept a copy of the keyboard helper for pkexec; a
+# file in the home folder must never run as root, so it is only removed
+old_helper_dir=$HOME/.local/lib/nurvoice
+
+# $1 for the replacement side of sed's s|…|…|
+sed_text() { printf '%s' "$1" | sed 's/[\\&|]/\\&/g'; }
+
+user_systemd() { systemctl --user show-environment >/dev/null 2>&1; }
+
+# true if the user manager runs nurvoiced from our unit file
+our_unit_loaded() {
+    [ "$(systemctl --user show -p FragmentPath --value nurvoiced.service 2>/dev/null)" = "$unit" ]
+}
+
+case ${1:-} in
+daemon)
+    shift
+    exec "$lib/nurvoiced" "$@"
+    ;;
+ctl)
+    shift
+    exec "$lib/nurvoicectl" "$@"
+    ;;
+udev-rule)
+    cat "$here/usr/lib/udev/rules.d/70-nurvoice.rules"
+    ;;
+keyboard-access)
+    cat "$lib/nurvoice-keyboard-access"
+    ;;
+keyboard-revoke)
+    cat "$lib/nurvoice-keyboard-revoke"
+    ;;
+install)
+    mkdir -p "$apps" "$(dirname "$icon")"
+    cp "$here/nurvoice.svg" "$icon"
+    rm -rf "$old_helper_dir"
+    self_sed=$(sed_text "$self")
+    sed "s|^Exec=.*|Exec=\"$self_sed\"|" "$here/nurvoice.desktop" >"$apps/nurvoice.desktop"
+    if user_systemd; then
+        mkdir -p "$(dirname "$unit")"
+        sed "s|^ExecStart=.*|ExecStart=\"$self_sed\" daemon|" "$here/usr/lib/systemd/user/nurvoiced.service" >"$unit"
+        systemctl --user daemon-reload
+        systemctl --user enable --now nurvoiced.service
+        echo "service: $unit (enabled)"
+    else
+        mkdir -p "$(dirname "$autostart")"
+        printf '[Desktop Entry]\nType=Application\nName=NurVoice service\nExec="%s" daemon\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n' "$self" >"$autostart"
+        echo "service: $autostart (starts with the next login)"
+    fi
+    update-desktop-database "$apps" 2>/dev/null || true
+    cat <<EOF
+launcher: $apps/nurvoice.desktop
+Keyboard access needs root once: SET UP in the app asks for the password,
+or in a terminal:   "$self" keyboard-access | sudo bash -s -- "\$USER"
+If you move this AppImage, run install again.
+EOF
+    ;;
+uninstall)
+    # only a unit written by install (ExecStart="…AppImage" daemon), not
+    # the one of an installation built from source
+    if [ -f "$unit" ] && grep -q '^ExecStart=".*" daemon$' "$unit"; then
+        if our_unit_loaded; then
+            systemctl --user disable --now nurvoiced.service || true
+            rm -f "$unit"
+            systemctl --user daemon-reload || true
+        else
+            rm -f "$unit"
+        fi
+    fi
+    rm -f "$autostart"
+    rm -rf "$old_helper_dir"
+    if [ -f "$apps/nurvoice.desktop" ] && grep -q '^Exec=".*"$' "$apps/nurvoice.desktop"; then
+        rm -f "$apps/nurvoice.desktop" "$icon"
+    fi
+    update-desktop-database "$apps" 2>/dev/null || true
+    cat <<EOF
+removed service, launcher entry and icon; archive and models are still in ${XDG_DATA_HOME:-$HOME/.local/share}/nurvoice
+If you set up keyboard access, undo it with:
+  "$self" keyboard-revoke | sudo bash -s -- --group
+EOF
+    ;;
+*)
+    exec "$lib/nurvoice-ui" "$@"
+    ;;
+esac

@@ -1,0 +1,10 @@
+# SwiftPM and Xcode build output
+.build/
+Packages/*/.build/
+Packages/*/.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+# Linux check output (scripts/check-linux.sh)
+.linux-check/

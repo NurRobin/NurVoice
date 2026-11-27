@@ -1,0 +1,130 @@
+name: dev
+
+# Every push to main becomes the rolling pre-release `dev` (Windows setup and
+# zip, Linux AppImage, signed SHA256SUMS), which the app installs in the
+# channel dev. Same steps as scripts/publish-dev.sh.
+#
+# Secret NURVOICE_DEV_MINISIGN_KEY in the environment dev-release (restricted
+# to the branch main): the minisign DEV key (~/.local/share/nurvoice-release/
+# nurvoice-dev.key, without password). The app trusts it only for the release
+# dev with a -dev.N version; the release key of stable and beta never comes
+# into this workflow. Without the secret the job stops before uploading.
+# Every job runs for refs/heads/main only, also when started by hand.
+# Actions are pinned to a commit, with the tag it was at in a comment: a tag
+# can be moved to other code, a commit cannot. What these jobs build is
+# signed and installed by the app, so nothing in them may change unseen.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the commit count is part of the version
+          fetch-depth: 0
+      - id: v
+        run: echo "version=$(scripts/dev-release.sh version)" >>"$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      NURVOICE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Vulkan SDK
+        shell: pwsh
+        run: packaging/windows/install-vulkan-sdk.ps1
+      - name: Release build (processor and Vulkan)
+        shell: pwsh
+        run: packaging/windows/build.ps1
+      - name: Zip and setup
+        shell: pwsh
+        run: |
+          packaging/windows/make-zip.ps1
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version=6.7.1 --no-progress -y }
+          packaging/windows/make-setup.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: |
+            target/packages/*.zip
+            target/packages/*-Setup.exe
+          if-no-files-found: error
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      NURVOICE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang libclang-dev pkg-config libssl-dev patchelf \
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype-dev \
+            desktop-file-utils file
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Release build and AppImage
+        run: |
+          packaging/linux/build.sh
+          packaging/appimage/build-appimage.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: target/packages/*.AppImage
+          if-no-files-found: error
+
+  publish:
+    needs: [version, windows, linux]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: dev-release
+    permissions:
+      contents: write
+    env:
+      NURVOICE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: in
+      - name: Sign and upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINISIGN_KEY: ${{ secrets.NURVOICE_DEV_MINISIGN_KEY }}
+          # optional: the password of the key, when the key has one
+          NURVOICE_DEV_MINISIGN_PASSWORD: ${{ secrets.NURVOICE_DEV_MINISIGN_PASSWORD }}
+        run: |
+          if [ -z "$MINISIGN_KEY" ]; then echo "::error::secret NURVOICE_DEV_MINISIGN_KEY (environment dev-release) is not set"; exit 1; fi
+          sudo apt-get install -y --no-install-recommends minisign
+          umask 077
+          key=$(mktemp)
+          printf '%s\n' "$MINISIGN_KEY" >"$key"
+          mkdir out
+          find in -type f -exec cp {} out/ \;
+          NURVOICE_DEV_MINISIGN_KEY_FILE=$key scripts/dev-release.sh upload out
+          rm -f "$key"

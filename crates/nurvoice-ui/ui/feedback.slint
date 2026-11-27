@@ -1,0 +1,161 @@
+// The settings page "feedback": report a problem or send an idea, typed or
+// spoken into the field with the dictation shortcut. The message goes out
+// through the mail program (or into a file); nothing leaves the computer
+// before the person sends it there. The state lives in the global
+// `Feedback`; src/feedback.rs fills it and binds the callbacks.
+
+import { T, Label, Leise, Optionen, EZeile, Abschnitt, Eingabe, Schalter } from "bausteine.slint";
+
+export global Feedback {
+    // 0 a problem, 1 an idea, praise or criticism
+    in-out property <int> art;
+    in-out property <string> text;
+    // attach the diagnostics bundle (offered for a problem)
+    in-out property <bool> diagnose: true;
+    // the dictation shortcut as words ("ctrl + meta + space"); "" when off
+    in property <string> kuerzel;
+    // the service answers: the diagnostics bundle can be made
+    in property <bool> dienst;
+    // what goes along, one line ("your text, version 0.1.0, linux / kde")
+    in property <string> mit;
+    in property <bool> laeuft;
+    // what happened last ("" none); `fehler` colours it
+    in property <string> hinweis;
+    in property <bool> fehler;
+    // the folder of the last saved report or bundle; "" none
+    in property <string> ordner;
+
+    callback senden();
+    callback speichern();
+    callback ordner-oeffnen();
+}
+
+export component FeedbackSeite inherits VerticalLayout {
+    Abschnitt {
+        titel: @tr("YOUR MESSAGE");
+        erster: true;
+        EZeile {
+            titel: @tr("what is it about?");
+            hinweis: @tr("everything is read, nothing is collected automatically.");
+            Optionen {
+                optionen: [@tr("PROBLEM"), @tr("IDEA OR PRAISE")];
+                gewaehlt: Feedback.art;
+                waehlen(i) => {
+                    Feedback.art = i;
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-top: 18px;
+            spacing: 10px;
+            Rectangle {
+                height: max(200px, feld.preferred-height + 28px);
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: feld.has-focus ? T.ink : T.rule;
+                background: T.paper;
+                clip: true;
+                feld := TextInput {
+                    x: 14px;
+                    y: 14px;
+                    width: parent.width - 28px;
+                    height: parent.height - 28px;
+                    text <=> Feedback.text;
+                    single-line: false;
+                    wrap: word-wrap;
+                    font-size: 16px;
+                    font-weight: 300;
+                    color: T.ink;
+                    selection-background-color: T.signal;
+                    selection-foreground-color: #121212;
+                    changed has-focus => {
+                        Eingabe.schreibt = self.has-focus;
+                    }
+                }
+
+                if Feedback.text == "": Text {
+                    x: 14px;
+                    y: 14px;
+                    width: parent.width - 28px;
+                    text: Feedback.art == 0 ? @tr("what happened, and what did you expect? the steps that lead there help most.") : @tr("what would help you, what do you like, what bothers you?");
+                    font-size: 16px;
+                    font-weight: 300;
+                    color: T.faint;
+                    wrap: word-wrap;
+                }
+            }
+
+            if Feedback.kuerzel != "": Text {
+                text: @tr("rather speak? click into the field and hold {}, as for any dictation.", Feedback.kuerzel);
+                font-size: T.s-fein;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+        }
+
+        if Feedback.art == 0: EZeile {
+            titel: @tr("attach the diagnostics bundle");
+            hinweis: Feedback.dienst ? @tr("version, system, settings without keys, the last log lines. no audio, no transcripts.") : @tr("needs the service; start it in the top bar.");
+            Schalter {
+                an: Feedback.diagnose && Feedback.dienst;
+                umschalten => {
+                    Feedback.diagnose = !Feedback.diagnose;
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-top: 22px;
+            spacing: 14px;
+            Text {
+                text: Feedback.art == 0 && Feedback.diagnose && Feedback.dienst ? @tr("goes along: {}, the diagnostics bundle.", Feedback.mit) : @tr("goes along: {}.", Feedback.mit);
+                font-size: T.s-fein;
+                color: T.faint;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 28px;
+                alignment: start;
+                Leise {
+                    text: Feedback.laeuft ? @tr("PREPARING …") : @tr("WRITE AN EMAIL");
+                    aktiv: true;
+                    enabled: !Feedback.laeuft && Feedback.text != "";
+                    clicked => {
+                        Feedback.senden();
+                    }
+                }
+
+                Leise {
+                    text: @tr("SAVE AS FILE");
+                    enabled: !Feedback.laeuft && Feedback.text != "";
+                    clicked => {
+                        Feedback.speichern();
+                    }
+                }
+
+                if Feedback.ordner != "": Leise {
+                    text: @tr("OPEN FOLDER");
+                    clicked => {
+                        Feedback.ordner-oeffnen();
+                    }
+                }
+            }
+
+            if Feedback.hinweis != "": Text {
+                text: Feedback.hinweis;
+                font-size: T.s-fein;
+                color: Feedback.fehler ? T.signal : T.muted;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: @tr("your mail program opens with the message to feedback@nurrobin.de; it is sent only when you send it there.");
+                font-size: T.s-fein;
+                color: T.faint;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+# NurVoice Connect on a shared host: push gateway (to Apple once site.env
+# names an APNs key, else in disabled mode),
+# relay with its own TLS for QUIC address discovery, bridge on.
+#
+# Layout on the host (deploy.sh creates and fills it):
+#   /srv/nurvoice-connect/compose.yaml   this file
+#   /srv/nurvoice-connect/connect.toml   connect.toml from this directory
+#   /srv/nurvoice-connect/.env           the host's values (site.env.example),
+#                                        also kept as site.env for the units
+#   /srv/nurvoice-connect/src/           repository snapshot, the build context
+#   /srv/nurvoice-connect/tls/           copy of the reverse proxy's certificate
+#                                        (nurvoice-connect-cert.service)
+#   /srv/nurvoice-connect/data/          SQLite handle store, owned by 10001
+#   /srv/nurvoice-connect/apns/          copy of the APNs key (NVC_APNS_KEY_FILE)
+#
+# The host's reverse proxy terminates public TLS for the domain and forwards
+#   /connect/*, /health   -> 127.0.0.1:18740 (push and bridge API, plain HTTP)
+#   /generate_204         -> 127.0.0.1:18742 (captive portal probe, plain HTTP)
+#   everything else       -> 127.0.0.1:18741 (relay, HTTPS upstream, WebSocket)
+# UDP 7842 is published directly for QUIC address discovery.
+
+name: nurvoice-connect
+
+services:
+  connect:
+    build:
+      context: ./src
+      dockerfile: deploy/connect/Dockerfile
+      args:
+        BUILD_JOBS: "2"
+    image: nurvoice-connect:vps
+    container_name: nurvoice-connect
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1.0
+    pids_limit: 256
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    # RUST_LOG replaces the program's default filter (own crates at info,
+    # iroh and other dependencies at warn); set it only to look closer
+    volumes:
+      - ./connect.toml:/etc/nurvoice-connect/connect.toml:ro
+      - ./tls:/etc/nurvoice-connect/tls:ro
+      # the APNs key when site.env names one (install.sh); empty otherwise
+      - ./apns:/run/secrets/apns:ro
+      - ./data:/var/lib/nurvoice-connect
+    ports:
+      - "127.0.0.1:18740:8080"
+      - "127.0.0.1:18741:3443"
+      - "127.0.0.1:18742:3340"
+      - "7842:7842/udp"
+    networks: [connect]
+
+networks:
+  connect:
+    # Fixed bridge name: the host firewall (nurvoice-connect-firewall.sh)
+    # matches on it. Fixed subnet: the host's default address pools are full.
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-nvconnect
+    # connect.toml trusts X-Forwarded-For only from this subnet's gateway
+    # (trusted_proxies): NVC_SUBNET and NVC_PROXY in the host's .env change
+    # both together.
+    ipam:
+      config:
+        - subnet: ${NVC_SUBNET:-10.212.41.0/28}

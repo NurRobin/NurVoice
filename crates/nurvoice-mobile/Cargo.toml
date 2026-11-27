@@ -1,0 +1,43 @@
+[package]
+name = "nurvoice-mobile"
+description = "The Rust core of the NurVoice iOS app: local archive with full-text search, sync client, upload queue, pairing, bridge encryption; exported to Swift through UniFFI"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# staticlib for the XCFramework, cdylib so uniffi-bindgen can read the
+# metadata in library mode, lib for the tests
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "nurvoice_mobile"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+# the bindings generator binary (host only, never part of the app)
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+nurvoice-proto = { path = "../nurvoice-proto" }
+nurvoice-sync = { path = "../nurvoice-sync" }
+nurvoice-net = { path = "../nurvoice-net" }
+nurvoice-bridge = { path = "../nurvoice-bridge" }
+uniffi = "0.32"
+rusqlite = { version = "0.41", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+hyper = { version = "1", features = ["http1", "client"] }
+http-body-util = "0.1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[dev-dependencies]
+nurvoice-node = { path = "../nurvoice-node" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

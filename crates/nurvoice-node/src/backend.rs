@@ -1,0 +1,241 @@
+//! What the node calls out to: the speech engine ([`Transcriber`]) and the
+//! archive ([`ArchiveHook`]). nurvoiced plugs in its ASR child and its
+//! SQLite archive; the headless server its own engine and store.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use bytes::Bytes;
+use nurvoice_proto::api::{
+    ApiError, JobClass, JobId, ModelStatus, TranscriptionRequest, TranscriptionVerbose, Vram,
+};
+use nurvoice_proto::sync::{BlobHash, Uid};
+use tokio::sync::Notify;
+
+use crate::auth::ClientInfo;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The uploaded audio of a job, held in memory until the job ends.
+#[derive(Clone)]
+pub struct Audio {
+    pub bytes: Bytes,
+    pub file_name: Option<String>,
+    pub content_type: Option<String>,
+    /// SHA-256 of `bytes`; also what idempotency compares.
+    pub hash: BlobHash,
+    /// The samples an engine decoded, kept for the archive hook.
+    decoded: std::sync::OnceLock<Arc<[f32]>>,
+}
+
+impl std::fmt::Debug for Audio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Audio")
+            .field("bytes", &self.bytes.len())
+            .field("file_name", &self.file_name)
+            .field("content_type", &self.content_type)
+            .field("hash", &self.hash)
+            .field("decoded", &self.decoded.get().map(|s| s.len()))
+            .finish()
+    }
+}
+
+impl Audio {
+    pub fn new(bytes: Bytes, file_name: Option<String>, content_type: Option<String>) -> Self {
+        let hash = BlobHash::of(&bytes);
+        Self {
+            bytes,
+            file_name,
+            content_type,
+            hash,
+            decoded: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Leaves the decoded samples for the archive hook, which then need
+    /// not decode the upload a second time. The first call counts.
+    pub fn keep_decoded(&self, samples: Arc<[f32]>) {
+        let _ = self.decoded.set(samples);
+    }
+
+    /// What [`Audio::keep_decoded`] left, if anything.
+    pub fn decoded(&self) -> Option<Arc<[f32]>> {
+        self.decoded.get().cloned()
+    }
+}
+
+/// Cooperative cancellation of one job: the node cancels, the engine checks
+/// [`CancelToken::is_cancelled`] between chunks or awaits
+/// [`CancelToken::cancelled`] next to its work.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<CancelInner>);
+
+#[derive(Debug, Default)]
+struct CancelInner {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.flag.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.flag.load(Ordering::SeqCst)
+    }
+    /// Resolves once [`CancelToken::cancel`] was called.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.0.notify.notified();
+            tokio::pin!(notified);
+            // registered before the check, so a cancel in between is not lost
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Where an engine reports how far it is (0.0..=1.0); shown as
+/// [`nurvoice_proto::api::Job::progress`].
+#[derive(Clone, Debug)]
+pub struct Progress(Arc<AtomicU32>);
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Progress {
+    const UNSET: u32 = u32::MAX;
+
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU32::new(Self::UNSET)))
+    }
+    pub fn set(&self, fraction: f32) {
+        let f = fraction.clamp(0.0, 1.0);
+        self.0.store(f.to_bits(), Ordering::Relaxed);
+    }
+    pub fn get(&self) -> Option<f32> {
+        match self.0.load(Ordering::Relaxed) {
+            Self::UNSET => None,
+            bits => Some(f32::from_bits(bits)),
+        }
+    }
+}
+
+/// One job as the engine sees it.
+#[derive(Debug)]
+pub struct TranscribeJob {
+    pub id: JobId,
+    pub class: JobClass,
+    pub request: TranscriptionRequest,
+    pub audio: Audio,
+    /// `request.source`, or the client id when the request named none; a
+    /// foreign client's id in any case.
+    pub source: Option<String>,
+    pub progress: Progress,
+    /// The submitting client; `None` for the local user. The node already
+    /// refused what a foreign client may not ask for
+    /// ([`crate::auth::restrict_request`]); an archive hook that stores more
+    /// than the request says checks it again by this.
+    pub client: Option<ClientInfo>,
+}
+
+impl TranscribeJob {
+    /// The submitting client if it is not one of the user's own devices.
+    pub fn foreign_client(&self) -> Option<&ClientInfo> {
+        self.client.as_ref().filter(|c| !c.own)
+    }
+
+    /// Prefix of the labels an archive hook derives the job's synced uids
+    /// from (`<scope>recording`, `<scope>track0`, `<scope>transcript`):
+    /// empty for the user, `<client id>/` for a foreign client. A foreign
+    /// client picks its job ids, so without it a chosen id would land on
+    /// a recording of the user. Every kind of node files the same job under
+    /// the same uids.
+    pub fn uid_scope(&self) -> String {
+        self.foreign_client().map(|c| format!("{}/", c.id)).unwrap_or_default()
+    }
+}
+
+/// The engine's state for `GET /health`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BackendStatus {
+    pub model: Option<ModelStatus>,
+    pub vram: Option<Vram>,
+}
+
+/// The speech engine. One call per job; the node runs at most
+/// [`crate::NodeConfig::concurrency`] calls at a time, plus a dictation.
+///
+/// After `cancel` fires the call should return soon (any error; the node
+/// records the job as cancelled or puts a preempted job back in the queue).
+/// The node does not drop the future early, so an engine that shares a GPU
+/// or a child process is never left half-way.
+pub trait Transcriber: Send + Sync + 'static {
+    fn transcribe<'a>(
+        &'a self,
+        job: &'a TranscribeJob,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>>;
+
+    /// Model and VRAM for `/health`; cheap, called per health request.
+    fn status(&self) -> BackendStatus {
+        BackendStatus::default()
+    }
+}
+
+/// What the archive gets for `archive=true` or a `recording` reference.
+#[derive(Debug)]
+pub struct ArchiveItem<'a> {
+    pub job: &'a TranscribeJob,
+    pub result: &'a TranscriptionVerbose,
+}
+
+/// Stores a finished job in the collection. Called only when the request
+/// asked for it (`archive=true`: audio and transcript as a new recording,
+/// tagged with the job's source; `recording=<uid>`: the transcript as a
+/// `TranscriptAdded` on that recording). Returns the recording's uid,
+/// which the result then carries.
+///
+/// A failing hook does not fail the job: the client still gets its text,
+/// with `recording` unset, and the error is logged.
+pub trait ArchiveHook: Send + Sync + 'static {
+    fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_wakes_a_waiter_and_is_sticky() {
+        let t = CancelToken::new();
+        let t2 = t.clone();
+        let waiter = tokio::spawn(async move { t2.cancelled().await });
+        tokio::task::yield_now().await;
+        t.cancel();
+        waiter.await.unwrap();
+        // already cancelled: returns at once
+        t.cancelled().await;
+        assert!(t.is_cancelled());
+    }
+
+    #[test]
+    fn progress_unset_until_reported() {
+        let p = Progress::new();
+        assert_eq!(p.get(), None);
+        p.set(1.7);
+        assert_eq!(p.get(), Some(1.0));
+    }
+}

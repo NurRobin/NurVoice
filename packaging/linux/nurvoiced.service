@@ -1,0 +1,14 @@
+[Unit]
+Description=NurVoice dictation service
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+
+[Service]
+ExecStart=/usr/bin/nurvoiced
+Restart=on-failure
+RestartSec=2
+# wl-copy stays behind to serve the clipboard and ignores SIGTERM; do not wait 90 s for it
+TimeoutStopSec=5
+
+[Install]
+WantedBy=graphical-session.target

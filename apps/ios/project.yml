@@ -1,0 +1,297 @@
+# XcodeGen spec of the NurVoice iOS app: `xcodegen generate` in apps/ios
+# writes NurVoice.xcodeproj (not checked in). Before that, on a Mac:
+#   scripts/build-ios-core.sh   (Rust core -> NurVoiceCore/NurVoiceCoreFFI.xcframework)
+# Signing: set DEVELOPMENT_TEAM and, if the ids are taken, NURVOICE_BUNDLE_PREFIX.
+name: NurVoice
+
+options:
+  bundleIdPrefix: org.nurvoice
+  deploymentTarget:
+    iOS: "26.0"
+    watchOS: "26.0"
+  createIntermediateGroups: true
+  developmentLanguage: de
+  groupSortPosition: top
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    NURVOICE_BUNDLE_PREFIX: org.nurvoice
+    NURVOICE_APP_GROUP: group.$(NURVOICE_BUNDLE_PREFIX).nurvoice
+    # the NurVoice Connect server the app uses until the paired PC names one
+    # or the user enters their own; empty: none (a build for self-hosters)
+    NURVOICE_CONNECT_URL: https://connect.nurvoice.nurrobin.de
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+    # the Rust core is built for arm64 simulators only (scripts/build-ios-core.sh)
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
+packages:
+  NurVoiceKit:
+    path: Packages/NurVoiceKit
+  NurVoiceDesign:
+    path: Packages/NurVoiceDesign
+
+targets:
+  NurVoice:
+    type: application
+    platform: iOS
+    sources:
+      - path: NurVoice
+      - path: Shared
+      - path: NurVoiceCore/nurvoice_mobile.swift
+      - path: Resources
+      # Archivo, Archivo Wide, Doto (OFL) and their licence, shared with the
+      # desktop app; listed under UIAppFonts below
+      - path: ../../crates/nurvoice-ui/fonts
+        buildPhase: resources
+      # Icon Composer document (Liquid Glass: light, dark, clear, tinted)
+      - path: AppIcon.icon
+    dependencies:
+      - package: NurVoiceKit
+      - package: NurVoiceDesign
+      # Rust core (static libraries + C module of the UniFFI bindings)
+      - framework: NurVoiceCore/NurVoiceCoreFFI.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      # the core's netdev crate (via iroh) reads the DNS servers with res_9_*
+      - sdk: libresolv.tbd
+      - sdk: CarPlay.framework
+      - sdk: WatchConnectivity.framework
+      - target: NurVoiceWidgets
+      - target: NurVoiceShare
+      - target: NurVoiceNotify
+      # the watch app, embedded in the iPhone app (Embed Watch Content)
+      - target: NurVoiceWatch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NURVOICE_BUNDLE_PREFIX).NurVoice
+        PRODUCT_NAME: NurVoice
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # T.signal for system parts (selection, cursor, default tint)
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        # Simulator builds carry the CarPlay voice-app entitlement so the
+        # CarPlay Simulator shows the scene. Device builds get it only once
+        # Apple grants it to the team (then add it to `entitlements` below);
+        # until then the CarPlay scene is inert on devices. The entitlement
+        # works from iOS 26.4 on: below that (deployment target 26.0) the
+        # app has no CarPlay scene at all.
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]": NurVoice/NurVoiceSimulator.entitlements
+    info:
+      path: NurVoice/Info.plist
+      properties:
+        CFBundleDisplayName: NurVoice
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NurVoiceAppGroup: $(NURVOICE_APP_GROUP)
+        NurVoiceConnectURL: $(NURVOICE_CONNECT_URL)
+        UIAppFonts:
+          - Archivo-200.ttf
+          - Archivo-250.ttf
+          - Archivo-300.ttf
+          - Archivo-350.ttf
+          - Archivo-450.ttf
+          - ArchivoWide-560.ttf
+          - Doto-700.ttf
+        UILaunchScreen: {}
+        # SwiftUI provides the phone's window scene itself; only the CarPlay
+        # role is declared (CarPlay needs multiple-scene support).
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneConfigurationName: CarPlay
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # iPhone only, but App Store validation still asks for the iPad set
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIBackgroundModes: [audio, fetch, processing, remote-notification]
+        BGTaskSchedulerPermittedIdentifiers:
+          - $(PRODUCT_BUNDLE_IDENTIFIER).sync
+          - $(PRODUCT_BUNDLE_IDENTIFIER).refresh
+        NSSupportsLiveActivities: true
+        NSMicrophoneUsageDescription: NurVoice nimmt deine Notizen und Gespräche auf.
+        NSCameraUsageDescription: Die Kamera liest den QR-Code, mit dem du deinen PC koppelst.
+        NSSpeechRecognitionUsageDescription: Das Vorab-Transkript entsteht auf dem iPhone, bevor der PC fertig ist.
+        NSRemindersFullAccessUsageDescription: Aufgaben aus Zusammenfassungen werden als Erinnerungen angelegt.
+        NSFaceIDUsageDescription: Face ID schützt deine Aufnahmen vor fremden Blicken.
+        NSLocalNetworkUsageDescription: NurVoice sucht deinen PC im Heimnetz, um Aufnahmen direkt zu senden.
+        NSBonjourServices: [_nurvoice._tcp]
+        NSAppTransportSecurity:
+          # Nodes in the home network are reached by IP with a pinned self-signed certificate.
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: $(PRODUCT_BUNDLE_IDENTIFIER)
+            CFBundleURLSchemes: [nurvoice]
+        ITSAppUsesNonExemptEncryption: false
+    entitlements:
+      path: NurVoice/NurVoice.entitlements
+      properties:
+        com.apple.security.application-groups: [$(NURVOICE_APP_GROUP)]
+        aps-environment: development
+        com.apple.developer.default-data-protection: NSFileProtectionComplete
+        com.apple.developer.devicecheck.appattest-environment: development
+
+  # Fills in the recording's local title on Connect's content-free alerts
+  # (they carry mutable-content). Reads only the notice index in the App
+  # Group, never the core's database.
+  NurVoiceNotify:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: NurVoiceNotify
+      - path: Shared/Group
+    dependencies:
+      - package: NurVoiceKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NURVOICE_BUNDLE_PREFIX).NurVoice.Notify
+        PRODUCT_NAME: NurVoiceNotify
+        SKIP_INSTALL: YES
+    info:
+      path: NurVoiceNotify/Info.plist
+      properties:
+        CFBundleDisplayName: NurVoice
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NurVoiceAppGroup: $(NURVOICE_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+    entitlements:
+      path: NurVoiceNotify/NurVoiceNotify.entitlements
+      properties:
+        com.apple.security.application-groups: [$(NURVOICE_APP_GROUP)]
+
+  # Single-target watch app (watchOS 26): records on the wrist and hands
+  # the take to the phone over WatchConnectivity; remote for the phone.
+  NurVoiceWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - path: NurVoiceWatch
+      - path: AppIcon.icon
+    dependencies:
+      - package: NurVoiceKit
+      - sdk: WatchConnectivity.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NURVOICE_BUNDLE_PREFIX).NurVoice.watchkitapp
+        PRODUCT_NAME: NurVoiceWatch
+        TARGETED_DEVICE_FAMILY: "4"
+        SKIP_INSTALL: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: NurVoiceWatch/Info.plist
+      properties:
+        CFBundleDisplayName: NurVoice
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WKApplication: true
+        # App Store validation looks for the top-level key on watch apps;
+        # actool only writes it under CFBundleIcons for an .icon document
+        CFBundleIconName: AppIcon
+        WKCompanionAppBundleIdentifier: $(NURVOICE_BUNDLE_PREFIX).NurVoice
+        # background audio session: a recording goes on with the wrist down.
+        # On watchOS audio is a UIBackgroundModes value; WKBackgroundModes
+        # only takes workout and similar session types
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: NurVoice nimmt auf der Uhr auf und schickt es ans iPhone.
+
+  NurVoiceWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: NurVoiceWidgets
+      - path: Shared
+      - path: ../../crates/nurvoice-ui/fonts
+        buildPhase: resources
+    dependencies:
+      - package: NurVoiceKit
+      - package: NurVoiceDesign
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NURVOICE_BUNDLE_PREFIX).NurVoice.Widgets
+        PRODUCT_NAME: NurVoiceWidgets
+        SKIP_INSTALL: YES
+    info:
+      path: NurVoiceWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: NurVoice
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NurVoiceAppGroup: $(NURVOICE_APP_GROUP)
+        UIAppFonts:
+          - Archivo-200.ttf
+          - Archivo-250.ttf
+          - Archivo-300.ttf
+          - Archivo-350.ttf
+          - Archivo-450.ttf
+          - ArchivoWide-560.ttf
+          - Doto-700.ttf
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: NurVoiceWidgets/NurVoiceWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [$(NURVOICE_APP_GROUP)]
+
+  NurVoiceShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: NurVoiceShare
+      - path: Shared/Group
+    dependencies:
+      - package: NurVoiceKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(NURVOICE_BUNDLE_PREFIX).NurVoice.Share
+        PRODUCT_NAME: NurVoiceShare
+        SKIP_INSTALL: YES
+    info:
+      path: NurVoiceShare/Info.plist
+      properties:
+        CFBundleDisplayName: NurVoice
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NurVoiceAppGroup: $(NURVOICE_APP_GROUP)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule: >-
+              SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $att,
+              ANY $att.registeredTypeIdentifiers UTI-CONFORMS-TO "public.audio"
+              OR ANY $att.registeredTypeIdentifiers UTI-CONFORMS-TO "public.movie"
+              OR ANY $att.registeredTypeIdentifiers UTI-CONFORMS-TO "org.xiph.opus"
+              OR ANY $att.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url"
+              ).@count >= 1).@count >= 1
+    entitlements:
+      path: NurVoiceShare/NurVoiceShare.entitlements
+      properties:
+        com.apple.security.application-groups: [$(NURVOICE_APP_GROUP)]
+        com.apple.developer.default-data-protection: NSFileProtectionComplete
+
+schemes:
+  NurVoice:
+    build:
+      targets:
+        NurVoice: all
+    run:
+      config: Debug
+    archive:
+      config: Release

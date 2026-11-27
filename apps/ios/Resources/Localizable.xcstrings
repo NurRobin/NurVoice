@@ -1,0 +1,30 @@
+{
+  "sourceLanguage" : "de",
+  "strings" : {
+    "NV_JOB_FAILED" : {
+      "comment" : "Push from NurVoice Connect (loc-key) and local notice: a transcription failed.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Transkription fehlgeschlagen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Transcription failed" } }
+      }
+    },
+    "NV_SYNC_CONFLICT" : {
+      "comment" : "Push from NurVoice Connect (loc-key): notes were edited on two devices.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Notizen auf zwei Geräten geändert – bitte ansehen" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Notes changed on two devices – please review" } }
+      }
+    },
+    "NV_TRANSCRIPT_READY" : {
+      "comment" : "Push from NurVoice Connect (loc-key) and local notice: the PC finished a transcript.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : { "stringUnit" : { "state" : "translated", "value" : "Transkript fertig" } },
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Transcript ready" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}

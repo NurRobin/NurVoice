@@ -1,0 +1,52 @@
+[package]
+name = "nurvoice-connect"
+description = "NurVoice Connect: push gateway, iroh relay and end-to-end encrypted bridge"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# One binary, three optional services. Nothing here may link the platform or
+# UI crates: it runs headless in a small container.
+[features]
+default = ["relay", "bridge"]
+# stock iroh-relay as a library, same major version as the iroh in the clients
+relay = ["dep:iroh-relay", "dep:iroh-base"]
+# mailbox for end-to-end encrypted objects (still off in the config by default)
+bridge = []
+
+[dependencies]
+nurvoice-proto = { path = "../nurvoice-proto" }
+# the mailbox owner's access proof (X25519 + HMAC), shared with app and node
+nurvoice-bridge = { path = "../nurvoice-bridge" }
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "0.23"
+ciborium = "0.2"
+futures-util = { version = "0.3", default-features = false }
+# the HTTP connections directly, for the header timeout axum::serve lacks
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider"] }
+ring = "0.17"
+rusqlite = { version = "0.41", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+webpki-roots = "1"
+x509-parser = { version = "0.18", features = ["verify"] }
+iroh-relay = { version = "1.5.0", default-features = false, features = ["server"], optional = true }
+iroh-base = { version = "1.5.0", default-features = false, features = ["key"], optional = true }
+
+[dev-dependencies]
+# an h2c stand-in for APNs in the sender tests
+hyper = { version = "1", features = ["server", "http2"] }
+rcgen = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["json", "http2", "rustls-no-provider"] }
+tempfile = "3"

@@ -1,0 +1,494 @@
+//! The phone's Rust core (nurvoice-mobile, driven the way the iOS app
+//! drives it) against the daemon's node (NodeHost, each archive in a folder
+//! of its own) over the ways the app knows, end to end: pairing with the
+//! node's ticket (its one-time code redeemed over the way that works), an AAC/M4A upload through the node's real decoding to a
+//! fake worker, the transcript back on the phone, field changes synced in
+//! both directions.
+//!
+//! - Home network: the app passes what its Bonjour browser found. Here the
+//!   record is the node's own announcement with its loopback address (no
+//!   multicast in the test); the ticket's URL and iroh are there as well,
+//!   and the home network must win.
+//! - iroh through a relay: the Connect relay runs in the test on loopback
+//!   (plain HTTP, like `iroh-relay --dev`); the node has no direct iroh
+//!   path, the ticket no URL. A second archive syncs with the first as an
+//!   iroh peer. The paths iroh reports must all go through that relay.
+//! - The same against a deployed relay, when `NV_RELAY_URL` is set
+//!   (ignored by default, it needs the internet).
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use nurvoice_mobile::{
+    CoreConfig, LanService, NurVoiceCore, PathKind, QueueStage, RecordingKind, TrackRole,
+};
+use nurvoice_net::iroh::{EndpointId, RelayUrl, TransportAddr};
+use nurvoice_net::p2p::PathSeen;
+use nurvoice_proto::pairing::fingerprint_hex;
+use nurvoiced::archive::{Archive, RecordingRow};
+use nurvoiced::asr::{AsrParams, Transcript};
+use nurvoiced::config::{NodeSettings, PeerSettings};
+use nurvoiced::node::{Daemon, DaemonEngine, HostOptions, NodeHost, NodeWork, PAIRING_VALID_DEFAULT};
+use nurvoiced::sync::RemoteChange;
+
+const M4A: &[u8] = include_bytes!("data/tone-1s.m4a");
+const HEARD: &str = "Milch und Brot";
+
+/// The daemon behind the node: the worker "hears" a fixed sentence and
+/// notes how many samples the decoded upload had.
+#[derive(Default)]
+struct FakeDaemon {
+    samples: Mutex<Vec<usize>>,
+}
+
+impl Daemon for FakeDaemon {
+    fn transcribe(&self, work: NodeWork) {
+        self.samples.lock().unwrap().push(work.samples.len());
+        let _ = work.reply.send(Ok(Transcript { text: HEARD.into(), segments: vec![], elapsed: Duration::ZERO }));
+    }
+    fn cancel(&self, _id: u64) {}
+    fn dictation(&self, _samples: Vec<f32>, _device: Option<String>, reply: mpsc::Sender<Result<String, String>>) {
+        let _ = reply.send(Err("no dictation here".into()));
+    }
+    fn synced(&self, _changes: Vec<RemoteChange>) {}
+}
+
+fn start(root: &Path, settings: NodeSettings, daemon: Option<Arc<FakeDaemon>>) -> NodeHost {
+    let engine = daemon.clone().map(|d| Arc::new(DaemonEngine::new(d, AsrParams::default(), "turbo".into(), Default::default())) as _);
+    NodeHost::start(HostOptions {
+        archive_root: root.to_path_buf(),
+        settings,
+        engine,
+        daemon: daemon.map(|d| d as Arc<dyn Daemon>),
+        watch: None,
+    })
+    .unwrap()
+}
+
+/// A node that is reached only the ways a test names.
+fn node(name: &str) -> NodeSettings {
+    NodeSettings {
+        enabled: true,
+        name: Some(name.into()),
+        bind: vec![],
+        tls_bind: vec![],
+        bonjour: false,
+        iroh: false,
+        sync_delay_secs: 0,
+        peer_retry_secs: 1,
+        ..Default::default()
+    }
+}
+
+fn phone(dir: &Path, relay: &RelayUrl) -> Arc<NurVoiceCore> {
+    NurVoiceCore::open_with_secrets(
+        CoreConfig {
+            data_dir: dir.to_string_lossy().into_owned(),
+            source: "ios".into(),
+            connect_url: None,
+            relay_urls: vec![relay.to_string()],
+            iroh_enabled: true,
+            bridge_enabled: false,
+        },
+        nurvoice_mobile::secrets::MemorySecrets::new(),
+    )
+    .unwrap()
+}
+
+/// The Connect relay on loopback over plain HTTP; it stops when the first
+/// value is dropped.
+async fn local_relay() -> (impl Sized, RelayUrl) {
+    nurvoice_connect::install_crypto();
+    let cfg = nurvoice_connect::config::RelayConfig {
+        enabled: true,
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    };
+    let server = nurvoice_connect::relay::spawn(&cfg).await.unwrap();
+    let url = format!("http://{}", server.http_addr().unwrap()).parse().unwrap();
+    (server, url)
+}
+
+fn by_uid(a: &Archive, uid: &str) -> Option<RecordingRow> {
+    a.list(1000).unwrap().into_iter().find(|r| r.uid.as_deref() == Some(uid))
+}
+
+/// Polls `f` until it gives something, up to `secs`.
+async fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no {what} within {secs} s");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Records a memo with the M4A on the phone, has the node transcribe it
+/// over the current route, and checks the transcript arrived. Answers the
+/// recording's uid.
+async fn memo_transcribed(core: &Arc<NurVoiceCore>, inbox: &Path, daemon: &FakeDaemon) -> String {
+    let rec = core.create_recording(RecordingKind::Memo, 1_000, 1_000, Some("ios".into())).unwrap();
+    let file = inbox.join("memo.m4a");
+    std::fs::write(&file, M4A).unwrap();
+    core.add_audio(rec.clone(), file.to_string_lossy().into_owned(), "audio/mp4".into(), TrackRole::Mic, 0).unwrap();
+    let items = core.enqueue_transcription(rec.clone(), false, Some("de".into())).unwrap();
+    assert_eq!(items.len(), 1);
+    let up = core.clone().upload_now(items[0].id).await.unwrap();
+    assert!(up.stage >= QueueStage::Waiting, "{up:?}");
+    let mut tries = 0;
+    while core.clone().poll_result(items[0].id, 5).await.unwrap().item.unwrap().stage != QueueStage::Transcribed {
+        tries += 1;
+        assert!(tries < 6, "no result");
+    }
+    let shown = core.recording(rec.clone()).unwrap().unwrap().transcript.expect("a transcript on the phone");
+    assert_eq!(shown.text.trim(), HEARD);
+    assert_eq!(shown.model, "turbo");
+    let n = *daemon.samples.lock().unwrap().last().expect("the worker got the audio");
+    assert!((15_000..=17_500).contains(&n), "the M4A decoded to about a second at 16 kHz: {n} samples");
+    rec
+}
+
+/// The phone names and tags the memo and syncs; the node's archive has
+/// it with transcript and audio. Then the PC retitles it and the phone
+/// sees that after its next sync. Answers the archive row id on the node.
+async fn fields_both_ways(core: &Arc<NurVoiceCore>, root: &Path, rec: &str) -> i64 {
+    core.set_title(rec.into(), Some("Einkauf".into())).unwrap();
+    core.add_tag(rec.into(), "liste".into()).unwrap();
+    let rep = core.clone().sync_now().await.unwrap();
+    assert!(rep.sent_ops > 0, "{rep:?}");
+    assert_eq!(rep.blobs_uploaded, 1, "the node asked for the audio: {rep:?}");
+    let a = Archive::open(root).unwrap();
+    let row = by_uid(&a, rec).expect("the memo is in the node's archive");
+    assert_eq!(row.notes.title.as_deref(), Some("Einkauf"));
+    assert_eq!(row.tags, ["liste"]);
+    assert_eq!(row.text.as_deref().map(str::trim), Some(HEARD));
+    let n = a.load_audio(row.id).unwrap().len();
+    assert!((15_000..=17_500).contains(&n), "the synced M4A plays on the PC: {n} samples");
+
+    std::thread::sleep(Duration::from_millis(5));
+    a.set_user_title(row.id, Some("Einkauf (am PC)")).unwrap();
+    let rep = core.clone().sync_now().await.unwrap();
+    assert!(rep.received_ops > 0, "{rep:?}");
+    let d = core.recording(rec.into()).unwrap().unwrap();
+    assert_eq!(d.summary.title.as_deref(), Some("Einkauf (am PC)"));
+    row.id
+}
+
+/// Every path iroh has open goes through `relay`, and one of them is selected.
+fn all_through(paths: &[PathSeen], relay: &RelayUrl) {
+    assert!(!paths.is_empty());
+    for p in paths {
+        assert!(matches!(&p.addr, TransportAddr::Relay(u) if u == relay), "a path not through {relay}: {paths:?}");
+    }
+    assert!(paths.iter().any(|p| p.selected), "{paths:?}");
+}
+
+fn show(paths: &[PathSeen]) -> String {
+    paths.iter().map(|p| format!("{:?}{}", p.addr, if p.selected { " (selected)" } else { "" })).collect::<Vec<_>>().join(", ")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_phone_takes_the_home_network_first() {
+    let (relay, relay_url) = local_relay().await;
+    let (root, data, inbox) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let daemon = Arc::new(FakeDaemon::default());
+    let host = start(
+        root.path(),
+        NodeSettings {
+            tls_bind: vec![format!("127.0.0.1:{port}")],
+            // what a NetBird or Tailscale name would be
+            urls: vec![format!("https://localhost:{port}")],
+            iroh: true,
+            relays: vec![relay_url.to_string()],
+            relay_fallback: false,
+            ..node("desk")
+        },
+        Some(daemon.clone()),
+    );
+    let (ticket, _) = host.pair("iphone", true, PAIRING_VALID_DEFAULT).unwrap();
+    assert!(ticket.iroh.is_some() && ticket.tls_sha256.is_some() && ticket.addrs.len() == 1, "all three ways: {ticket:?}");
+    assert!(ticket.token.is_empty() && ticket.pairing_code.is_some(), "a one-time code, no token");
+    let core = phone(data.path(), &relay_url);
+    let paired = core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    assert_eq!(paired.device, ticket.device.to_string());
+    let again = phone(&data.path().join("second"), &relay_url);
+    assert!(again.clone().pair(ticket.to_uri(), vec![]).await.is_err(), "the ticket works once");
+    assert!(again.paired_nodes().unwrap().is_empty());
+    // the same phone again (as when the first answer got lost): a new
+    // token for the same pairing, the earlier one stops working
+    let repaired = core.clone().pair(ticket.to_uri(), vec![]).await.expect("the same phone recovers its pairing");
+    assert_eq!(repaired.device, paired.device);
+    assert_eq!(host.tokens().list().unwrap().iter().filter(|p| p.name == "iphone").count(), 1);
+
+    // The node's Bonjour record, as the app's NWBrowser hands it over.
+    let cert = nurvoice_net::tls::NodeCert::load_or_create(&root.path().join("node"), &["desk".into()]).unwrap();
+    assert_eq!(Some(cert.fingerprint()), ticket.tls_sha256);
+    let announced = nurvoice_net::discovery::Announcement {
+        device: ticket.device,
+        name: "desk".into(),
+        roles: ticket.roles,
+        port,
+        fingerprint_short: Some(cert.fingerprint_short()),
+    }
+    .service_info()
+    .unwrap();
+    let props: Vec<_> = announced.get_properties().iter().cloned().collect();
+    let record = mdns_sd::ServiceInfo::new(
+        announced.get_type(),
+        &mdns_sd::instance_name_unescaped(announced.get_fullname()),
+        announced.get_hostname(),
+        "127.0.0.1",
+        port,
+        props,
+    )
+    .unwrap();
+    let found = nurvoice_net::discovery::Found::from_resolved(&record.as_resolved_service()).unwrap();
+    let lan = LanService {
+        device: found.device.to_string(),
+        fingerprint_short: found.fingerprint_short.clone(),
+        addrs: found.addrs.iter().map(|a| a.to_string()).collect(),
+        roles: found.roles.to_csv(),
+        proto: found.proto,
+        instance: found.instance.clone(),
+    };
+
+    let route = core.clone().connect(vec![lan]).await.unwrap();
+    assert_eq!(route.path, PathKind::HomeNetwork, "{route:?}");
+    assert_eq!(route.route, format!("https://127.0.0.1:{port}"));
+    assert_eq!(route.base_url.as_deref(), Some(format!("https://127.0.0.1:{port}").as_str()));
+    assert_eq!(route.pinned_sha256, ticket.tls_sha256.as_ref().map(fingerprint_hex));
+    assert!(core.iroh_paths().await.is_none(), "nothing went over iroh");
+
+    let rec = memo_transcribed(&core, inbox.path(), &daemon).await;
+    fields_both_ways(&core, root.path(), &rec).await;
+    assert_eq!(core.route().unwrap().path, PathKind::HomeNetwork, "the whole exchange stayed on the home network");
+
+    // A browse that found nothing this time (cut short, in the background)
+    // does not push the phone off the home network: the last result counts.
+    let route = core.clone().connect(vec![]).await.unwrap();
+    assert_eq!((route.path, route.route.as_str()), (PathKind::HomeNetwork, format!("https://127.0.0.1:{port}").as_str()));
+
+    drop(host);
+    drop(relay);
+}
+
+/// A home address that answered once is kept per network of the phone and
+/// tried at the next start even when Bonjour finds nothing (permission not
+/// given yet, a browse cut short in the background): the phone goes over
+/// the home network instead of iroh, so the background session can send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_phone_remembers_the_home_address_per_network() {
+    // needs an address besides loopback (CI runners and PCs have one)
+    let Some(ip) = nurvoice_net::discovery::local_nets().into_iter().map(|n| n.ip).find(|ip| ip.is_ipv4()) else {
+        eprintln!("no IPv4 address besides loopback; skipped");
+        return;
+    };
+    let (_relay, relay_url) = local_relay().await;
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = std::net::TcpListener::bind((ip, 0)).unwrap().local_addr().unwrap().port();
+    // iroh only so the ticket names a way at all; the phone has it off
+    let settings = NodeSettings {
+        tls_bind: vec![format!("{ip}:{port}")],
+        iroh: true,
+        relays: vec![relay_url.to_string()],
+        relay_fallback: false,
+        ..node("desk")
+    };
+    let host = start(root.path(), settings, None);
+    let (ticket, _) = host.pair("iphone", true, PAIRING_VALID_DEFAULT).unwrap();
+    assert!(ticket.addrs.is_empty(), "no URL, only the home network: {ticket:?}");
+    let cert = nurvoice_net::tls::NodeCert::load_or_create(&root.path().join("node"), &["desk".into()]).unwrap();
+    let lan = LanService {
+        device: ticket.device.to_string(),
+        fingerprint_short: Some(cert.fingerprint_short()),
+        addrs: vec![format!("{ip}:{port}")],
+        roles: "collection,compute".into(),
+        proto: 1,
+        instance: "desk".into(),
+    };
+    let secrets = nurvoice_mobile::secrets::MemorySecrets::new();
+    let open = || {
+        NurVoiceCore::open_with_secrets(
+            CoreConfig {
+                data_dir: data.path().to_string_lossy().into_owned(),
+                source: "ios".into(),
+                connect_url: None,
+                relay_urls: vec![relay_url.to_string()],
+                iroh_enabled: false,
+                bridge_enabled: false,
+            },
+            secrets.clone(),
+        )
+        .unwrap()
+    };
+    let core = open();
+    core.clone().pair(ticket.to_uri(), vec![lan.clone()]).await.unwrap();
+    let route = core.clone().connect(vec![lan]).await.unwrap();
+    assert_eq!(route.path, PathKind::HomeNetwork, "{route:?}");
+    drop(core);
+
+    // a fresh start, Bonjour found nothing: the remembered address works
+    let core = open();
+    let route = core.clone().connect(vec![]).await.unwrap();
+    assert_eq!(route.path, PathKind::HomeNetwork, "{route:?}");
+    assert_eq!(route.base_url.as_deref(), Some(format!("https://{ip}:{port}").as_str()));
+    assert_eq!(route.iroh_direct, None);
+    drop(host);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_phone_and_a_second_archive_go_through_the_local_relay() {
+    let (relay, relay_url) = local_relay().await;
+    through_relay(&relay_url).await;
+    drop(relay);
+}
+
+/// Against a deployed relay:
+/// `NV_RELAY_URL=https://relay.example/ cargo test -p nurvoiced --test mobile_paths -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the internet and NV_RELAY_URL"]
+async fn the_phone_and_a_second_archive_go_through_a_deployed_relay() {
+    let url: RelayUrl = std::env::var("NV_RELAY_URL").expect("NV_RELAY_URL").parse().expect("relay URL");
+    through_relay(&url).await;
+}
+
+async fn through_relay(relay: &RelayUrl) {
+    let (ra, rb, data, inbox) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let iroh_only = |name: &str| NodeSettings {
+        iroh: true,
+        relays: vec![relay.to_string()],
+        relay_fallback: false,
+        ..node(name)
+    };
+    let daemon = Arc::new(FakeDaemon::default());
+    // no direct iroh path: everything to this node goes through the relay
+    let a = start(ra.path(), NodeSettings { iroh_relay_only: true, ..iroh_only("desk") }, Some(daemon.clone()));
+    let (ticket, _) = a.pair("iphone", true, PAIRING_VALID_DEFAULT).unwrap();
+    assert!(ticket.addrs.is_empty() && ticket.tls_sha256.is_none(), "iroh is the only way: {ticket:?}");
+    let a_iroh = ticket.iroh.clone().expect("iroh in the ticket");
+    assert_eq!(a_iroh.relays, [relay.to_string()]);
+    let a_id = EndpointId::from_bytes(&a_iroh.endpoint_id).unwrap();
+
+    let core = phone(data.path(), relay);
+    core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    let route = core.clone().connect(vec![]).await.unwrap();
+    assert_eq!(route.path, PathKind::Iroh, "{route:?}");
+    assert_eq!(route.base_url, None, "no URL for background transfers over iroh");
+    let paths = core.iroh_paths().await.expect("an open iroh connection");
+    println!("phone -> node: {}", show(&paths));
+    all_through(&paths, relay);
+
+    let rec = memo_transcribed(&core, inbox.path(), &daemon).await;
+    let paths = core.iroh_paths().await.expect("still open after the upload");
+    println!("phone -> node after the upload: {}", show(&paths));
+    all_through(&paths, relay);
+    let a_row = fields_both_ways(&core, ra.path(), &rec).await;
+    all_through(&core.iroh_paths().await.unwrap(), relay);
+
+    // Playing it away from home: no URL to stream from, so the audio comes
+    // over iroh into the app's cache, checked against the track.
+    let freed = core.free_space(nurvoice_mobile::RetentionPolicy { keep_days: 0, target_bytes: 0 }).unwrap();
+    assert_eq!(freed.files, 1, "the memo's audio is on the node and transcribed");
+    let track = core.recording(rec.clone()).unwrap().unwrap().tracks.remove(0);
+    assert_eq!(track.local_path, None);
+    assert!(core.audio_download(track.hash.clone()).unwrap().is_none(), "no direct route to stream from");
+    let cache = inbox.path().join("cache");
+    let file = core.clone().fetch_audio(track.hash.clone(), cache.to_string_lossy().into_owned(), None).await.unwrap();
+    assert!(file.starts_with(&*cache.to_string_lossy()) && file.ends_with(".m4a"), "{file}");
+    assert_eq!(std::fs::read(&file).unwrap(), M4A, "the node's copy of the memo, byte for byte");
+    all_through(&core.iroh_paths().await.unwrap(), relay);
+
+    // A second archive (a laptop) pairs with the first from its ticket and
+    // syncs with it as its iroh peer.
+    let (laptop, _) = a.pair("laptop", true, PAIRING_VALID_DEFAULT).unwrap();
+    let b = start(rb.path(), iroh_only("laptop"), None);
+    let peer: PeerSettings = tokio::task::block_in_place(|| b.redeem_peer(&laptop.encode())).unwrap();
+    assert_eq!((peer.url.as_str(), peer.iroh.as_deref()), ("", Some(a_id.to_string().as_str())));
+    assert_eq!(peer.relays, [relay.to_string()]);
+    assert!(tokio::task::block_in_place(|| b.redeem_peer(&laptop.encode())).is_err(), "the ticket works once");
+    drop(b);
+    let b_settings = NodeSettings { peers: vec![peer], ..iroh_only("laptop") };
+    let b = start(rb.path(), b_settings.clone(), None);
+    let b_row = until("the memo on the laptop", 60, || {
+        let r = by_uid(&Archive::open(rb.path()).unwrap(), &rec)?;
+        (r.notes.title.as_deref() == Some("Einkauf (am PC)")).then_some(r)
+    })
+    .await;
+    assert_eq!(b_row.text.as_deref().map(str::trim), Some(HEARD));
+    assert_eq!(b_row.tags, ["liste"]);
+    let n = until("the audio on the laptop", 30, || {
+        let n = Archive::open(rb.path()).unwrap().load_audio(b_row.id).ok()?.len();
+        (n > 0).then_some(n)
+    })
+    .await;
+    assert!((15_000..=17_500).contains(&n), "{n} samples");
+    // the laptop's long poll at the desk keeps its connection open
+    let paths = until("the laptop's connection to the desk", 20, || b.p2p().unwrap().paths_to(a_id)).await;
+    println!("laptop -> desk: {}", show(&paths));
+    all_through(&paths, relay);
+
+    // the phone tags the memo: the laptop waiting at the desk hears of it
+    core.add_tag(rec.clone(), "eilig".into()).unwrap();
+    core.clone().sync_now().await.unwrap();
+    until("the phone's tag on the laptop", 30, || {
+        by_uid(&Archive::open(rb.path()).unwrap(), &rec).filter(|r| r.tags.iter().any(|t| t == "eilig"))
+    })
+    .await;
+
+    // the laptop edits offline; back online, its change reaches the desk and the phone
+    drop(b);
+    {
+        let bl = Archive::open(rb.path()).unwrap();
+        let mut tags = by_uid(&bl, &rec).unwrap().tags;
+        tags.push("vom-laptop".into());
+        bl.set_tags(b_row.id, &tags).unwrap();
+    }
+    let b = start(rb.path(), b_settings, None);
+    until("the laptop's tag on the desk", 60, || {
+        let r = Archive::open(ra.path()).unwrap().row(a_row, false).ok()??;
+        r.tags.iter().any(|t| t == "vom-laptop").then_some(())
+    })
+    .await;
+    core.clone().sync_now().await.unwrap();
+    let mut tags = core.recording(rec.clone()).unwrap().unwrap().summary.tags;
+    tags.sort();
+    assert_eq!(tags, ["eilig", "liste", "vom-laptop"]);
+    let paths = core.iroh_paths().await.unwrap();
+    println!("phone -> node at the end: {}", show(&paths));
+    all_through(&paths, relay);
+
+    drop(b);
+    drop(a);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fallback_relays_come_in_when_the_primary_relay_goes_away_later() {
+    use nurvoice_net::p2p::{P2p, P2pConfig};
+    use nurvoice_net::relay::RelayPolicy;
+    let (primary, primary_url) = local_relay().await;
+    let (_fallback, fallback_url) = local_relay().await;
+    let mut cfg = P2pConfig::new(nurvoice_net::iroh::SecretKey::generate());
+    cfg.bind = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.relays =
+        RelayPolicy { primary: vec![primary_url.clone()], fallback: vec![fallback_url.clone()], fallback_after: Duration::from_millis(500) };
+    let p = P2p::bind(cfg).await.unwrap();
+    let connected_to = |p: &P2p, url: &RelayUrl| {
+        use nurvoice_net::iroh::Watcher;
+        p.endpoint().home_relay_status().get().iter().any(|s| s.url() == url && s.is_connected())
+    };
+    until("the primary relay", 10, || connected_to(&p, &primary_url).then_some(())).await;
+    // connected in time: no fallback yet
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!connected_to(&p, &fallback_url), "the fallback relays came in while the primary one worked");
+    // the primary relay goes away long after the start
+    drop(primary);
+    // iroh 1.5 may report a relay that went away as connected until its
+    // own ping fails, close to a minute; only then does the fallback start
+    until("the fallback relay", 90, || connected_to(&p, &fallback_url).then_some(())).await;
+    p.close().await;
+}

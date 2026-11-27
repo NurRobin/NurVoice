@@ -1,0 +1,196 @@
+// Runs the app's core glue (CoreHost, CoreMapping) against the real Rust
+// core on Linux: the generated bindings, linked to the host build of
+// nurvoice-mobile. Started by scripts/check-linux.sh; exits non-zero on the
+// first failed check.
+import Foundation
+import NurVoiceKit
+
+var failures = 0
+@MainActor func check(_ ok: Bool, _ what: String, line: Int = #line) {
+    if ok {
+        print("ok   \(what)")
+    } else {
+        print("FAIL \(what) (line \(line))")
+        failures += 1
+    }
+}
+
+let dir = FileManager.default.temporaryDirectory.appendingPathComponent("nv-smoke-\(UUID().uuidString)")
+defer { try? FileManager.default.removeItem(at: dir) }
+
+/// The keychain's stand-in: the core's secrets in memory.
+final class MemorySecrets: SecretStore, @unchecked Sendable {
+    var items: [String: Data] = [:]
+    func get(key: String) throws -> Data? { items[key] }
+    func set(key: String, value: Data) throws { items[key] = value }
+    func delete(key: String) throws { items[key] = nil }
+}
+
+/// A keychain before the first unlock.
+final class LockedSecrets: SecretStore, @unchecked Sendable {
+    func get(key: String) throws -> Data? { throw SecretError.Unavailable(message: "locked") }
+    func set(key: String, value: Data) throws { throw SecretError.Unavailable(message: "locked") }
+    func delete(key: String) throws { throw SecretError.Unavailable(message: "locked") }
+}
+
+var settings = AppSettings()
+settings.relay = .off
+let coreDir = dir.appendingPathComponent("core")
+// an iroh key file of an earlier version moves into the secret store
+try FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
+let keyFile = coreDir.appendingPathComponent("iroh.key")
+try Data(repeating: 9, count: 32).write(to: keyFile)
+do {
+    _ = try CoreHost.open(dataDir: coreDir, settings: settings, secrets: LockedSecrets())
+    check(false, "a locked keychain stops the move")
+} catch let e as MobileError {
+    if case .Secrets = e { check(true, "a locked keychain stops the move: \(e.userMessage)") } else {
+        check(false, "a locked keychain stops the move: \(e)")
+    }
+}
+let secrets = MemorySecrets()
+let core = try CoreHost.open(dataDir: coreDir, settings: settings, secrets: secrets)
+check(secrets.items["iroh-secret-key"] == Data(repeating: 9, count: 32), "iroh key in the secret store")
+check(!FileManager.default.fileExists(atPath: keyFile.path), "iroh key file gone")
+check(UUID(uuidString: core.deviceId()) != nil, "device id is a UUID")
+let quiet = SyncReport(rounds: 1, sentOps: 0, receivedOps: 0, changedRecordings: 0, blobsUploaded: 0,
+                       blobsUnavailable: 0, conflicts: 0, rejected: 0, conflicting: 0, clockSkewed: 0, unconfirmedStubs: 0)
+check(quiet.troubleText == nil, "a clean sync shows no trouble")
+var skewed = quiet
+skewed.clockSkewed = 2
+check(skewed.troubleText?.contains("2 mit Uhrzeit") == true, "skewed ops are shown")
+
+// a recording as RecordingController hands it over: two pieces after a call
+let started = nowMs() - 200_000
+let rec = try core.createRecording(kind: RecordingKind(.note), startedMs: started, durationMs: 174_000, source: "ios")
+for (i, offset) in [(0, Int64(0)), (1, Int64(164_000))] {
+    let f = dir.appendingPathComponent("piece-\(i).m4a")
+    try Data((0..<4096).map { UInt8(($0 * (i + 3)) & 0xff) }).write(to: f)
+    let added = try core.addAudio(recording: rec, path: f.path, mime: "audio/mp4", role: .mic, offsetMs: offset)
+    check(added.hash.count == 64, "piece \(i) stored by hash")
+    check(!FileManager.default.fileExists(atPath: f.path), "piece \(i) moved into the core")
+}
+let marker = try core.addMarker(recording: rec, atMs: 39_000, label: "wichtig")
+check(!marker.isEmpty, "marker stored")
+
+let words = [
+    TimedWord(startMs: 0, endMs: 400, text: "Angebot"),
+    TimedWord(startMs: 400, endMs: 900, text: " schicken."),
+    TimedWord(startMs: 1_000, endMs: 1_600, text: " Müller anrufen."),
+]
+let lines = SentenceBuilder.lines(from: words)
+_ = try core.addPreviewTranscript(recording: rec, text: lines.map(\.text).joined(separator: " "),
+                                  segments: lines.map(\.segment), language: "de")
+try core.setTitle(recording: rec, title: "Planung")
+
+let detail = try core.recording(id: rec)
+check(detail?.tracks.count == 2, "two tracks")
+check(detail?.tracks.map(\.offsetMs) == [0, 164_000] || detail?.tracks.map(\.offsetMs) == [164_000, 0], "offsets kept")
+check(detail?.transcript?.preview == true, "preview transcript shown")
+check(detail?.transcript?.lines.count == 2, "preview has sentence lines")
+check(detail?.markers.first?.label == "wichtig", "marker visible")
+check(detail?.summary.displayTitle == "Planung", "title")
+check(detail?.summary.kind?.key == .note, "kind maps back")
+check(detail?.summary.hasOnlyPreview == true, "only the preview so far")
+
+// offline search, accents folded
+let hits = try core.search(query: "mull", limit: 10, includeTrash: false)
+check(hits.first?.recording.id == rec, "search finds the preview text")
+check(Snippet(marked: hits.first?.snippet ?? "").runs.contains { $0.hit }, "snippet has a hit")
+
+// the queue: without a pairing every item waits for one
+let items = try core.enqueueTranscription(recording: rec, urgent: false, language: "de")
+check(items.count == 2, "one job per piece")
+let cond = NetworkConditions(network: .wifi, expensive: false, constrained: false, lowPower: false)
+let evaluated = try core.evaluateQueue(conditions: cond)
+check(evaluated.allSatisfy { $0.blocked?.key == .notPaired }, "blocked: not paired")
+check(evaluated.first.map { $0.stage.key == .recorded } == true, "stage recorded")
+check(try core.nextTransfers(conditions: cond, inFlight: [], limit: 4).isEmpty, "nothing to transfer unpaired")
+
+// inbox and trash
+check(try core.recordings(filter: ListFilter(inboxOnly: true, project: nil, tag: nil, kind: nil, trash: false, limit: 50, offset: 0)).count == 1, "in the inbox")
+try core.setProject(recording: rec, project: "Kunde A")
+check(try core.recordings(filter: ListFilter(inboxOnly: true, project: nil, tag: nil, kind: nil, trash: false, limit: 50, offset: 0)).isEmpty, "sorted out of the inbox")
+check(try core.projects() == ["Kunde A"], "project listed")
+try core.deleteRecording(recording: rec)
+check(try core.recordings(filter: ListFilter(inboxOnly: false, project: nil, tag: nil, kind: nil, trash: true, limit: 50, offset: 0)).count == 1, "in the trash")
+try core.restoreRecording(recording: rec)
+
+let storage = try core.storageOverview()
+check(storage.audioFiles == 2 && storage.onlyHereBytes == 8192, "storage overview: audio only here")
+check(try core.freeSpace(policy: RetentionPolicy(keepDays: 0, targetBytes: 0)).files == 0, "nothing freed before the node has it")
+
+// pairing errors reach the user as text
+do {
+    _ = try previewPairing(code: "NV1AAAA")
+    check(false, "bad code rejected")
+} catch {
+    check(!userMessage(error).isEmpty, "bad code rejected: \(userMessage(error))")
+}
+
+// the share extension's inbox: a WhatsApp voice message with its JSON
+let inbox = dir.appendingPathComponent("inbox")
+try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+try Data(repeating: 7, count: 2048).write(to: inbox.appendingPathComponent("a.opus"))
+try JSONEncoder().encode(InboxEntry(file: "a.opus", mime: MediaType.mime(forExtension: "opus")!, title: "Sprachnachricht",
+                                    durationMs: 12_000, startedMs: started, source: "share"))
+    .write(to: inbox.appendingPathComponent("a.json"))
+// a file still being copied (no JSON yet) stays
+try Data(repeating: 1, count: 10).write(to: inbox.appendingPathComponent("b.m4a"))
+let imported = ShareInbox.drain(into: core, directory: inbox)
+check(imported.count == 1, "shared file imported")
+check(try core.recording(id: imported[0])?.summary.title == "Sprachnachricht", "shared title kept")
+check(try core.recording(id: imported[0])?.summary.kind?.key == .memo, "voice message is a memo")
+// a recording from the watch: kind and markers travel with it
+try Data("vom handgelenk".utf8).write(to: inbox.appendingPathComponent("w.m4a"))
+try JSONEncoder().encode(InboxEntry(file: "w.m4a", mime: "audio/mp4", title: nil, durationMs: 90_000,
+                                    startedMs: started, source: "watch", kind: "note", markers: [1_000, 2_000]))
+    .write(to: inbox.appendingPathComponent("w.json"))
+let fromWatch = ShareInbox.drain(into: core, directory: inbox)
+check(fromWatch.count == 1, "watch file imported")
+check(try core.recording(id: fromWatch[0])?.summary.kind?.key == .note, "watch kind kept")
+check(try core.recording(id: fromWatch[0])?.markers.count == 2, "watch markers kept")
+check(try core.recording(id: fromWatch[0])?.source == "watch", "watch source kept")
+check(try core.liveDictation() == nil, "no radio microphone without a direct route")
+check(try core.queue(includeFinished: false).contains { $0.recording == imported[0] }, "shared file queued")
+check(try FileManager.default.contentsOfDirectory(atPath: inbox.path) == ["b.m4a"], "inbox emptied, partial file left")
+
+// second microphone: the phone's take goes onto the PC's conversation
+let box = CoreBox()
+box.set(core)
+let linker = SecondMicLinker(box: box, url: dir.appendingPathComponent("state/second-mic.json"))
+let pcStart = started + 50_000
+let pcRec = try core.createRecording(kind: .meeting, startedMs: pcStart, durationMs: 120_000, source: "nurvoiced")
+let take = try core.createRecording(kind: .meeting, startedMs: pcStart + 1_500, durationMs: 110_000, source: "ios")
+let takeFile = dir.appendingPathComponent("take.m4a")
+try Data("handy am tisch".utf8).write(to: takeFile)
+_ = try core.addAudio(recording: take, path: takeFile.path, mime: "audio/mp4", role: .mic, offsetMs: 0)
+_ = try core.addMarker(recording: take, atMs: 4_000, label: "wichtig")
+linker.remember(recording: take, startedMs: pcStart + 1_500, durationMs: 110_000)
+check(linker.pendingCount == 1, "take waits for the PC recording")
+check(linker.link() == 1, "take linked")
+check(linker.pendingCount == 0, "nothing left waiting")
+let linked = try core.recording(id: pcRec)
+check(linked?.tracks.count == 1 && linked?.tracks.first?.role == .phone, "phone track on the PC recording")
+check(linked?.tracks.first?.offsetMs == 1_500, "offset from the two start times")
+check(linked?.tracks.first?.localPath.map { FileManager.default.fileExists(atPath: $0) } == true, "audio kept")
+check(linked?.markers.first?.atMs == 5_500, "marker moved by the offset")
+check(try core.recording(id: take) == nil || core.recording(id: take)?.summary.deleted == true, "take purged")
+
+// settings file
+let store = SettingsStore(url: dir.appendingPathComponent("settings.json"))
+check(store.load() == AppSettings(), "no file: defaults")
+var changed = AppSettings()
+changed.appLock = true
+try store.save(changed)
+check(store.load()?.appLock == true, "settings saved")
+
+// settings that need a new core
+var withBridge = settings
+withBridge.connectURL = "https://connect.example"
+withBridge.bridgeEnabled = true
+check(CoreHost.needsReopen(from: settings, to: withBridge), "bridge needs a reopen")
+check(CoreHost.config(dataDir: dir, settings: withBridge).bridgeEnabled, "bridge in config")
+
+print(failures == 0 ? "smoke: all checks passed" : "smoke: \(failures) failed")
+exit(failures == 0 ? 0 : 1)

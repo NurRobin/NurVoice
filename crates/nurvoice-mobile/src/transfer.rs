@@ -1,0 +1,1795 @@
+//! The queue and its transfers.
+//!
+//! The app runs uploads and the long poll for results on a background
+//! `URLSession`, so they go on while the app is suspended. The core plans
+//! them ([`NurVoiceCore::next_transfers`]: URL, headers, body file, pin) and
+//! takes the answers ([`NurVoiceCore::transfer_finished`]), moving queue
+//! items through their stages. Each transfer carries an id the app keeps in
+//! `taskDescription`:
+//!
+//! | id | what |
+//! |---|---|
+//! | `up:<item>` | multipart upload, answered with a 202 job |
+//! | `res:<item>` | long poll `/v1/jobs/{id}/result?wait=55` |
+//! | `bup:<item>` | sealed upload to the bridge mailbox of the node |
+//! | `bres:<item>` | sealed result from the app's own bridge mailbox |
+//! | `blob:<hash>:<start>` | one piece of a resumable blob upload |
+//! | `dl:<hash>` | audio download |
+//!
+//! When the app is in the foreground, [`NurVoiceCore::upload_now`] and
+//! [`NurVoiceCore::poll_result`] do the same over any route, iroh included,
+//! and [`NurVoiceCore::fetch_audio`] brings a recording's audio to play.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hyper::Method;
+use nurvoice_proto::api::{Job, JobId, RequestedPriority, ResponseFormat, TranscriptionRequest};
+use nurvoice_proto::connect::{BridgeObjectKind, bridge_mailbox};
+use nurvoice_proto::endpoints::{
+    AUTHORIZATION, BLOBS_PREFIX, BRIDGE_GATEWAY_KEY, BRIDGE_MAILBOX_KEY, DEVICE_HEADER,
+    IDEMPOTENCY_KEY, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, UPLOAD_LENGTH, UPLOAD_OFFSET,
+    WANTS_HEADER, WANTS_SPEAKERS, blob_path, bridge_path, job_result_path,
+};
+use nurvoice_proto::pairing::{fingerprint_hex, parse_hex32};
+use nurvoice_proto::sync::{BlobHash, Uid};
+use nurvoice_sync::{Replica, SqliteStore, now_ms};
+use rusqlite::{OptionalExtension, params};
+
+use crate::app::{NurVoiceCore, conn, invalid, parse_kind, runtime, storage, uid};
+use crate::bridge::{self, UploadHeader};
+use crate::queue::{self, apply_job, awaiting_result, block_str, needs_upload};
+use crate::store;
+use crate::types::*;
+use crate::net::Resume;
+use crate::{MobileError, upload};
+
+/// How long a transfer handed to the app counts as running although the
+/// app does not list it as a task: covers the moment between planning and
+/// `resume()` (and between a task's end and `transfer_finished`), when two
+/// pumps run at once. A plan the app never started is planned again after.
+const PLANNED_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// Transfers the core handed to the app and has not heard back about, by
+/// id, with the time they were last seen planned or running.
+#[derive(Default)]
+pub(crate) struct Planned(std::sync::Mutex<std::collections::HashMap<String, u64>>);
+
+impl Planned {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The app's running tasks plus what was handed out and may not have
+    /// started yet. Refreshes the entries the app lists as running.
+    fn busy(&self, in_flight: &[String], now: u64) -> Vec<String> {
+        let mut m = self.map();
+        for t in in_flight {
+            if let Some(at) = m.get_mut(t) {
+                *at = now;
+            }
+        }
+        m.retain(|_, at| now.saturating_sub(*at) < PLANNED_GRACE_MS);
+        let mut out = in_flight.to_vec();
+        out.extend(m.keys().filter(|k| !in_flight.contains(k)).cloned());
+        out
+    }
+
+    fn add<'a>(&self, ids: impl IntoIterator<Item = &'a TransferRequest>, now: u64) {
+        let mut m = self.map();
+        for t in ids {
+            m.insert(t.transfer_id.clone(), now);
+        }
+    }
+
+    fn done(&self, id: &str) {
+        self.map().remove(id);
+    }
+
+    /// Forgets every transfer of a queue item (retried or cancelled).
+    fn forget_item(&self, item: i64) {
+        self.map().retain(|k, _| item_of(k) != Some(item));
+    }
+}
+
+/// The queue item a transfer id belongs to (`up`, `res`, `bup`, `bres`).
+fn item_of(transfer_id: &str) -> Option<i64> {
+    let (kind, rest) = transfer_id.split_once(':')?;
+    if matches!(kind, "up" | "res" | "bup" | "bres") {
+        rest.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Largest audio file [`NurVoiceCore::fetch_audio`] takes (many hours of
+/// speech in any format the app records).
+pub const AUDIO_FETCH_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Hears how far a [`NurVoiceCore::fetch_audio`] is, from the core's
+/// runtime: about every percent, and once at the start and at the end.
+#[uniffi::export(with_foreign)]
+pub trait FetchProgress: Send + Sync {
+    fn progress(&self, received: u64, total: u64);
+}
+
+/// A file being downloaded; removed unless it was renamed into place or
+/// (`keep_bytes`) holds bytes a later fetch continues from.
+struct Partial {
+    path: PathBuf,
+    keep_bytes: bool,
+    _claim: Option<PartClaim>,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let has_bytes = std::fs::metadata(&self.path).is_ok_and(|m| m.len() > 0);
+        if !(self.keep_bytes && has_bytes) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The resumable `.part` files a fetch is writing right now.
+static PARTS_IN_USE: std::sync::Mutex<BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// One fetch's hold on a resumable `.part` file.
+struct PartClaim(PathBuf);
+
+impl PartClaim {
+    fn take(path: PathBuf) -> Option<Self> {
+        let mut in_use = PARTS_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        in_use.insert(path.clone()).then_some(PartClaim(path))
+    }
+}
+
+impl Drop for PartClaim {
+    fn drop(&mut self) {
+        PARTS_IN_USE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// What a kept `.part` file of a `total`-byte blob holds: its length and
+/// hash so far, or None (emptied) when it is longer than the blob.
+fn resume_from(file: &mut std::fs::File, total: u64) -> std::io::Result<Option<Resume>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let have = file.metadata()?.len();
+    if have == 0 {
+        return Ok(None);
+    }
+    if have > total {
+        file.set_len(0)?;
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = nurvoice_proto::sync::BlobHasher::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok(Some(Resume { have, hasher }))
+}
+
+const ITEM_SELECT: &str = "SELECT id, job, recording, track, stage, blocked, detail, urgent,
+    size, sent, position, progress, attempts, via, created_ms, updated_ms, retry_at_ms
+    FROM m_queue";
+
+fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
+    let stage: String = row.get(4)?;
+    let blocked: Option<String> = row.get(5)?;
+    let via: Option<String> = row.get(13)?;
+    Ok(QueueItem {
+        id: row.get(0)?,
+        job: row.get(1)?,
+        recording: row.get(2)?,
+        track: row.get(3)?,
+        stage: queue::parse_stage(&stage),
+        blocked: blocked.as_deref().and_then(queue::parse_block),
+        detail: row.get(6)?,
+        urgent: row.get(7)?,
+        size: row.get::<_, i64>(8)? as u64,
+        sent: row.get::<_, i64>(9)? as u64,
+        position: row.get::<_, Option<i64>>(10)?.map(|p| p as u32),
+        progress: row.get::<_, Option<f64>>(11)?.map(|p| p as f32),
+        attempts: row.get::<_, i64>(12)? as u32,
+        via: via.as_deref().and_then(queue::parse_via),
+        created_ms: row.get::<_, i64>(14)? as u64,
+        updated_ms: row.get::<_, i64>(15)? as u64,
+        retry_at_ms: row.get::<_, Option<i64>>(16)?.map(|t| t as u64),
+    })
+}
+
+/// Columns of an item the queue keeps besides the [`QueueItem`].
+struct ItemFiles {
+    hash: String,
+    mime: String,
+    kind: Option<String>,
+    language: Option<String>,
+}
+
+fn header(name: &str, value: impl Into<String>) -> HttpHeader {
+    HttpHeader {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+fn find_header<'a>(headers: &'a [HttpHeader], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str())
+}
+
+fn header_u64(headers: &[HttpHeader], name: &str) -> Option<u64> {
+    find_header(headers, name).and_then(|v| v.trim().parse().ok())
+}
+
+/// How long a refused poll of the app's mailbox waits when the gateway
+/// named no new key to prove ownership with.
+const OWNER_RETRY_MS: u64 = 60_000;
+
+/// What an answer read into memory may be long: a job with its transcript
+/// is some hundred KiB, and nothing else comes back this way.
+const MAX_ANSWER: u64 = 64 << 20;
+
+fn body_of(resp: &TransferResponse) -> Result<Vec<u8>, MobileError> {
+    match (&resp.body, &resp.body_file) {
+        (Some(b), _) => Ok(b.clone()),
+        (None, Some(f)) => {
+            let len = std::fs::metadata(f).map_err(storage)?.len();
+            if len > MAX_ANSWER {
+                let _ = std::fs::remove_file(f);
+                return Err(invalid(format!("an answer of {len} bytes is not read")));
+            }
+            let b = std::fs::read(f).map_err(storage)?;
+            let _ = std::fs::remove_file(f);
+            Ok(b)
+        }
+        (None, None) => Ok(Vec::new()),
+    }
+}
+
+fn api_message(body: &[u8]) -> String {
+    serde_json::from_slice::<nurvoice_proto::api::ErrorBody>(body)
+        .map(|b| b.error.message)
+        .unwrap_or_else(|_| String::from_utf8_lossy(body).chars().take(200).collect())
+}
+
+impl NurVoiceCore {
+    fn item_in(r: &Replica<SqliteStore>, id: i64) -> Result<QueueItem, MobileError> {
+        conn(r)
+            .query_row(&format!("{ITEM_SELECT} WHERE id = ?1"), [id], item_row)
+            .optional()
+            .map_err(storage)?
+            .ok_or_else(|| MobileError::NotFound {
+                message: format!("queue item {id}"),
+            })
+    }
+
+    fn files_in(r: &Replica<SqliteStore>, id: i64) -> Result<ItemFiles, MobileError> {
+        conn(r)
+            .query_row(
+                "SELECT hash, mime, kind, language FROM m_queue WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(ItemFiles {
+                        hash: row.get(0)?,
+                        mime: row.get(1)?,
+                        kind: row.get(2)?,
+                        language: row.get(3)?,
+                    })
+                },
+            )
+            .map_err(storage)
+    }
+
+    fn save_item(r: &Replica<SqliteStore>, it: &QueueItem) -> Result<(), MobileError> {
+        conn(r)
+            .execute(
+                "UPDATE m_queue SET stage = ?2, blocked = ?3, detail = ?4, urgent = ?5,
+                    sent = ?6, position = ?7, progress = ?8, attempts = ?9, via = ?10,
+                    updated_ms = ?11, retry_at_ms = ?12
+                 WHERE id = ?1",
+                params![
+                    it.id,
+                    queue::stage_str(it.stage),
+                    it.blocked.map(block_str),
+                    it.detail,
+                    it.urgent,
+                    it.sent as i64,
+                    it.position.map(|p| p as i64),
+                    it.progress.map(|p| p as f64),
+                    it.attempts as i64,
+                    it.via.map(queue::via_str),
+                    now_ms() as i64,
+                    it.retry_at_ms.map(|t| t as i64),
+                ],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    fn staging(&self, name: &str) -> PathBuf {
+        self.dirs.staging.join(name)
+    }
+
+    fn remove_staging(&self, name: &str) {
+        let _ = std::fs::remove_file(self.staging(name));
+    }
+
+    /// The request a job is uploaded with.
+    fn transcription_request(&self, it: &QueueItem, f: &ItemFiles) -> TranscriptionRequest {
+        TranscriptionRequest {
+            response_format: ResponseFormat::VerboseJson,
+            language: f.language.clone(),
+            archive: false,
+            source: Some(self.config().source),
+            priority: if it.urgent {
+                RequestedPriority::Urgent
+            } else {
+                RequestedPriority::Normal
+            },
+            job_id: JobId::parse(&it.job).ok(),
+            kind: f.kind.as_deref().and_then(parse_kind),
+            r#async: true,
+            ..Default::default()
+        }
+    }
+
+    fn auth_headers(token: &str, device: &str) -> Vec<HttpHeader> {
+        vec![
+            header(AUTHORIZATION, format!("Bearer {token}")),
+            header(DEVICE_HEADER, device),
+        ]
+    }
+
+    fn result_poll(
+        &self,
+        base: &str,
+        pin: Option<String>,
+        token: &str,
+        device: &str,
+        it: &QueueItem,
+        not_before: Option<u64>,
+    ) -> Option<TransferRequest> {
+        let job = JobId::parse(&it.job).ok()?;
+        Some(TransferRequest {
+            transfer_id: format!("res:{}", it.id),
+            purpose: TransferPurpose::JobResult,
+            item_id: Some(it.id),
+            method: "GET".into(),
+            url: format!("{base}{}", job_result_path(&job, MAX_WAIT_SECS)),
+            headers: Self::auth_headers(token, device),
+            body_file: None,
+            pinned_sha256: pin,
+            not_before_ms: not_before,
+        })
+    }
+
+    /// Where the key of the Connect server at `connect` is kept, once one of
+    /// its answers named it.
+    fn gateway_kv(connect: &str) -> String {
+        format!("bridge_gateway:{}", connect.trim_end_matches('/'))
+    }
+
+    /// The headers that show the gateway the owner of the app's mailbox:
+    /// none while its key is unknown (a server from before owners were
+    /// checked names none and wants none).
+    fn owner_headers(&self, r: &Replica<SqliteStore>, connect: &str) -> Vec<HttpHeader> {
+        let gateway = store::kv_get(conn(r), &Self::gateway_kv(connect))
+            .ok()
+            .flatten()
+            .and_then(|h| parse_hex32(&h));
+        let Ok(reply) = self.reply() else {
+            return Vec::new();
+        };
+        let Some(proof) = gateway.and_then(|g| bridge::mailbox_access(reply, &g).ok()) else {
+            return Vec::new();
+        };
+        vec![
+            header(BRIDGE_MAILBOX_KEY, fingerprint_hex(&reply.public())),
+            header(
+                "Authorization",
+                format!("Bearer {}", fingerprint_hex(&proof)),
+            ),
+        ]
+    }
+
+    /// Keeps the gateway key a bridge answer named; `true` when it is new.
+    fn note_gateway_key(&self, r: &Replica<SqliteStore>, headers: &[HttpHeader]) -> bool {
+        let Some(named) = find_header(headers, BRIDGE_GATEWAY_KEY)
+            .map(str::trim)
+            .filter(|h| parse_hex32(h).is_some())
+        else {
+            return false;
+        };
+        let Some(connect) = self.config().connect_url else {
+            return false;
+        };
+        let key = Self::gateway_kv(&connect);
+        if store::kv_get(conn(r), &key).ok().flatten().as_deref() == Some(named) {
+            return false;
+        }
+        store::kv_set(conn(r), &key, Some(named)).is_ok()
+    }
+
+    fn bridge_result(
+        &self,
+        r: &Replica<SqliteStore>,
+        connect: &str,
+        it: &QueueItem,
+        not_before: Option<u64>,
+    ) -> Result<TransferRequest, MobileError> {
+        let mailbox = bridge_mailbox(&self.reply()?.public());
+        Ok(TransferRequest {
+            transfer_id: format!("bres:{}", it.id),
+            purpose: TransferPurpose::BridgeResult,
+            item_id: Some(it.id),
+            method: "GET".into(),
+            url: format!(
+                "{}{}?wait={MAX_WAIT_SECS}",
+                connect.trim_end_matches('/'),
+                bridge_path(
+                    &mailbox,
+                    &bridge::object_name(&it.job, BridgeObjectKind::Result)
+                )
+            ),
+            headers: self.owner_headers(r, connect),
+            body_file: None,
+            pinned_sha256: None,
+            not_before_ms: not_before,
+        })
+    }
+
+    /// Plans the background transfer for one item, or says why there is none.
+    fn plan_item(
+        &self,
+        r: &Replica<SqliteStore>,
+        it: &mut QueueItem,
+        token: &str,
+        device: &str,
+        node_bridge_key: Option<[u8; 32]>,
+    ) -> Result<Option<TransferRequest>, MobileError> {
+        let route = self.route();
+        let cfg = self.config();
+        let direct = route
+            .as_ref()
+            .and_then(|i| i.base_url.clone().map(|b| (b, i.pinned_sha256.clone())));
+        let bridge = match (&cfg.connect_url, node_bridge_key) {
+            (Some(u), Some(k)) if cfg.bridge_enabled => Some((u.clone(), k)),
+            _ => None,
+        };
+        let f = Self::files_in(r, it.id)?;
+        if awaiting_result(it.stage) {
+            return Ok(match it.via {
+                Some(Via::Bridge) => bridge
+                    .map(|(u, _)| self.bridge_result(r, &u, it, None))
+                    .transpose()?,
+                _ => self
+                    .result_base()
+                    .and_then(|(b, pin)| self.result_poll(&b, pin, token, device, it, None)),
+            });
+        }
+        let Some(audio) = Self::audio_file_in(r, &f.hash) else {
+            it.stage = QueueStage::Failed;
+            it.detail = Some("the audio is no longer on this device".into());
+            return Ok(None);
+        };
+        if let Some((base, pin)) = direct {
+            let name = format!("{}.multipart", it.job);
+            let req = self.transcription_request(it, &f);
+            let file_name = audio
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "audio".into());
+            let mp =
+                upload::write_multipart(&req, &audio, &file_name, &f.mime, &self.staging(&name))
+                    .map_err(storage)?;
+            let mut headers = Self::auth_headers(token, device);
+            headers.push(header("Content-Type", mp.content_type));
+            headers.push(header(IDEMPOTENCY_KEY, it.job.clone()));
+            if let Some(w) = wants(&req) {
+                headers.push(header(WANTS_HEADER, w));
+            }
+            it.stage = QueueStage::Uploading;
+            it.via = Some(Via::Direct);
+            it.blocked = None;
+            return Ok(Some(TransferRequest {
+                transfer_id: format!("up:{}", it.id),
+                purpose: TransferPurpose::Transcription,
+                item_id: Some(it.id),
+                method: "POST".into(),
+                url: format!("{base}{TRANSCRIPTIONS}"),
+                headers,
+                body_file: Some(self.staging(&name).to_string_lossy().into_owned()),
+                pinned_sha256: pin,
+                not_before_ms: None,
+            }));
+        }
+        if let Some((connect, key)) = bridge {
+            let name = format!("{}.nvb", it.job);
+            let mut req = self.transcription_request(it, &f);
+            // the node answers into the app's mailbox, not over HTTP
+            req.r#async = true;
+            // the node runs it as this paired client: device id plus a
+            // proof of the token, inside the sealed header
+            let head = UploadHeader {
+                version: bridge::UPLOAD_VERSION,
+                client: bridge::ClientProof {
+                    device: device.to_string(),
+                    proof: String::new(),
+                },
+                request: req,
+                mime: f.mime.clone(),
+                file_name: audio.file_name().map(|n| n.to_string_lossy().into_owned()),
+                reply_key: fingerprint_hex(&self.reply()?.public()),
+                reply_mailbox: bridge_mailbox(&self.reply()?.public()),
+            };
+            bridge::seal_upload_file(&key, &head, token, &audio, &self.staging(&name)).map_err(
+                |e| MobileError::Crypto {
+                    message: e.to_string(),
+                },
+            )?;
+            it.stage = QueueStage::Uploading;
+            it.via = Some(Via::Bridge);
+            it.blocked = None;
+            return Ok(Some(TransferRequest {
+                transfer_id: format!("bup:{}", it.id),
+                purpose: TransferPurpose::BridgeUpload,
+                item_id: Some(it.id),
+                method: "PUT".into(),
+                url: format!(
+                    "{}{}",
+                    connect.trim_end_matches('/'),
+                    bridge_path(
+                        &bridge_mailbox(&key),
+                        &bridge::object_name(&it.job, BridgeObjectKind::Upload)
+                    )
+                ),
+                headers: vec![header("Content-Type", "application/octet-stream")],
+                body_file: Some(self.staging(&name).to_string_lossy().into_owned()),
+                pinned_sha256: None,
+                not_before_ms: None,
+            }));
+        }
+        it.blocked = Some(
+            self.last_block
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or(match route {
+                    Some(_) => BlockReason::ForegroundOnly,
+                    None => BlockReason::NodeOffline,
+                }),
+        );
+        Ok(None)
+    }
+
+    /// Next piece of each blob the node asked for.
+    fn plan_blobs(
+        &self,
+        r: &Replica<SqliteStore>,
+        token: &str,
+        device: &str,
+        in_flight: &[String],
+        cond: &NetworkConditions,
+        rules: &UploadRules,
+    ) -> Result<Vec<TransferRequest>, MobileError> {
+        let Some(route) = self.route() else {
+            return Ok(Vec::new());
+        };
+        let Some(base) = route.base_url.clone() else {
+            return Ok(Vec::new());
+        };
+        if !rules.sync_audio || !route.roles.contains(&Role::Collection) {
+            return Ok(Vec::new());
+        }
+        let want: Vec<BlobHash> = store::kv_get(conn(r), "want_blobs")
+            .map_err(storage)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for hash in want {
+            let h = hash.to_string();
+            if in_flight
+                .iter()
+                .any(|t| t.starts_with(&format!("blob:{h}:")))
+            {
+                continue;
+            }
+            let row: Option<(Option<String>, i64, i64)> = conn(r)
+                .query_row(
+                    "SELECT path, size, sent FROM m_audio WHERE hash = ?1",
+                    [&h],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(storage)?;
+            let Some((Some(path), size, sent)) = row else {
+                continue;
+            };
+            let (size, sent) = (size as u64, sent as u64);
+            let probe = QueueItem {
+                sent,
+                ..queue::blob_probe(size)
+            };
+            if queue::rule_block(&probe, rules, cond).is_some() {
+                continue;
+            }
+            let Some(&(start, end)) = upload::chunks_from(sent, size).first() else {
+                continue;
+            };
+            let name = format!("{h}.{start}");
+            upload::write_chunk(
+                std::path::Path::new(&path),
+                start,
+                end,
+                &self.staging(&name),
+            )
+            .map_err(storage)?;
+            let mut headers = Self::auth_headers(token, device);
+            headers.push(header(UPLOAD_OFFSET, start.to_string()));
+            headers.push(header(UPLOAD_LENGTH, size.to_string()));
+            headers.push(header("Content-Type", "application/octet-stream"));
+            let not_before_ms = self
+                .blob_retry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&h)
+                .map(|&(_, at)| at)
+                .filter(|at| *at > now_ms());
+            out.push(TransferRequest {
+                transfer_id: format!("blob:{h}:{start}"),
+                purpose: TransferPurpose::BlobChunk,
+                item_id: None,
+                method: "PUT".into(),
+                url: format!("{base}{}", blob_path(&hash)),
+                headers,
+                body_file: Some(self.staging(&name).to_string_lossy().into_owned()),
+                pinned_sha256: route.pinned_sha256.clone(),
+                not_before_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    /// A piece of a blob upload failed: the next one waits, longer each
+    /// time, instead of going out again with the next pump at once.
+    fn blob_failed(&self, hash: &str) {
+        let mut m = self.blob_retry.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(hash.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = now_ms() + queue::backoff_ms(e.0);
+    }
+
+    /// Handles a job report (upload answer or poll answer).
+    fn take_job(
+        &self,
+        r: &mut Replica<SqliteStore>,
+        it: &mut QueueItem,
+        job: Job,
+        out: &mut TransferOutcome,
+    ) -> Result<(), MobileError> {
+        if it.stage == QueueStage::Transcribed {
+            // a second report of the end (two polls crossed, or an upload
+            // answer after the poll's): the transcript is filed already
+            return Ok(());
+        }
+        let stage = apply_job(it, &job);
+        it.retry_at_ms = None;
+        match stage {
+            QueueStage::Transcribed => {
+                conn(r)
+                    .execute(
+                        "UPDATE m_queue SET result = ?2 WHERE id = ?1",
+                        params![it.id, serde_json::to_string(&job).map_err(storage)?],
+                    )
+                    .map_err(storage)?;
+                Self::save_item(r, it)?;
+                if Self::settle_results(r, &it.recording)? {
+                    let title = r
+                        .recording(uid(&it.recording)?)
+                        .map_err(storage)?
+                        .and_then(|s| s.title().map(str::to_string));
+                    out.notice = Some(Notice {
+                        kind: NoticeKind::TranscriptReady,
+                        recording: it.recording.clone(),
+                        title,
+                    });
+                    out.sync_suggested = true;
+                }
+            }
+            QueueStage::Failed => {
+                out.notice = Some(Notice {
+                    kind: NoticeKind::JobFailed,
+                    recording: it.recording.clone(),
+                    title: None,
+                });
+            }
+            _ => {
+                let not_before = job
+                    .retry_after_s
+                    .filter(|s| *s > 0)
+                    .map(|s| now_ms() + s as u64 * 1000);
+                out.follow_up.extend(self.follow_poll(r, it, not_before)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a result from the app's bridge mailbox. It must be sealed by the
+    /// paired node's bridge key, bound to this item's job and object name,
+    /// carry that job, and arrive while the item still waits for it; a
+    /// swapped, forged or replayed result is refused and changes nothing.
+    fn open_bridge_result(
+        &self,
+        r: &Replica<SqliteStore>,
+        it: &QueueItem,
+        body: &[u8],
+    ) -> Result<Job, MobileError> {
+        let crypto = |message: String| MobileError::Crypto { message };
+        if !awaiting_result(it.stage) {
+            return Err(crypto(format!(
+                "bridge result for job {} that is not waiting for one",
+                it.job
+            )));
+        }
+        let node_key = Self::stored_ticket_in(r)?
+            .and_then(|(t, _)| t.bridge_key)
+            .ok_or_else(|| crypto("the paired node has no bridge key".into()))?;
+        let plain = bridge::open_result(self.reply()?, &node_key, &it.job, body)
+            .map_err(|e| crypto(e.to_string()))?;
+        let job: Job = serde_json::from_slice(&plain)
+            .map_err(|e| crypto(format!("result does not parse: {e}")))?;
+        if job.id.to_string() != it.job {
+            return Err(crypto(format!(
+                "bridge result is for job {}, not {}",
+                job.id, it.job
+            )));
+        }
+        Ok(job)
+    }
+
+    /// Where the result of a direct upload is asked for: the current route
+    /// when it has an address; with no route at all (the app was suspended,
+    /// or a transfer failed) the direct way that worked last, since the job
+    /// lives on that node. Over an iroh route there is none: the foreground
+    /// asks through the core ([`NurVoiceCore::refresh_jobs`]).
+    fn result_base(&self) -> Option<(String, Option<String>)> {
+        match self.route() {
+            Some(info) => info.base_url.map(|b| (b, info.pinned_sha256)),
+            None => self
+                .last_direct
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    fn follow_poll(
+        &self,
+        r: &Replica<SqliteStore>,
+        it: &QueueItem,
+        not_before: Option<u64>,
+    ) -> Result<Option<TransferRequest>, MobileError> {
+        Ok(match it.via {
+            Some(Via::Bridge) => self
+                .config()
+                .connect_url
+                .map(|u| self.bridge_result(r, &u, it, not_before))
+                .transpose()?,
+            _ => {
+                let Some((base, pin)) = self.result_base() else {
+                    return Ok(None);
+                };
+                let t = self.active_ticket_in(r)?.ok_or(MobileError::NotPaired)?;
+                self.result_poll(
+                    &base,
+                    pin,
+                    &t.token,
+                    &r.device().to_string(),
+                    it,
+                    not_before,
+                )
+            }
+        })
+    }
+
+    /// A non-2xx answer to an upload or a poll.
+    fn http_failure(
+        it: &mut QueueItem,
+        status: u16,
+        body: &[u8],
+        retry_after: Option<u64>,
+        out: &mut TransferOutcome,
+    ) {
+        let message = api_message(body);
+        it.detail = Some(message);
+        match status {
+            401 | 403 => {
+                it.blocked = Some(BlockReason::TokenInvalid);
+                out.notice = Some(Notice {
+                    kind: NoticeKind::PairAgain,
+                    recording: it.recording.clone(),
+                    title: None,
+                });
+            }
+            413 | 415 | 400 => {
+                it.stage = QueueStage::Failed;
+                out.notice = Some(Notice {
+                    kind: NoticeKind::JobFailed,
+                    recording: it.recording.clone(),
+                    title: None,
+                });
+            }
+            429 | 503 => {
+                it.blocked = Some(BlockReason::NodeBusy);
+                it.retry_at_ms = Some(now_ms() + retry_after.unwrap_or(30) * 1000);
+            }
+            _ => {
+                it.attempts += 1;
+                it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+            }
+        }
+    }
+}
+
+#[uniffi::export]
+impl NurVoiceCore {
+    /// Queues every track of a recording that has no job yet. `urgent`
+    /// goes first here and asks the node for the urgent class.
+    pub fn enqueue_transcription(
+        &self,
+        recording: String,
+        urgent: bool,
+        language: Option<String>,
+    ) -> Result<Vec<QueueItem>, MobileError> {
+        let rec = uid(&recording)?;
+        let r = self.lock();
+        let s = r
+            .recording(rec)
+            .map_err(storage)?
+            .ok_or_else(|| MobileError::NotFound {
+                message: format!("recording {recording}"),
+            })?;
+        let db = conn(&r);
+        let now = now_ms() as i64;
+        let kind = s.created.as_ref().map(|c| crate::app::kind_str(c.kind));
+        let mut ids = Vec::new();
+        for (tid, t) in &s.tracks {
+            let exists: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM m_queue WHERE track = ?1
+                     AND stage NOT IN ('failed', 'cancelled')",
+                    [tid.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if exists > 0 {
+                continue;
+            }
+            db.execute(
+                "INSERT INTO m_queue (job, recording, track, hash, mime, size, offset_ms, kind,
+                    language, urgent, stage, created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'recorded', ?11, ?11)",
+                params![
+                    JobId::new().to_string(),
+                    recording,
+                    tid.to_string(),
+                    t.blob.hash.to_string(),
+                    t.blob.mime,
+                    t.blob.size as i64,
+                    t.offset_ms,
+                    kind,
+                    language,
+                    urgent,
+                    now
+                ],
+            )
+            .map_err(storage)?;
+            ids.push(db.last_insert_rowid());
+        }
+        ids.into_iter().map(|id| Self::item_in(&r, id)).collect()
+    }
+
+    /// The queue, open items first (urgent, then oldest), then the rest
+    /// newest first.
+    pub fn queue(&self, include_finished: bool) -> Result<Vec<QueueItem>, MobileError> {
+        let r = self.lock();
+        let db = conn(&r);
+        let mut st = db
+            .prepare(&format!("{ITEM_SELECT} ORDER BY id"))
+            .map_err(storage)?;
+        let mut all: Vec<QueueItem> = st
+            .query_map([], item_row)
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?;
+        let (mut open, mut done): (Vec<_>, Vec<_>) =
+            all.drain(..).partition(|i| queue::is_open(i.stage));
+        open.sort_by(queue::upload_order);
+        done.sort_by_key(|i| std::cmp::Reverse(i.updated_ms));
+        if include_finished {
+            open.extend(done);
+        }
+        Ok(open)
+    }
+
+    pub fn set_urgent(&self, item: i64, urgent: bool) -> Result<QueueItem, MobileError> {
+        let r = self.lock();
+        let mut it = Self::item_in(&r, item)?;
+        it.urgent = urgent;
+        Self::save_item(&r, &it)?;
+        Ok(it)
+    }
+
+    /// Tries a failed or waiting item again now.
+    pub fn retry(&self, item: i64) -> Result<QueueItem, MobileError> {
+        let r = self.lock();
+        let mut it = Self::item_in(&r, item)?;
+        if matches!(it.stage, QueueStage::Failed | QueueStage::Cancelled) {
+            it.stage = QueueStage::Recorded;
+            it.sent = 0;
+        }
+        it.retry_at_ms = None;
+        it.blocked = None;
+        Self::save_item(&r, &it)?;
+        self.planned.forget_item(item);
+        Ok(it)
+    }
+
+    /// Stops an item on the phone. A job the node may hold already is
+    /// cancelled there too when a route exists (without waiting for it;
+    /// with no route the node finishes it, and its result is kept).
+    pub fn cancel(&self, item: i64) -> Result<QueueItem, MobileError> {
+        let r = self.lock();
+        let mut it = Self::item_in(&r, item)?;
+        let on_node = matches!(
+            it.stage,
+            QueueStage::Uploading | QueueStage::Waiting | QueueStage::Transcribing
+        ) && it.via != Some(Via::Bridge);
+        it.stage = QueueStage::Cancelled;
+        it.blocked = None;
+        Self::save_item(&r, &it)?;
+        let device = r.device();
+        drop(r);
+        let link = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let (true, Some(link), Ok(job)) = (on_node, link, JobId::parse(&it.job)) {
+            let path = nurvoice_proto::endpoints::job_path(&job);
+            runtime().spawn(async move {
+                match link.json(Method::DELETE, &path, device, None).await {
+                    Ok(a) if a.status.is_success() || a.status == 404 => {}
+                    Ok(a) => log::info!("cancel of job {job} on the node: {}", a.status),
+                    Err(e) => log::info!("cancel of job {job} on the node: {e}"),
+                }
+            });
+        }
+        self.planned.forget_item(item);
+        self.remove_staging(&format!("{}.multipart", it.job));
+        self.remove_staging(&format!("{}.nvb", it.job));
+        Ok(it)
+    }
+
+    /// Asks the node how each item it holds stands (no waiting), over the
+    /// current way, iroh included, and takes the answers in: finished
+    /// results land in the archive, a job the node forgot goes back to be
+    /// sent again. For the foreground, where the background session cannot
+    /// poll (an iroh route), and after the app was suspended. Items the
+    /// archive already has the result of are closed first.
+    pub async fn refresh_jobs(self: Arc<Self>) -> Result<Vec<TransferOutcome>, MobileError> {
+        let this = self.clone();
+        runtime()
+            .spawn(async move { this.refresh_jobs_inner().await })
+            .await
+            .map_err(|e| MobileError::Network {
+                message: e.to_string(),
+            })?
+    }
+
+    /// Applies the upload rules and the route's state to the open items, so
+    /// the list shows why each one waits.
+    pub fn evaluate_queue(
+        &self,
+        conditions: NetworkConditions,
+    ) -> Result<Vec<QueueItem>, MobileError> {
+        *self.conditions.lock().unwrap_or_else(|e| e.into_inner()) = Some(conditions.clone());
+        let paired = self.active_ticket().is_ok();
+        let route_block = *self.last_block.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.lock();
+        Self::settle_from_archive(&r)?;
+        let rules = Self::rules_in(&r);
+        let items: Vec<QueueItem> = {
+            let db = conn(&r);
+            let mut st = db
+                .prepare(&format!(
+                    "{ITEM_SELECT} WHERE stage IN ('recorded', 'uploading', 'waiting', 'transcribing')"
+                ))
+                .map_err(storage)?;
+            st.query_map([], item_row)
+                .map_err(storage)?
+                .collect::<Result<_, _>>()
+                .map_err(storage)?
+        };
+        let mut out = Vec::new();
+        for mut it in items {
+            it.blocked = if !paired {
+                Some(BlockReason::NotPaired)
+            } else if needs_upload(it.stage) {
+                queue::rule_block(&it, &rules, &conditions).or(route_block)
+            } else if conditions.network == NetworkKind::None {
+                Some(BlockReason::NoNetwork)
+            } else {
+                route_block.filter(|b| *b != BlockReason::NodeBusy)
+            };
+            Self::save_item(&r, &it)?;
+            out.push(it);
+        }
+        out.sort_by(queue::upload_order);
+        Ok(out)
+    }
+
+    /// What the app should start on its background session now. Pass the
+    /// `taskDescription`s of the tasks still running so nothing starts
+    /// twice (they survive an app relaunch). Transfers this core planned a
+    /// moment ago count as running too, so two pumps at once (each listing
+    /// the session's tasks before the other started its own) neither plan
+    /// the same upload twice nor use up `limit` with duplicates. Call it
+    /// again whenever a transfer ends: `limit` caps each call, and the
+    /// items left over wait for the next one.
+    pub fn next_transfers(
+        &self,
+        conditions: NetworkConditions,
+        in_flight: Vec<String>,
+        limit: u32,
+    ) -> Result<Vec<TransferRequest>, MobileError> {
+        let ticket = match self.active_ticket() {
+            Ok(t) => t,
+            Err(MobileError::NotPaired) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let items = self.evaluate_queue(conditions.clone())?;
+        let r = self.lock();
+        let rules = Self::rules_in(&r);
+        let device = r.device().to_string();
+        let now = now_ms();
+        let in_flight = self.planned.busy(&in_flight, now);
+        let mut out = Vec::new();
+        for mut it in items {
+            if out.len() >= limit.max(1) as usize {
+                break;
+            }
+            let busy = in_flight.iter().any(|t| {
+                t.split(':').nth(1).and_then(|n| n.parse::<i64>().ok()) == Some(it.id)
+                    && !t.starts_with("blob:")
+                    && !t.starts_with("dl:")
+            });
+            if busy {
+                continue;
+            }
+            // pair again, or a certificate that changed: no try helps
+            if it.blocked.is_some_and(queue::needs_user) {
+                continue;
+            }
+            // a try that has to wait goes to the session with its start
+            // time, so it runs then even when nothing else wakes the app
+            let later = it.retry_at_ms.filter(|t| *t > now);
+            if needs_upload(it.stage) && queue::rule_block(&it, &rules, &conditions).is_some() {
+                continue;
+            }
+            if conditions.network == NetworkKind::None {
+                continue;
+            }
+            let before = it.clone();
+            let mut planned =
+                self.plan_item(&r, &mut it, &ticket.token, &device, ticket.bridge_key)?;
+            if let Some(at) = later {
+                if let Some(p) = planned.as_mut() {
+                    p.not_before_ms = Some(at);
+                }
+                // not being sent before its time: the item still waits
+                if needs_upload(before.stage) && planned.is_some() {
+                    it.stage = before.stage;
+                }
+            }
+            if it != before {
+                Self::save_item(&r, &it)?;
+            }
+            out.extend(planned);
+        }
+        out.extend(self.plan_blobs(&r, &ticket.token, &device, &in_flight, &conditions, &rules)?);
+        self.planned.add(&out, now);
+        Ok(out)
+    }
+
+    /// Takes the answer of a finished background transfer.
+    pub fn transfer_finished(
+        &self,
+        transfer_id: String,
+        response: TransferResponse,
+    ) -> Result<TransferOutcome, MobileError> {
+        self.planned.done(&transfer_id);
+        let out = self.take_answer(transfer_id, response)?;
+        self.planned.add(&out.follow_up, now_ms());
+        Ok(out)
+    }
+
+    /// A transfer ended without an HTTP answer (no network, timeout, TLS
+    /// pin mismatch). `pin_mismatch` marks the node as untrusted.
+    pub fn transfer_failed(
+        &self,
+        transfer_id: String,
+        error: String,
+        pin_mismatch: bool,
+    ) -> Result<Option<QueueItem>, MobileError> {
+        self.planned.done(&transfer_id);
+        let Some((kind, rest)) = transfer_id.split_once(':') else {
+            return Err(invalid(format!("unknown transfer {transfer_id}")));
+        };
+        if kind == "blob" {
+            if let Some((hash, _)) = rest.split_once(':') {
+                self.blob_failed(hash);
+            }
+            return Ok(None);
+        }
+        if !matches!(kind, "up" | "res" | "bup" | "bres") {
+            return Ok(None);
+        }
+        if pin_mismatch {
+            *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(BlockReason::FingerprintMismatch);
+        }
+        let id: i64 = rest.parse().map_err(invalid)?;
+        let r = self.lock();
+        let mut it = Self::item_in(&r, id)?;
+        if it.stage == QueueStage::Cancelled {
+            return Ok(Some(it));
+        }
+        if needs_upload(it.stage) {
+            it.stage = QueueStage::Recorded;
+        }
+        it.detail = Some(error);
+        it.attempts += 1;
+        it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+        it.blocked = Some(if pin_mismatch {
+            BlockReason::FingerprintMismatch
+        } else {
+            BlockReason::NodeOffline
+        });
+        Self::save_item(&r, &it)?;
+        drop(r);
+        // the route is stale; the next connect finds a new one
+        *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(Some(it))
+    }
+
+    /// A download of a recording's audio (a PC recording heard on the go,
+    /// or audio freed from the phone). `None` without a direct route; then
+    /// [`Self::fetch_audio`] brings it over iroh.
+    pub fn audio_download(&self, hash: String) -> Result<Option<TransferRequest>, MobileError> {
+        let h = BlobHash::parse(&hash).map_err(invalid)?;
+        let Some(route) = self.route() else {
+            return Ok(None);
+        };
+        let Some(base) = route.base_url else {
+            return Ok(None);
+        };
+        let t = self.active_ticket()?;
+        Ok(Some(TransferRequest {
+            transfer_id: format!("dl:{h}"),
+            purpose: TransferPurpose::BlobDownload,
+            item_id: None,
+            method: "GET".into(),
+            url: format!("{base}{BLOBS_PREFIX}{h}"),
+            headers: Self::auth_headers(&t.token, &self.device_id()),
+            body_file: None,
+            pinned_sha256: route.pinned_sha256,
+            not_before_ms: None,
+        }))
+    }
+
+    /// Fetches a recording's audio over the current route, iroh included,
+    /// into `dir` (the app's cache) and answers the local file to play.
+    /// For when [`Self::audio_download`] has no direct route to stream
+    /// from. Audio already in the archive answers its archive file; a file
+    /// fetched earlier into `dir` is used again. The download must match
+    /// the track's size and hash; a partial or wrong file is removed.
+    pub async fn fetch_audio(
+        self: Arc<Self>,
+        hash: String,
+        dir: String,
+        progress: Option<Arc<dyn FetchProgress>>,
+    ) -> Result<String, MobileError> {
+        let this = self.clone();
+        runtime()
+            .spawn(async move {
+                this.fetch_audio_inner(&hash, Path::new(&dir), progress)
+                    .await
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .await
+            .map_err(|e| MobileError::Network {
+                message: e.to_string(),
+            })?
+    }
+
+    /// A live dictation for the active node: the phone as a radio
+    /// microphone. The app streams the multipart body itself (chunked)
+    /// to `/v1/audio/transcriptions` and reads the answer; nothing is
+    /// queued or archived here. `None` without a direct route (the
+    /// background session and the stream cannot use iroh).
+    pub fn live_dictation(&self) -> Result<Option<TransferRequest>, MobileError> {
+        let Some(route) = self.route() else {
+            return Ok(None);
+        };
+        let Some(base) = route.base_url else {
+            return Ok(None);
+        };
+        let t = self.active_ticket()?;
+        Ok(Some(TransferRequest {
+            transfer_id: format!("live:{}", now_ms()),
+            purpose: TransferPurpose::Live,
+            item_id: None,
+            method: "POST".into(),
+            url: format!("{base}{TRANSCRIPTIONS}"),
+            headers: Self::auth_headers(&t.token, &self.device_id()),
+            body_file: None,
+            pinned_sha256: route.pinned_sha256,
+            not_before_ms: None,
+        }))
+    }
+
+    /// Uploads one item now over the current route (any way, iroh
+    /// included) and returns it with the node's job state.
+    pub async fn upload_now(self: Arc<Self>, item: i64) -> Result<QueueItem, MobileError> {
+        let this = self.clone();
+        runtime()
+            .spawn(async move { this.upload_now_inner(item).await })
+            .await
+            .map_err(|e| MobileError::Network {
+                message: e.to_string(),
+            })?
+    }
+
+    /// Asks the node for an item's result, waiting up to `wait_s` seconds.
+    pub async fn poll_result(
+        self: Arc<Self>,
+        item: i64,
+        wait_s: u32,
+    ) -> Result<TransferOutcome, MobileError> {
+        let this = self.clone();
+        runtime()
+            .spawn(async move { this.poll_inner(item, wait_s).await })
+            .await
+            .map_err(|e| MobileError::Network {
+                message: e.to_string(),
+            })?
+    }
+}
+
+impl NurVoiceCore {
+    /// Closes open items whose job the archive already holds the result of:
+    /// the node files a job's transcript under an id made from the job id
+    /// (`job_uid`), and sync brings it here, also when the result long
+    /// poll never came back (app suspended, iroh only). Returns how many
+    /// items it closed.
+    pub(crate) fn settle_from_archive(r: &Replica<SqliteStore>) -> Result<usize, MobileError> {
+        let open: Vec<(i64, String, String)> = {
+            let db = conn(r);
+            let mut st = db
+                .prepare(
+                    "SELECT id, job, recording FROM m_queue
+                     WHERE stage IN ('recorded', 'uploading', 'waiting', 'transcribing')",
+                )
+                .map_err(storage)?;
+            st.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(storage)?
+                .collect::<Result<_, _>>()
+                .map_err(storage)?
+        };
+        let mut closed = 0;
+        for (id, job, recording) in open {
+            let (Ok(job), Ok(rec)) = (JobId::parse(&job), Uid::parse(&recording)) else {
+                continue;
+            };
+            let Some(state) = r.recording(rec).map_err(storage)? else {
+                continue;
+            };
+            let job = Uid::from_bytes(*job.as_bytes());
+            let done = ["transcript", "transcript of tracks"].iter().any(|label| {
+                state
+                    .transcripts
+                    .contains_key(&nurvoice_sync::job_uid(job, label))
+            });
+            if done {
+                conn(r)
+                    .execute(
+                        "UPDATE m_queue SET stage = 'transcribed', blocked = NULL,
+                             position = NULL, progress = NULL, retry_at_ms = NULL,
+                             detail = NULL, sent = size, updated_ms = ?2
+                         WHERE id = ?1",
+                        params![id, now_ms() as i64],
+                    )
+                    .map_err(storage)?;
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    }
+
+    async fn refresh_jobs_inner(&self) -> Result<Vec<TransferOutcome>, MobileError> {
+        let ids: Vec<i64> = {
+            let r = self.lock();
+            Self::settle_from_archive(&r)?;
+            let db = conn(&r);
+            let mut st = db
+                .prepare(
+                    "SELECT id FROM m_queue WHERE stage IN ('waiting', 'transcribing')
+                     AND (via IS NULL OR via = 'direct') ORDER BY id",
+                )
+                .map_err(storage)?;
+            st.query_map([], |row| row.get(0))
+                .map_err(storage)?
+                .collect::<Result<_, _>>()
+                .map_err(storage)?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            match self.poll_inner(id, 0).await {
+                Ok(o) => out.push(o),
+                // no way to the node: the others would fail the same way
+                Err(e @ (MobileError::Network { .. } | MobileError::Unreachable { .. })) => {
+                    if out.is_empty() {
+                        return Err(e);
+                    }
+                    break;
+                }
+                Err(e) => log::debug!("queue item {id}: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn upload_now_inner(&self, item: i64) -> Result<QueueItem, MobileError> {
+        let link = self.current_link().await?;
+        let (it, f, audio) = {
+            let r = self.lock();
+            let it = Self::item_in(&r, item)?;
+            let f = Self::files_in(&r, item)?;
+            let audio = Self::audio_file_in(&r, &f.hash).ok_or_else(|| MobileError::NotFound {
+                message: "the audio is no longer on this device".into(),
+            })?;
+            (it, f, audio)
+        };
+        if !needs_upload(it.stage) {
+            return Ok(it);
+        }
+        let req = self.transcription_request(&it, &f);
+        let name = format!("{}.multipart", it.job);
+        let file_name = audio
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "audio".into());
+        let mp = upload::write_multipart(&req, &audio, &file_name, &f.mime, &self.staging(&name))
+            .map_err(storage)?;
+        {
+            let r = self.lock();
+            let mut up = it.clone();
+            up.stage = QueueStage::Uploading;
+            up.via = Some(Via::Direct);
+            Self::save_item(&r, &up)?;
+        }
+        let device = self.device_id();
+        let mut extra = vec![(IDEMPOTENCY_KEY, it.job.clone()), (DEVICE_HEADER, device)];
+        if let Some(w) = wants(&req) {
+            extra.push((WANTS_HEADER, w.to_string()));
+        }
+        let sent = link
+            .post_file(
+                TRANSCRIPTIONS,
+                &mp.content_type,
+                &extra,
+                self.staging(&name),
+            )
+            .await;
+        let response = match sent {
+            Ok(a) => TransferResponse {
+                status: a.status.as_u16(),
+                headers: a
+                    .headers
+                    .iter()
+                    .filter_map(|(k, v)| Some(header(k.as_str(), v.to_str().ok()?)))
+                    .collect(),
+                body: Some(a.body.to_vec()),
+                body_file: None,
+            },
+            Err(e) => {
+                self.remove_staging(&name);
+                self.transfer_failed(format!("up:{item}"), e.to_string(), false)?;
+                return Err(e);
+            }
+        };
+        let out = self.transfer_finished(format!("up:{item}"), response)?;
+        out.item.ok_or_else(|| MobileError::NotFound {
+            message: format!("queue item {item}"),
+        })
+    }
+
+    async fn fetch_audio_inner(
+        &self,
+        hash: &str,
+        dir: &Path,
+        progress: Option<Arc<dyn FetchProgress>>,
+    ) -> Result<PathBuf, MobileError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let want = BlobHash::parse(hash).map_err(invalid)?;
+        let (blob, local) = {
+            let r = self.lock();
+            (Self::track_of(&r, &want)?, Self::audio_file_in(&r, hash))
+        };
+        if let Some(p) = local {
+            return Ok(p);
+        }
+        let (_, _, blob) = blob.ok_or_else(|| MobileError::NotFound {
+            message: format!("no track with audio {want}"),
+        })?;
+        if blob.size > AUDIO_FETCH_LIMIT {
+            return Err(invalid(format!(
+                "audio of {} bytes is more than the {AUDIO_FETCH_LIMIT} fetched",
+                blob.size
+            )));
+        }
+        let total = blob.size;
+        std::fs::create_dir_all(dir).map_err(storage)?;
+        let dst = dir.join(format!("{want}.{}", upload::extension_for(&blob.mime)));
+        // only a verified download is renamed to this name
+        if std::fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == total) {
+            return Ok(dst);
+        }
+        let link = self.current_link().await?;
+        let device = self.lock().device();
+        // `<hash>.part` collects the bytes over interrupted fetches; a
+        // second fetch of the same audio at the same time uses a file of
+        // its own and does not resume
+        let claim = PartClaim::take(dir.join(format!("{want}.part")));
+        let (part, resume) = match claim {
+            Some(c) => {
+                let p = c.0.clone();
+                (Partial { path: p, keep_bytes: true, _claim: Some(c) }, true)
+            }
+            None => (
+                Partial {
+                    path: dir.join(format!(
+                        "{want}.{}-{}.part",
+                        now_ms(),
+                        SEQ.fetch_add(1, Ordering::Relaxed)
+                    )),
+                    keep_bytes: false,
+                    _claim: None,
+                },
+                false,
+            ),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(!resume)
+            .read(true)
+            .write(true)
+            .open(&part.path)
+            .map_err(storage)?;
+        let from = if resume {
+            resume_from(&mut file, total).map_err(storage)?
+        } else {
+            None
+        };
+        let step = (total / 100).max(64 * 1024);
+        let mut told = from.as_ref().map_or(0, |r| r.have);
+        if let Some(p) = &progress {
+            p.progress(told, total);
+        }
+        let got = match from {
+            // every byte is there already: only the check below is left
+            Some(r) if r.have == total => Ok((r.hasher.finish(), total)),
+            from => {
+                link.download(device, &blob_path(&want), &mut file, total, from, |n| {
+                    if let Some(p) = &progress
+                        && (n - told >= step || n == total)
+                    {
+                        told = n;
+                        p.progress(n, total);
+                    }
+                })
+                .await
+            }
+        };
+        let (got, size) = match got {
+            Ok(v) => v,
+            Err(e) => {
+                if matches!(e, MobileError::Network { .. }) {
+                    // the route is stale; the next call finds a new one
+                    *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                return Err(e);
+            }
+        };
+        file.sync_all().map_err(storage)?;
+        drop(file);
+        if got != want || size != total {
+            // damaged: the next fetch starts from the first byte
+            let _ = std::fs::remove_file(&part.path);
+            return Err(invalid(format!(
+                "downloaded audio has hash {got} and {size} bytes, expected {want} and {total}"
+            )));
+        }
+        std::fs::rename(&part.path, &dst).map_err(storage)?;
+        Ok(dst)
+    }
+
+    async fn poll_inner(&self, item: i64, wait_s: u32) -> Result<TransferOutcome, MobileError> {
+        let link = self.current_link().await?;
+        let it = Self::item_in(&self.lock(), item)?;
+        let job = JobId::parse(&it.job).map_err(invalid)?;
+        let device = self.lock().device();
+        let a = link
+            .json(Method::GET, &job_result_path(&job, wait_s), device, None)
+            .await?;
+        let response = TransferResponse {
+            status: a.status.as_u16(),
+            headers: a
+                .headers
+                .iter()
+                .filter_map(|(k, v)| Some(header(k.as_str(), v.to_str().ok()?)))
+                .collect(),
+            body: Some(a.body.to_vec()),
+            body_file: None,
+        };
+        let mut out = self.transfer_finished(format!("res:{item}"), response)?;
+        // the foreground caller polls itself
+        out.follow_up.clear();
+        Ok(out)
+    }
+
+    /// What [`Self::transfer_finished`] does with the answer.
+    fn take_answer(
+        &self,
+        transfer_id: String,
+        response: TransferResponse,
+    ) -> Result<TransferOutcome, MobileError> {
+        let mut out = TransferOutcome {
+            item: None,
+            follow_up: Vec::new(),
+            notice: None,
+            sync_suggested: false,
+        };
+        let (kind, rest) = transfer_id
+            .split_once(':')
+            .ok_or_else(|| invalid(format!("unknown transfer {transfer_id}")))?;
+        let status = response.status;
+        let ok = (200..300).contains(&status);
+        let retry_after = header_u64(&response.headers, RETRY_AFTER);
+        match kind {
+            "up" | "res" | "bup" | "bres" => {
+                let id: i64 = rest.parse().map_err(invalid)?;
+                let body = match body_of(&response) {
+                    Ok(b) => b,
+                    // nothing a result can be: handled as one that does not open
+                    Err(e) if kind == "bres" => {
+                        log::warn!("bridge result: {e}");
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                };
+                let mut r = self.lock();
+                let mut it = Self::item_in(&r, id)?;
+                let new_gateway_key =
+                    matches!(kind, "bup" | "bres") && self.note_gateway_key(&r, &response.headers);
+                if it.stage == QueueStage::Cancelled {
+                    out.item = Some(it);
+                    return Ok(out);
+                }
+                match (kind, ok, status) {
+                    ("up", true, _) => {
+                        self.remove_staging(&format!("{}.multipart", it.job));
+                        it.sent = it.size;
+                        let job: Job =
+                            serde_json::from_slice(&body).map_err(|e| MobileError::Http {
+                                status,
+                                message: format!("unexpected answer: {e}"),
+                            })?;
+                        self.take_job(&mut r, &mut it, job, &mut out)?;
+                    }
+                    ("res", true, _) => {
+                        let job: Job =
+                            serde_json::from_slice(&body).map_err(|e| MobileError::Http {
+                                status,
+                                message: format!("unexpected answer: {e}"),
+                            })?;
+                        self.take_job(&mut r, &mut it, job, &mut out)?;
+                    }
+                    ("res", false, 404) => {
+                        // the node forgot the job (restart): upload again,
+                        // with the same job id, so nothing runs twice
+                        it.stage = QueueStage::Recorded;
+                        it.sent = 0;
+                        it.detail = Some("the node no longer knows the job".into());
+                    }
+                    ("bup", true, _) => {
+                        self.remove_staging(&format!("{}.nvb", it.job));
+                        it.sent = it.size;
+                        it.stage = QueueStage::Waiting;
+                        it.blocked = None;
+                        out.follow_up.extend(self.follow_poll(&r, &it, None)?);
+                    }
+                    ("bres", true, 200) => match self.open_bridge_result(&r, &it, &body) {
+                        Ok(job) => self.take_job(&mut r, &mut it, job, &mut out)?,
+                        // an item that waits for nothing: refused as before
+                        Err(e) if !awaiting_result(it.stage) => return Err(e),
+                        Err(e) => {
+                            // not the node's result (damaged, or put there
+                            // by someone else): the app keeps waiting and
+                            // asks again, a little later each time
+                            log::warn!("bridge result of job {}: {e}", it.job);
+                            it.attempts += 1;
+                            it.detail = Some("the result could not be read".into());
+                            let at = now_ms() + queue::backoff_ms(it.attempts);
+                            out.follow_up.extend(self.follow_poll(&r, &it, Some(at))?);
+                        }
+                    },
+                    ("bres", false, 401) => {
+                        // the gateway wants the mailbox owner's proof: at
+                        // once with the key it just named, else in a while
+                        let at = (!new_gateway_key).then(|| now_ms() + OWNER_RETRY_MS);
+                        out.follow_up.extend(self.follow_poll(&r, &it, at)?);
+                    }
+                    ("bres", _, 204 | 404 | 408) => {
+                        // nothing there yet: wait again
+                        out.follow_up.extend(self.follow_poll(&r, &it, None)?);
+                    }
+                    ("up" | "bup", false, 409) => {
+                        // the job id is taken by other content or another
+                        // client, so this upload never ran: a new id, again
+                        self.remove_staging(&format!("{}.multipart", it.job));
+                        self.remove_staging(&format!("{}.nvb", it.job));
+                        it.job = JobId::new().to_string();
+                        conn(&r)
+                            .execute(
+                                "UPDATE m_queue SET job = ?2 WHERE id = ?1",
+                                params![it.id, it.job],
+                            )
+                            .map_err(storage)?;
+                        it.stage = QueueStage::Recorded;
+                        it.sent = 0;
+                        it.detail = Some(api_message(&body));
+                        it.attempts += 1;
+                        it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+                    }
+                    (_, _, s) => {
+                        if needs_upload(it.stage) {
+                            it.stage = QueueStage::Recorded;
+                        }
+                        if matches!(kind, "up" | "res") && matches!(s, 401 | 403) {
+                            // the node no longer takes the token: every item
+                            // waits for pairing again, none is sent meanwhile
+                            *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(BlockReason::TokenInvalid);
+                        }
+                        Self::http_failure(&mut it, s, &body, retry_after, &mut out);
+                        if awaiting_result(it.stage)
+                            && it.blocked != Some(BlockReason::TokenInvalid)
+                        {
+                            out.follow_up
+                                .extend(self.follow_poll(&r, &it, it.retry_at_ms)?);
+                        }
+                    }
+                }
+                Self::save_item(&r, &it)?;
+                out.item = Some(Self::item_in(&r, id)?);
+            }
+            "blob" => {
+                let (hash, start) = rest
+                    .split_once(':')
+                    .ok_or_else(|| invalid(format!("unknown transfer {transfer_id}")))?;
+                self.remove_staging(&format!("{hash}.{start}"));
+                let r = self.lock();
+                let size: Option<i64> = conn(&r)
+                    .query_row("SELECT size FROM m_audio WHERE hash = ?1", [hash], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                    .map_err(storage)?;
+                let Some(size) = size else {
+                    return Ok(out);
+                };
+                let offset = match status {
+                    s if (200..300).contains(&s) => header_u64(&response.headers, UPLOAD_OFFSET)
+                        .unwrap_or_else(|| {
+                            let s: u64 = start.parse().unwrap_or(0);
+                            (s + upload::BLOB_CHUNK).min(size as u64)
+                        }),
+                    409 => header_u64(&response.headers, UPLOAD_OFFSET).unwrap_or(0),
+                    _ => {
+                        drop(r);
+                        self.blob_failed(hash);
+                        return Ok(out);
+                    }
+                };
+                self.blob_retry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(hash);
+                conn(&r)
+                    .execute(
+                        "UPDATE m_audio SET sent = ?2, on_node = (?2 >= size) WHERE hash = ?1",
+                        params![hash, offset as i64],
+                    )
+                    .map_err(storage)?;
+                if offset >= size as u64 {
+                    let mut want: Vec<BlobHash> = store::kv_get(conn(&r), "want_blobs")
+                        .map_err(storage)?
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                    want.retain(|h| h.to_string() != hash);
+                    store::kv_set(
+                        conn(&r),
+                        "want_blobs",
+                        Some(&serde_json::to_string(&want).map_err(storage)?),
+                    )
+                    .map_err(storage)?;
+                }
+            }
+            "dl" => {
+                if ok {
+                    let file = match (&response.body_file, &response.body) {
+                        (Some(f), _) => PathBuf::from(f),
+                        (None, Some(b)) => {
+                            let p = self.staging(&format!("{rest}.download"));
+                            std::fs::write(&p, b).map_err(storage)?;
+                            p
+                        }
+                        (None, None) => return Ok(out),
+                    };
+                    let hash = BlobHash::parse(rest).map_err(invalid)?;
+                    self.adopt_blob(hash, &file)?;
+                }
+            }
+            _ => return Err(invalid(format!("unknown transfer {transfer_id}"))),
+        }
+        Ok(out)
+    }
+}
+
+/// What the upload asks of the node ([`WANTS_HEADER`]): a gespräch wants
+/// speaker separation, so a router in front picks a node that has it.
+fn wants(req: &TranscriptionRequest) -> Option<&'static str> {
+    (req.kind == Some(nurvoice_proto::sync::RecordingKind::Meeting)).then_some(WANTS_SPEAKERS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nurvoice_proto::sync::RecordingKind;
+
+    #[test]
+    fn only_a_gespraech_wants_speaker_separation() {
+        let req = |kind| TranscriptionRequest {
+            kind,
+            ..Default::default()
+        };
+        assert_eq!(
+            wants(&req(Some(RecordingKind::Meeting))),
+            Some(WANTS_SPEAKERS)
+        );
+        assert_eq!(wants(&req(Some(RecordingKind::Memo))), None);
+        assert_eq!(wants(&req(None)), None);
+    }
+}

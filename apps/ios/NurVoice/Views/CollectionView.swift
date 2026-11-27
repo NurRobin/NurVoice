@@ -1,0 +1,439 @@
+import NurVoiceDesign
+import NurVoiceKit
+import SwiftUI
+
+/// "sammlung.": every recording once, right after the stop, with its way
+/// to the PC in the row. The status card opens "stand."; the filter
+/// options sit under the title, projects in the menu at the top.
+struct CollectionView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(RecordingController.self) private var recorder
+    @State private var filingRecording: RecordingSummary?
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationStack(path: $model.collectionPath) {
+            List {
+                kopf
+                    .listRowInsets(EdgeInsets(top: 0, leading: T.Raum.rand, bottom: 4, trailing: T.Raum.rand))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(T.canvas)
+                if model.recordings.isEmpty && !recorder.isRecording {
+                    leer
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(T.canvas)
+                }
+                ForEach(Tag.gruppen(model.recordings, laufend: recorder.isRecording), id: \.start) { tag in
+                    Section {
+                        if tag.laufend, let j = recorder.journal {
+                            LaufendeZeile(journal: j)
+                                .zeilenRahmen()
+                        }
+                        ForEach(tag.aufnahmen, id: \.id) { r in
+                            zeile(r)
+                        }
+                    } header: {
+                        Tageskopf(titel: tag.titel)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(T.canvas)
+            .navigationTitle("sammlung.")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { filterMenu }
+            }
+            .refreshable { await model.aktualisieren() }
+            .navigationDestination(for: CollectionRoute.self) { route in
+                Group {
+                    switch route {
+                    case .recording(let id): RecordingDetailScreen(recordingID: id)
+                    case .stand: StandView()
+                    case .geraet(let device):
+                        if let node = model.nodes.first(where: { $0.device == device }) { NodeDetail(node: node) }
+                    }
+                }
+                .environment(\.krumen, model.krumen(sammlung: route))
+            }
+            .sheet(item: $filingRecording) { r in
+                ProjectPicker(recording: r)
+            }
+        }
+    }
+
+    // MARK: head: status card and filter options
+
+    private var kopf: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                model.collectionPath.append(.stand)
+            } label: {
+                Statuskarte(led: model.routeLed, links: model.routeName, rechts: model.unterwegsText)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Zeigt, was gerade zum PC unterwegs ist.")
+            Optionen("Liste", auswahl: Binding(get: { model.filter }, set: { model.filter = $0 }),
+                     optionen: filterOptionen)
+        }
+        .padding(.top, 14)
+    }
+
+    private var filterOptionen: [(wert: CollectionFilter, text: String)] {
+        var o: [(wert: CollectionFilter, text: String)] = [(.inbox, "eingang"), (.all, "alle")]
+        switch model.filter {
+        case .project, .tag: o.append((model.filter, model.filter.title))
+        default: break
+        }
+        o.append((.trash, "papierkorb"))
+        return o
+    }
+
+    private var filterMenu: some View {
+        Menu {
+            Picker("Liste", selection: Binding(get: { model.filter }, set: { model.filter = $0 })) {
+                Label("Eingang", systemImage: "tray").tag(CollectionFilter.inbox)
+                Label("Alle", systemImage: "tray.full").tag(CollectionFilter.all)
+                ForEach(model.projects, id: \.self) { p in
+                    Label(p, systemImage: "folder").tag(CollectionFilter.project(p))
+                }
+                Label("Papierkorb", systemImage: "trash").tag(CollectionFilter.trash)
+            }
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+        }
+        .accessibilityLabel("Filter und Projekte")
+    }
+
+    private var leer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(model.filter == .inbox ? "eingang leer." : model.filter == .trash ? "papierkorb leer." : "nichts hier.")
+                .nvStil(.titelBlatt)
+                .foregroundStyle(T.ink)
+        }
+        .padding(.vertical, 40)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: rows
+
+    private func zeile(_ r: RecordingSummary) -> some View {
+        let item = model.wegItem(for: r.id)
+        return Button {
+            model.collectionPath.append(.recording(r.id))
+        } label: {
+            AufnahmeZeile(summary: r, item: item)
+        }
+        .buttonStyle(.zeile)
+        .zeilenRahmen()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(AufnahmeZeile.gesprochen(r, item: item))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityActions {
+            if let item, let l = model.weg(item).loesung {
+                Button(l.menueTitel) { model.loese(l, item) }
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: model.filter == .trash) { leadingActions(r) }
+        .swipeActions(edge: .trailing, allowsFullSwipe: model.filter != .trash) { trailingActions(r) }
+        .contextMenu { kontextmenue(r, item: item) }
+    }
+
+    @ViewBuilder
+    private func leadingActions(_ r: RecordingSummary) -> some View {
+        if model.filter == .trash {
+            Button("Wiederherstellen", systemImage: "arrow.uturn.backward") {
+                model.perform { try $0.restoreRecording(recording: r.id) }
+            }
+            .tint(T.gruen)
+        } else {
+            Button("Projekt", systemImage: "folder") { filingRecording = r }
+                .tint(T.aktion)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingActions(_ r: RecordingSummary) -> some View {
+        if model.filter == .trash {
+            // no full swipe here: this one cannot be undone
+            Button("Endgültig löschen", systemImage: "trash.slash", role: .destructive) {
+                model.perform { try $0.purgeRecording(recording: r.id) }
+            }
+            .tint(T.signal)
+        } else {
+            Button("Papierkorb", systemImage: "trash", role: .destructive) {
+                model.perform { try $0.deleteRecording(recording: r.id) }
+            }
+            .tint(T.signal)
+            if model.filter == .inbox {
+                // "erledigt": out of the inbox without a project name of its own
+                Button("Ablegen", systemImage: "archivebox") {
+                    model.perform { try $0.setProject(recording: r.id, project: "Archiv") }
+                }
+                // not ink: in dark mode ink is light grey under the white glyph
+                .tint(T.aktion)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func kontextmenue(_ r: RecordingSummary, item: QueueItem?) -> some View {
+        Button("Öffnen", systemImage: "doc.text") { model.collectionPath.append(.recording(r.id)) }
+        if let item {
+            let w = model.weg(item)
+            if let l = Weg.eigeneLoesung(w.loesung) {
+                Button(l.menueTitel, systemImage: "arrow.right.circle") { model.loese(l, item) }
+            }
+            if item.stage.key.isOpen {
+                Button(item.urgent ? "Nicht mehr eilig" : "Eilig", systemImage: "bolt") {
+                    model.setUrgent(item, !item.urgent)
+                }
+                Button(Weg.abbrechenTitel(item), systemImage: "xmark.circle", role: .destructive) { model.cancel(item) }
+            }
+            if Weg.erneutMoeglich(item) {
+                Button("Erneut versuchen", systemImage: "arrow.clockwise") { model.retry(item) }
+            }
+        }
+        Divider()
+        if model.filter == .trash {
+            Button("Wiederherstellen", systemImage: "arrow.uturn.backward") {
+                model.perform { try $0.restoreRecording(recording: r.id) }
+            }
+            Button("Endgültig löschen", systemImage: "trash.slash", role: .destructive) {
+                model.perform { try $0.purgeRecording(recording: r.id) }
+            }
+        } else {
+            Button("Projekt …", systemImage: "folder") { filingRecording = r }
+            if r.project == nil {
+                Button("Ablegen", systemImage: "archivebox") {
+                    model.perform { try $0.setProject(recording: r.id, project: "Archiv") }
+                }
+            }
+            Button("Papierkorb", systemImage: "trash", role: .destructive) {
+                model.perform { try $0.deleteRecording(recording: r.id) }
+            }
+        }
+    }
+}
+
+private extension View {
+    /// A list row of the collection: page margins, no system separator, a
+    /// 1 pt rule under it, canvas behind.
+    func zeilenRahmen() -> some View {
+        listRowInsets(EdgeInsets(top: 0, leading: T.Raum.rand, bottom: 0, trailing: T.Raum.rand))
+            .listRowSeparator(.hidden)
+            .listRowBackground(T.canvas)
+            .overlay(alignment: .bottom) { Linie() }
+    }
+}
+
+/// A day heading: HEUTE, GESTERN, MONTAG, 23. NOVEMBER, with a rule.
+private struct Tageskopf: View {
+    let titel: String
+
+    var body: some View {
+        Beschriftung(titel)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+            .overlay(alignment: .bottom) { Linie() }
+            .padding(.horizontal, T.Raum.rand)
+            .background(T.canvas)
+            .listRowInsets(EdgeInsets())
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// The recordings of one day, newest first.
+private struct Tag {
+    let start: Date
+    let titel: String
+    let aufnahmen: [RecordingSummary]
+    let laufend: Bool
+
+    static func gruppen(_ recordings: [RecordingSummary], laufend: Bool) -> [Tag] {
+        let cal = Calendar.current
+        let heute = cal.startOfDay(for: .now)
+        var tage: [Date: [RecordingSummary]] = [:]
+        for r in recordings { tage[cal.startOfDay(for: r.startedAt), default: []].append(r) }
+        if laufend, tage[heute] == nil { tage[heute] = [] }
+        return tage.keys.sorted(by: >).map { tag in
+            Tag(start: tag, titel: titel(tag, heute: heute, cal: cal),
+                aufnahmen: tage[tag]!.sorted { $0.startedMs > $1.startedMs },
+                laufend: laufend && tag == heute)
+        }
+    }
+
+    private static func titel(_ tag: Date, heute: Date, cal: Calendar) -> String {
+        let tage = cal.dateComponents([.day], from: tag, to: heute).day ?? 0
+        switch tage {
+        case 0: return "heute"
+        case 1: return "gestern"
+        case 2..<7: return tag.formatted(.dateTime.weekday(.wide).locale(Locale(identifier: "de_DE")))
+        default: return tag.formatted(.dateTime.day().month(.wide).locale(Locale(identifier: "de_DE")))
+        }
+    }
+}
+
+/// One recording as a row: time, title (title in 450 and the excerpt in
+/// muted, or the phone's preview text, or "noch kein text."), meta line,
+/// duration, and its way to the PC while it is on it.
+struct AufnahmeZeile: View {
+    let summary: RecordingSummary
+    let item: QueueItem?
+
+    var body: some View {
+        Eintrag(zeit: Self.zeit(summary),
+                meta: Self.meta(summary, ohneArt: !Self.hatText(summary))) {
+            titel
+        } rechts: {
+            Text(Format.duration(ms: summary.durationMs))
+                .nvStil(.feinZeit)
+                .monospacedDigit()
+                .foregroundStyle(T.faint)
+        } status: {
+            if let item { WegStatus(item: item) }
+        }
+    }
+
+    static func zeit(_ s: RecordingSummary) -> String {
+        s.startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    }
+
+    private static func leer(_ t: String?) -> Bool {
+        t?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+    }
+
+    static func hatText(_ s: RecordingSummary) -> Bool {
+        !leer(s.title) || !leer(s.excerpt)
+    }
+
+    @ViewBuilder
+    private var titel: some View {
+        if let t = summary.title, !Self.leer(t) {
+            (Text(t).font(Stil.textTitel.font).foregroundStyle(T.ink)
+                + Text(summary.excerpt.map { " " + $0 } ?? "").font(Stil.text.font).foregroundStyle(T.muted))
+                .lineSpacing(3)
+        } else if let e = summary.excerpt, !Self.leer(e) {
+            Text(e).nvStil(.text).foregroundStyle(T.ink)
+        } else {
+            // no text yet: what it is and when, so the row is never blank
+            Text("\((summary.kind?.key ?? .memo).title.lowercased()) von \(Self.zeit(summary))")
+                .nvStil(.text).foregroundStyle(T.muted)
+        }
+    }
+
+    static func meta(_ s: RecordingSummary, ohneArt: Bool = false) -> String? {
+        var teile = ohneArt ? [] : [(s.kind?.key ?? .memo).title.lowercased()]
+        if s.hasOnlyPreview { teile.append("vorab vom iphone") }
+        if let p = s.project { teile.append(p) }
+        if !s.tags.isEmpty { teile.append(s.tags.map { "#\($0)" }.joined(separator: " ")) }
+        if s.conflicts > 0 { teile.append(s.conflicts == 1 ? "1 konflikt" : "\(s.conflicts) konflikte") }
+        if !s.audioOnDevice { teile.append("audio am pc") }
+        return teile.isEmpty ? nil : teile.joined(separator: " · ")
+    }
+
+    /// What VoiceOver says for the row: title, kind, time, length, state.
+    static func gesprochen(_ s: RecordingSummary, item: QueueItem?) -> String {
+        var teile = [s.displayTitle, (s.kind?.key ?? .memo).title,
+                     s.startedAt.formatted(date: .omitted, time: .shortened),
+                     Anzeige.gesprochen(sekunden: Int(s.durationMs / 1000))]
+        if let item { teile.append(Weg(item).wort) }
+        return teile.joined(separator: ", ")
+    }
+}
+
+/// The recording that is running right now, on top of today.
+private struct LaufendeZeile: View {
+    @Environment(AppModel.self) private var model
+    @Environment(RecordingController.self) private var recorder
+    let journal: RecordingJournal
+
+    var body: some View {
+        Button {
+            model.tab = .record
+        } label: {
+            Eintrag(zeit: Date(timeIntervalSince1970: Double(journal.startedMs) / 1000)
+                        .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)),
+                    meta: journal.kind.title.lowercased()) {
+                Text("nimmt gerade auf …").nvStil(.text).foregroundStyle(T.faint)
+            } rechts: {
+                HStack(spacing: 7) {
+                    Led(.signal, .atmet)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Beschriftung(Format.duration(ms: recorder.recordedMs()), farbe: T.ink)
+                            .monospacedDigit()
+                    }
+                }
+            }
+        }
+        .buttonStyle(.zeile)
+        .accessibilityLabel("Nimmt gerade auf, \(journal.kind.title)")
+        .accessibilityHint("Öffnet die laufende Aufnahme.")
+    }
+}
+
+extension RecordingSummary: Identifiable {}
+
+struct SnippetText: View {
+    let snippet: Snippet
+
+    var body: some View {
+        snippet.runs.reduce(Text("")) { acc, run in
+            acc + (run.hit ? Text(run.text).foregroundStyle(T.ink).bold() : Text(run.text))
+        }
+    }
+}
+
+/// Files an inbox recording into a project (new or existing) and tags.
+struct ProjectPicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let recording: RecordingSummary
+    @State private var newProject = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        TextField("Name", text: $newProject)
+                            .nvStil(.text)
+                        Button("Ablegen") { file(newProject) }
+                            .buttonStyle(.textknopf)
+                            .disabled(newProject.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                } header: {
+                    Beschriftung("neues projekt")
+                }
+                Section {
+                    ForEach(model.projects, id: \.self) { p in
+                        Button(p) { file(p) }
+                            .nvStil(.text)
+                            .foregroundStyle(T.ink)
+                    }
+                } header: {
+                    Beschriftung("projekte")
+                }
+                if recording.project != nil {
+                    Button("Zurück in den Eingang") { file(nil) }
+                        .buttonStyle(.textknopf)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(T.paper)
+            .navigationTitle(recording.displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Abbrechen", role: .cancel) { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func file(_ project: String?) {
+        let p = project?.trimmingCharacters(in: .whitespaces)
+        model.perform { try $0.setProject(recording: recording.id, project: p?.isEmpty == true ? nil : p) }
+        dismiss()
+    }
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=NurVoice Connect: firewall rules that seal off the container bridge
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/srv/nurvoice-connect/bin/nurvoice-connect-firewall.sh br-nvconnect
+
+[Install]
+WantedBy=multi-user.target docker.service

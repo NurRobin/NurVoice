@@ -1,0 +1,267 @@
+name: release
+
+# A tag v0.1.0-rc1 (or v0.1.0) builds every package and puts them on a
+# release DRAFT: .deb, AppImage, the source archive with its PKGBUILD, the
+# Arch package built from that PKGBUILD, the Windows setup and zip
+# (experimental, untested) and SHA256SUMS. Nothing is published: a person reads the draft
+# and presses "Publish release". A release that is already published is
+# never touched again.
+# Actions are pinned to a commit, with the tag it was at in a comment: a tag
+# can be moved to other code, a commit cannot. What these jobs build is
+# signed and installed by the app, so nothing in them may change unseen.
+# For the same reason they build without a cache, and only ever the commit
+# of the tag the run was started on: the environment `release` approves
+# that ref, so a run by hand may not name another tag or a branch.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'existing tag to build the draft for (v0.1.0-rc1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      commit: ${{ steps.v.outputs.commit }}
+    steps:
+      - name: The run is on the tag it builds
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::$TAG is not a version tag"; exit 1 ;;
+          esac
+          if [ "$REF" != "refs/tags/$TAG" ]; then
+            echo "::error::started on $REF but asked to build $TAG: start the run on the tag itself (the environment approves that ref, nothing else is built)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Tag and Cargo.toml agree
+        id: v
+        run: |
+          # every later job builds this commit, not whatever the tag names by then
+          echo "commit=$(git rev-parse 'HEAD^{commit}')" >>"$GITHUB_OUTPUT"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          case "${TAG#v}" in
+            "$version"|"$version"-*) ;;
+            *) echo "::error::tag $TAG does not match version $version in Cargo.toml"; exit 1 ;;
+          esac
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    # glibc 2.39 and PipeWire 1.0: pipewire-rs 0.10 does not build against the
+    # PipeWire 0.3.48 headers of 22.04; the packages run where glibc >= 2.39
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang libclang-dev pkg-config libssl-dev patchelf \
+            libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
+            libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype-dev \
+            desktop-file-utils file
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Release build (CPU)
+        run: packaging/linux/build.sh
+      - name: .deb and AppImage
+        run: |
+          packaging/deb/build-deb.sh
+          packaging/appimage/build-appimage.sh
+          dpkg-deb --info target/packages/*.deb
+      - name: Source archive and PKGBUILD
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          src=target/packages/nurvoice-$VERSION.tar.gz
+          git archive --format=tar.gz --prefix="NurVoice-$VERSION/" -o "$src" HEAD
+          sum=$(sha256sum "$src" | cut -d' ' -f1)
+          sed -e "s/^_tag=.*/_tag=$TAG/" -e "s/^sha256sums=.*/sha256sums=('$sum')/" \
+            packaging/arch/PKGBUILD >target/packages/PKGBUILD
+          cp packaging/arch/nurvoice.install target/packages/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: target/packages/*
+          if-no-files-found: error
+
+  arch:
+    # builds the PKGBUILD from the source archive, as an Arch user would
+    needs: linux
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+          path: in
+      - name: makepkg
+        run: |
+          pacman -Syu --noconfirm --needed rust clang cmake git patchelf pipewire dbus libxkbcommon fontconfig freetype2 acl
+          useradd -m builder
+          install -d -o builder build
+          cp in/PKGBUILD in/nurvoice.install in/nurvoice-*.tar.gz build/
+          chown builder build/*
+          cd build && su builder -c 'makepkg --noconfirm'
+          ls -l ./*.pkg.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arch
+          path: build/*.pkg.tar.zst
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Vulkan SDK
+        shell: pwsh
+        run: packaging/windows/install-vulkan-sdk.ps1
+      - name: Release build (processor and Vulkan)
+        shell: pwsh
+        run: packaging/windows/build.ps1
+      - name: Zip (marked untested)
+        shell: pwsh
+        run: packaging/windows/make-zip.ps1 -Suffix untested
+      - name: Setup (Inno Setup 6, preinstalled on the runner image)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version=6.7.1 --no-progress -y }
+          packaging/windows/make-setup.ps1 -Suffix untested
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: |
+            target/packages/*.zip
+            target/packages/*-Setup.exe
+          if-no-files-found: error
+
+  draft:
+    needs: [version, linux, arch, windows]
+    runs-on: ubuntu-24.04
+    # holds the secret NURVOICE_RELEASE_MINISIGN_KEY (release key, tags only)
+    # and, if the key has a password, NURVOICE_RELEASE_MINISIGN_PASSWORD
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+      - name: The tag still names the commit that was built
+        env:
+          COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          git fetch --no-tags --depth 1 origin "refs/tags/$TAG"
+          now=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          here=$(git rev-parse --verify 'HEAD^{commit}')
+          if [ "$now" != "$COMMIT" ] || [ "$here" != "$COMMIT" ]; then
+            echo "::error::tag $TAG is at $now, the packages were built from $COMMIT (checked out: $here): nothing is signed"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: in
+      - name: Files and checksums
+        run: |
+          mkdir out
+          find in -type f -exec cp {} out/ \;
+          (cd out && sha256sum -- * >SHA256SUMS)
+          cat out/SHA256SUMS
+      - name: Signature with the release key
+        # the app installs a stable or beta release only with this signature;
+        # the dev key (dev.yml) is never accepted for them
+        env:
+          MINISIGN_KEY: ${{ secrets.NURVOICE_RELEASE_MINISIGN_KEY }}
+          # optional: the password of the key, when the key has one
+          MINISIGN_PASSWORD: ${{ secrets.NURVOICE_RELEASE_MINISIGN_PASSWORD }}
+        run: |
+          if [ -z "$MINISIGN_KEY" ]; then
+            # a draft without the signature could be published by mistake;
+            # the app would refuse it, and nobody could tell it from a forgery
+            echo "::error::secret NURVOICE_RELEASE_MINISIGN_KEY (environment release) is not set: no SHA256SUMS.minisig, no draft"
+            exit 1
+          fi
+          sudo apt-get install -y --no-install-recommends minisign
+          umask 077
+          key=$(mktemp)
+          printf '%s\n' "$MINISIGN_KEY" >"$key"
+          pub=$(sed -n 's/^pub const PUBLIC_KEY: &str = "\(.*\)";/\1/p' crates/nurvoice-models/src/update.rs)
+          if [ -n "$MINISIGN_PASSWORD" ]; then
+            # minisign reads the password from standard input when that is no terminal
+            printf '%s\n' "$MINISIGN_PASSWORD" |
+              minisign -S -s "$key" -m out/SHA256SUMS -x out/SHA256SUMS.minisig -t "nurvoice version=${TAG#v}" >/dev/null
+          else
+            minisign -S -s "$key" -m out/SHA256SUMS -x out/SHA256SUMS.minisig -t "nurvoice version=${TAG#v}" </dev/null >/dev/null
+          fi
+          rm -f "$key"
+          minisign -V -P "$pub" -m out/SHA256SUMS -x out/SHA256SUMS.minisig
+      - name: Release notes
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          {
+            awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^## \[/ {exit} on' CHANGELOG.md
+            cat <<'EOF'
+
+          ### Downloads
+
+          - Debian and Ubuntu: `nurvoice_*.deb`
+          - Arch Linux: `nurvoice-*.pkg.tar.zst`, or build `PKGBUILD` with `nurvoice.install` and the source archive next to it
+          - other distributions: `NurVoice-*.AppImage`
+          - Windows 10/11: `NurVoice-*-untested-Setup.exe` (installs for the current user, no administrator rights), or `NurVoice-*-windows-x64-untested.zip` with `install.ps1` (**experimental, untested**: neither has run on a real Windows machine)
+
+          Check the files with `sha256sum -c SHA256SUMS`.
+          EOF
+          } >notes.md
+          cat notes.md
+      - name: Release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=()
+          case "$TAG" in *-*) pre=(--prerelease) ;; esac
+          if gh release view "$TAG" --json isDraft --jq .isDraft >state 2>/dev/null; then
+            if [ "$(cat state)" != true ]; then
+              echo "::error::release $TAG is already published; not touching it"
+              exit 1
+            fi
+            # `upload` has no --verify-tag: that the tag exists and names the
+            # built commit was checked above, before anything was signed
+            gh release edit "$TAG" --draft "${pre[@]}" --notes-file notes.md
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" --draft "${pre[@]}" --verify-tag \
+              --title "NurVoice $TAG" --notes-file notes.md out/*
+          fi
+          gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '{isDraft, isPrerelease, assets: [.assets[].name]}'

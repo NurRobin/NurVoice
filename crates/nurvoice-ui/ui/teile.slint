@@ -1,0 +1,871 @@
+// Parts that more than one screen shows: shortcut rows with key caps, the
+// live level meter and the model cards (settings and setup assistant), and
+// the stage that acts out the recording gestures (setup assistant and the
+// empty list).
+
+import { T, Label, Led, Leise, Kappe, Optionen, EZeile, Fokus, Fokusrahmen, Lauflicht, Bewegung } from "bausteine.slint";
+
+// shows a chord as key caps, or the capture prompt while waiting for one;
+// below them the gesture it was recorded with, as a choice to correct it,
+// and the actions (the caps alone fill the first row, so four of them fit
+// the narrowest window). `geste`: 0 halten, 1 tipp, 2 zweimal tippen, -1
+// none. `leer` stands in for no chord at all, `extra` is a second action
+// next to ÄNDERN.
+export component Kuerzel inherits VerticalLayout {
+    in property <[string]> kappen;
+    in property <int> geste: -1;
+    in property <bool> faengt;
+    // the caps press along with the stage above: the key (last) with `unten`,
+    // the modifiers with `zusatz-unten`
+    in property <bool> unten;
+    in property <bool> zusatz-unten: root.unten;
+    in property <string> leer: @tr("OFF");
+    in property <string> extra;
+    callback aendern;
+    callback extra-klick;
+    callback geste-waehlen(int);
+    spacing: 12px;
+    alignment: center;
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: end;
+        if !root.faengt && root.kappen.length == 0: Kappe {
+            text: root.leer;
+            leer: true;
+        }
+        if !root.faengt: HorizontalLayout {
+            spacing: 6px;
+            for k[i] in root.kappen: HorizontalLayout {
+                spacing: 6px;
+                if i > 0: Text {
+                    text: "+";
+                    color: T.faint;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Kappe {
+                        text: k;
+                        unten: i == root.kappen.length - 1 ? root.unten : root.zusatz-unten;
+                    }
+                }
+            }
+        }
+        if root.faengt: Kappe {
+            text: @tr("PRESS NOW …");
+            leer: true;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 0px;
+        alignment: end;
+        if !root.faengt && root.kappen.length > 0 && root.geste >= 0: Optionen {
+            optionen: [@tr("HOLD"), @tr("TAP"), @tr("2× TAP")];
+            gewaehlt: root.geste;
+            waehlen(i) => {
+                root.geste-waehlen(i);
+            }
+        }
+        if !root.faengt && root.kappen.length > 0 && root.geste >= 0: Rectangle {
+            width: 28px;
+        }
+        if root.extra != "" && !root.faengt: Leise {
+            text: root.extra;
+            clicked => {
+                root.extra-klick();
+            }
+        }
+        if root.extra != "" && !root.faengt: Rectangle {
+            width: 20px;
+        }
+        Leise {
+            text: root.faengt ? @tr("WAITING") : @tr("CHANGE");
+            enabled: !root.faengt;
+            clicked => {
+                root.aendern();
+            }
+        }
+    }
+}
+
+// The shortcuts of the three recordings, in the settings and in the setup
+// assistant. `vorlage`: 0 STANDARD, 1 EIGENE. The rows name "snippet",
+// "memo" or "meeting" in `aendern` and `geste`; `unten-art` presses the key
+// of that row along with a stage, `zusatz-unten-art` its modifiers (-1 none).
+export component KuerzelTafel inherits VerticalLayout {
+    in property <int> vorlage;
+    in property <[string]> snippet;
+    in property <[string]> memo;
+    in property <[string]> gespraech;
+    // gesture per row: schnipsel, memo, gespräch
+    in property <[int]> gesten: [0, 2, 1];
+    in property <string> faengt;
+    in property <string> hinweis;
+    in property <int> unten-art: -1;
+    in property <int> zusatz-unten-art: root.unten-art;
+    callback vorlage-waehlen(int);
+    callback aendern(string);
+    callback geste(string, int);
+    callback gespraech-aus();
+    EZeile {
+        titel: @tr("preset");
+        Optionen {
+            optionen: [@tr("DEFAULT"), @tr("CUSTOM")];
+            gewaehlt: root.vorlage;
+            waehlen(i) => {
+                root.vorlage-waehlen(i);
+            }
+        }
+    }
+
+    EZeile {
+        titel: @tr("snippet");
+        schluessel: "hotkey_snippet";
+        Kuerzel {
+            kappen: root.snippet;
+            geste: root.gesten[0];
+            unten: root.unten-art == 0;
+            zusatz-unten: root.zusatz-unten-art == 0;
+            faengt: root.faengt == "snippet";
+            aendern => {
+                root.aendern("snippet");
+            }
+            geste-waehlen(i) => {
+                root.geste("snippet", i);
+            }
+        }
+    }
+
+    EZeile {
+        titel: @tr("memo");
+        schluessel: "hotkey_memo";
+        Kuerzel {
+            kappen: root.memo;
+            geste: root.gesten[1];
+            unten: root.unten-art == 1;
+            zusatz-unten: root.zusatz-unten-art == 1;
+            faengt: root.faengt == "memo";
+            aendern => {
+                root.aendern("memo");
+            }
+            geste-waehlen(i) => {
+                root.geste("memo", i);
+            }
+        }
+    }
+
+    EZeile {
+        titel: @tr("conversation");
+        schluessel: "hotkey_meeting";
+        trenner: false;
+        Kuerzel {
+            kappen: root.gespraech;
+            geste: root.gesten[2];
+            unten: root.unten-art == 2;
+            zusatz-unten: root.zusatz-unten-art == 2;
+            faengt: root.faengt == "meeting";
+            extra: root.gespraech.length > 0 ? @tr("OFF") : "";
+            aendern => {
+                root.aendern("meeting");
+            }
+            extra-klick => {
+                root.gespraech-aus();
+            }
+            geste-waehlen(i) => {
+                root.geste("meeting", i);
+            }
+        }
+    }
+
+    if root.hinweis != "": Text {
+        text: root.hinweis;
+        font-size: T.s-fein;
+        color: T.signal;
+        wrap: word-wrap;
+    }
+}
+
+// live input level as a row of segments: green, yellow from -12 dB, red at the top
+export component Pegel inherits HorizontalLayout {
+    // 0..1 on a -60..0 dB scale
+    in property <float> wert;
+    property <int> n: 32;
+    spacing: 3px;
+    for i in n: Rectangle {
+        property <float> ab: i / n;
+        width: 7px;
+        height: 18px;
+        border-radius: 1px;
+        background: root.wert > ab
+            ? (ab >= 0.93 ? T.signal : ab >= 0.8 ? T.gelb : T.gruen)
+            : T.sunken;
+    }
+}
+
+// The level track: the last seconds as bars in ink, newest on the right,
+// older ones fading to the left; yellow lines at -12 dB, orange lines at the
+// limit; the loudest moment in Doto. Bars as in the player and the pill
+// (4 px wide, 2 px apart, 1 px corners, centred).
+export component Pegelspur inherits Rectangle {
+    // 0..1 on a -60..0 dB scale, oldest first
+    in property <[float]> werte;
+    // the peak so far ("-6 dB"); "" before the first value
+    in property <string> spitze;
+    property <int> n: root.werte.length;
+    horizontal-stretch: 0;
+    accessible-role: progress-indicator;
+    accessible-label: @tr("input level");
+    accessible-value: root.spitze;
+    HorizontalLayout {
+        spacing: 18px;
+        spur := Rectangle {
+            width: max(1, root.n) * 6px - 2px;
+            height: 44px;
+            // reachable by Tab, so a screen reader can read the level
+            fs := Fokus { }
+
+            // -12 dB is 0.8 of the scale, the limit its end
+            for g in [0.8, -0.8, 1, -1]: Rectangle {
+                y: (parent.height - 1px) / 2 - g * (parent.height - 1px) / 2;
+                height: 1px;
+                background: abs(g) < 1 ? T.gelb : T.signal;
+            }
+            for w[i] in root.werte: Rectangle {
+                x: i * 6px;
+                width: 4px;
+                height: max(2px, min(1, w) * parent.height);
+                y: (parent.height - self.height) / 2;
+                border-radius: 1px;
+                background: (w >= 0.995 ? T.signal : T.ink).transparentize(0.75 * (1 - (i + 1) / root.n));
+            }
+            Fokusrahmen {
+                zeigen: fs.zeigen;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Label {
+                text: @tr("PEAK");
+            }
+
+            Text {
+                text: root.spitze == "" ? "–" : root.spitze;
+                font-family: "Doto";
+                font-weight: 700;
+                font-size: 16px;
+                color: T.ink;
+            }
+        }
+    }
+}
+
+export struct Karte {
+    name: string,
+    notiz: string,
+    groesse: string,
+    // "" when nothing is known about it
+    grafik: string,
+    sprachen: string,
+    // what the model family can do ("sprache wählbar · zeitstempel"); "" unknown
+    kann: string,
+    // the model's license ("CC-BY-4.0"), who made it ("NVIDIA") and where the
+    // original lives ("huggingface.co/nvidia/…"); "" for own files
+    lizenz: string,
+    von: string,
+    quelle: string,
+    // "fehlt" | "teil" (a download stopped half way) | "laedt" | "geprueft"
+    // (just loaded, every checksum right; for a moment) | "da" | "aktiv"
+    zustand: string,
+    anteil: float,
+    prozent: string,
+    // while loading: rate and time left ("12 MB/s · 0:42 left"), "" at first
+    tempo: string,
+    // engine the service cannot run yet: no VERWENDEN
+    bald: bool,
+    loeschbar: bool,
+    // LÖSCHEN was clicked once and waits for the second click
+    frage: bool,
+    hinweis: string,
+    fehler: string,
+    // the setup assistant's suggestion for this graphics card
+    empfohlen: bool,
+}
+
+component Kennzahl inherits HorizontalLayout {
+    in property <string> titel;
+    in property <string> wert;
+    // a long value breaks into lines instead of widening the card
+    in property <bool> umbruch;
+    spacing: 7px;
+    horizontal-stretch: root.umbruch ? 1 : 0;
+    Label {
+        text: root.titel;
+        vertical-alignment: top;
+    }
+
+    if !root.umbruch: Label {
+        text: root.wert;
+        color: T.ink;
+        vertical-alignment: top;
+    }
+    // A wrapping text that shares a row reports the height of one line to the
+    // layouts above it, so cards and the settings page came out too short.
+    // Outside a layout it gets its real width, and the height follows from it.
+    if root.umbruch: Rectangle {
+        horizontal-stretch: 1;
+        min-width: 80px;
+        height: wert.preferred-height;
+        wert := Label {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            text: root.wert;
+            color: T.ink;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+    }
+}
+
+// one speech model: what it is on the left, its state and actions on the
+// right. While it loads the card fills from the left (orange edge), with the
+// share in Doto, rate and time left; a stopped download keeps its fill. When
+// every file passed its checksum the edge turns green for a moment.
+export component Modellkarte inherits Rectangle {
+    in property <Karte> k;
+    // what the chosen model is called; the assistant chooses before it saves
+    in property <string> aktiv-text: @tr("ACTIVE");
+    callback aktion(string);
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: k.zustand == "geprueft" ? T.gruen : k.zustand == "aktiv" ? T.ink : ueber.has-hover ? T.muted : T.rule;
+    background: T.paper;
+    animate border-color {
+        duration: T.schnell;
+        enabled: T.bewegt;
+    }
+    ueber := TouchArea { }
+
+    if root.k.zustand == "laedt" || root.k.zustand == "teil": Rectangle {
+        x: 1px;
+        y: 1px;
+        height: parent.height - 2px;
+        width: (parent.width - 2px) * root.k.anteil;
+        border-radius: 2px;
+        background: T.canvas;
+        accessible-role: progress-indicator;
+        accessible-label: root.k.name;
+        accessible-value: root.k.prozent;
+        animate width {
+            duration: 120ms;
+            enabled: T.bewegt;
+        }
+        Rectangle {
+            x: parent.width - 2px;
+            width: 2px;
+            visible: root.k.zustand == "laedt" && root.k.anteil < 1;
+            background: T.signal;
+        }
+    }
+
+    VerticalLayout {
+        padding-left: 22px;
+        padding-right: 22px;
+        padding-top: 18px;
+        padding-bottom: 18px;
+        alignment: start;
+        spacing: 0px;
+        // the head: name and note, the state and actions next to it; the facts
+        // below get the whole width of the card
+        HorizontalLayout {
+            spacing: 32px;
+            // outside a layout, so the wrapped lines count (see Kennzahl)
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 120px;
+                height: kopf.preferred-height;
+                kopf := VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    alignment: start;
+                    spacing: 4px;
+                    Text {
+                        text: root.k.name;
+                        font-size: 17px;
+                        font-weight: 350;
+                        color: T.ink;
+                        wrap: word-wrap;
+                    }
+
+                    if root.k.notiz != "": Text {
+                        text: root.k.notiz;
+                        font-size: 13px;
+                        color: T.faint;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // as wide as its widest row: German labels make it wider, never the card;
+            // at the top, next to the name
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: start;
+                spacing: 8px;
+                if root.k.zustand == "aktiv" || root.k.zustand == "geprueft": HorizontalLayout {
+                    alignment: end;
+                    spacing: 7px;
+                    VerticalLayout {
+                        alignment: center;
+                        Led {
+                            farbe: root.k.zustand == "geprueft" ? T.gruen : T.signal;
+                        }
+                    }
+
+                    Label {
+                        text: root.k.zustand == "geprueft" ? @tr("VERIFIED") : root.aktiv-text;
+                        color: T.ink;
+                    }
+                }
+                if root.k.zustand == "laedt": Text {
+                    text: root.k.prozent;
+                    font-family: "Doto";
+                    font-weight: 700;
+                    font-size: 28px;
+                    color: T.ink;
+                    horizontal-alignment: right;
+                }
+                if root.k.zustand == "laedt": Label {
+                    text: root.k.tempo == "" ? " " : root.k.tempo;
+                    horizontal-alignment: right;
+                }
+                if root.k.zustand == "laedt": HorizontalLayout {
+                    alignment: end;
+                    Leise {
+                        text: @tr("CANCEL");
+                        clicked => {
+                            root.aktion("abbrechen");
+                        }
+                    }
+                }
+                if root.k.zustand == "teil": HorizontalLayout {
+                    alignment: end;
+                    Label {
+                        text: @tr("STARTED, {}", root.k.prozent);
+                    }
+                }
+                if root.k.zustand == "fehlt" || root.k.zustand == "teil" || root.k.zustand == "da": HorizontalLayout {
+                    alignment: end;
+                    spacing: 22px;
+                    if root.k.loeschbar && root.k.zustand != "fehlt": Leise {
+                        text: root.k.frage ? @tr("REALLY DELETE?") : @tr("DELETE");
+                        warnend: root.k.frage;
+                        clicked => {
+                            root.aktion("loeschen");
+                        }
+                    }
+                    if root.k.zustand == "fehlt" || root.k.zustand == "teil": Leise {
+                        text: root.k.zustand == "teil" ? @tr("RESUME") : @tr("DOWNLOAD");
+                        aktiv: true;
+                        clicked => {
+                            root.aktion("laden");
+                        }
+                    }
+                    if root.k.zustand == "da" && root.k.bald: Label {
+                        text: @tr("COMING SOON");
+                    }
+                    if root.k.zustand == "da" && !root.k.bald: Leise {
+                        text: @tr("USE");
+                        aktiv: true;
+                        clicked => {
+                            root.aktion("verwenden");
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            padding-top: 14px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 22px;
+                alignment: start;
+                Kennzahl {
+                    titel: @tr("SIZE");
+                    wert: root.k.groesse;
+                }
+
+                if root.k.grafik != "": Kennzahl {
+                    titel: @tr("GRAPHICS MEMORY");
+                    wert: root.k.grafik;
+                }
+            }
+
+            // languages and abilities: the abilities break into lines
+            HorizontalLayout {
+                spacing: 22px;
+                Kennzahl {
+                    titel: @tr("LANGUAGES");
+                    wert: root.k.sprachen;
+                }
+
+                if root.k.kann != "": Kennzahl {
+                    titel: @tr("CAN");
+                    wert: root.k.kann;
+                    umbruch: true;
+                }
+                if root.k.kann == "": Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+
+            // license and attribution: CC-BY wants the maker named
+            if root.k.lizenz != "": HorizontalLayout {
+                spacing: 22px;
+                alignment: start;
+                Kennzahl {
+                    titel: @tr("LICENSE");
+                    wert: root.k.lizenz;
+                }
+
+                if root.k.von != "": Kennzahl {
+                    titel: @tr("BY");
+                    wert: root.k.von;
+                }
+            }
+            if root.k.quelle != "": Text {
+                text: root.k.quelle;
+                font-size: 12px;
+                color: T.faint;
+                overflow: elide;
+            }
+        }
+
+        if root.k.hinweis != "": VerticalLayout {
+            padding-top: 12px;
+            Text {
+                text: root.k.hinweis;
+                font-size: 13px;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+        }
+        if root.k.fehler != "": VerticalLayout {
+            padding-top: 12px;
+            Text {
+                text: root.k.fehler;
+                font-size: 13px;
+                color: T.signal;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+struct Stueck {
+    a: float,
+    b: float,
+}
+
+// one lane of the timing diagram: sunken blocks, filled up to the playhead
+component Bahn inherits Rectangle {
+    in property <string> name;
+    in property <float> p;
+    in property <[Stueck]> stuecke;
+    in property <color> farbe: T.ink;
+    in property <length> links: 78px;
+    height: 24px;
+    property <length> bahn: self.width - self.links;
+    Label {
+        x: 0;
+        height: parent.height;
+        text: root.name;
+        font-size: 10px;
+    }
+
+    Rectangle {
+        x: root.links;
+        y: parent.height - 5px;
+        width: root.bahn;
+        height: 1px;
+        background: T.rule;
+    }
+
+    for s in root.stuecke: Rectangle {
+        x: root.links + root.bahn * s.a;
+        y: parent.height - 14px;
+        width: root.bahn * (s.b - s.a);
+        height: 9px;
+        border-radius: 1px;
+        background: T.sunken;
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp((root.p - s.a) / (s.b - s.a), 0, 1);
+            height: parent.height;
+            border-radius: 1px;
+            background: root.farbe;
+        }
+    }
+}
+
+// the recording pill as the service shows it at the screen edge
+component Figurpille inherits Rectangle {
+    in property <bool> nimmt-auf;
+    in property <bool> schreibt;
+    in property <duration> jetzt;
+    width: 124px;
+    height: 32px;
+    border-radius: 3px;
+    // faint while nothing happens; the strength is the colours' alpha (no
+    // `opacity`, see Led)
+    property <float> deck: root.nimmt-auf || root.schreibt ? 1 : 0.18;
+    animate deck {
+        duration: 160ms;
+        enabled: T.bewegt;
+    }
+    background: #121212.transparentize(1 - root.deck);
+    Rectangle {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: (root.schreibt ? T.gelb : root.nimmt-auf ? T.signal : #55554f).transparentize(1 - root.deck);
+    }
+
+    for i in 12: Rectangle {
+        property <float> h: root.nimmt-auf ? 0.25 + 0.75 * abs(sin(i * 47deg + root.jetzt / 1s * (240deg + Math.mod(i, 3) * 90deg))) : root.schreibt ? (Math.mod(i + Math.floor(root.jetzt / 120ms), 4) == 0 ? 0.55 : 0.12) : 0.12;
+        x: 30px + i * 7px;
+        width: 4px;
+        height: max(2px, self.h * 18px);
+        y: (parent.height - self.height) / 2;
+        border-radius: 1px;
+        background: #ededea.transparentize(1 - root.deck * (root.nimmt-auf || root.schreibt ? 0.95 : 0.3));
+    }
+}
+
+// The stage: big key caps act out a recording gesture, a timing diagram
+// (keys, recording, text or archive) runs along with a playhead, and the
+// pill shows what appears at the screen edge. It plays the gestures in
+// `folge` once when it appears (unless `von-selbst` is off) and then stands
+// as a diagram; a click plays them again. Moves only while it plays (animation-tick in the active
+// branch, one timer per run).
+export component Buehne inherits Rectangle {
+    in property <[string]> snippet;
+    in property <[string]> memo;
+    in property <[string]> gespraech;
+    // gesture per recording (0 halten, 1 tipp, 2 zweimal tippen)
+    in property <[int]> gesten: [0, 2, 1];
+    // 0 schnipsel, 1 memo, 2 gespräch
+    in property <[int]> folge: [0, 1, 2];
+    in-out property <int> art: root.folge[0];
+    // play the round once when it appears; otherwise it stands as a diagram until clicked
+    in property <bool> von-selbst: true;
+    // the round played by itself
+    callback gezeigt();
+    out property <bool> laeuft;
+    // the keys of `art` are down right now
+    // the gesture of `art`
+    property <int> g: root.gesten[root.art];
+    out property <bool> gedrueckt: root.laeuft && (root.g == 0 ? root.p > 0.10 && root.p < 0.58
+        : root.g == 2 ? (root.p > 0.08 && root.p < 0.13) || (root.p > 0.18 && root.p < 0.23) || (root.p > 0.78 && root.p < 0.83)
+        : (root.p > 0.08 && root.p < 0.13) || (root.p > 0.78 && root.p < 0.83));
+    // the modifiers only start it: briefly around the press of the key when
+    // held (the key alone keeps the recording going), around the taps otherwise
+    out property <bool> zusatz-gedrueckt: root.laeuft && (root.g == 0 ? root.p > 0.06 && root.p < 0.20
+        : root.g == 2 ? (root.p > 0.05 && root.p < 0.26) || (root.p > 0.75 && root.p < 0.86)
+        : (root.p > 0.05 && root.p < 0.16) || (root.p > 0.75 && root.p < 0.86));
+    property <bool> nimmt-auf: root.laeuft && (root.g == 0 ? root.p > 0.10 && root.p < 0.58 : root.g == 2 ? root.p > 0.23 && root.p < 0.78 : root.p > 0.13 && root.p < 0.78);
+    property <bool> schreibt: root.laeuft && (root.g == 0 ? root.p >= 0.58 && root.p < 0.70 : root.p >= 0.78 && root.p < 0.90);
+    property <bool> angekommen: !root.laeuft || (root.g == 0 ? root.p >= 0.70 : root.p >= 0.90);
+    property <int> pos;
+    property <bool> reihum;
+    property <duration> dauer: 4.2s;
+    property <duration> beginn;
+    property <float> p: root.laeuft ? Math.mod(animation-tick() - root.beginn, root.dauer) / root.dauer : 1;
+    property <[string]> kappen: root.art == 0 ? root.snippet : root.art == 1 ? root.memo : root.gespraech;
+
+    public function spiele(a: int) {
+        root.art = a;
+        root.reihum = false;
+        root.los();
+    }
+
+    public function zeige() {
+        if root.folge.length == 0 {
+            return;
+        }
+        root.pos = 0;
+        root.art = root.folge[0];
+        root.reihum = true;
+        root.los();
+    }
+
+    function los() {
+        if !T.bewegt {
+            root.laeuft = false;
+            return;
+        }
+        root.beginn = animation-tick();
+        root.laeuft = true;
+        takt.restart();
+    }
+
+    // decided once the event loop runs: the empty list is created inside
+    // AppWindow::new, before the app could set `von-selbst`
+    property <bool> anfang: true;
+    Timer {
+        interval: 1ms;
+        running: root.anfang;
+        triggered => {
+            root.anfang = false;
+            if root.von-selbst {
+                root.zeige();
+                root.gezeigt();
+            }
+        }
+    }
+
+    takt := Timer {
+        interval: root.dauer;
+        running: root.laeuft;
+        triggered => {
+            if root.reihum && root.pos + 1 < root.folge.length {
+                root.pos += 1;
+                root.art = root.folge[root.pos];
+                root.beginn = animation-tick();
+            } else {
+                // after the whole round the diagram rests on the first gesture
+                if root.reihum {
+                    root.art = root.folge[0];
+                }
+                root.laeuft = false;
+                root.reihum = false;
+            }
+        }
+    }
+
+    height: 188px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: T.rule;
+    background: T.canvas;
+    accessible-role: button;
+    accessible-label: @tr("demonstrate");
+    accessible-action-default => {
+        root.zeige();
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.zeige();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 24px;
+        padding-right: 24px;
+        spacing: 28px;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            min-width: 300px;
+            alignment: center;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                // the key comes last (modifiers first); only it is tapped
+                for k[i] in root.kappen: Kappe {
+                    text: k;
+                    hoch: 40px;
+                    schrift: 12px;
+                    unten: i == root.kappen.length - 1 ? root.gedrueckt : root.zusatz-gedrueckt;
+                }
+                if root.g == 2: Text {
+                    text: "2×";
+                    color: T.ink;
+                    font-size: T.s-klein;
+                    vertical-alignment: center;
+                }
+            }
+
+            Label {
+                text: root.g == 0 ? @tr("HOLD WHILE YOU SPEAK") : root.g == 2 ? @tr("TAP TWICE · ONCE ENDS") : @tr("TAP · AGAIN ENDS");
+                color: T.muted;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 14px;
+            Rectangle {
+                height: 78px;
+                VerticalLayout {
+                    spacing: 3px;
+                    Bahn {
+                        name: @tr("KEYS");
+                        p: root.p;
+                        stuecke: root.g == 0 ? [{ a: 0.10, b: 0.58 }] : root.g == 2 ? [{ a: 0.08, b: 0.13 }, { a: 0.18, b: 0.23 }, { a: 0.78, b: 0.83 }] : [{ a: 0.08, b: 0.13 }, { a: 0.78, b: 0.83 }];
+                    }
+
+                    Bahn {
+                        name: @tr("RECORDING");
+                        p: root.p;
+                        farbe: T.signal;
+                        stuecke: root.g == 0 ? [{ a: 0.10, b: 0.58 }] : root.g == 2 ? [{ a: 0.23, b: 0.78 }] : [{ a: 0.13, b: 0.78 }];
+                    }
+
+                    Bahn {
+                        name: root.art == 0 ? @tr("TEXT") : @tr("ARCHIVE");
+                        p: root.p;
+                        farbe: T.gruen;
+                        stuecke: root.g == 0 ? [{ a: 0.70, b: 0.96 }] : [{ a: 0.90, b: 0.96 }];
+                    }
+                }
+
+                // playhead
+                if root.laeuft: Rectangle {
+                    x: 78px + (parent.width - 78px) * root.p;
+                    y: 0;
+                    width: 1px;
+                    height: parent.height;
+                    background: T.signal;
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 78px;
+                spacing: 12px;
+                alignment: start;
+                Figurpille {
+                    nimmt-auf: root.nimmt-auf;
+                    schreibt: root.schreibt;
+                    jetzt: root.laeuft ? animation-tick() : 0ms;
+                }
+
+                HorizontalLayout {
+                    spacing: 7px;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Led {
+                            farbe: root.angekommen ? T.gruen : transparent;
+                        }
+                    }
+
+                    Label {
+                        text: root.art == 0 ? @tr("PASTED") : @tr("ARCHIVED");
+                        color: root.angekommen ? T.ink : transparent;
+                    }
+                }
+            }
+        }
+    }
+}

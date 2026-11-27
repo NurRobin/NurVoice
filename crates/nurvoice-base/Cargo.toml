@@ -1,0 +1,34 @@
+[package]
+name = "nurvoice-base"
+description = "Platform-neutral NurVoice logic: keys and chords, DSP, overlay drawing, audio types, ASR child protocol, IPC protocol"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["dsp"]
+# RNNoise, the 48 kHz decimator and the device front stage (downmix, resampling);
+# the UI only needs paths and types
+dsp = ["dep:nnnoiseless", "dep:rubato"]
+# The archive's Ogg/Opus files: the daemon writes and reads them, the app
+# reads them for playback. libopus is C, so the cross-check leaves it out.
+opus = ["dep:ogg", "dep:opus"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+nnnoiseless = { version = "0.5", default-features = false, optional = true }
+# fft_resampler pulls realfft/rustfft: pure Rust, no C build
+rubato = { version = "5.1.0", default-features = false, features = ["fft_resampler"], optional = true }
+ogg = { version = "0.9", optional = true }
+opus = { version = "0.4", optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+evdev = "0.13"
+
+# Synthesizes assets/sounds/*.wav (no samples, fixed seed); next to the files it writes
+[[example]]
+name = "gen_sounds"
+path = "../../assets/sounds/gen_sounds.rs"

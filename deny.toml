@@ -1,0 +1,59 @@
+# cargo deny check licenses advisories sources
+#
+# advisories: a known vulnerability in any crate of Cargo.lock fails. A crate
+# that is merely unmaintained fails only when the workspace depends on it
+# directly; further down the tree it is the business of the crate that pulls
+# it in (Slint, zbus), and waits for their next release.
+# sources: crates come from crates.io only, never from a git repository or
+# another registry.
+#
+# licenses: every license here can be combined with GPL-3.0-or-later in one binary.
+# Slint is GPL-3.0-only OR its own licenses; we take the GPL branch, so a
+# release binary as a whole is GPL-3.0.
+
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "GPL-3.0-only",
+    "LGPL-2.1-or-later",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    # file-level copyleft; GPL-compatible through MPL 2.0 section 3.3 (none
+    # of these crates is marked "Incompatible With Secondary Licenses").
+    # UniFFI, the Swift bridge of the iOS core
+    "MPL-2.0",
+    # BSD-style (keep the notice, mark changes); only the libbz2-rs-sys of a
+    # build-time download tool of the diarization bench, never in a program
+    "bzip2-1.0.6",
+]
+
+[licenses.private]
+ignore = true
+
+[advisories]
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # chrono is declared unmaintained (no vulnerability). nurvoiced takes the
+    # local time of a recording from it for the names of note files; it goes
+    # when that moves to another crate.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, not vulnerable; used for local time in note file names only" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

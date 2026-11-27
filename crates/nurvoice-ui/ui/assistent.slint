@@ -1,0 +1,1030 @@
+// The setup assistant: two short screens on what NurVoice does and where
+// things are, then speech model, microphone, keyboard access (only when it
+// is missing), shortcuts, AI notes (opt-in), a first probe and a summary
+// with the question whether to look for new versions. State and callbacks live in the global
+// `Assistent` (src/assistent.rs); model cards and the microphone test come
+// from the window, which shares them with the settings.
+
+import { T, Label, Led, Leise, Schalter, Kappe, Optionen, EZeile, Abschnitt, Regler, Taste, Band, Eingabe, Bewegung } from "bausteine.slint";
+import { KuerzelTafel, Pegelspur, Karte, Modellkarte, Buehne } from "teile.slint";
+import { Ki, KiEinrichtung } from "ki.slint";
+import { Zugriff } from "eigenes.slint";
+
+// a line of the summary on the last step
+export struct Posten {
+    titel: string,
+    wert: string,
+}
+
+export global Assistent {
+    in-out property <bool> offen;
+    // "willkommen" | "bereiche" | "modell" | "mikrofon" | "tastatur" | "kuerzel" | "ki" | "probe" | "fertig"
+    in property <string> schritt: "willkommen";
+    in property <int> nr;
+    in property <int> anzahl: 8;
+    in property <bool> letzter;
+    in property <bool> ueberspringbar: true;
+    // what keeps WEITER or FERTIG from going on
+    in property <string> fehler;
+
+    // shortcuts as the draft has them
+    in property <[string]> snippet-kappen;
+    in property <[string]> memo-kappen;
+    // gesture per row (0 halten, 1 tipp, 2 zweimal tippen): schnipsel, memo, gespräch
+    in property <[int]> gesten: [0, 2, 1];
+    in property <[string]> gespraech-kappen;
+    in property <bool> standard;
+    // "snippet", "memo" or "meeting" while a chord is awaited
+    in property <string> faengt;
+    in property <string> kuerzel-hinweis;
+
+    // speech model: what the daemon found, and what is chosen
+    in property <string> gpu;
+    in property <string> modell-hinweis;
+    in-out property <bool> alle-modelle;
+
+    in property <[string]> mikros;
+    in property <int> mikro;
+    in-out property <float> gain;
+    in property <bool> entrauschen;
+    in property <bool> dienst-an;
+    // the daemon may not read the keyboards: the shortcuts and the probe do nothing
+    in property <bool> rechte-fehlen;
+    in property <string> anleitung;
+
+    // the interface language on the first step: 0 system, 1 english, 2 deutsch
+    in property <int> oberflaeche;
+
+    // the AI question: 0 NEIN (the default), 1 JA
+    in property <int> ki-wahl;
+    // the question on the last step whether to look for new versions (not
+    // for an installation from a package): 0 NEIN (the default), 1 JA
+    in property <bool> update-frage;
+    in property <int> update-wahl;
+
+    // false while the daemon restarts with the chosen model for the probe
+    in property <bool> probe-bereit: true;
+    in property <string> probe-hinweis;
+
+    in property <[Posten]> zusammenfassung;
+    // how long schnipsel keep their audio, one sentence; "" while unknown
+    in property <string> schnipsel-hinweis;
+
+    callback oeffnen();
+    callback weiter();
+    callback oberflaeche-waehlen(int);
+    callback zurueck();
+    callback ueberspringen();
+    callback abbrechen();
+    // "laden" | "abbrechen" | "verwenden" on card i of the window's cards
+    callback modell(string, int);
+    callback mikro-waehlen(int);
+    callback gain-gesetzt(float);
+    callback entrauschen-schalten();
+    callback test-start();
+    callback test-stop();
+    // "snippet" | "memo" | "meeting" | "meeting-aus"
+    callback kuerzel(string);
+    // the gesture of a row ("snippet", "memo", "meeting")
+    callback geste(string, int);
+    callback kuerzel-standard();
+    callback ki-waehlen(int);
+    callback update-waehlen(int);
+    callback probe-start();
+}
+
+// a chord as key caps, read-only
+component Kappen inherits HorizontalLayout {
+    in property <[string]> kappen;
+    in property <string> zusatz;
+    in property <bool> unten;
+    // the modifiers; the key comes last and alone follows `unten`
+    in property <bool> zusatz-unten: root.unten;
+    spacing: 6px;
+    alignment: end;
+    if root.kappen.length == 0: Kappe {
+        text: @tr("OFF");
+        leer: true;
+    }
+    for k[i] in root.kappen: HorizontalLayout {
+        spacing: 6px;
+        if i > 0: Text {
+            text: "+";
+            color: T.faint;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Kappe {
+                text: k;
+                unten: i == root.kappen.length - 1 ? root.unten : root.zusatz-unten;
+            }
+        }
+    }
+    if root.zusatz != "" && root.kappen.length > 0: Text {
+        text: root.zusatz;
+        color: T.ink;
+        font-size: T.s-klein;
+        vertical-alignment: center;
+    }
+}
+
+// a place in the app, drawn like the switch in the top bar
+component Ort inherits HorizontalLayout {
+    in property <string> text;
+    spacing: 7px;
+    alignment: end;
+    VerticalLayout {
+        alignment: center;
+        Led {
+            farbe: T.signal;
+        }
+    }
+
+    Label {
+        text: root.text;
+        color: T.ink;
+    }
+}
+
+component Kopf inherits VerticalLayout {
+    in property <string> titel;
+    in property <string> text;
+    spacing: 8px;
+    Text {
+        text: root.titel;
+        font-size: T.s-titel;
+        font-weight: 200;
+        letter-spacing: -0.8px;
+        color: T.ink;
+    }
+
+    if root.text != "": Text {
+        text: root.text;
+        font-size: T.s-klein;
+        color: T.muted;
+        wrap: word-wrap;
+    }
+}
+
+component Hinweis inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> farbe: T.gelb;
+    padding-top: 18px;
+    spacing: 9px;
+    VerticalLayout {
+        alignment: start;
+        padding-top: 5px;
+        Led {
+            farbe: root.farbe;
+        }
+    }
+
+    Text {
+        text: root.text;
+        font-size: T.s-klein;
+        color: T.ink;
+        wrap: word-wrap;
+    }
+}
+
+// a gesture on the stage: LED while it plays, its keys press along; a click plays it
+component GestenZeile inherits Rectangle {
+    in property <string> titel;
+    in property <[string]> kappen;
+    in property <string> zusatz;
+    in property <bool> dran;
+    in property <bool> unten;
+    in property <bool> zusatz-unten: root.unten;
+    in property <bool> trenner: true;
+    callback gewaehlt;
+    height: 62px;
+    background: ta.has-hover ? T.canvas : transparent;
+    animate background {
+        duration: T.schnell;
+        enabled: T.bewegt;
+    }
+    accessible-role: button;
+    accessible-label: root.titel;
+    accessible-action-default => {
+        root.gewaehlt();
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: root.dran ? T.signal : transparent;
+                border-width: 1px;
+                border-color: root.dran ? T.signal : T.led;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.titel;
+            font-size: T.s-text;
+            font-weight: 350;
+            color: T.ink;
+            vertical-alignment: center;
+        }
+
+        Kappen {
+            horizontal-stretch: 0;
+            kappen: root.kappen;
+            zusatz: root.zusatz;
+            unten: root.unten;
+            zusatz-unten: root.zusatz-unten;
+        }
+    }
+
+    if root.trenner: Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: T.rule;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.gewaehlt();
+        }
+    }
+}
+
+export component AssistentBogen inherits Rectangle {
+    // from the window, shared with the settings: model cards and the microphone test
+    in property <[Karte]> karten;
+    in property <string> test;
+    in property <float> test-pegel;
+    in property <[float]> test-spur;
+    in property <string> test-spitze;
+    in property <string> test-zeit;
+    in property <string> test-text;
+    in property <string> test-urteil;
+    in property <bool> test-gut;
+    in property <string> test-werte;
+
+    property <length> rand: 28px;
+    property <string> s: Assistent.schritt;
+    // a new step comes in from the side it lies on: forward from the right
+    property <int> vorige: Assistent.nr;
+    property <float> richtung: 1;
+    property <bool> da: true;
+    changed s => {
+        inhalt.content-y = 0;
+        root.richtung = Assistent.nr >= root.vorige ? 1 : -1;
+        root.vorige = Assistent.nr;
+        if T.bewegt {
+            root.da = false;
+        }
+    }
+    // lets one frame pass with the content off its place, then it moves in
+    Timer {
+        interval: 1ms;
+        running: !root.da;
+        triggered => {
+            root.da = true;
+        }
+    }
+
+    background: T.canvas;
+    // nothing behind the assistant reacts while it is open
+    TouchArea { }
+
+    init => {
+        tasten.focus();
+    }
+
+    // Return goes on, Escape goes back; not while a text field has the
+    // keys (Escape there leaves the field) or a chord is being captured
+    tasten := FocusScope {
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape && Eingabe.schreibt {
+                self.focus();
+                return accept;
+            }
+            reject
+        }
+        key-pressed(e) => {
+            if Eingabe.schreibt || Assistent.faengt != "" || e.modifiers.control || e.modifiers.alt {
+                return reject;
+            }
+            if e.text == Key.Return {
+                Assistent.weiter();
+                return accept;
+            }
+            if e.text == Key.Escape && Assistent.nr > 0 {
+                Assistent.zurueck();
+                return accept;
+            }
+            reject
+        }
+
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: root.rand;
+        width: min(1080px, root.width - 2 * root.rand);
+        height: root.height - 2 * root.rand;
+        background: T.paper;
+        border-width: 2px;
+        border-color: T.ink;
+        VerticalLayout {
+            padding: 2px;
+            HorizontalLayout {
+                height: 58px;
+                padding-left: 40px;
+                padding-right: 40px;
+                spacing: 24px;
+                Text {
+                    text: "nurvoice.";
+                    font-size: 18px;
+                    font-weight: 200;
+                    color: T.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+
+                Label {
+                    text: @tr("SETUP");
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                Band {
+                    horizontal-stretch: 0;
+                    anzahl: Assistent.anzahl;
+                    nr: Assistent.nr;
+                }
+
+                Text {
+                    horizontal-stretch: 0;
+                    min-width: 34px;
+                    text: (Assistent.nr + 1) + "/" + Assistent.anzahl;
+                    font-family: "Doto";
+                    font-weight: 700;
+                    font-size: 16px;
+                    color: T.ink;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 16px;
+                }
+
+                Leise {
+                    text: @tr("CANCEL");
+                    clicked => {
+                        Assistent.abbrechen();
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: T.rule;
+            }
+
+            inhalt := Flickable {
+                vertical-stretch: 1;
+                max-height: 100000px;
+                content-width: self.width;
+                property <length> spalte: min(760px, self.width - 80px);
+                schritt-inhalt := VerticalLayout {
+                    property <length> versatz;
+                    // fades in under a cover in the paper's colour (no `opacity`, see Led)
+                    property <float> deckel;
+                    x: (inhalt.width - inhalt.spalte) / 2 + self.versatz;
+                    width: inhalt.spalte;
+                    alignment: start;
+                    padding-top: 44px;
+                    padding-bottom: 56px;
+                    states [
+                        weg when !root.da: {
+                            versatz: 18px * root.richtung;
+                            deckel: 1;
+                            out {
+                                animate versatz, deckel {
+                                    duration: T.dur;
+                                    easing: Bewegung.kurve;
+                                }
+                            }
+                        }
+                    ]
+
+                    // ------------------------------------------------ 1
+                    if Assistent.schritt == "willkommen": VerticalLayout {
+                        Kopf {
+                            titel: @tr("welcome to nurvoice.");
+                        }
+
+                        EZeile {
+                            titel: @tr("interface");
+                            trenner: false;
+                            Optionen {
+                                optionen: [@tr("SYSTEM"), "ENGLISH", "DEUTSCH"];
+                                gewaehlt: Assistent.oberflaeche;
+                                waehlen(i) => {
+                                    Assistent.oberflaeche-waehlen(i);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 6px;
+                        }
+
+                        buehne1 := Buehne {
+                            snippet: Assistent.snippet-kappen;
+                            memo: Assistent.memo-kappen;
+                            gesten: Assistent.gesten;
+                            gespraech: Assistent.gespraech-kappen;
+                            folge: Assistent.gespraech-kappen.length > 0 ? [0, 1, 2] : [0, 1];
+                        }
+
+                        Rectangle {
+                            height: 18px;
+                        }
+
+                        GestenZeile {
+                            titel: @tr("snippet");
+                            kappen: Assistent.snippet-kappen;
+                            dran: buehne1.laeuft && buehne1.art == 0;
+                            unten: buehne1.art == 0 && buehne1.gedrueckt;
+                            zusatz-unten: buehne1.art == 0 && buehne1.zusatz-gedrueckt;
+                            gewaehlt => {
+                                buehne1.spiele(0);
+                            }
+                        }
+
+                        GestenZeile {
+                            titel: @tr("memo");
+                            kappen: Assistent.memo-kappen;
+                            zusatz: Assistent.gesten[1] == 2 ? "2×" : "";
+                            dran: buehne1.laeuft && buehne1.art == 1;
+                            unten: buehne1.art == 1 && buehne1.gedrueckt;
+                            zusatz-unten: buehne1.art == 1 && buehne1.zusatz-gedrueckt;
+                            trenner: Assistent.gespraech-kappen.length > 0;
+                            gewaehlt => {
+                                buehne1.spiele(1);
+                            }
+                        }
+
+                        if Assistent.gespraech-kappen.length > 0: GestenZeile {
+                            titel: @tr("conversation");
+                            kappen: Assistent.gespraech-kappen;
+                            dran: buehne1.laeuft && buehne1.art == 2;
+                            unten: buehne1.art == 2 && buehne1.gedrueckt;
+                            zusatz-unten: buehne1.art == 2 && buehne1.zusatz-gedrueckt;
+                            trenner: false;
+                            gewaehlt => {
+                                buehne1.spiele(2);
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 2
+                    if Assistent.schritt == "bereiche": VerticalLayout {
+                        Kopf {
+                            titel: @tr("where things are.");
+                        }
+
+                        Abschnitt {
+                            titel: @tr("IN THE APP");
+                            EZeile {
+                                titel: @tr("recordings");
+                                hinweis: @tr("memos and conversations.");
+                                Ort {
+                                    text: @tr("RECORDINGS");
+                                }
+                            }
+
+                            EZeile {
+                                titel: @tr("snippet");
+                                hinweis: Assistent.schnipsel-hinweis == "" ? @tr("all snippets.") : @tr("all snippets.") + " " + Assistent.schnipsel-hinweis;
+                                Ort {
+                                    text: @tr("SNIPPETS");
+                                }
+                            }
+
+                            EZeile {
+                                titel: @tr("notes");
+                                hinweis: @tr("your own texts with quotes.");
+                                Ort {
+                                    text: @tr("NOTES");
+                                }
+                            }
+
+                            EZeile {
+                                titel: @tr("settings");
+                                hinweis: @tr("also with the comma key.");
+                                trenner: false;
+                                Ort {
+                                    text: @tr("SETTINGS");
+                                }
+                            }
+                        }
+
+                        Hinweis {
+                            text: @tr("shortcuts work with the window closed too.");
+                            farbe: T.gruen;
+                        }
+                    }
+
+                    // ------------------------------------------------ 3
+                    if Assistent.schritt == "modell": VerticalLayout {
+                        Kopf {
+                            titel: @tr("the speech model.");
+                            text: Assistent.gpu;
+                        }
+
+                        Abschnitt {
+                            titel: @tr("RECOMMENDED");
+                            VerticalLayout {
+                                padding-top: 18px;
+                                for k[i] in root.karten: VerticalLayout {
+                                    padding-bottom: k.empfohlen ? 10px : 0;
+                                    if k.empfohlen: Modellkarte {
+                                        k: k;
+                                        aktiv-text: @tr("SELECTED");
+                                        aktion(a) => {
+                                            Assistent.modell(a, i);
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding-top: 8px;
+                                spacing: 24px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: Assistent.modell-hinweis;
+                                    font-size: T.s-klein;
+                                    color: T.ink;
+                                    wrap: word-wrap;
+                                }
+
+                                Leise {
+                                    text: Assistent.alle-modelle ? @tr("FEWER") : @tr("OTHER MODELS");
+                                    clicked => {
+                                        Assistent.alle-modelle = !Assistent.alle-modelle;
+                                    }
+                                }
+                            }
+                        }
+
+                        if Assistent.alle-modelle: VerticalLayout {
+                            padding-top: 24px;
+                            for k[i] in root.karten: VerticalLayout {
+                                padding-bottom: k.empfohlen ? 0 : 10px;
+                                if !k.empfohlen: Modellkarte {
+                                    k: k;
+                                    aktiv-text: @tr("SELECTED");
+                                    aktion(a) => {
+                                        Assistent.modell(a, i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 4
+                    if Assistent.schritt == "mikrofon": VerticalLayout {
+                        Kopf {
+                            titel: @tr("the microphone.");
+                        }
+
+                        if !Assistent.dienst-an: Hinweis {
+                            text: @tr("the service is not running: no microphone list, no test.");
+                            farbe: T.signal;
+                        }
+                        Abschnitt {
+                            titel: @tr("MICROPHONE");
+                            EZeile {
+                                titel: @tr("record from");
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    for m[i] in Assistent.mikros: Optionen {
+                                        alignment: start;
+                                        optionen: [m];
+                                        gewaehlt: i == Assistent.mikro ? 0 : -1;
+                                        waehlen => {
+                                            Assistent.mikro-waehlen(i);
+                                        }
+                                    }
+                                }
+                            }
+
+                            EZeile {
+                                titel: @tr("gain");
+                                trenner: false;
+                                Text {
+                                    text: Assistent.gain < 0.5 ? @tr("OFF") : "+" + round(Assistent.gain) + " DB";
+                                    font-family: "Doto";
+                                    font-weight: 700;
+                                    font-size: 26px;
+                                    color: T.ink;
+                                    horizontal-alignment: right;
+                                }
+                            }
+
+                            Regler {
+                                minimum: 0;
+                                maximum: 24;
+                                schritt: 1;
+                                wert <=> Assistent.gain;
+                                links: @tr("OFF");
+                                rechts: "+24 DB";
+                                marken: [{ wert: 6, text: "+6" }, { wert: 12, text: "+12" }, { wert: 18, text: "+18" }];
+                                losgelassen(v) => {
+                                    Assistent.gain-gesetzt(v);
+                                }
+                            }
+
+                            Rectangle {
+                                height: 6px;
+                            }
+
+                            Rectangle {
+                                height: 1px;
+                                background: T.rule;
+                            }
+
+                            EZeile {
+                                titel: @tr("noise suppression");
+                                HorizontalLayout {
+                                    alignment: end;
+                                    Schalter {
+                                        an: Assistent.entrauschen;
+                                        umschalten => {
+                                            Assistent.entrauschen-schalten();
+                                        }
+                                    }
+                                }
+                            }
+
+                            EZeile {
+                                titel: @tr("microphone test");
+                                hinweis: root.test == "laeuft" ? @tr("say a sentence.") : root.test == "erkennt" ? @tr("recognizing …") : "";
+                                trenner: false;
+                                Leise {
+                                    text: root.test == "laeuft" ? @tr("STOP") : root.test == "erkennt" ? @tr("WAITING") : root.test == "" ? @tr("TEST") : @tr("AGAIN");
+                                    mit-led: true;
+                                    aktiv: root.test == "laeuft";
+                                    led-zustand: root.test == "laeuft" ? "atmet" : root.test == "erkennt" ? "lauf" : "";
+                                    enabled: root.test != "erkennt" && Assistent.dienst-an;
+                                    clicked => {
+                                        if root.test == "laeuft" {
+                                            Assistent.test-stop();
+                                        } else {
+                                            Assistent.test-start();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.test == "laeuft" || root.test == "erkennt": HorizontalLayout {
+                                padding-bottom: 18px;
+                                spacing: 16px;
+                                Pegelspur {
+                                    werte: root.test-spur;
+                                    spitze: root.test-spitze;
+                                }
+
+                                Text {
+                                    text: root.test-zeit;
+                                    font-family: "Doto";
+                                    font-weight: 700;
+                                    font-size: 16px;
+                                    color: T.muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if root.test == "fertig" || root.test == "fehler": VerticalLayout {
+                                padding-bottom: 18px;
+                                spacing: 10px;
+                                if root.test-text != "": Text {
+                                    text: @tr("“{}”", root.test-text);
+                                    font-size: 19px;
+                                    font-weight: 300;
+                                    color: T.ink;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 9px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Led {
+                                            farbe: root.test-gut ? T.gruen : T.signal;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.test-urteil;
+                                        font-size: 15px;
+                                        color: T.ink;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                if root.test-werte != "": Label {
+                                    text: root.test-werte;
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 4b
+                    if Assistent.schritt == "tastatur": VerticalLayout {
+                        Kopf {
+                            titel: @tr("keyboard access.");
+                        }
+
+                        Abschnitt {
+                            titel: Assistent.rechte-fehlen ? @tr("NO KEYBOARD ACCESS") : @tr("KEYBOARD ACCESS");
+                            Zugriff {
+                                padding-top: 12px;
+                                befehle: Assistent.anleitung;
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 5
+                    if Assistent.schritt == "kuerzel": VerticalLayout {
+                        Kopf {
+                            titel: @tr("the shortcuts.");
+                        }
+
+                        if Assistent.rechte-fehlen: Abschnitt {
+                            titel: @tr("NO KEYBOARD ACCESS");
+                            Zugriff {
+                                padding-top: 12px;
+                                befehle: Assistent.anleitung;
+                            }
+                        }
+
+                        Abschnitt {
+                            titel: @tr("SHORTCUTS");
+                            erster: !Assistent.rechte-fehlen;
+                            KuerzelTafel {
+                                vorlage: Assistent.standard ? 0 : 1;
+                                snippet: Assistent.snippet-kappen;
+                                memo: Assistent.memo-kappen;
+                                gespraech: Assistent.gespraech-kappen;
+                                gesten: Assistent.gesten;
+                                faengt: Assistent.faengt;
+                                hinweis: Assistent.kuerzel-hinweis;
+                                vorlage-waehlen(i) => {
+                                    if i == 0 {
+                                        Assistent.kuerzel-standard();
+                                    }
+                                }
+                                aendern(w) => {
+                                    Assistent.kuerzel(w);
+                                }
+                                geste(w, i) => {
+                                    Assistent.geste(w, i);
+                                }
+                                gespraech-aus => {
+                                    Assistent.kuerzel("meeting-aus");
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 6
+                    if Assistent.schritt == "ki": VerticalLayout {
+                        Kopf {
+                            titel: @tr("ai for notes.");
+                            text: @tr("titles and summaries for memos and conversations. their transcripts go to an ai provider of your choice for that, snippets never.");
+                        }
+
+                        Abschnitt {
+                            titel: @tr("DO YOU WANT THIS?");
+                            EZeile {
+                                titel: @tr("ai titles and summaries");
+                                trenner: Assistent.ki-wahl == 1;
+                                Optionen {
+                                    optionen: [@tr("NO, THANKS"), @tr("YES")];
+                                    gewaehlt: Assistent.ki-wahl;
+                                    waehlen(i) => {
+                                        Assistent.ki-waehlen(i);
+                                    }
+                                }
+                            }
+
+                            if Assistent.ki-wahl == 1: KiEinrichtung {
+                                im-assistenten: true;
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 7
+                    if Assistent.schritt == "probe": VerticalLayout {
+                        Kopf {
+                            titel: @tr("your first snippet.");
+                        }
+
+                        if !Assistent.probe-bereit || Assistent.probe-hinweis != "": Hinweis {
+                            text: Assistent.probe-hinweis;
+                            farbe: Assistent.probe-bereit ? T.led : T.gelb;
+                        }
+
+                        if Assistent.rechte-fehlen: Abschnitt {
+                            titel: @tr("NO KEYBOARD ACCESS");
+                            Zugriff {
+                                padding-top: 12px;
+                                befehle: Assistent.anleitung;
+                            }
+                        }
+                        Abschnitt {
+                            titel: @tr("TRY IT");
+                            EZeile {
+                                titel: root.test == "laeuft" ? @tr("speak now.") : root.test == "erkennt" ? @tr("recognizing …") : @tr("ready.");
+                                hinweis: root.test == "laeuft" ? @tr("stops by itself after 15 seconds.") : "";
+                                trenner: false;
+                                Leise {
+                                    text: root.test == "laeuft" ? @tr("STOP") : root.test == "erkennt" ? @tr("WAITING") : root.test == "" ? @tr("RECORD") : @tr("AGAIN");
+                                    mit-led: true;
+                                    aktiv: root.test == "laeuft";
+                                    led-zustand: root.test == "laeuft" ? "atmet" : root.test == "erkennt" ? "lauf" : "";
+                                    enabled: Assistent.probe-bereit && root.test != "erkennt" && Assistent.dienst-an;
+                                    clicked => {
+                                        if root.test == "laeuft" {
+                                            Assistent.test-stop();
+                                        } else {
+                                            Assistent.probe-start();
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.test == "laeuft" || root.test == "erkennt": HorizontalLayout {
+                                padding-bottom: 18px;
+                                spacing: 16px;
+                                Pegelspur {
+                                    werte: root.test-spur;
+                                    spitze: root.test-spitze;
+                                }
+
+                                Text {
+                                    text: root.test-zeit;
+                                    font-family: "Doto";
+                                    font-weight: 700;
+                                    font-size: 16px;
+                                    color: T.muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if (root.test == "fertig" || root.test == "fehler") && root.test-text != "": VerticalLayout {
+                                padding-top: 8px;
+                                padding-bottom: 18px;
+                                spacing: 12px;
+                                Rectangle {
+                                    border-radius: 3px;
+                                    border-width: 1px;
+                                    border-color: T.ink;
+                                    background: T.paper;
+                                    VerticalLayout {
+                                        padding: 22px;
+                                        Text {
+                                            text: root.test-text;
+                                            font-size: 22px;
+                                            font-weight: 300;
+                                            color: T.ink;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 9px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Led {
+                                            farbe: T.gruen;
+                                        }
+                                    }
+
+                                    Label {
+                                        text: @tr("SHOWN ONLY, NOT PASTED");
+                                        color: T.muted;
+                                    }
+                                }
+                            }
+                            if (root.test == "fertig" || root.test == "fehler") && root.test-text == "": Hinweis {
+                                text: root.test-urteil;
+                                farbe: T.signal;
+                            }
+                        }
+                    }
+
+                    // ------------------------------------------------ 8
+                    if Assistent.schritt == "fertig": VerticalLayout {
+                        Kopf {
+                            titel: @tr("all set.");
+                        }
+
+                        if Assistent.update-frage: Abschnitt {
+                            erster: true;
+                            titel: @tr("NEW VERSIONS");
+                            EZeile {
+                                titel: @tr("check for new versions?");
+                                hinweis: @tr("when it starts, at most once a day, the app asks github for the newest version and tells you. it only installs by itself if you turn that on in the settings. github just sees your ip address.");
+                                trenner: false;
+                                Optionen {
+                                    optionen: [@tr("NO, THANKS"), @tr("YES")];
+                                    gewaehlt: Assistent.update-wahl;
+                                    waehlen(i) => {
+                                        Assistent.update-waehlen(i);
+                                    }
+                                }
+                            }
+                        }
+
+                        Abschnitt {
+                            titel: @tr("SUMMARY");
+                            for p[i] in Assistent.zusammenfassung: EZeile {
+                                titel: p.titel;
+                                trenner: i + 1 < Assistent.zusammenfassung.length;
+                                Text {
+                                    text: p.wert;
+                                    font-size: 15px;
+                                    color: T.ink;
+                                    horizontal-alignment: right;
+                                    wrap: word-wrap;
+                                    max-width: 420px;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: schritt-inhalt.x;
+                    y: schritt-inhalt.y;
+                    width: schritt-inhalt.width;
+                    height: schritt-inhalt.height;
+                    background: T.paper.transparentize(1 - schritt-inhalt.deckel);
+                    visible: schritt-inhalt.deckel > 0.001;
+                }
+            }
+
+            Rectangle {
+                height: 1px;
+                background: T.rule;
+            }
+
+            HorizontalLayout {
+                height: 76px;
+                padding-left: 40px;
+                padding-right: 40px;
+                spacing: 28px;
+                Leise {
+                    text: @tr("← BACK");
+                    enabled: Assistent.nr > 0;
+                    clicked => {
+                        Assistent.zurueck();
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: Assistent.fehler;
+                    font-size: T.s-fein;
+                    color: T.signal;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
+                }
+
+                if Assistent.ueberspringbar: Leise {
+                    text: @tr("SKIP");
+                    clicked => {
+                        Assistent.ueberspringen();
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Taste {
+                        eins: Assistent.letzter ? @tr("DONE") : @tr("NEXT");
+                        eingabe: true;
+                        signal: true;
+                        // the step's sound comes from the step change
+                        klang: "";
+                        clicked => {
+                            Assistent.weiter();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}

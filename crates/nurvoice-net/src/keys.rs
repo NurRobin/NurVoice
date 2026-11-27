@@ -1,0 +1,138 @@
+//! The device key: the Ed25519 secret behind the iroh endpoint id. It is
+//! created once and kept, because the endpoint id is what a pairing ticket
+//! hands out; a new key means every client has to pair again.
+
+use iroh::SecretKey;
+use std::io;
+use std::path::Path;
+
+/// Reads the 32-byte secret at `path`, or creates one there (owner-only
+/// permissions) when the file does not exist yet.
+pub fn load_or_create_secret_key(path: &Path) -> io::Result<SecretKey> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let b: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: device key must be 32 bytes, found {}",
+                        path.display(),
+                        bytes.len()
+                    ),
+                )
+            })?;
+            Ok(SecretKey::from_bytes(&b))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let key = SecretKey::generate();
+            write_private(path, &key.to_bytes())?;
+            Ok(key)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes `data` so that only the owner can read it, atomically (temp file
+/// in the same directory, then rename), creating the directory if needed.
+pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    // Whatever lies under the temp name goes first, a link as itself: an
+    // existing file would keep its rights, and a link would be written
+    // through. `create_new` then fails rather than open anything put there
+    // in between.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let written = f.write_all(data).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nurvoice-net-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// A file or a link left under the temp name is neither kept (with its
+    /// rights) nor written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_under_the_temp_name_is_replaced_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("leftover");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.key");
+        let tmp = dir.join("secret.key.tmp");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "mine").unwrap();
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        write_private(&path, b"one").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+
+        std::fs::write(&tmp, "old").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_survives_a_restart() {
+        let dir = temp_dir("key");
+        let path = dir.join("sub").join("device.key");
+        let a = load_or_create_secret_key(&path).unwrap();
+        let b = load_or_create_secret_key(&path).unwrap();
+        assert_eq!(a.public(), b.public());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "device key must not be group/world readable"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn broken_key_file_is_an_error_not_a_new_identity() {
+        let dir = temp_dir("badkey");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("device.key");
+        std::fs::write(&path, b"short").unwrap();
+        let err = load_or_create_secret_key(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"short");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

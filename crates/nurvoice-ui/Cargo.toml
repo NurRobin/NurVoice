@@ -1,0 +1,39 @@
+[package]
+name = "nurvoice-ui"
+description = "The NurVoice app (Slint): recordings, transcripts, notes and settings; talks to nurvoiced over the IPC socket"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# the pairing ticket as a QR code on the settings page "geräte"
+qrcodegen = "1.8"
+# opus: plays recordings from the archive's Ogg/Opus files
+nurvoice-base = { path = "../nurvoice-base", default-features = false, features = ["opus"] }
+nurvoice-ipc = { path = "../nurvoice-ipc" }
+# only the keyring (secret); the HTTP clients stay unused here, so no TLS
+nurvoice-ai = { path = "../nurvoice-ai", default-features = false }
+nurvoice-models = { path = "../nurvoice-models" }
+# only ServiceControl, the key labels, the sound output and the clipboard; the daemon's backends stay out
+nurvoice-platform = { path = "../nurvoice-platform", default-features = false, features = ["keylabels", "sound", "clipboard"] }
+slint = "1.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+toml_edit = "0.25"
+# reads the [ai] section into nurvoice_base::ai::AiConfig
+toml = "1.2"
+# the folder dialog for the note folder: the desktop portal on Linux (libdbus
+# loaded at run time, zenity as the fallback), the system dialog elsewhere
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+# Not used directly: holds back the copy Slint pulls in through zbus/async-io.
+# Since 1.7.0 its idle worker thread never exits and wakes every 500 ms
+# (smol-rs/blocking#83). Drop this pin once upstream has fixed it.
+[target.'cfg(target_os = "linux")'.dependencies]
+blocking = "=1.6.2"
+
+[build-dependencies]
+slint-build = "1.18"
+embed-resource = "3"

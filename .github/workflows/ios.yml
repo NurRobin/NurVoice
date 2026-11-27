@@ -1,0 +1,74 @@
+# iOS app to TestFlight, built on a self-hosted Mac that holds the signing
+# material (App Store Connect key, build keychain).
+#
+# Runs for every merge to main that touches the app or the Rust code, for
+# version tags (like release.yml) and by hand.
+#
+# No runner is registered at this repository: a pull request could name it
+# in a workflow of its own. A broker on the Mac (macmini repo,
+# tools/runner-broker.py) watches for queued runs of this file and starts a
+# one-job runner only for a run it has checked against the GitHub API: push
+# or workflow_dispatch, on main (commit on main) or a v* tag (tag at that
+# commit), triggered by someone with write access, in this repository. The
+# job asks for a label that only its own run has, so a copied runs-on line
+# in a pull request finds no runner.
+#
+# The job runs in the environment `testflight`, open to main and v* tags
+# only, which holds what the build needs from GitHub.
+# Actions are pinned to a commit, as in the other workflows.
+name: ios
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'scripts/build-ios-core.sh'
+      - '.github/workflows/ios.yml'
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to App Store Connect (TestFlight)
+        type: boolean
+        default: true
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  testflight:
+    environment: testflight
+    # dwl is the account that holds the team key and its development
+    # certificate (Apple keeps one per key and Mac); nv-run-<id> is the
+    # label the broker gives the runner it starts for this run
+    runs-on: [self-hosted, macmini, dwl, "nv-run-${{ github.run_id }}"]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and upload
+        env:
+          UPLOAD: ${{ github.event_name == 'push' || inputs.upload }}
+        run: |
+          if [ "$UPLOAD" = true ]; then
+            apps/ios/scripts/testflight.sh
+          else
+            apps/ios/scripts/testflight.sh --no-upload
+          fi
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-logs
+          path: |
+            apps/ios/build/release/*.log
+            apps/ios/build/release/ExportOptions.plist
+          if-no-files-found: ignore

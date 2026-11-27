@@ -1,0 +1,106 @@
+# NurVoice headless server, example configuration (no secrets in here).
+# Copy to server.toml and adjust. Check it with:
+#   nurvoice-server --config server.toml --check
+# Print the pairing link (QR code) for a client of [[tokens]]:
+#   nurvoice-server --config server.toml --ticket phone
+
+name = "server"
+data_dir = "/var/lib/nurvoice-server"
+# worker: transcribes; router: hands jobs to the nodes below;
+# cache: keeps sync data until every device of the swarm has it;
+# collection: a full replica of the archive (off by default).
+roles = ["worker", "router", "cache"]
+
+[listen]
+# Plain HTTP for this machine only; every request needs a token here too
+# (only the Unix socket below goes without one). It needs a port of its own: the HTTPS listener below takes 7473 on every address.
+http = "127.0.0.1:7472"
+# Plain HTTP on another address only behind a TLS proxy, and only with:
+# http_on_network = true
+# HTTPS for the network, with a self-signed certificate the clients pin.
+https = "0.0.0.0:7473"
+# unix = "/run/nurvoice-server/server.sock"
+# iroh: reachable by key through NAT, via a relay if needed.
+iroh = false
+# "default" (public n0 relays), "none", or own relays first:
+# relays = ["https://relay.example.org"]
+relays = "default"
+# What the pairing ticket tells a client to try, in this order.
+public_urls = ["https://192.0.2.30:7473"]
+
+# One entry per client. Prefer token_sha256 (sha256sum of the token) so this
+# file holds no usable secret; --ticket needs the plain token, though.
+[[tokens]]
+client = "phone"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+device = "00000000-0000-4000-8000-000000000001"
+
+[[tokens]]
+client = "desk"
+token_sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
+device = "00000000-0000-4000-8000-000000000002"
+admin = true
+
+[[tokens]]
+client = "n8n"
+token_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
+own = false
+
+[worker]
+# Default: nurvoice-asr-cuda, -vulkan, -cpu next to nurvoice-server.
+# asr = "/usr/lib/nurvoice/nurvoice-asr-cpu"
+model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
+gpu = false
+# The model leaves memory this long after the last job.
+unload_after_secs = 120
+# For m4a, mp3, webm and video uploads; "" if there is no ffmpeg.
+ffmpeg = "ffmpeg"
+max_queued = 16
+max_upload_mb = 256
+
+[router]
+health_timeout_ms = 2000
+max_queue = 4
+max_upload_mb = 256
+# Clients may name their own node as the last stage (NurVoice-Fallback header):
+# https with a pin, to a public address only. Off unless set.
+allow_fallback = false
+
+# The nodes, in the order they are tried.
+[[router.nodes]]
+name = "desk"
+# A pairing ticket of the node is the easiest way:
+# ticket = "NV1..."
+device = "00000000-0000-4000-8000-000000000002"
+urls = ["https://192.0.2.20:7473"]
+pin = "3333333333333333333333333333333333333333333333333333333333333333"
+token = "router-token-on-desk"
+
+[[router.nodes]]
+name = "this server"
+local = true
+
+[cache]
+max_mb = 2048
+max_age_days = 30
+# swarm = ["00000000-0000-4000-8000-000000000003"]
+
+# Who hears that a job ended. Paired apps register their own push targets
+# (PUT /v1/push); these go out for every job. No transcript text is sent.
+[notify]
+# connect_url = "https://connect.example"
+# With connect_url and the worker role the server also takes uploads from
+# the Connect bridge (iOS background uploads away from home): tickets carry
+# its bridge key (data_dir/bridge.key) and it long-polls its mailbox there.
+# bridge = false
+# [[notify.webhooks]]
+# url = "https://n8n.example/webhook/nurvoice"
+# token = "..."
+# [[notify.ntfy]]
+# url = "https://ntfy.sh/your-topic"
+# Stage 2, only in a build with the apns feature and an own app build:
+# [notify.apns]
+# key_path = "/etc/nurvoice-server/AuthKey_XXXXXXXXXX.p8"
+# key_id = "XXXXXXXXXX"
+# team_id = "YYYYYYYYYY"
+# topic = "com.example.nurvoice"

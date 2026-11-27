@@ -1,0 +1,774 @@
+// The gespräch: the sheet to prepare or change one (source, names, start and
+// stop, time and the levels of both tracks), the speaker lines of a finished
+// one in the detail view, and the settings group (own name, remembered
+// names). The state lives in the global `Gespraech`; src/gespraech.rs fills
+// it and binds the callbacks. The shortcut starts at once with the last
+// source; this sheet is for preparing and changing.
+
+import { T, Label, Led, Leise, Optionen, EZeile, Eingabe, Taste, Kappe, Lauflicht } from "bausteine.slint";
+import { Pegel } from "teile.slint";
+
+// one turn of a labelled transcript: "[03:07] Name: text"; `a` and `b` are
+// the byte range of the turn in the transcript text (for quoting)
+export struct Sprecherzeile {
+    zeit: string,
+    name: string,
+    text: string,
+    ich: bool,
+    a: int,
+    b: int,
+}
+
+// one speaker of a finished gespräch in the detail: the microphone ("ich"),
+// the other side as one label ("andere") or a voice the speaker separation
+// told apart ("stimme"), which has a clip to listen to
+export struct Stimme {
+    art: string,
+    // the name given; "" for the default, which `standard` shows
+    name: string,
+    standard: string,
+    // how long it speaks, "02:14"; "" when unknown
+    dauer: string,
+    spielt: bool,
+}
+
+// names remembered for one source, on the settings page
+export struct Gemerkt {
+    quelle: string,
+    namen: string,
+}
+
+export global Gespraech {
+    // the sheet is open; only then the app asks for apps and levels
+    in-out property <bool> offen;
+    // a gespräch runs
+    in property <bool> laeuft;
+    // start or stop is on its way
+    in property <bool> wartet;
+    // elapsed time of the running one, "03:12"
+    in property <string> zeit: "00:00";
+    // sources: the whole desktop first, then the apps that play
+    in property <[string]> quellen;
+    in property <int> quelle;
+    // single apps cannot be recorded on this system
+    in property <bool> nur-desktop;
+    // the app list is still on its way
+    in property <bool> sucht;
+    in-out property <string> ich;
+    // the default name of the microphone ("me"), shown when `ich` is empty
+    in property <string> ich-standard;
+    in-out property <string> andere;
+    // recent names that are not in `andere` yet
+    in property <[string]> vorschlaege;
+    // live peaks on the meter's scale (0..1)
+    in property <float> pegel-ich;
+    in property <float> pegel-andere;
+    // the names on the meters
+    in property <string> name-ich;
+    in property <string> name-andere;
+    // 0 nothing to say, 1 loudspeaker with echo cancellation, 2 loudspeaker without
+    in property <int> lautsprecher;
+    // the consent note, shown until it was acknowledged once
+    in property <bool> einwilligung;
+    in property <string> fehler;
+    // the chord of the gespräch, as key caps
+    in property <[string]> kuerzel;
+
+    // settings page
+    in-out property <string> mein-name;
+    in property <[Gemerkt]> gemerkt;
+
+    // the speakers of the gespräch open in the detail, and a note on them
+    in property <[Stimme]> stimmen;
+    in property <string> stimmen-hinweis;
+
+    callback oeffnen();
+    callback schliessen();
+    callback quelle-waehlen(int);
+    // a name field was left or confirmed
+    callback ich-fertig();
+    callback andere-fertig();
+    callback vorschlag(string);
+    callback start();
+    callback stop();
+    callback einwilligung-ok();
+    callback mein-name-fertig();
+    // -1: every source
+    callback vergessen(int);
+    // a speaker's name field was left or confirmed with this text
+    callback stimme-name(int, string);
+    // play or stop the clip of a voice
+    callback stimme-hoeren(int);
+}
+
+// a single-line text field; `fertig` fires on Return and when it loses the
+// keyboard focus
+export component NamensFeld inherits Rectangle {
+    in-out property <string> text;
+    in property <string> platzhalter;
+    callback fertig();
+    callback bearbeitet();
+    height: 36px;
+    horizontal-stretch: 1;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: ti.has-focus ? T.ink : T.rule;
+    background: T.paper;
+    clip: true;
+    animate border-color {
+        duration: T.schnell;
+        enabled: T.bewegt;
+    }
+    ti := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text <=> root.text;
+        single-line: true;
+        vertical-alignment: center;
+        font-size: 15px;
+        font-weight: 300;
+        color: T.ink;
+        selection-background-color: T.signal;
+        selection-foreground-color: #121212;
+        accessible-placeholder-text: root.platzhalter;
+        edited => {
+            root.bearbeitet();
+        }
+        accepted => {
+            root.fertig();
+        }
+        changed has-focus => {
+            Eingabe.schreibt = self.has-focus;
+            if !self.has-focus {
+                root.fertig();
+            }
+        }
+    }
+
+    if root.text == "": Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: root.platzhalter;
+        font-size: 15px;
+        font-weight: 300;
+        color: T.faint;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// one track's level: its name, the meter
+component Spur inherits HorizontalLayout {
+    in property <string> name;
+    in property <float> wert;
+    spacing: 16px;
+    Label {
+        width: 140px;
+        text: root.name;
+        overflow: elide;
+        color: T.ink;
+    }
+
+    Pegel {
+        wert: root.wert;
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+}
+
+// The content of the sheet: state, source, names, notes. Start and stop sit
+// in `GespraechLeiste` at the sheet's bottom.
+export component GespraechSeite inherits VerticalLayout {
+    alignment: start;
+    padding-top: 40px;
+    padding-bottom: 72px;
+    HorizontalLayout {
+        height: 24px;
+        spacing: 8px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: Gespraech.laeuft ? T.signal : T.led;
+                zustand: Gespraech.laeuft ? "atmet" : "";
+            }
+        }
+
+        Label {
+            text: Gespraech.laeuft ? @tr("RECORDING") : @tr("READY");
+            color: Gespraech.laeuft ? T.ink : T.faint;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 24px;
+        Text {
+            text: @tr("conversation.");
+            font-size: T.s-titel;
+            font-weight: 200;
+            letter-spacing: -0.8px;
+            color: T.ink;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        if Gespraech.laeuft: Text {
+            text: Gespraech.zeit;
+            font-family: "Doto";
+            font-weight: 700;
+            font-size: 34px;
+            color: T.ink;
+            vertical-alignment: center;
+        }
+    }
+
+    // the two tracks while one runs
+    if Gespraech.laeuft: VerticalLayout {
+        padding-top: 28px;
+        spacing: 12px;
+        Spur {
+            name: Gespraech.name-ich;
+            wert: Gespraech.pegel-ich;
+        }
+
+        Spur {
+            name: Gespraech.name-andere;
+            wert: Gespraech.pegel-andere;
+        }
+
+        if Gespraech.lautsprecher > 0: HorizontalLayout {
+            padding-top: 6px;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Led {
+                    farbe: Gespraech.lautsprecher == 1 ? T.gruen : T.gelb;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: Gespraech.lautsprecher == 1 ? @tr("sound comes from a loudspeaker. echo cancellation keeps it out of your track.") : @tr("sound comes from a loudspeaker. headphones keep the other side out of your track.");
+                font-size: T.s-fein;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ quelle
+    VerticalLayout {
+        padding-top: 52px;
+        HorizontalLayout {
+            height: 30px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    background: T.ink;
+                }
+            }
+
+            Label {
+                text: @tr("OTHER SIDE");
+                color: T.ink;
+                font-size: T.s-gruppe;
+                letter-spacing: 1.1px;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if Gespraech.sucht: Lauflicht {
+                an: true;
+            }
+        }
+
+        Rectangle {
+            height: 2px;
+            background: T.ink;
+        }
+
+        VerticalLayout {
+            padding-top: 14px;
+            padding-bottom: 6px;
+            spacing: 4px;
+            for q[i] in Gespraech.quellen: Optionen {
+                alignment: start;
+                optionen: [q];
+                gewaehlt: i == Gespraech.quelle ? 0 : -1;
+                enabled: !Gespraech.wartet;
+                waehlen => {
+                    Gespraech.quelle-waehlen(i);
+                }
+            }
+        }
+
+        Text {
+            text: Gespraech.nur-desktop ? @tr("this system can only record the whole desktop.")
+                : Gespraech.laeuft ? @tr("a new source records from now on; what came before stays.")
+                : @tr("apps show up here while they play sound.");
+            font-size: T.s-fein;
+            color: T.faint;
+            wrap: word-wrap;
+        }
+    }
+
+    // ------------------------------------------------------------ namen
+    VerticalLayout {
+        padding-top: 52px;
+        HorizontalLayout {
+            height: 30px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    background: T.ink;
+                }
+            }
+
+            Label {
+                text: @tr("NAMES");
+                color: T.ink;
+                font-size: T.s-gruppe;
+                letter-spacing: 1.1px;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        Rectangle {
+            height: 2px;
+            background: T.ink;
+        }
+
+        EZeile {
+            titel: @tr("microphone");
+            hinweis: @tr("that is you.");
+            NamensFeld {
+                width: 300px;
+                text <=> Gespraech.ich;
+                platzhalter: Gespraech.ich-standard;
+                fertig => {
+                    Gespraech.ich-fertig();
+                }
+            }
+        }
+
+        EZeile {
+            titel: @tr("other side");
+            hinweis: @tr("several names with commas.");
+            trenner: Gespraech.vorschlaege.length == 0;
+            NamensFeld {
+                width: 300px;
+                text <=> Gespraech.andere;
+                platzhalter: @tr("other side");
+                fertig => {
+                    Gespraech.andere-fertig();
+                }
+            }
+        }
+
+        if Gespraech.vorschlaege.length > 0: HorizontalLayout {
+            padding-bottom: 16px;
+            spacing: 18px;
+            alignment: end;
+            Label {
+                text: @tr("RECENTLY");
+            }
+
+            for v in Gespraech.vorschlaege: Leise {
+                text: "+ " + v;
+                clicked => {
+                    Gespraech.vorschlag(v);
+                }
+            }
+        }
+    }
+
+    // once: whom one may record
+    if Gespraech.einwilligung: HorizontalLayout {
+        padding-top: 40px;
+        spacing: 14px;
+        Rectangle {
+            width: 2px;
+            background: T.signal;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: @tr("Only record other people with their consent. The rules depend on where you are.");
+            font-size: T.s-klein;
+            font-weight: 300;
+            color: T.ink;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Leise {
+                text: @tr("OK");
+                clicked => {
+                    Gespraech.einwilligung-ok();
+                }
+            }
+        }
+    }
+
+    if Gespraech.fehler != "": Text {
+        text: Gespraech.fehler;
+        font-size: T.s-fein;
+        color: T.signal;
+        wrap: word-wrap;
+    }
+}
+
+// the bar at the bottom of the sheet: start or stop, and the shortcut that
+// does the same from anywhere
+export component GespraechLeiste inherits HorizontalLayout {
+    padding-left: 40px;
+    padding-right: 40px;
+    padding-top: 16px;
+    padding-bottom: 20px;
+    spacing: 24px;
+    Taste {
+        eins: Gespraech.laeuft ? @tr("STOP") : @tr("START");
+        eingabe: true;
+        signal: !Gespraech.laeuft;
+        enabled: !Gespraech.wartet;
+        klang: "";
+        clicked => {
+            if Gespraech.laeuft {
+                Gespraech.stop();
+            } else {
+                Gespraech.start();
+            }
+        }
+    }
+
+    if Gespraech.wartet: VerticalLayout {
+        alignment: center;
+        Lauflicht {
+            an: true;
+        }
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+
+    if Gespraech.kuerzel.length > 0: HorizontalLayout {
+        horizontal-stretch: 0;
+        alignment: end;
+        spacing: 6px;
+        Label {
+            text: @tr("SHORTCUT");
+        }
+
+        Rectangle {
+            width: 6px;
+        }
+
+        for k[i] in Gespraech.kuerzel: HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            if i > 0: Text {
+                text: "+";
+                color: T.faint;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Kappe {
+                    text: k;
+                    hoch: 24px;
+                    schrift: 10px;
+                }
+            }
+        }
+    }
+}
+
+// The transcript of a gespräch as speaker lines: the time small, the name
+// set off, the text below. A right click quotes the line.
+export component Sprecherzeilen inherits VerticalLayout {
+    in property <[Sprecherzeile]> zeilen;
+    in property <bool> mit-notiz;
+    in property <string> letzte-notiz;
+    callback zitieren(int, int, string);
+    callback kopieren();
+    spacing: 26px;
+    for z in root.zeilen: Rectangle {
+        height: zeile.preferred-height;
+        ContextMenuArea {
+        Menu {
+            if root.mit-notiz: MenuItem {
+                title: @tr("To this recording's note");
+                activated => {
+                    root.zitieren(z.a, z.b, "eigene");
+                }
+            }
+            if root.letzte-notiz != "": MenuItem {
+                title: @tr("To note “{}”", root.letzte-notiz);
+                activated => {
+                    root.zitieren(z.a, z.b, "letzte");
+                }
+            }
+            MenuItem {
+                title: @tr("To a new note");
+                activated => {
+                    root.zitieren(z.a, z.b, "neu");
+                }
+            }
+            MenuSeparator { }
+
+            MenuItem {
+                title: @tr("Copy");
+                activated => {
+                    root.kopieren();
+                }
+            }
+        }
+        }
+
+        zeile := HorizontalLayout {
+            spacing: 20px;
+            VerticalLayout {
+                width: 56px;
+                alignment: start;
+                padding-top: 3px;
+                Text {
+                    text: z.zeit;
+                    font-family: "Doto";
+                    font-weight: 700;
+                    font-size: 13px;
+                    color: T.faint;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            background: z.ich ? T.signal : T.ink;
+                        }
+                    }
+
+                    Label {
+                        text: z.name;
+                        color: T.ink;
+                        font-size: 12px;
+                        letter-spacing: 0.9px;
+                    }
+                }
+
+                Text {
+                    text: z.text;
+                    wrap: word-wrap;
+                    font-size: 20px;
+                    font-weight: 300;
+                    line-height-factor: 1.2;
+                    color: T.ink;
+                }
+            }
+        }
+    }
+}
+
+// The speakers of a finished gespräch above its transcript: a name field
+// each, and for every voice the speaker separation told apart a clip to
+// listen to. A name is saved when its field is left or confirmed; the
+// transcript, the note file and the AI notes take it over.
+export component SprecherNamen inherits VerticalLayout {
+    padding-bottom: 40px;
+    HorizontalLayout {
+        height: 30px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                background: T.ink;
+            }
+        }
+
+        Label {
+            text: @tr("SPEAKERS");
+            color: T.ink;
+            font-size: T.s-gruppe;
+            letter-spacing: 1.1px;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    Rectangle {
+        height: 2px;
+        background: T.ink;
+    }
+
+    for s[i] in Gespraech.stimmen: VerticalLayout {
+        HorizontalLayout {
+            padding-top: 10px;
+            padding-bottom: 10px;
+            spacing: 16px;
+            VerticalLayout {
+                width: 120px;
+                alignment: center;
+                if s.art == "stimme": HorizontalLayout {
+                    alignment: start;
+                    Leise {
+                        text: s.spielt ? @tr("STOP") : @tr("LISTEN");
+                        mit-led: true;
+                        aktiv: s.spielt;
+                        led-zustand: s.spielt ? "lauf" : "";
+                        accessible-label: @tr("Listen to {}", s.name != "" ? s.name : s.standard);
+                        clicked => {
+                            Gespraech.stimme-hoeren(i);
+                        }
+                    }
+                }
+                if s.art != "stimme": Label {
+                    text: s.art == "ich" ? @tr("MICROPHONE") : @tr("OTHER SIDE");
+                }
+            }
+
+            NamensFeld {
+                text: s.name;
+                platzhalter: s.standard;
+                fertig => {
+                    Gespraech.stimme-name(i, self.text);
+                }
+            }
+
+            VerticalLayout {
+                width: 64px;
+                alignment: center;
+                Text {
+                    text: s.dauer;
+                    font-family: "Doto";
+                    font-weight: 700;
+                    font-size: 13px;
+                    color: T.faint;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: T.rule;
+        }
+    }
+
+    if Gespraech.stimmen-hinweis != "": VerticalLayout {
+        padding-top: 12px;
+        Text {
+            text: Gespraech.stimmen-hinweis;
+            font-size: T.s-fein;
+            color: T.faint;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Settings group: the own name.
+export component GespraechEinst inherits VerticalLayout {
+    EZeile {
+        titel: @tr("my name");
+        schluessel: "my_name";
+        trenner: false;
+        hinweis: @tr("the microphone's name in the transcript.");
+        NamensFeld {
+            width: 260px;
+            text <=> Gespraech.mein-name;
+            platzhalter: Gespraech.ich-standard;
+            fertig => {
+                Gespraech.mein-name-fertig();
+            }
+        }
+    }
+}
+
+// the names remembered per source, each with FORGET (settings page "daten")
+export component GemerkteNamen inherits VerticalLayout {
+    EZeile {
+        titel: @tr("remembered names");
+        schluessel: "meeting_names";
+        hinweis: Gespraech.gemerkt.length == 0 ? @tr("none yet. names are suggested again for the same source.") : @tr("suggested again for the same source.");
+        trenner: Gespraech.gemerkt.length == 0;
+        if Gespraech.gemerkt.length > 0: Leise {
+            text: @tr("FORGET ALL");
+            warnend: true;
+            clicked => {
+                Gespraech.vergessen(-1);
+            }
+        }
+    }
+
+    for g[i] in Gespraech.gemerkt: VerticalLayout {
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 16px;
+            Label {
+                width: 180px;
+                text: g.quelle;
+                overflow: elide;
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0;
+                preferred-width: 0;
+                text: g.namen;
+                font-size: 15px;
+                font-weight: 300;
+                color: T.ink;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                width: 110px;
+                Leise {
+                    text: @tr("FORGET");
+                    clicked => {
+                        Gespraech.vergessen(i);
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: T.rule;
+        }
+    }
+}

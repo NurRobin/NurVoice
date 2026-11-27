@@ -1,0 +1,11 @@
+# Build context is the repository root; only sources are needed.
+target
+**/target
+# hidden directories: git metadata, local tool state
+.*
+dist
+spikes
+assets
+docs
+packaging
+tests

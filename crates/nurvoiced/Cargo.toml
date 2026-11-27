@@ -1,0 +1,67 @@
+[package]
+name = "nurvoiced"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nurvoice-base = { path = "../nurvoice-base", features = ["opus"] }
+nurvoice-platform = { path = "../nurvoice-platform" }
+nurvoice-ipc = { path = "../nurvoice-ipc" }
+nurvoice-ai = { path = "../nurvoice-ai" }
+# catalog lookup for "re-transcribe with model"; no download stack in the daemon
+nurvoice-models = { path = "../nurvoice-models", default-features = false }
+anyhow = "1"
+hound = "3"
+# AAC (M4A, ADTS) and MP3 uploads and synced phone tracks, in Rust (MPL-2.0)
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "isomp4", "mp3"] }
+# private temporary file for the Opus reader (O_EXCL, 0600)
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+log = "0.4"
+env_logger = "0.11"
+rusqlite = { version = "0.41", features = ["bundled"] }
+time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
+# local time of a recording for vault file names; reads the zone rules itself, so it is safe with threads
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+toml = "1.2"
+# folder events for the vault: inotify, ReadDirectoryChangesW, FSEvents (no polling)
+notify = "8.2.2"
+# sync, node API and transport (protocol v1)
+nurvoice-proto = { path = "../nurvoice-proto" }
+nurvoice-sync = { path = "../nurvoice-sync" }
+nurvoice-node = { path = "../nurvoice-node", default-features = false, features = ["tls", "notify-http", "net", "bridge-worker"] }
+nurvoice-net = { path = "../nurvoice-net" }
+tokio = { version = "1", features = ["rt", "sync", "net", "time", "macros", "io-util"] }
+hyper = { version = "1", features = ["http1", "client", "server"] }
+http-body-util = "0.1"
+bytes = "1"
+
+[dev-dependencies]
+# the phone's core and the Connect relay for the end-to-end path tests
+nurvoice-mobile = { path = "../nurvoice-mobile" }
+nurvoice-connect = { path = "../nurvoice-connect", default-features = false, features = ["relay", "bridge"] }
+# a Bonjour record as the app's browser would see it
+mdns-sd = { version = "0.22", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# only the Linux test tools (fake-kbd, grab-selftest) use these
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13"
+libc = "0.2"
+
+# Stand-in AI provider for tests (program provider); contacts nothing.
+[[bin]]
+name = "ai-stub"
+path = "tests/support/ai_stub.rs"
+
+# Protocol stub for tests (NURVOICE_ASR_BIN); needs no model and no GPU.
+[[bin]]
+name = "asr-stub"
+path = "tests/support/asr_stub.rs"
+
+[build-dependencies]
+embed-resource = "3"

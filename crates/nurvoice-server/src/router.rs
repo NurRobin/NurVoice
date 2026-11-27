@@ -1,0 +1,1624 @@
+//! The router role: one address for the client, the work on whichever
+//! node can take it.
+//!
+//! The router answers the same transcription and job paths as a node. An
+//! upload is streamed to the chosen node while it still arrives (see
+//! [`crate::upload`]); the router asks the node for an async job under the
+//! client's job id and follows it with the long poll, so the router's own
+//! job table is what the client sees.
+//!
+//! Choosing a node: the configured nodes in their order, each judged by
+//! its `/health`, asked only when a job comes in and reused for
+//! [`RouterConfig::health_ttl`]. Free nodes come first, then nodes with a
+//! short queue, last nodes in the middle of a dictation (whose own queue
+//! keeps the job behind it). A node whose queue is full or that is not a
+//! compute node is skipped. When no configured node can take the job, a
+//! fallback the client named in the [`FALLBACK_HEADER`] header is tried.
+//!
+//! Failover: when a node fails (unreachable, `503`, `500`, lost the job,
+//! failed with `model_unavailable`) the same upload goes to the next node
+//! under the same job id. The router's job turns final exactly once, so a
+//! client gets one result even if a written-off node finishes later.
+//!
+//! Idle cost: nothing runs without a job. A job has one task that waits on
+//! the node's long poll; `/health` answers are not refreshed in the
+//! background.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::multipart::{MultipartError, MultipartRejection};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Multipart, Path, Query, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use bytes::Bytes;
+use futures_util::future::join_all;
+use http_body_util::BodyExt;
+use nurvoice_net::client::{Route, TcpRoute};
+use nurvoice_net::route::{NodeTarget, Selector};
+use nurvoice_node::{Caller, CancelToken, Failure, Node, Owner, Peer, TokenStore, authenticate};
+use nurvoice_proto::api::{
+    ApiError, ErrorBody, ErrorCode, Health, Host, Job, JobClass, JobId, JobState, RequestedPriority,
+    Roles, TranscriptionRequest, TranscriptionVerbose, form,
+};
+use nurvoice_proto::endpoints::{
+    IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
+    WANTS_SPEAKERS, job_path, job_result_path,
+};
+use nurvoice_proto::pairing::parse_hex32;
+use nurvoice_proto::sync::DeviceId;
+use serde::Deserialize;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tower::ServiceExt;
+
+use crate::upload::{BodyError, ReqBody, Upload, empty_body};
+
+/// A node's answer, whatever transport it came over.
+type RespBody = ReqBody;
+
+/// A client may name its own node as the last resort:
+/// `NurVoice-Fallback: https://host:port; pin=<64 hex>`. Only own clients
+/// may use it, only when [`RouterConfig::allow_fallback`] is on, and only
+/// to a public address (see [`internal_address`]).
+pub const FALLBACK_HEADER: &str = "NurVoice-Fallback";
+/// The bearer token for the fallback node, when it needs one.
+pub const FALLBACK_TOKEN_HEADER: &str = "NurVoice-Fallback-Token";
+
+/// Largest node answer the router reads (a long verbose result).
+const ANSWER_LIMIT: usize = 64 << 20;
+
+#[derive(Clone, Debug)]
+pub struct RouterConfig {
+    /// `/health` of a node over its URL; a node that does not answer in
+    /// time is passed over.
+    pub health_timeout: Duration,
+    /// The same over iroh (hole punching or a relay takes longer).
+    pub iroh_health_timeout: Duration,
+    /// A `/health` answer is reused this long (a burst of uploads asks once).
+    pub health_ttl: Duration,
+    /// A node that failed is not asked again for this long.
+    pub down_for: Duration,
+    /// A node with this many waiting jobs takes no more.
+    pub max_queue: u32,
+    /// Largest upload; it is held in memory until the job is final.
+    pub max_upload_bytes: usize,
+    /// How long the client's upload may take; a longer one is abandoned
+    /// (the client's fault, the node stays in service).
+    pub upload_timeout: Duration,
+    /// How long a node may take to answer once the upload is complete; a
+    /// node that takes longer is failed over.
+    pub answer_timeout: Duration,
+    /// Clients may name a fallback node ([`FALLBACK_HEADER`]). Off by default.
+    pub allow_fallback: bool,
+    /// Any client's fallback may be on an internal address (loopback,
+    /// private, link-local, this machine's own). Off: only a local caller's
+    /// may; anyone else could otherwise make the router send uploads to
+    /// services of its host or its networks. Not in the configuration
+    /// file; for tests and embedding.
+    pub fallback_loopback: bool,
+    /// Finished jobs kept for `GET /v1/jobs/{id}`, by count and age.
+    pub keep_finished: usize,
+    pub keep_finished_ms: u64,
+    pub poll_hint_s: u32,
+    /// Jobs that are not final (their uploads are held in memory), all
+    /// callers together; a further upload gets `503 busy` before its body
+    /// is read.
+    pub max_active_jobs: usize,
+    /// The same for one client (a token); the local user is only held to
+    /// `max_active_jobs`.
+    pub max_active_per_client: usize,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            health_timeout: Duration::from_secs(2),
+            iroh_health_timeout: Duration::from_secs(8),
+            health_ttl: Duration::from_secs(3),
+            down_for: Duration::from_secs(15),
+            max_queue: 4,
+            max_upload_bytes: 256 << 20,
+            upload_timeout: Duration::from_secs(600),
+            answer_timeout: Duration::from_secs(60),
+            allow_fallback: false,
+            fallback_loopback: false,
+            keep_finished: 256,
+            keep_finished_ms: 24 * 3600 * 1000,
+            poll_hint_s: 5,
+            max_active_jobs: 64,
+            max_active_per_client: 16,
+        }
+    }
+}
+
+/// How the router reaches a node.
+#[derive(Clone, Debug)]
+pub enum Link {
+    /// Over nurvoice-net: TLS URL or iroh, with the router's token there.
+    /// `foreign_token`, when set, is used for jobs of foreign clients;
+    /// otherwise they go with the own token and `priority=background`,
+    /// which the node also puts in its lowest class.
+    Remote {
+        target: NodeTarget,
+        foreign_token: Option<String>,
+    },
+    /// The worker in this process.
+    Local(Node),
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeEntry {
+    pub name: String,
+    pub link: Link,
+}
+
+#[derive(Default)]
+struct Seen {
+    checked: Option<Instant>,
+    /// When it last answered, Unix ms (for the router's `hosts`).
+    answered_ms: Option<u64>,
+    health: Option<Health>,
+    route: Option<Route>,
+    down_until: Option<Instant>,
+    /// Jobs placed here since the last `/health` (remote nodes only).
+    sent: u32,
+}
+
+struct Slot {
+    entry: NodeEntry,
+    seen: Mutex<Seen>,
+}
+
+/// The client's own node from [`FALLBACK_HEADER`].
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    route: Route,
+    token: Option<String>,
+}
+
+/// For whom the router sends a job on.
+#[derive(Clone, Debug)]
+struct Sender {
+    foreign: bool,
+    /// The client's own `Authorization`, for the node in this process: it
+    /// shares the token table, so the job runs as that client there and
+    /// not as the local user. `None` only for a local caller.
+    auth: Option<HeaderValue>,
+    /// A gespräch ([`WANTS_HEADER`]): a node with speaker separation first.
+    speakers: bool,
+}
+
+impl Sender {
+    fn of(caller: &Caller, headers: &HeaderMap) -> Self {
+        let auth = match caller {
+            Caller::Local => None,
+            Caller::Client(_) => headers.get(AUTHORIZATION).cloned().map(|mut v| {
+                v.set_sensitive(true);
+                v
+            }),
+        };
+        let speakers = headers
+            .get_all(WANTS_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|w| w.trim().eq_ignore_ascii_case(WANTS_SPEAKERS));
+        Sender {
+            foreign: !caller.own(),
+            auth,
+            speakers,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Slot(usize),
+    Fallback,
+}
+
+#[derive(Clone, Debug)]
+struct Placement {
+    pick: Pick,
+    route: Option<Route>,
+    node: Option<DeviceId>,
+}
+
+enum Fail {
+    NoNode,
+    Final(ApiError),
+    Aborted,
+}
+
+enum PostErr {
+    /// The node failed: try another one, pass this one over for a while.
+    Retry(String),
+    /// Broke off while the client was still uploading: try another node,
+    /// but the client may be the cause, so this one is not marked down.
+    Skip(String),
+    Final(ApiError),
+    Aborted,
+}
+
+enum Follow {
+    Done(TranscriptionVerbose),
+    Final(ApiError),
+    Cancelled,
+    Retry(String),
+}
+
+struct RJob {
+    owner: Owner,
+    job: Mutex<Job>,
+    version: watch::Sender<u64>,
+    cancel: CancelToken,
+    upload: Mutex<Option<Arc<Upload>>>,
+    fallback: Option<Fallback>,
+    sender: Sender,
+}
+
+impl RJob {
+    fn view(&self) -> Job {
+        self.job.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Failed or cancelled: an upload with its id is a retry and replaces it.
+    fn retired(&self) -> bool {
+        let state = self.job.lock().unwrap_or_else(|p| p.into_inner()).state;
+        matches!(state, JobState::Failed | JobState::Cancelled)
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Job)) {
+        {
+            let mut j = self.job.lock().unwrap_or_else(|p| p.into_inner());
+            if j.state.is_final() {
+                return;
+            }
+            f(&mut j);
+        }
+        self.version.send_modify(|v| *v += 1);
+    }
+
+    /// Makes the job final; only the first call counts.
+    fn finish(
+        &self,
+        state: JobState,
+        result: Option<TranscriptionVerbose>,
+        error: Option<ApiError>,
+    ) {
+        let id = {
+            let mut j = self.job.lock().unwrap_or_else(|p| p.into_inner());
+            if j.state.is_final() {
+                return;
+            }
+            j.state = state;
+            j.finished_ms = Some(nurvoice_sync::now_ms());
+            j.position = None;
+            j.retry_after_s = None;
+            if state == JobState::Done {
+                j.progress = Some(1.0);
+            }
+            j.result = result.map(|mut r| {
+                r.job_id = Some(j.id);
+                r
+            });
+            j.error = error;
+            j.id
+        };
+        self.upload.lock().unwrap_or_else(|p| p.into_inner()).take();
+        log::info!("job {id}: {state:?}");
+        self.version.send_modify(|v| *v += 1);
+    }
+}
+
+/// Who may call: shared by the router's and the cache's routes.
+#[derive(Clone)]
+pub struct Gate {
+    pub tokens: Arc<dyn TokenStore>,
+    pub local_without_token: bool,
+}
+
+/// The authenticated caller; rejects with `401 invalid_token`.
+pub struct Who(pub Caller);
+
+impl<S> FromRequestParts<S> for Who
+where
+    S: Send + Sync,
+    Gate: FromRef<S>,
+{
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, Failure> {
+        let gate = Gate::from_ref(s);
+        authenticate(
+            &*gate.tokens,
+            gate.local_without_token,
+            parts.extensions.get::<Peer>(),
+            &parts.headers,
+        )
+        .map(Who)
+        .map_err(Failure)
+    }
+}
+
+struct Inner {
+    cfg: RouterConfig,
+    slots: Vec<Slot>,
+    selector: Selector,
+    gate: Gate,
+    jobs: Mutex<HashMap<JobId, Arc<RJob>>>,
+    /// Uploads being received that are not a job yet, per owner.
+    arriving: Mutex<HashMap<Owner, usize>>,
+}
+
+/// One upload being received; dropping it frees the place.
+struct Arriving {
+    router: Router,
+    owner: Owner,
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let mut m = self.router.0.arriving.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = m.get_mut(&self.owner) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.owner);
+            }
+        }
+    }
+}
+
+/// The router role. Cheap to clone.
+#[derive(Clone)]
+pub struct Router(Arc<Inner>);
+
+impl FromRef<Router> for Gate {
+    fn from_ref(r: &Router) -> Gate {
+        r.0.gate.clone()
+    }
+}
+
+fn bad_request(msg: impl Into<String>) -> Failure {
+    Failure::new(ErrorCode::BadRequest, msg)
+}
+
+fn retryable(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Busy
+            | ErrorCode::ModelUnavailable
+            | ErrorCode::NoNode
+            | ErrorCode::Internal
+            | ErrorCode::RateLimited
+            | ErrorCode::InvalidToken
+            | ErrorCode::Forbidden
+            | ErrorCode::NotFound
+    )
+}
+
+impl Router {
+    /// `selector` carries the client (with the iroh endpoint, if any) and
+    /// is given the configured timeouts.
+    pub fn new(
+        cfg: RouterConfig,
+        nodes: Vec<NodeEntry>,
+        mut selector: Selector,
+        gate: Gate,
+    ) -> Self {
+        selector.lan_timeout = cfg.health_timeout;
+        selector.url_timeout = cfg.health_timeout;
+        selector.iroh_timeout = cfg.iroh_health_timeout;
+        Router(Arc::new(Inner {
+            cfg,
+            slots: nodes
+                .into_iter()
+                .map(|entry| Slot {
+                    entry,
+                    seen: Mutex::default(),
+                })
+                .collect(),
+            selector,
+            gate,
+            jobs: Mutex::default(),
+            arriving: Mutex::default(),
+        }))
+    }
+
+    pub fn config(&self) -> &RouterConfig {
+        &self.0.cfg
+    }
+
+    /// Jobs not final yet (the router's `queue_len`).
+    pub fn active(&self) -> u32 {
+        self.jobs()
+            .values()
+            .filter(|j| !j.view().state.is_final())
+            .count() as u32
+    }
+
+    /// A place for one more upload of `caller`, before its body is read:
+    /// every job that is not final holds its upload in memory, so their
+    /// number is bounded in all and per client.
+    fn admit(&self, caller: &Caller) -> Result<Arriving, Failure> {
+        let owner = caller.owner();
+        let busy = |msg: &str| {
+            Failure(ApiError::new(ErrorCode::Busy, msg).with_retry(self.0.cfg.poll_hint_s.max(1)))
+        };
+        let (mut all, mut own) = (0usize, 0usize);
+        for j in self.jobs().values() {
+            let state = j.job.lock().unwrap_or_else(|p| p.into_inner()).state;
+            if !state.is_final() {
+                all += 1;
+                own += usize::from(j.owner == owner);
+            }
+        }
+        let mut arriving = self.0.arriving.lock().unwrap_or_else(|p| p.into_inner());
+        all += arriving.values().sum::<usize>();
+        own += arriving.get(&owner).copied().unwrap_or(0);
+        if all >= self.0.cfg.max_active_jobs.max(1) {
+            return Err(busy("too many jobs at once"));
+        }
+        if !matches!(caller, Caller::Local) && own >= self.0.cfg.max_active_per_client.max(1) {
+            return Err(busy("too many jobs of this client at once"));
+        }
+        *arriving.entry(owner.clone()).or_insert(0) += 1;
+        Ok(Arriving {
+            router: self.clone(),
+            owner,
+        })
+    }
+
+    fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Arc<RJob>>> {
+        self.0.jobs.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The paths the router takes over from the node.
+    pub fn routes(&self) -> axum::Router {
+        let limit = DefaultBodyLimit::max(self.0.cfg.max_upload_bytes.saturating_add(1 << 20));
+        axum::Router::new()
+            .route(TRANSCRIPTIONS, post(post_transcriptions).layer(limit))
+            .route(JOBS, get(list_jobs))
+            .route(
+                &format!("{JOBS_PREFIX}{{id}}"),
+                get(get_job).delete(cancel_job),
+            )
+            .route(&format!("{JOBS_PREFIX}{{id}}/result"), get(get_job))
+            .with_state(self.clone())
+    }
+
+    // --- nodes ---------------------------------------------------------------
+
+    fn seen(&self, i: usize) -> std::sync::MutexGuard<'_, Seen> {
+        self.0.slots[i]
+            .seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn mark_down(&self, i: usize) {
+        let mut s = self.seen(i);
+        s.down_until = Some(Instant::now() + self.0.cfg.down_for);
+        s.checked = None;
+        s.health = None;
+    }
+
+    /// The node's `/health` and the route that answered; `None` when it
+    /// cannot be reached. `fresh` skips the reuse window.
+    async fn health_of(&self, i: usize, fresh: bool) -> Option<(Health, Option<Route>)> {
+        let slot = &self.0.slots[i];
+        let target = match &slot.entry.link {
+            Link::Local(node) => return Some((node.health(), None)),
+            Link::Remote { target, .. } => target,
+        };
+        let now = Instant::now();
+        {
+            let s = self.seen(i);
+            if !fresh && s.down_until.is_some_and(|t| t > now) {
+                return None;
+            }
+            if !fresh
+                && let (Some(at), Some(h)) = (s.checked, &s.health)
+                && now.duration_since(at) < self.0.cfg.health_ttl
+            {
+                return Some((h.clone(), s.route.clone()));
+            }
+        }
+        match self.0.selector.select(target, &[]).await {
+            Ok(sel) => {
+                let mut s = self.seen(i);
+                if s.down_until.is_some() {
+                    log::info!("node {}: reachable again", slot.entry.name);
+                }
+                s.checked = Some(Instant::now());
+                s.answered_ms = Some(nurvoice_sync::now_ms());
+                s.health = Some(sel.health.clone());
+                s.route = Some(sel.route.clone());
+                s.down_until = None;
+                s.sent = 0;
+                Some((sel.health, Some(sel.route)))
+            }
+            Err(u) => {
+                // an unreachable node is an expected state: say so once, not at every probe
+                if self.seen(i).down_until.is_none() {
+                    log::warn!("node {}: {u}", slot.entry.name);
+                } else {
+                    log::debug!("node {}: {u}", slot.entry.name);
+                }
+                self.mark_down(i);
+                None
+            }
+        }
+    }
+
+    /// The nodes as the router saw them last, for its `/health`. Nodes not
+    /// asked within the reuse window are asked now, in the background; the
+    /// answer waits for them at most `health_timeout`, then gives what it has.
+    pub async fn hosts(&self) -> Vec<Host> {
+        let probes: Vec<_> = (0..self.0.slots.len())
+            .map(|i| {
+                let r = self.clone();
+                tokio::spawn(async move {
+                    r.health_of(i, false).await;
+                })
+            })
+            .collect();
+        let _ = tokio::time::timeout(self.0.cfg.health_timeout, join_all(probes)).await;
+        self.0
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                let (health, seen_ms) = match &slot.entry.link {
+                    Link::Local(node) => (Some(node.health()), Some(nurvoice_sync::now_ms())),
+                    Link::Remote { .. } => {
+                        let s = self.seen(i);
+                        (s.health.clone(), s.answered_ms)
+                    }
+                };
+                Host {
+                    name: slot.entry.name.clone(),
+                    health,
+                    seen_ms,
+                }
+            })
+            .collect()
+    }
+
+    /// 0 free, 1 has a queue, 2 dictating; `None`: do not send.
+    fn tier(&self, i: usize, h: &Health) -> Option<u8> {
+        if !h.roles.contains(Roles::COMPUTE) {
+            return None;
+        }
+        let q = h.queue_len + self.seen(i).sent;
+        let dictating = h.dictation_active || h.running == Some(JobClass::Dictation);
+        if q >= self.0.cfg.max_queue {
+            None
+        } else if dictating {
+            Some(2)
+        } else if q == 0 && h.running.is_none() {
+            Some(0)
+        } else {
+            Some(1)
+        }
+    }
+
+    /// The best node in configuration order, `/health` asked in parallel.
+    /// With `speakers` (a gespräch) a node that can tell voices apart goes
+    /// before any that cannot, whatever its load; one without still takes
+    /// the job when no other can.
+    async fn choose(
+        &self,
+        exclude: &HashSet<usize>,
+        speakers: bool,
+    ) -> Option<(usize, Option<Route>)> {
+        let probes = (0..self.0.slots.len())
+            .filter(|i| !exclude.contains(i))
+            .map(|i| async move { (i, self.health_of(i, false).await) });
+        let mut best: Option<((bool, u8), usize, Option<Route>)> = None;
+        for (i, seen) in join_all(probes).await {
+            let Some((h, route)) = seen else { continue };
+            if let Some(t) = self.tier(i, &h) {
+                let rank = (speakers && !h.speakers(), t);
+                if best.as_ref().is_none_or(|b| rank < b.0) {
+                    best = Some((rank, i, route));
+                }
+            }
+        }
+        let (_, i, route) = best?;
+        // a remote node's health is reused for `health_ttl`, so jobs placed
+        // meanwhile are counted on top; the node in the process is asked
+        // live every time and its queue already holds them
+        if matches!(self.0.slots[i].entry.link, Link::Remote { .. }) {
+            self.seen(i).sent += 1;
+        }
+        Some((i, route))
+    }
+
+    async fn send(
+        &self,
+        pick: Pick,
+        route: Option<&Route>,
+        fallback: Option<&Fallback>,
+        sender: &Sender,
+        mut req: Request<ReqBody>,
+        timeout: Option<Duration>,
+    ) -> Result<Response<RespBody>, String> {
+        let foreign = sender.foreign;
+        let (route, token) = match pick {
+            Pick::Slot(i) => match &self.0.slots[i].entry.link {
+                Link::Local(node) => {
+                    // a forwarded request is local only if its caller was
+                    match &sender.auth {
+                        Some(auth) => {
+                            req.headers_mut().insert(AUTHORIZATION, auth.clone());
+                            req.extensions_mut().insert(Peer::network());
+                        }
+                        None => {
+                            req.extensions_mut().insert(Peer::local());
+                        }
+                    }
+                    let resp = match node.router().oneshot(req.map(axum::body::Body::new)).await {
+                        Ok(r) => r,
+                        Err(never) => match never {},
+                    };
+                    return Ok(resp.map(|b| b.map_err(|e| BodyError(e.to_string())).boxed_unsync()));
+                }
+                Link::Remote {
+                    target,
+                    foreign_token,
+                } => {
+                    let token = match foreign_token {
+                        Some(t) if foreign => t.clone(),
+                        _ => target.token.clone(),
+                    };
+                    (route.ok_or("no route")?.clone(), Some(token))
+                }
+            },
+            Pick::Fallback => {
+                let fb = fallback.ok_or("no fallback")?;
+                (fb.route.clone(), fb.token.clone())
+            }
+        };
+        if let Some(t) = token {
+            let v = HeaderValue::from_str(&format!("Bearer {t}")).map_err(|e| e.to_string())?;
+            req.headers_mut().insert(AUTHORIZATION, v);
+        }
+        let sent = self.0.selector.client.send(&route, req);
+        let sent = match timeout {
+            Some(t) => tokio::time::timeout(t, sent)
+                .await
+                .map_err(|_| "timed out".to_string())?,
+            None => sent.await,
+        };
+        sent.map(|resp| resp.map(|b| b.map_err(|e| BodyError(e.to_string())).boxed_unsync()))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Sends the upload as an async job to one node.
+    async fn post(
+        &self,
+        pick: Pick,
+        route: Option<&Route>,
+        upload: &Arc<Upload>,
+        fallback: Option<&Fallback>,
+        sender: &Sender,
+    ) -> Result<Job, PostErr> {
+        let body_sent = Arc::new(tokio::sync::Notify::new());
+        let req = Request::post(TRANSCRIPTIONS)
+            .header(CONTENT_TYPE, upload.content_type())
+            .body(upload.body_telling(body_sent.clone()))
+            .expect("static request");
+        // the client's upload and the node's answer have separate limits:
+        // a slow client is no reason to give up on the node. The node's
+        // limit starts once it has the whole body, not when the client is
+        // done: after a failover the router sends the upload anew.
+        let sending = self.send(pick, route, fallback, sender, req, None);
+        tokio::pin!(sending);
+        let sent = tokio::select! {
+            r = &mut sending => r,
+            _ = body_sent.notified() => {
+                match tokio::time::timeout(self.0.cfg.answer_timeout, &mut sending).await {
+                    Ok(r) => r,
+                    Err(_) => Err("no answer in time".into()),
+                }
+            }
+            _ = tokio::time::sleep(self.0.cfg.upload_timeout) => {
+                if upload.complete() {
+                    // the client was done in time; the node takes too long
+                    // to take the body
+                    Err("the node took too long to take the upload".into())
+                } else {
+                    upload.fail("the client's upload took too long");
+                    return Err(PostErr::Aborted);
+                }
+            }
+        };
+        let resp = match sent {
+            Ok(r) => r,
+            Err(_) if upload.failed() => return Err(PostErr::Aborted),
+            Err(e) if !upload.complete() => return Err(PostErr::Skip(e)),
+            Err(e) => return Err(PostErr::Retry(e)),
+        };
+        let status = resp.status();
+        let body = read_all(resp.into_body()).await;
+        if upload.failed() {
+            return Err(PostErr::Aborted);
+        }
+        let body = body.map_err(PostErr::Retry)?;
+        if status.is_success() {
+            return serde_json::from_slice::<Job>(&body)
+                .map_err(|e| PostErr::Retry(format!("node answered no job: {e}")));
+        }
+        let e = api_error(status, &body);
+        if retryable(e.code) {
+            Err(PostErr::Retry(format!(
+                "{}: {}",
+                status.as_u16(),
+                e.message
+            )))
+        } else {
+            Err(PostErr::Final(e))
+        }
+    }
+
+    /// Picks a node and hands the upload over, moving on while nodes fail.
+    async fn place(
+        &self,
+        upload: &Arc<Upload>,
+        fallback: Option<&Fallback>,
+        sender: &Sender,
+        exclude: &mut HashSet<usize>,
+        tried_fallback: &mut bool,
+    ) -> Result<Placement, Fail> {
+        loop {
+            let (pick, route) = match self.choose(exclude, sender.speakers).await {
+                Some((i, route)) => (Pick::Slot(i), route),
+                None if !*tried_fallback && fallback.is_some() => {
+                    *tried_fallback = true;
+                    (Pick::Fallback, None)
+                }
+                None => return Err(Fail::NoNode),
+            };
+            match self
+                .post(pick, route.as_ref(), upload, fallback, sender)
+                .await
+            {
+                Ok(job) => {
+                    let node = match pick {
+                        Pick::Slot(i) => match &self.0.slots[i].entry.link {
+                            Link::Local(n) => Some(n.config().device),
+                            Link::Remote { target, .. } => job.node.or(Some(target.device)),
+                        },
+                        Pick::Fallback => job.node,
+                    };
+                    return Ok(Placement { pick, route, node });
+                }
+                Err(PostErr::Aborted) => return Err(Fail::Aborted),
+                Err(PostErr::Final(e)) => return Err(Fail::Final(e)),
+                Err(PostErr::Retry(why)) => {
+                    log::warn!("node {} refused the upload: {why}", self.name(pick));
+                    if let Pick::Slot(i) = pick {
+                        exclude.insert(i);
+                        self.mark_down(i);
+                    }
+                }
+                Err(PostErr::Skip(why)) => {
+                    log::info!("upload to {} broke off: {why}", self.name(pick));
+                    if let Pick::Slot(i) = pick {
+                        exclude.insert(i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn name(&self, pick: Pick) -> &str {
+        match pick {
+            Pick::Slot(i) => &self.0.slots[i].entry.name,
+            Pick::Fallback => "fallback",
+        }
+    }
+
+    /// Follows the job on its node with the long poll until it is final.
+    async fn follow(&self, job: &RJob, id: JobId, pl: &Placement) -> Follow {
+        let mut errors = 0;
+        loop {
+            let req = Request::get(job_result_path(&id, MAX_WAIT_SECS))
+                .body(empty_body())
+                .expect("static request");
+            let timeout = Some(Duration::from_secs(u64::from(MAX_WAIT_SECS) + 15));
+            let sent = tokio::select! {
+                r = self.send(pl.pick, pl.route.as_ref(), job.fallback.as_ref(), &job.sender, req, timeout) => r,
+                _ = job.cancel.cancelled() => {
+                    self.cancel_on(pl, id, job).await;
+                    return Follow::Cancelled;
+                }
+            };
+            let answer = match sent {
+                Ok(resp) => {
+                    let status = resp.status();
+                    read_all(resp.into_body()).await.map(|b| (status, b))
+                }
+                Err(e) => Err(e),
+            };
+            let (status, body) = match answer {
+                Ok(a) => a,
+                Err(e) => {
+                    errors += 1;
+                    let reachable = match pl.pick {
+                        Pick::Slot(i) => self.health_of(i, true).await.is_some(),
+                        Pick::Fallback => errors < 2,
+                    };
+                    if !reachable || errors >= 3 {
+                        return Follow::Retry(format!("lost the node: {e}"));
+                    }
+                    continue;
+                }
+            };
+            if status == StatusCode::NOT_FOUND {
+                return Follow::Retry("the node no longer knows the job".into());
+            }
+            if !status.is_success() {
+                let e = api_error(status, &body);
+                errors += 1;
+                if errors >= 3 || !retryable(e.code) {
+                    return Follow::Retry(format!("{}: {}", status.as_u16(), e.message));
+                }
+                continue;
+            }
+            errors = 0;
+            let nj: Job = match serde_json::from_slice(&body) {
+                Ok(j) => j,
+                Err(e) => return Follow::Retry(format!("node answered no job: {e}")),
+            };
+            match nj.state {
+                JobState::Done => {
+                    return match nj.result {
+                        Some(r) => Follow::Done(r),
+                        None => Follow::Retry("done without a result".into()),
+                    };
+                }
+                JobState::Failed => {
+                    let e = nj
+                        .error
+                        .unwrap_or_else(|| ApiError::new(ErrorCode::Internal, "failed"));
+                    return if retryable(e.code) {
+                        Follow::Retry(format!("failed there: {}", e.message))
+                    } else {
+                        Follow::Final(e)
+                    };
+                }
+                JobState::Cancelled => return Follow::Retry("the node cancelled it".into()),
+                JobState::Queued | JobState::Running => job.update(|j| {
+                    j.state = nj.state;
+                    j.position = nj.position;
+                    j.progress = nj.progress;
+                    if nj.state == JobState::Running && j.started_ms.is_none() {
+                        j.started_ms = nj.started_ms.or(Some(nurvoice_sync::now_ms()));
+                    }
+                }),
+            }
+        }
+    }
+
+    /// Best effort: tell a node to drop the job (cancelled, or failed over).
+    async fn cancel_on(&self, pl: &Placement, id: JobId, job: &RJob) {
+        let req = Request::delete(job_path(&id))
+            .body(empty_body())
+            .expect("static request");
+        if let Err(e) = self
+            .send(
+                pl.pick,
+                pl.route.as_ref(),
+                job.fallback.as_ref(),
+                &job.sender,
+                req,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+        {
+            log::debug!("cancel of {id} on {}: {e}", self.name(pl.pick));
+        }
+    }
+
+    async fn drive(
+        self,
+        job: Arc<RJob>,
+        first: JoinHandle<(Result<Placement, Fail>, HashSet<usize>, bool)>,
+    ) {
+        let id = job.view().id;
+        let (mut res, mut exclude, mut tried_fallback) = match first.await {
+            Ok(x) => x,
+            Err(e) => {
+                log::warn!("job {id}: placing it failed: {e}");
+                (Err(Fail::NoNode), HashSet::new(), false)
+            }
+        };
+        let upload = job.upload.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(upload) = upload else {
+            // cancelled while the first node got the upload: it runs there
+            if let Ok(pl) = &res {
+                self.cancel_on(pl, id, &job).await;
+            }
+            return;
+        };
+        let mut moves = 0;
+        loop {
+            match res {
+                Err(Fail::NoNode) => {
+                    job.finish(
+                        JobState::Failed,
+                        None,
+                        Some(
+                            ApiError::new(ErrorCode::NoNode, "no node can take the job now")
+                                .with_retry(self.0.cfg.down_for.as_secs() as u32),
+                        ),
+                    );
+                    return;
+                }
+                Err(Fail::Final(e)) => {
+                    job.finish(JobState::Failed, None, Some(e));
+                    return;
+                }
+                Err(Fail::Aborted) => {
+                    job.finish(
+                        JobState::Failed,
+                        None,
+                        Some(ApiError::new(ErrorCode::BadRequest, "the upload broke off")),
+                    );
+                    return;
+                }
+                Ok(pl) => {
+                    log::info!("job {id} on {}", self.name(pl.pick));
+                    job.update(|j| {
+                        j.node = pl.node;
+                        j.state = JobState::Queued;
+                    });
+                    match self.follow(&job, id, &pl).await {
+                        Follow::Done(r) => {
+                            job.finish(JobState::Done, Some(r), None);
+                            return;
+                        }
+                        Follow::Final(e) => {
+                            job.finish(JobState::Failed, None, Some(e));
+                            return;
+                        }
+                        Follow::Cancelled => return,
+                        Follow::Retry(why) => {
+                            log::warn!("job {id}: failing over from {}: {why}", self.name(pl.pick));
+                            if let Pick::Slot(i) = pl.pick {
+                                exclude.insert(i);
+                                self.mark_down(i);
+                            }
+                            let (r, j, pl2) = (self.clone(), job.clone(), pl.clone());
+                            tokio::spawn(async move { r.cancel_on(&pl2, id, &j).await });
+                            moves += 1;
+                            if moves > self.0.slots.len() + 1 {
+                                res = Err(Fail::NoNode);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if job.cancel.is_cancelled() {
+                return;
+            }
+            res = self
+                .place(
+                    &upload,
+                    job.fallback.as_ref(),
+                    &job.sender,
+                    &mut exclude,
+                    &mut tried_fallback,
+                )
+                .await;
+        }
+    }
+
+    // --- the job table -------------------------------------------------------
+
+    fn find(&self, id: &JobId) -> Option<Arc<RJob>> {
+        self.jobs().get(id).cloned()
+    }
+
+    fn visible(&self, id: &JobId, caller: &Caller) -> Result<Arc<RJob>, Failure> {
+        self.find(id)
+            .filter(|j| caller.may_access(&j.owner))
+            .ok_or_else(|| Failure::new(ErrorCode::NotFound, "job not found"))
+    }
+
+    /// Adds the job, or returns the one that already has this id. A failed
+    /// or cancelled job of the same caller is replaced (a retry).
+    fn register(
+        &self,
+        id: JobId,
+        caller: &Caller,
+        req: &TranscriptionRequest,
+        upload: &Arc<Upload>,
+        fallback: Option<Fallback>,
+        sender: Sender,
+    ) -> (Arc<RJob>, bool) {
+        let mut jobs = self.jobs();
+        if let Some(j) = jobs.get(&id)
+            && !(j.retired() && j.owner == caller.owner())
+        {
+            return (j.clone(), false);
+        }
+        self.prune(&mut jobs);
+        let job = Job {
+            id,
+            state: JobState::Queued,
+            class: JobClass::for_request(req.priority, caller.own()),
+            position: None,
+            progress: None,
+            created_ms: nurvoice_sync::now_ms(),
+            started_ms: None,
+            finished_ms: None,
+            source: req.source.clone().or_else(|| caller.default_source()),
+            archive: req.archive,
+            recording: req.recording,
+            node: None,
+            result: None,
+            error: None,
+            retry_after_s: None,
+        };
+        let j = Arc::new(RJob {
+            owner: caller.owner(),
+            job: Mutex::new(job),
+            version: watch::channel(0).0,
+            cancel: CancelToken::new(),
+            upload: Mutex::new(Some(upload.clone())),
+            fallback,
+            sender,
+        });
+        jobs.insert(id, j.clone());
+        (j, true)
+    }
+
+    fn prune(&self, jobs: &mut HashMap<JobId, Arc<RJob>>) {
+        let now = nurvoice_sync::now_ms();
+        let mut done: Vec<(u64, JobId)> = jobs
+            .iter()
+            .filter_map(|(id, j)| j.view().finished_ms.map(|t| (t, *id)))
+            .collect();
+        done.sort();
+        let over = done.len().saturating_sub(self.0.cfg.keep_finished);
+        for (i, (t, id)) in done.into_iter().enumerate() {
+            if i < over || now.saturating_sub(t) > self.0.cfg.keep_finished_ms {
+                jobs.remove(&id);
+            }
+        }
+    }
+
+    /// Waits until the job is final or `timeout` passed (`None`: until final).
+    async fn wait(&self, j: &RJob, timeout: Option<Duration>) -> Job {
+        let mut rx = j.version.subscribe();
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        loop {
+            let mut job = j.view();
+            if job.state.is_final() {
+                return job;
+            }
+            let changed = rx.changed();
+            match deadline {
+                Some(d) => {
+                    if tokio::time::timeout_at(d, changed).await.is_err() {
+                        job = j.view();
+                        if !job.state.is_final() {
+                            job.retry_after_s = Some(if timeout.is_some_and(|t| !t.is_zero()) {
+                                0
+                            } else {
+                                self.0.cfg.poll_hint_s
+                            });
+                        }
+                        return job;
+                    }
+                }
+                None => {
+                    let _ = changed.await;
+                }
+            }
+        }
+    }
+
+    /// Answer to an upload: 202 with the job, or the result once final.
+    async fn answer(
+        &self,
+        j: Arc<RJob>,
+        req: &TranscriptionRequest,
+    ) -> Result<axum::response::Response, Failure> {
+        if req.r#async {
+            let mut job = j.view();
+            if !job.state.is_final() {
+                job.retry_after_s = Some(self.0.cfg.poll_hint_s);
+            }
+            let mut resp = (StatusCode::ACCEPTED, Json(&job)).into_response();
+            let h = resp.headers_mut();
+            h.insert(
+                LOCATION,
+                HeaderValue::from_str(&job_path(&job.id)).expect("ascii"),
+            );
+            if let Some(r) = job.retry_after_s {
+                h.insert(RETRY_AFTER, HeaderValue::from(r));
+            }
+            return Ok(resp);
+        }
+        let job = self.wait(&j, None).await;
+        match (job.state, job.result, job.error) {
+            (JobState::Done, Some(r), _) => Ok(nurvoice_node::format::render(
+                &r,
+                req.response_format,
+                &req.timestamp_granularities,
+            )),
+            (_, _, Some(e)) => Err(Failure(e)),
+            (state, _, None) => Err(Failure::new(
+                ErrorCode::Internal,
+                format!("job ended as {state:?} without a result"),
+            )),
+        }
+    }
+}
+
+async fn read_all(body: RespBody) -> Result<Bytes, String> {
+    http_body_util::Limited::new(body, ANSWER_LIMIT)
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .map_err(|e| e.to_string())
+}
+
+fn api_error(status: StatusCode, body: &[u8]) -> ApiError {
+    serde_json::from_slice::<ErrorBody>(body)
+        .map(|b| b.error)
+        .unwrap_or_else(|_| {
+            let code = match status.as_u16() {
+                401 => ErrorCode::InvalidToken,
+                403 => ErrorCode::Forbidden,
+                404 => ErrorCode::NotFound,
+                409 => ErrorCode::Conflict,
+                413 => ErrorCode::PayloadTooLarge,
+                415 => ErrorCode::UnsupportedMedia,
+                429 => ErrorCode::RateLimited,
+                400..=499 => ErrorCode::BadRequest,
+                503 => ErrorCode::Busy,
+                _ => ErrorCode::Internal,
+            };
+            ApiError::new(code, format!("node answered {status}"))
+        })
+}
+
+/// Most time a fallback's name may take to resolve.
+const FALLBACK_LOOKUP: Duration = Duration::from_secs(5);
+
+/// True for an address a client's fallback may not lead to: this machine,
+/// the networks around the router, or anything not routed on the internet.
+/// IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4) counts as the IPv4
+/// address.
+pub fn internal_address(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |a: Ipv4Addr| {
+        let o = a.octets();
+        a.is_loopback()
+            || a.is_private()
+            || a.is_link_local()
+            || a.is_unspecified()
+            || a.is_broadcast()
+            || a.is_multicast()
+            || a.is_documentation()
+            || o[0] == 0
+            || o[0] >= 240
+            || (o[0] == 100 && (o[1] & 0xc0) == 64) // shared address space (CGNAT)
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking
+    };
+    let special = match ip.to_canonical() {
+        IpAddr::V4(a) => v4(a),
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            let embedded = |hi: u16, lo: u16| v4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
+            // only global unicast (2000::/3) leaves the router; that also
+            // shuts out NAT64 (64:ff9b::/32, 64:ff9b:1::/48), IPv4-compatible
+            // and every local range
+            (s[0] & 0xe000) != 0x2000
+                || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // ORCHID
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // ORCHIDv2
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0) // benchmarking
+                || (s[0] == 0x2002 && embedded(s[1], s[2])) // 6to4
+                || (s[0] == 0x3fff && (s[1] & 0xf000) == 0) // documentation (RFC 9637)
+        }
+    };
+    // an address of one of this machine's interfaces can be bound
+    special || std::net::UdpSocket::bind((ip.to_canonical(), 0)).is_ok()
+}
+
+/// The one address a fallback is reached at: the host's addresses, each
+/// checked, unless `internal_ok`. The route then connects to exactly that
+/// address, so a second lookup cannot answer differently.
+async fn pin_address(route: &mut TcpRoute, internal_ok: bool) -> Result<(), Failure> {
+    let refuse = |code, msg: &str| Failure(ApiError::new(code, msg).with_param(FALLBACK_HEADER));
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::time::timeout(FALLBACK_LOOKUP, tokio::net::lookup_host((route.host.as_str(), route.port)))
+            .await
+            .map_err(|_| refuse(ErrorCode::BadRequest, "the fallback's name did not resolve in time"))?
+            .map_err(|_| refuse(ErrorCode::BadRequest, "the fallback's name does not resolve"))?
+            .collect();
+    let Some(first) = addrs.first() else {
+        return Err(refuse(ErrorCode::BadRequest, "the fallback's name does not resolve"));
+    };
+    if !internal_ok {
+        if !route.tls {
+            return Err(refuse(ErrorCode::Forbidden, "a fallback needs https with a pin"));
+        }
+        if addrs.iter().any(|a| internal_address(a.ip())) {
+            return Err(refuse(
+                ErrorCode::Forbidden,
+                "a fallback on the router's own machine or networks is not allowed",
+            ));
+        }
+    }
+    route.host = first.ip().to_canonical().to_string();
+    Ok(())
+}
+
+async fn parse_fallback(h: &HeaderMap, internal_ok: bool) -> Result<Option<Fallback>, Failure> {
+    let Some(v) = h.get(FALLBACK_HEADER) else {
+        return Ok(None);
+    };
+    let bad = || {
+        Failure(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("{FALLBACK_HEADER}: expected <url>[; pin=<sha256 hex>]"),
+            )
+            .with_param(FALLBACK_HEADER),
+        )
+    };
+    let v = v.to_str().map_err(|_| bad())?;
+    let mut parts = v.split(';').map(str::trim);
+    let url = parts.next().filter(|u| !u.is_empty()).ok_or_else(bad)?;
+    let mut pin = None;
+    for p in parts {
+        match p.split_once('=') {
+            Some(("pin", hex)) => pin = Some(parse_hex32(hex.trim()).ok_or_else(bad)?),
+            _ => return Err(bad()),
+        }
+    }
+    let mut route = TcpRoute::parse(url, pin).map_err(|e| {
+        Failure(ApiError::new(ErrorCode::BadRequest, e.to_string()).with_param(FALLBACK_HEADER))
+    })?;
+    pin_address(&mut route, internal_ok).await?;
+    let token = h
+        .get(FALLBACK_TOKEN_HEADER)
+        .and_then(|t| t.to_str().ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    Ok(Some(Fallback {
+        route: Route::Tcp(route),
+        token,
+    }))
+}
+
+fn multipart_error(e: MultipartError) -> Failure {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        Failure::new(ErrorCode::PayloadTooLarge, "upload too large")
+    } else {
+        bad_request(format!("invalid multipart body: {}", e.body_text()))
+    }
+}
+
+fn idempotency_key(h: &HeaderMap) -> Result<Option<JobId>, Failure> {
+    h.get(IDEMPOTENCY_KEY)
+        .map(|k| {
+            k.to_str()
+                .ok()
+                .and_then(|k| JobId::parse(k).ok())
+                .ok_or_else(|| {
+                    Failure(
+                        ApiError::new(
+                            ErrorCode::BadRequest,
+                            "Idempotency-Key must be a job id (UUID)",
+                        )
+                        .with_param(IDEMPOTENCY_KEY),
+                    )
+                })
+        })
+        .transpose()
+}
+
+/// Reads the client's multipart body: the file goes into `upload` as it
+/// arrives, the fields into the returned request (with its final job id).
+async fn ingest(
+    mp: &mut Multipart,
+    upload: Option<&Upload>,
+    max: usize,
+    header_key: Option<JobId>,
+) -> Result<TranscriptionRequest, Failure> {
+    let mut req = TranscriptionRequest::default();
+    let mut file_bytes: Option<usize> = None;
+    while let Some(mut field) = mp.next_field().await.map_err(multipart_error)? {
+        let name = field.name().unwrap_or_default().to_string();
+        if name == form::FILE {
+            if file_bytes.is_some() {
+                return Err(bad_request("only one file per request").into_param(form::FILE));
+            }
+            if let Some(up) = upload {
+                up.begin_file(form::FILE, field.file_name(), field.content_type());
+            }
+            let mut n = 0usize;
+            while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+                n += chunk.len();
+                if n > max {
+                    return Err(Failure::new(ErrorCode::PayloadTooLarge, "upload too large"));
+                }
+                if let Some(up) = upload {
+                    up.push(chunk);
+                }
+            }
+            if let Some(up) = upload {
+                up.end_file();
+            }
+            file_bytes = Some(n);
+        } else {
+            let value = field.text().await.map_err(multipart_error)?;
+            req.set_form_field(&name, &value)?;
+        }
+    }
+    if file_bytes.is_none_or(|n| n == 0) {
+        return Err(bad_request("file is required").into_param(form::FILE));
+    }
+    if let Some(k) = header_key {
+        if req.job_id.is_some_and(|j| j != k) {
+            return Err(bad_request("job_id and Idempotency-Key differ").into_param(form::JOB_ID));
+        }
+        req.job_id = Some(k);
+    }
+    req.job_id.get_or_insert_with(JobId::new);
+    Ok(req)
+}
+
+trait IntoParam {
+    fn into_param(self, p: &str) -> Self;
+}
+
+impl IntoParam for Failure {
+    fn into_param(self, p: &str) -> Self {
+        Failure(self.0.with_param(p))
+    }
+}
+
+/// The fields the node gets after the file: the client's, with the job id,
+/// `async`, the source tag and (for a foreign client) the lowest class.
+fn forward_fields(req: &TranscriptionRequest, caller: &Caller) -> TranscriptionRequest {
+    let mut f = req.clone();
+    f.r#async = true;
+    f.source = f.source.or_else(|| caller.default_source());
+    if !caller.own() {
+        f.priority = RequestedPriority::Background;
+    }
+    f
+}
+
+/// Fails the upload when the handler is dropped half-way (the client went
+/// away), so no node ever gets a complete body from it.
+struct FailOnDrop(Option<Arc<Upload>>);
+
+impl Drop for FailOnDrop {
+    fn drop(&mut self) {
+        if let Some(up) = self.0.take() {
+            up.fail("the client went away");
+        }
+    }
+}
+
+async fn post_transcriptions(
+    State(r): State<Router>,
+    Who(caller): Who,
+    headers: HeaderMap,
+    mp: Result<Multipart, MultipartRejection>,
+) -> Result<axum::response::Response, Failure> {
+    let mut mp = mp.map_err(|e| bad_request(e.body_text()))?;
+    let max = r.0.cfg.max_upload_bytes;
+    let header_key = idempotency_key(&headers)?;
+    let fallback = if r.0.cfg.allow_fallback && caller.own() {
+        let internal_ok = r.0.cfg.fallback_loopback || matches!(caller, Caller::Local);
+        parse_fallback(&headers, internal_ok).await?
+    } else {
+        None
+    };
+    let sender = Sender::of(&caller, &headers);
+    // a repeated upload: answer from the job there is, send nothing on;
+    // after a failure or a cancel it is a retry and goes out again
+    if let Some(j) = header_key
+        .and_then(|k| r.find(&k))
+        .filter(|j| !(j.retired() && j.owner == caller.owner()))
+    {
+        if !caller.may_access(&j.owner) {
+            return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
+        }
+        let req = ingest(&mut mp, None, max, header_key).await?;
+        return r.answer(j, &req).await;
+    }
+    let arriving = r.admit(&caller)?;
+    let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
+    let mut guard = FailOnDrop(Some(upload.clone()));
+    let first = tokio::spawn({
+        let (r, up, fb, sender) = (r.clone(), upload.clone(), fallback.clone(), sender.clone());
+        async move {
+            let (mut exclude, mut tried) = (HashSet::new(), false);
+            let res = r
+                .place(&up, fb.as_ref(), &sender, &mut exclude, &mut tried)
+                .await;
+            (res, exclude, tried)
+        }
+    });
+    let mut req = ingest(&mut mp, Some(&upload), max, header_key).await?;
+    caller.restrict(&mut req)?;
+    let id = req.job_id.expect("ingest sets the job id");
+    let (job, new) = r.register(id, &caller, &req, &upload, fallback, sender);
+    // from here on the job itself counts
+    drop(arriving);
+    if !new {
+        // same id in the form of a second upload: the first one counts
+        first.abort();
+        if !caller.may_access(&job.owner) {
+            return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
+        }
+        return r.answer(job, &req).await;
+    }
+    for (k, v) in forward_fields(&req, &caller).to_form_fields() {
+        upload.push_field(k, &v);
+    }
+    upload.finish();
+    guard.0 = None;
+    tokio::spawn(r.clone().drive(job.clone(), first));
+    r.answer(job, &req).await
+}
+
+async fn list_jobs(State(r): State<Router>, Who(caller): Who) -> Json<Vec<Job>> {
+    let mut v: Vec<Job> = r
+        .jobs()
+        .values()
+        .filter(|j| caller.may_access(&j.owner))
+        .map(|j| j.view())
+        .collect();
+    v.sort_by_key(|j| j.created_ms);
+    Json(v)
+}
+
+#[derive(Deserialize)]
+struct WaitQuery {
+    wait: Option<u32>,
+}
+
+async fn get_job(
+    State(r): State<Router>,
+    Who(caller): Who,
+    Path(id): Path<String>,
+    q: Result<Query<WaitQuery>, QueryRejection>,
+) -> Result<axum::response::Response, Failure> {
+    let id = JobId::parse(&id).map_err(|_| bad_request("invalid job id"))?;
+    let wait = q
+        .map_err(|_| bad_request("wait must be a number of seconds"))?
+        .wait
+        .unwrap_or(0)
+        .min(MAX_WAIT_SECS);
+    let j = r.visible(&id, &caller)?;
+    let job = r.wait(&j, Some(Duration::from_secs(wait.into()))).await;
+    let retry = job.retry_after_s;
+    let mut resp = Json(job).into_response();
+    if let Some(s) = retry {
+        resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(s));
+    }
+    Ok(resp)
+}
+
+async fn cancel_job(
+    State(r): State<Router>,
+    Who(caller): Who,
+    Path(id): Path<String>,
+) -> Result<Json<Job>, Failure> {
+    let id = JobId::parse(&id).map_err(|_| bad_request("invalid job id"))?;
+    let j = r.visible(&id, &caller)?;
+    j.cancel.cancel();
+    j.finish(JobState::Cancelled, None, None);
+    Ok(Json(j.view()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_addresses_in_every_spelling() {
+        for a in [
+            "127.0.0.1",
+            "127.1.2.3",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "169.254.169.254",
+            "100.64.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:0:1::8.8.8.8",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:db8::1",
+            "2002:7f00:1::",
+            "2002:c0a8:101::1",
+        ] {
+            let ip: std::net::IpAddr = a.parse().unwrap();
+            assert!(internal_address(ip), "{a} counts as public");
+        }
+        // the home router range, written so the private-content check skips it
+        let home = std::net::Ipv4Addr::new(192, 168, 1, 1);
+        assert!(internal_address(home.into()));
+        assert!(internal_address(home.to_ipv6_mapped().into()));
+        for a in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "::ffff:1.1.1.1", "2002:101:101::1"] {
+            let ip: std::net::IpAddr = a.parse().unwrap();
+            assert!(!internal_address(ip), "{a} counts as internal");
+        }
+    }
+
+    fn route(url: &str) -> TcpRoute {
+        TcpRoute::parse(url, Some([7; 32])).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_name_is_checked_by_what_it_resolves_to() {
+        // "localhost" is no literal: the check has to resolve it
+        let mut r = route("https://localhost:4443");
+        let e = pin_address(&mut r, false).await.unwrap_err();
+        assert_eq!(e.0.code, ErrorCode::Forbidden);
+        // a local caller may; the route then holds the address, not the name
+        let mut r = route("https://localhost:4443");
+        pin_address(&mut r, true).await.unwrap();
+        let ip: std::net::IpAddr = r.host.parse().expect("an address");
+        assert!(ip.is_loopback());
+        assert_eq!(r.port, 4443);
+    }
+
+    #[tokio::test]
+    async fn a_public_address_stays_as_it_is() {
+        let mut r = route("https://[2606:4700:4700::1111]:4443");
+        pin_address(&mut r, false).await.unwrap();
+        assert_eq!(r.host, "2606:4700:4700::1111");
+        let mut r = route("https://[::ffff:1.1.1.1]:4443");
+        pin_address(&mut r, false).await.unwrap();
+        assert_eq!(r.host, "1.1.1.1", "connects to the canonical address");
+        let mut r = route("https://[::ffff:127.0.0.1]:4443");
+        assert!(pin_address(&mut r, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fallbacks_are_off_by_default_and_parse_to_an_address() {
+        assert!(!RouterConfig::default().allow_fallback);
+        let mut h = HeaderMap::new();
+        h.insert(FALLBACK_HEADER, HeaderValue::from_static("https://1.1.1.1:4443; pin=0707070707070707070707070707070707070707070707070707070707070707"));
+        let fb = parse_fallback(&h, false).await.unwrap().unwrap();
+        assert_eq!(fb.route.to_string(), "https://1.1.1.1:4443");
+    }
+}

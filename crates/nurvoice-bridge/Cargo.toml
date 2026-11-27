@@ -1,0 +1,24 @@
+[package]
+name = "nurvoice-bridge"
+description = "The end-to-end encryption of NurVoice Connect bridge objects, shared by the app core and the node"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Pure Rust: the iOS core (aarch64-apple-ios) and the node both build it.
+[dependencies]
+nurvoice-proto = { path = "../nurvoice-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# X25519 + HKDF-SHA256 + XChaCha20-Poly1305
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+chacha20poly1305 = "0.11"
+hkdf = "0.13"
+sha2 = "0.11"
+# the client proof of an upload (HMAC-SHA256 keyed with the token's SHA-256)
+hmac = "0.13"
+getrandom = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

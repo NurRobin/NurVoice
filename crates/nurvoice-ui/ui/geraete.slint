@@ -1,0 +1,371 @@
+// The settings page "geräte": whether other devices may connect (the node
+// API), a pairing ticket as QR code with its expiry, the paired devices,
+// the other nodes this one syncs with, and how the node's connections
+// stand (home network, relay, Connect bridge, notifications).
+// The state lives in the global `Geraete`; src/geraete.rs fills it and binds
+// the callbacks.
+
+import { T, Label, Leise, Led, Optionen, EZeile, Abschnitt, Schalter } from "bausteine.slint";
+import { Feld } from "ki.slint";
+
+// a paired device
+export struct GeraetZeile {
+    name: string,
+    // "own device" or "foreign service", with when it was last seen
+    text: string,
+}
+
+// another node this one syncs with
+export struct AbgleichZeile {
+    name: string,
+    // when it last went through
+    text: string,
+    // why the last round failed; "" when it went through
+    fehler: string,
+}
+
+// one of the node's connections
+export struct NetzZeile {
+    titel: string,
+    text: string,
+    // "ok" green, "fehler" orange, "" neither
+    zustand: string,
+}
+
+export global Geraete {
+    // `[node] enabled` in the config
+    in property <bool> an;
+    // the running service reports the node
+    in property <bool> laeuft;
+    // the page is on screen (set by app.slint); the timers stop without it
+    in-out property <bool> sichtbar;
+    // the new pairing: name and kind (0 own device, 1 foreign service)
+    in-out property <string> name;
+    in-out property <int> art;
+    // the ticket shown: QR code, code, for whom, time left ("9:41")
+    in property <bool> ticket;
+    in property <image> qr;
+    in property <string> code;
+    in property <string> fuer;
+    in property <string> frist;
+    in property <bool> abgelaufen;
+    in property <bool> gekoppelt;
+    in property <bool> arbeitet;
+    in property <string> fehler;
+    in property <[GeraetZeile]> geraete;
+    // the device whose unpairing waits for a second click; -1 none
+    in-out property <int> frage: -1;
+    in property <[AbgleichZeile]> abgleich;
+    in property <bool> gleicht-ab;
+    in property <[NetzZeile]> netz;
+
+    callback zeigen();
+    callback schalten();
+    callback erstellen();
+    callback kopieren();
+    callback verwerfen();
+    callback entkoppeln(int);
+    callback abgleichen();
+    callback neustarten();
+}
+
+// a row with a name, a line under it that may wrap, and controls on the right
+component Zeile inherits VerticalLayout {
+    in property <string> titel;
+    in property <string> text;
+    in property <string> fehler;
+    in property <string> zustand;
+    in property <bool> trenner: true;
+    HorizontalLayout {
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: 24px;
+        if root.zustand != "": VerticalLayout {
+            alignment: start;
+            padding-top: 7px;
+            Led {
+                farbe: root.zustand == "ok" ? T.gruen : T.signal;
+            }
+        }
+        // wrapping text in a shared row: measured outside the layout (see EZeile)
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 80px;
+            min-height: links.preferred-height;
+            links := VerticalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: self.preferred-height;
+                spacing: 4px;
+                Text {
+                    text: root.titel;
+                    font-size: T.s-text;
+                    font-weight: 350;
+                    color: T.ink;
+                    wrap: word-wrap;
+                }
+
+                if root.text != "": Text {
+                    text: root.text;
+                    font-size: T.s-fein;
+                    color: T.faint;
+                    wrap: word-wrap;
+                }
+                if root.fehler != "": Text {
+                    text: root.fehler;
+                    font-size: T.s-fein;
+                    color: T.signal;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+
+    if root.trenner: Rectangle {
+        height: 1px;
+        background: T.rule;
+    }
+}
+
+export component GeraeteSeite inherits VerticalLayout {
+    init => {
+        Geraete.zeigen();
+    }
+
+    Abschnitt {
+        titel: @tr("NETWORK ACCESS");
+        erster: true;
+        EZeile {
+            titel: @tr("devices may connect");
+            schluessel: "node";
+            trenner: false;
+            HorizontalLayout {
+                alignment: end;
+                Schalter {
+                    an: Geraete.an;
+                    umschalten => {
+                        Geraete.schalten();
+                    }
+                }
+            }
+        }
+    }
+
+    if Geraete.an && Geraete.laeuft: Abschnitt {
+        titel: @tr("PAIR");
+        HorizontalLayout {
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 20px;
+            Feld {
+                text <=> Geraete.name;
+                platzhalter: @tr("device name");
+                enabled: !Geraete.arbeitet;
+            }
+
+            Optionen {
+                horizontal-stretch: 0;
+                optionen: [@tr("OWN"), @tr("FOREIGN")];
+                gewaehlt: Geraete.art;
+                enabled: !Geraete.arbeitet;
+                waehlen(i) => {
+                    Geraete.art = i;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Leise {
+                    text: Geraete.arbeitet ? @tr("CREATING …") : @tr("CREATE CODE");
+                    enabled: !Geraete.arbeitet && Geraete.name != "";
+                    clicked => {
+                        Geraete.erstellen();
+                    }
+                }
+            }
+        }
+
+        if Geraete.fehler != "": Text {
+            text: Geraete.fehler;
+            font-size: T.s-fein;
+            color: T.signal;
+            wrap: word-wrap;
+        }
+
+        if Geraete.ticket: HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 18px;
+            spacing: 28px;
+            Rectangle {
+                width: 188px;
+                height: 188px;
+                // the code stays dark on light in both themes, so phones read it
+                background: #ffffff;
+                border-width: 1px;
+                border-color: T.rule;
+                Image {
+                    x: 14px;
+                    y: 14px;
+                    width: 160px;
+                    height: 160px;
+                    source: Geraete.qr;
+                    image-rendering: pixelated;
+                }
+                // a used or expired code is no use to scan: covered (no `opacity`, see Led)
+                if Geraete.abgelaufen || Geraete.gekoppelt: Rectangle {
+                    background: #ffffff.transparentize(0.15);
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0;
+                alignment: start;
+                spacing: 8px;
+                Text {
+                    text: Geraete.fuer;
+                    font-size: T.s-gross;
+                    font-weight: 300;
+                    color: T.ink;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Led {
+                            farbe: Geraete.gekoppelt ? T.gruen : Geraete.abgelaufen ? T.signal : T.gelb;
+                        }
+                    }
+
+                    Label {
+                        text: Geraete.gekoppelt ? @tr("PAIRED") : Geraete.abgelaufen ? @tr("EXPIRED") : @tr("VALID FOR {}", Geraete.frist);
+                        color: T.ink;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                Text {
+                    text: Geraete.code;
+                    font-size: T.s-fein;
+                    font-family: "monospace";
+                    color: T.faint;
+                    overflow: elide;
+                }
+
+                HorizontalLayout {
+                    padding-top: 6px;
+                    spacing: 20px;
+                    alignment: start;
+                    if !Geraete.abgelaufen && !Geraete.gekoppelt: Leise {
+                        text: @tr("COPY");
+                        clicked => {
+                            Geraete.kopieren();
+                        }
+                    }
+                    Leise {
+                        text: Geraete.abgelaufen || Geraete.gekoppelt ? @tr("CLOSE") : @tr("DISCARD");
+                        clicked => {
+                            Geraete.verwerfen();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if Geraete.an && Geraete.laeuft: Abschnitt {
+        titel: @tr("PAIRED");
+        if Geraete.geraete.length == 0: Zeile {
+            titel: @tr("no paired devices");
+            trenner: false;
+        }
+        for g[i] in Geraete.geraete: Zeile {
+            titel: g.name;
+            text: g.text;
+            trenner: i < Geraete.geraete.length - 1;
+            HorizontalLayout {
+                spacing: 20px;
+                if Geraete.frage == i: Leise {
+                    text: @tr("CANCEL");
+                    clicked => {
+                        Geraete.frage = -1;
+                    }
+                }
+                Leise {
+                    text: Geraete.frage == i ? @tr("UNPAIR NOW") : @tr("UNPAIR");
+                    warnend: Geraete.frage == i;
+                    clicked => {
+                        if Geraete.frage == i {
+                            Geraete.entkoppeln(i);
+                        } else {
+                            Geraete.frage = i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if Geraete.an && Geraete.laeuft && Geraete.abgleich.length > 0: Abschnitt {
+        titel: @tr("SYNC");
+        for a[i] in Geraete.abgleich: Zeile {
+            titel: a.name;
+            text: a.text;
+            fehler: a.fehler;
+            zustand: a.fehler != "" ? "fehler" : a.text != "" ? "ok" : "";
+        }
+        HorizontalLayout {
+            padding-top: 18px;
+            alignment: end;
+            Leise {
+                text: Geraete.gleicht-ab ? @tr("SYNCING …") : @tr("SYNC NOW");
+                enabled: !Geraete.gleicht-ab;
+                mit-led: true;
+                aktiv: Geraete.gleicht-ab;
+                led-zustand: Geraete.gleicht-ab ? "lauf" : "";
+                clicked => {
+                    Geraete.abgleichen();
+                }
+            }
+        }
+    }
+
+    if Geraete.an && Geraete.laeuft: Abschnitt {
+        titel: @tr("CONNECTIONS");
+        for n[i] in Geraete.netz: Zeile {
+            titel: n.titel;
+            text: n.zustand == "fehler" ? "" : n.text;
+            fehler: n.zustand == "fehler" ? n.text : "";
+            zustand: n.zustand;
+            trenner: i < Geraete.netz.length - 1;
+        }
+    }
+
+    if Geraete.an && !Geraete.laeuft: Abschnitt {
+        titel: @tr("CONNECTIONS");
+        Zeile {
+            titel: @tr("not running");
+            zustand: "fehler";
+            trenner: false;
+            Leise {
+                text: @tr("RESTART");
+                clicked => {
+                    Geraete.neustarten();
+                }
+            }
+        }
+    }
+}

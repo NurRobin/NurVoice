@@ -1,0 +1,311 @@
+//! The only state of the push gateway: handle -> APNs token, platform,
+//! channel and topic.
+//!
+//! The handle itself is never stored, only its SHA-256: a copy of the
+//! database is a list of tokens, but no list of handles anyone could use to
+//! wake those phones through the gateway.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use nurvoice_proto::connect::{PushChannel, PushHandle, PushPlatform};
+use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Characters of a handle: 128 random bits in base32.
+pub const HANDLE_LEN: usize = 26;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Registration {
+    /// Lower-case hex.
+    pub token: String,
+    pub platform: PushPlatform,
+    pub channel: PushChannel,
+    pub topic: String,
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    rng: SystemRandom,
+}
+
+/// The database key of a handle.
+pub type HandleKey = [u8; 32];
+
+pub fn handle_key(handle: &PushHandle) -> HandleKey {
+    let d = digest::digest(&digest::SHA256, handle.0.as_bytes());
+    d.as_ref().try_into().expect("sha256 is 32 bytes")
+}
+
+/// A short, non-reversible tag for logs (never the handle or the token).
+pub fn log_tag(key: &HandleKey) -> String {
+    key[..3].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Shape check only; whether the handle exists is the database's answer.
+pub fn valid_handle(handle: &PushHandle) -> bool {
+    handle.0.len() == HANDLE_LEN
+        && nurvoice_proto::base32::decode(&handle.0).is_some_and(|b| b.len() == 16)
+        && handle
+            .0
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(&c))
+}
+
+fn platform_str(p: PushPlatform) -> &'static str {
+    match p {
+        PushPlatform::Apns => "apns",
+        PushPlatform::ApnsSandbox => "apns_sandbox",
+    }
+}
+fn parse_platform(s: &str) -> Option<PushPlatform> {
+    match s {
+        "apns" => Some(PushPlatform::Apns),
+        "apns_sandbox" => Some(PushPlatform::ApnsSandbox),
+        _ => None,
+    }
+}
+fn channel_str(c: PushChannel) -> &'static str {
+    match c {
+        PushChannel::Device => "device",
+        PushChannel::LiveActivity => "live_activity",
+    }
+}
+fn parse_channel(s: &str) -> Option<PushChannel> {
+    match s {
+        "device" => Some(PushChannel::Device),
+        "live_activity" => Some(PushChannel::LiveActivity),
+        _ => None,
+    }
+}
+
+fn now_s() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl Store {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> anyhow::Result<Self> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS handles (
+                 key      BLOB PRIMARY KEY,
+                 token    TEXT NOT NULL,
+                 platform TEXT NOT NULL,
+                 channel  TEXT NOT NULL,
+                 topic    TEXT NOT NULL,
+                 created  INTEGER NOT NULL,
+                 updated  INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS handles_token ON handles(token, topic, channel);
+             PRAGMA user_version = 1;",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            rng: SystemRandom::new(),
+        })
+    }
+
+    fn new_handle(&self) -> anyhow::Result<PushHandle> {
+        let mut b = [0u8; 16];
+        self.rng
+            .fill(&mut b)
+            .map_err(|_| anyhow::anyhow!("system random failed"))?;
+        Ok(PushHandle(nurvoice_proto::base32::encode(&b)))
+    }
+
+    /// Registers a token. With `previous` (a handle the app already had)
+    /// the handle stays and only the token behind it changes. Otherwise a
+    /// fresh random handle is issued.
+    ///
+    /// `replace_older` drops earlier handles of the same token, topic and
+    /// channel, so a re-installed app is not woken twice. Only for a caller
+    /// that proved it is the app (a valid attestation): an APNs token is no
+    /// secret, and anyone holding one could otherwise cut a phone off from
+    /// its nodes. Without it, stale handles go when APNs reports the token
+    /// gone.
+    pub fn register(
+        &self,
+        reg: &Registration,
+        previous: Option<&PushHandle>,
+        replace_older: bool,
+    ) -> anyhow::Result<PushHandle> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let now = now_s();
+        if let Some(prev) = previous.filter(|p| valid_handle(p)) {
+            let n = tx.execute(
+                "UPDATE handles SET token = ?2, platform = ?3, channel = ?4, topic = ?5, updated = ?6
+                 WHERE key = ?1",
+                params![
+                    handle_key(prev).as_slice(),
+                    reg.token,
+                    platform_str(reg.platform),
+                    channel_str(reg.channel),
+                    reg.topic,
+                    now
+                ],
+            )?;
+            if n == 1 {
+                tx.commit()?;
+                return Ok(prev.clone());
+            }
+        }
+        if replace_older {
+            tx.execute(
+                "DELETE FROM handles WHERE token = ?1 AND topic = ?2 AND channel = ?3",
+                params![reg.token, reg.topic, channel_str(reg.channel)],
+            )?;
+        }
+        let handle = self.new_handle()?;
+        tx.execute(
+            "INSERT INTO handles (key, token, platform, channel, topic, created, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![
+                handle_key(&handle).as_slice(),
+                reg.token,
+                platform_str(reg.platform),
+                channel_str(reg.channel),
+                reg.topic,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(handle)
+    }
+
+    pub fn lookup(&self, key: &HandleKey) -> anyhow::Result<Option<Registration>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT token, platform, channel, topic FROM handles WHERE key = ?1",
+                params![key.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(token, platform, channel, topic)| {
+            Some(Registration {
+                token,
+                platform: parse_platform(&platform)?,
+                channel: parse_channel(&channel)?,
+                topic,
+            })
+        }))
+    }
+
+    pub fn remove(&self, key: &HandleKey) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.execute(
+            "DELETE FROM handles WHERE key = ?1",
+            params![key.as_slice()],
+        )? == 1)
+    }
+
+    pub fn count(&self) -> anyhow::Result<u64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row("SELECT count(*) FROM handles", [], |r| r.get::<_, i64>(0))? as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reg(token: &str) -> Registration {
+        Registration {
+            token: token.into(),
+            platform: PushPlatform::Apns,
+            channel: PushChannel::Device,
+            topic: "app.example.voice".into(),
+        }
+    }
+
+    #[test]
+    fn register_lookup_remove() {
+        let s = Store::open_in_memory().unwrap();
+        let h = s.register(&reg(&"ab".repeat(32)), None, false).unwrap();
+        assert!(valid_handle(&h), "{h:?}");
+        let k = handle_key(&h);
+        assert_eq!(s.lookup(&k).unwrap(), Some(reg(&"ab".repeat(32))));
+        assert!(s.remove(&k).unwrap());
+        assert!(!s.remove(&k).unwrap());
+        assert_eq!(s.lookup(&k).unwrap(), None);
+    }
+
+    #[test]
+    fn previous_keeps_the_handle() {
+        let s = Store::open_in_memory().unwrap();
+        let h = s.register(&reg(&"01".repeat(32)), None, false).unwrap();
+        let h2 = s.register(&reg(&"02".repeat(32)), Some(&h), false).unwrap();
+        assert_eq!(h, h2);
+        assert_eq!(
+            s.lookup(&handle_key(&h)).unwrap().unwrap().token,
+            "02".repeat(32)
+        );
+        assert_eq!(s.count().unwrap(), 1);
+        // an unknown previous handle just gets a new one
+        let ghost = PushHandle("A".repeat(HANDLE_LEN));
+        let h3 = s
+            .register(&reg(&"03".repeat(32)), Some(&ghost), false)
+            .unwrap();
+        assert_ne!(h3, ghost);
+    }
+
+    #[test]
+    fn re_registering_a_token_replaces_its_old_handle() {
+        let s = Store::open_in_memory().unwrap();
+        let t = "cd".repeat(32);
+        let a = s.register(&reg(&t), None, true).unwrap();
+        let b = s.register(&reg(&t), None, true).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(s.lookup(&handle_key(&a)).unwrap(), None);
+        assert!(s.lookup(&handle_key(&b)).unwrap().is_some());
+        // a Live Activity token of the same app is a separate handle
+        let mut la = reg(&t);
+        la.channel = PushChannel::LiveActivity;
+        s.register(&la, None, true).unwrap();
+        assert_eq!(s.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn unproven_registration_keeps_other_handles() {
+        let s = Store::open_in_memory().unwrap();
+        let t = "ef".repeat(32);
+        let victim = s.register(&reg(&t), None, true).unwrap();
+        // someone who only knows the token gets a handle of their own
+        let other = s.register(&reg(&t), None, false).unwrap();
+        assert_ne!(victim, other);
+        assert!(s.lookup(&handle_key(&victim)).unwrap().is_some());
+        assert!(s.lookup(&handle_key(&other)).unwrap().is_some());
+        assert_eq!(s.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn handle_shape() {
+        assert!(!valid_handle(&PushHandle("short".into())));
+        assert!(!valid_handle(&PushHandle("a".repeat(HANDLE_LEN))));
+        assert!(!valid_handle(&PushHandle("1".repeat(HANDLE_LEN))));
+    }
+}

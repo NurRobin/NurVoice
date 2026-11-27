@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/nurvoice-base", "crates/nurvoice-platform", "crates/nurvoice-asr", "crates/nurvoice-ipc", "crates/nurvoice-ai", "crates/nurvoiced", "crates/nurvoice-models", "crates/nurvoice-ui", "crates/nurvoice-diar", "crates/nurvoice-proto", "crates/nurvoice-bridge", "crates/nurvoice-sync", "crates/nurvoice-net", "crates/nurvoice-node", "crates/nurvoice-connect", "crates/nurvoice-server", "crates/nurvoice-mobile"]
+exclude = ["spikes"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+publish = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# The UI and everything it links, built for size: Slint and the generated
+# code are most of its binary, and drawing a list does not need opt-level 3.
+# The daemon and the transcription child stay on `release`; opt-level "s"
+# there costs about 40 ms per snippet (Opus, SQLite and the DSP chain).
+#   cargo build --profile release-ui -p nurvoice-ui   ->  target/release-ui/
+[profile.release-ui]
+inherits = "release"
+opt-level = "s"

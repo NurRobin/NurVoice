@@ -1,0 +1,55 @@
+[package]
+name = "nurvoice-server"
+description = "Headless NurVoice server: worker, router, swarm cache and collection roles behind the one node API"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Runs on a small VM or in a container: nothing here may link the platform
+# or UI crates. Speech recognition runs in the nurvoice-asr child process,
+# so this binary maps no engine library either.
+[features]
+default = ["worker", "opus"]
+# the transcription role: audio decoding and the nurvoice-asr child
+worker = ["dep:hound", "nurvoice-base/dsp"]
+# Ogg/Opus uploads without ffmpeg (libopus, built from source)
+opus = ["worker", "nurvoice-base/opus", "dep:tempfile"]
+# notification stage 2: APNs directly with the .p8 key of an own app build
+apns = ["nurvoice-node/apns"]
+
+[dependencies]
+nurvoice-proto = { path = "../nurvoice-proto" }
+nurvoice-node = { path = "../nurvoice-node" }
+nurvoice-net = { path = "../nurvoice-net" }
+nurvoice-sync = { path = "../nurvoice-sync" }
+nurvoice-base = { path = "../nurvoice-base", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["json", "multipart", "query"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+rusqlite = { version = "0.41", features = ["bundled"] }
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+hound = { version = "3.5", optional = true }
+tempfile = { version = "3", optional = true }
+
+[[bin]]
+name = "nurvoice-server"
+path = "src/main.rs"
+
+# Protocol stub of nurvoice-asr for the worker tests; needs no model.
+[[bin]]
+name = "server-asr-stub"
+path = "tests/support/asr_stub.rs"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

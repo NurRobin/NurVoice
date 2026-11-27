@@ -1,0 +1,30 @@
+# cargo about: the licenses of every crate compiled into the shipped programs
+# (no dev- or build-only dependencies, NurVoice's own crates left out).
+# scripts/licenses.sh renders THIRD-PARTY-LICENSES.md and the list the
+# settings page "licenses" shows; deny.toml holds the same allow list.
+accepted = [
+    "GPL-3.0-only",
+    "LGPL-2.1-or-later",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    # UniFFI in the iOS core; GPL-compatible (MPL 2.0 section 3.3)
+    "MPL-2.0",
+    # BSD-style (keep the notice, mark changes); only the libbz2-rs-sys of a
+    # build-time download tool of the diarization bench, never in a program
+    "bzip2-1.0.6",
+]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+private = { ignore = true }

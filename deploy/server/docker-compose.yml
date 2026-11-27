@@ -1,0 +1,47 @@
+# NurVoice headless server on a small VM (4 GB): unprivileged, read-only
+# root file system, memory capped. One job at a time; the model leaves
+# memory after `unload_after_secs` without jobs.
+#
+#   cp server.example.toml server.toml     # adjust: roles, tokens, model
+#   mkdir -p models && cp <model file> models/
+#   docker compose up -d --build
+#   docker compose exec server /usr/lib/nurvoice/nurvoice-server \
+#       --config /etc/nurvoice-server/server.toml --ticket phone
+#
+# In server.toml use data_dir = "/var/lib/nurvoice-server", listen.https =
+# "0.0.0.0:7473" and worker.model = "/models/<file>".
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: deploy/server/Dockerfile
+      args:
+        ASR: cpu
+        FFMPEG: "1"
+    image: nurvoice-server:local
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # the worker's budget (whisper turbo q5 on the processor stays below it);
+    # router and cache alone need some 30 MB
+    mem_limit: 1g
+    pids_limit: 256
+    # RUST_LOG replaces the program's default filter (own crates at info,
+    # iroh and other dependencies at warn); set it only to look closer
+    tmpfs:
+      # Ogg/Opus uploads are decoded from a temporary file
+      - /tmp:size=512m
+    volumes:
+      - ./server.toml:/etc/nurvoice-server/server.toml:ro
+      - ./models:/models:ro
+      - server-data:/var/lib/nurvoice-server
+    ports:
+      - "7473:7473"
+      # iroh (direct QUIC); without it iroh still works through a relay
+      # - "7474:7474/udp"
+
+volumes:
+  server-data:

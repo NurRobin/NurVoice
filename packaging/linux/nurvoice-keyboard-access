@@ -1,0 +1,114 @@
+#!/bin/bash
+# Gives one user access to the keyboards and to /dev/uinput for NurVoice:
+#   - group nurvoice, the user in it (works from the next login)
+#   - the udev rule and the uinput module, unless a package installed them
+#   - uinput loaded, udev rules reloaded and applied
+#   - an ACL for the user on /dev/uinput and every keyboard now, so the
+#     running service sees them without logging out
+# Run as root, by the app through pkexec (polkit action
+# org.nurrobin.nurvoice.keyboard-access) or by hand:
+#   sudo nurvoice-keyboard-access "$USER"
+# The only argument is the name of an existing user; with pkexec it has to be
+# the user who asked. Writes only /etc/udev/rules.d/70-nurvoice.rules and
+# /etc/modules-load.d/nurvoice.conf. Running it again changes nothing.
+# nurvoice-keyboard-revoke takes it back.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH LC_ALL=C
+umask 022
+
+fail() {
+  echo "nurvoice-keyboard-access: $*" >&2
+  exit 2
+}
+
+[ "$#" -eq 1 ] || fail "usage: nurvoice-keyboard-access USER"
+user=$1
+# what useradd accepts on Debian and Arch, at most 32 characters
+[[ $user =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,31}$ ]] || fail "not a user name: $user"
+[ "$(id -u)" -eq 0 ] || fail "needs root (pkexec or sudo)"
+entry=$(getent passwd "$user") || fail "no such user: $user"
+uid=$(cut -d: -f3 <<<"$entry")
+[ "$uid" -ne 0 ] || fail "root has access already"
+if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != "$uid" ]; then
+  fail "only for the user who asked (uid $PKEXEC_UID)"
+fi
+command -v setfacl >/dev/null || fail "setfacl is missing; install the package acl"
+
+rule_name=70-nurvoice.rules
+modules_name=nurvoice.conf
+packaged() { # packaged DIR-SUFFIX NAME: a package put the file there
+  local d
+  for d in /usr/lib /lib; do [ -e "$d/$1/$2" ] && return 0; done
+  return 1
+}
+
+# write FILE only when its content differs, so a second run leaves it alone
+write() {
+  local f=$1 tmp
+  tmp=$(mktemp "$f.XXXXXX")
+  cat >"$tmp"
+  chmod 644 "$tmp"
+  # bash itself compares: cmp (diffutils) is not on every system
+  if [ -f "$f" ] && [ "$(<"$tmp")" = "$(<"$f")" ]; then rm -f "$tmp"; else mv -f "$tmp" "$f"; fi
+}
+
+if ! packaged udev/rules.d "$rule_name"; then
+  mkdir -p /etc/udev/rules.d
+  # the rule of the packages (packaging/linux/70-nurvoice.rules), below a marker line
+  write /etc/udev/rules.d/$rule_name <<'RULE'
+# written by nurvoice-keyboard-access; nurvoice-keyboard-revoke removes it
+# NurVoice reads keyboards to recognise its shortcuts and writes to
+# /dev/uinput to paste and to pass grabbed keys on. Members of the group
+# "nurvoice" get read and write access to these devices and to nothing else:
+#   sudo usermod -aG nurvoice "$USER"   (then log out and back in)
+# Group ACLs leave the devices' owner, group and mode as they are, so other
+# rules (input group, uaccess) keep working.
+ACTION=="remove", GOTO="nurvoice_end"
+SUBSYSTEM=="misc", KERNEL=="uinput", RUN+="/usr/bin/setfacl -m g:nurvoice:rw $devnode"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", RUN+="/usr/bin/setfacl -m g:nurvoice:rw $devnode"
+LABEL="nurvoice_end"
+RULE
+fi
+if ! packaged modules-load.d "$modules_name"; then
+  mkdir -p /etc/modules-load.d
+  write /etc/modules-load.d/$modules_name <<'MODULES'
+# written by nurvoice-keyboard-access; nurvoice-keyboard-revoke removes it
+uinput
+MODULES
+fi
+
+getent group nurvoice >/dev/null || groupadd --system nurvoice
+if ! id -nG "$user" | tr ' ' '\n' | grep -qx nurvoice; then
+  usermod -aG nurvoice "$user"
+fi
+
+modprobe uinput 2>/dev/null || true
+# without a running udev (containers, chroots) the ACLs below still apply
+if udevadm control --reload-rules 2>/dev/null; then
+  udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput 2>/dev/null || true
+  udevadm trigger --action=change --subsystem-match=input 2>/dev/null || true
+  udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+# A keyboard as the service sees one (hotkeys.rs is_keyboard): Space,
+# left Ctrl and A. Their bits sit in the last word of the key bitmap.
+keyboard() {
+  local caps word
+  caps=$(cat "/sys/class/input/${1##*/}/device/capabilities/key" 2>/dev/null) || return 1
+  word=${caps##* }
+  [ -n "$word" ] || return 1
+  (((0x$word >> 57 & 1) && (0x$word >> 29 & 1) && (0x$word >> 30 & 1)))
+}
+
+# The group's ACL as the rule sets it, then the user's own, which the running
+# session can use before the next login gives it the group. uinput first: a
+# service that waits for a keyboard needs it as soon as the keyboard opens.
+grant() {
+  setfacl -m "g:nurvoice:rw,u:$user:rw" "$1"
+}
+[ -c /dev/uinput ] && grant /dev/uinput
+for d in /dev/input/event*; do
+  [ -c "$d" ] && keyboard "$d" && grant "$d"
+done
+echo "nurvoice-keyboard-access: $user may use the keyboards and /dev/uinput"

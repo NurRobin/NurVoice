@@ -1,0 +1,48 @@
+[package]
+name = "nurvoice-asr"
+description = "Speech recognition engines and the nurvoice-asr child process that nurvoiced starts per model"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# One build per variant; the binary is installed as nurvoice-asr-<variant> and
+# nurvoiced picks one at runtime (see nurvoiced::asr_process::Variant).
+# scripts/build-asr.sh builds them. Exactly one of cpu, cuda, vulkan is meant.
+default = ["cpu"]
+# Whisper and the ONNX models on the processor; no GPU library at all
+cpu = ["onnx"]
+# NVIDIA: whisper.cpp with CUDA, ONNX Runtime with its CUDA provider (needs
+# the CUDA toolkit to build, CUDA 13 and cuDNN 9 at runtime)
+cuda = ["onnx", "whisper-rs/cuda", "ort-cuda"]
+# AMD and Intel: whisper.cpp with Vulkan (needs the Vulkan headers and glslc
+# to build); the ONNX models stay on the processor
+vulkan = ["onnx", "whisper-rs/vulkan"]
+# Parakeet, Canary and Cohere through transcribe-rs and ONNX Runtime; the
+# speakers of a gespräch through Sortformer on the same ONNX Runtime
+onnx = ["dep:transcribe-rs", "dep:ort", "dep:nurvoice-diar"]
+# ONNX Runtime's CUDA provider; for Windows without NVIDIA later ort-directml,
+# on macOS ort-coreml
+ort-cuda = ["onnx", "transcribe-rs/ort-cuda"]
+
+[dependencies]
+nurvoice-base = { path = "../nurvoice-base", default-features = false }
+# catalog and local detection only: the child never downloads
+nurvoice-models = { path = "../nurvoice-models", default-features = false }
+nurvoice-diar = { path = "../nurvoice-diar", features = ["sortformer"], optional = true }
+# log_backend: whisper.cpp and ggml log through `log` (filtered) instead of stderr
+whisper-rs = { version = "0.16", features = ["log_backend"] }
+transcribe-rs = { version = "=0.3.12", default-features = false, features = ["onnx", "vad-silero"], optional = true }
+# transcribe-rs 0.3.12 asks for ^2.0.0-rc.12 but does not build against rc.15
+# (Session::builder takes an environment there). The default features fetch
+# ORT's prebuilt binaries at build time: onnxruntime itself links statically,
+# the GPU providers are shared libraries next to the binary.
+ort = { version = "=2.0.0-rc.12", optional = true }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["signal"] }
+libc = "0.2"

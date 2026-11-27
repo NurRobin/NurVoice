@@ -1,0 +1,1035 @@
+import Foundation
+import NurVoiceKit
+import Observation
+import UIKit
+
+/// The app's state and the glue between core, recorder, transfers and UI.
+/// Nothing here runs on a timer: work happens on user actions, on network
+/// changes, on finished transfers, on pushes and on system background tasks.
+@MainActor
+@Observable
+final class AppModel {
+    static let shared = AppModel()
+
+    // MARK: state shown by the views
+
+    /// Why the archive could not be opened, until the alert is dismissed.
+    var openError: String?
+    /// The archive did not open; stays set after the alert is gone.
+    private(set) var archiveUnavailable = false
+    var settings: AppSettings {
+        didSet { settingsChanged(from: oldValue) }
+    }
+    private(set) var recordings: [RecordingSummary] = []
+    private(set) var queue: [QueueItem] = [] {
+        didSet { fertigGeworden(seit: oldValue) }
+    }
+    private(set) var nodes: [PairedNode] = []
+    private(set) var route: RouteInfo?
+    private(set) var routeProblem: BlockReason?
+    /// A route check (`connect`) is running.
+    private(set) var prueft = false
+    /// When the last route check ended, with or without a way.
+    private(set) var geprueftMs: UInt64?
+    /// The ways the last failed check tried (the core's `attempts`).
+    private(set) var versuchteWege: [String] = []
+    /// A check that failed for another reason than an unreachable PC
+    /// (storage, keychain, the pairing), in words.
+    private(set) var routeFehler: String?
+    /// Bytes of running uploads as the session reports them, by item
+    /// (sent, expected); the core hears of an upload only when it ends.
+    private(set) var hochgeladen: [Int64: (UInt64, UInt64)] = [:]
+    /// Audio downloads of the background session, by hash (0…1).
+    private(set) var audioGeladen: [String: Double] = [:]
+    /// The registration for pushes via Connect, as far as known.
+    private(set) var pushStand = PushStand.unbekannt
+    /// The item just cancelled, shown a moment longer with "rückgängig".
+    private(set) var abgebrochen: Int64?
+    @ObservationIgnored private var abgebrochenTask: Task<Void, Never>?
+    /// The local network permission as the last Bonjour browse saw it.
+    private(set) var heimnetz = Heimnetz.unbekannt
+    private(set) var conflicts: [NoteConflict] = []
+    private(set) var projects: [String] = []
+    private(set) var syncing = false
+    private(set) var lastSync: SyncReport?
+    /// A short message for the banner at the bottom.
+    var toast: String?
+    /// The selected tab of the root view. Kept here, not in the view, so a
+    /// notification tap or deep link can switch it before any view exists.
+    var tab = AppTab.record
+    /// The collection tab's navigation stack (recordings, the "stand." page).
+    /// Kept here so a recording can be opened even when that tab was never
+    /// shown: SwiftUI builds a tab's content only on its first selection.
+    var collectionPath: [CollectionRoute] = []
+    /// The settings tab's stack (pages 01 … 10, a PC, conflicts).
+    var settingsPath: [EinstellungsZiel] = []
+    /// The search tab's stack (opened hits).
+    var suchPfad: [String] = []
+    /// A pairing link opened from outside (camera app), shown for confirmation.
+    var pendingPairingCode: String?
+    /// The pairing sheet without a code (first run, a fix, settings).
+    var showPairing = false
+    /// The short hands-on tour of the recorder, while it runs.
+    var einweisung: Einweisung?
+    /// Bumped whenever the archive changed, so detail views reload.
+    private(set) var revision = 0
+    var filter = CollectionFilter.inbox {
+        didSet { reloadRecordings() }
+    }
+
+    // MARK: parts
+
+    let box: CoreBox
+    @ObservationIgnored let settingsStore = SettingsStore(url: AppGroup.coreDirectory.appendingPathComponent("settings.json"))
+    /// The core's device tokens and iroh key.
+    @ObservationIgnored let secrets = KeychainSecretStore()
+    /// False when the settings file exists but could not be read (phone
+    /// not unlocked since boot): then nothing is written back over it.
+    @ObservationIgnored private var settingsReadable = true
+    /// The settings file still carried the push handle (an older build).
+    @ObservationIgnored private var pushSecretsFromFile = false
+    @ObservationIgnored private(set) var transfers: TransferService!
+    @ObservationIgnored private(set) var network: NetworkWatcher!
+    let recorder: RecordingController
+    let lock = AppLock()
+    /// Microphone, notifications and the rest; the settings badge counts
+    /// only these.
+    let erlaubnisse = Erlaubnisse()
+    @ObservationIgnored private(set) var push: PushService!
+    @ObservationIgnored private var started = false
+    /// The pump that is running, and whether another call came meanwhile.
+    @ObservationIgnored private var pumpTask: Task<Void, Never>?
+    @ObservationIgnored private var pumpAgain = false
+    /// The notification prompt was triggered in this run.
+    @ObservationIgnored private var askedForNotifications = false
+    /// Deep links that arrived while the app was locked.
+    @ObservationIgnored private var deferredLinks = DeferredLinks()
+    /// The phone as a radio microphone for the PC.
+    let radioMic: RadioMicController
+    /// Shown as a sheet (deep link, Siri, button on the record screen).
+    var showRadioMic = false
+    @ObservationIgnored let status = StatusPublisher()
+    @ObservationIgnored private(set) var watch: WatchReceiver!
+    @ObservationIgnored private(set) var secondMic: SecondMicLinker!
+
+    var core: NurVoiceCore? { box.core }
+
+    private init() {
+        AppGroup.migrateCoreDirectory()
+        _ = AppGroup.widgetKey(create: true)
+        CoreHost.prepareProtectedDirectories([AppGroup.coreDirectory, AppGroup.recordingsDirectory,
+                                              AppGroup.inboxDirectory, AppGroup.stateDirectory])
+        // also what waits in the group container: segments of a running
+        // recording, shared files, recording titles for the notices
+        for dir in [AppGroup.coreDirectory, AppGroup.recordingsDirectory,
+                    AppGroup.inboxDirectory, AppGroup.stateDirectory] {
+            CoreHost.excludeFromBackup(dir)
+        }
+        // once per process, before this run can start an activity of its own
+        LiveActivityController.endOrphans()
+        settings = AppSettings().mitStandardServer()
+        let box = CoreBox()
+        self.box = box
+        recorder = RecordingController(store: JournalStore(root: AppGroup.recordingsDirectory), box: box)
+        radioMic = RadioMicController(box: box)
+        secondMic = SecondMicLinker(box: box,
+                                    url: AppGroup.stateDirectory.appendingPathComponent(SecondMic.Pending.fileName))
+        watch = WatchReceiver(inbox: AppGroup.inboxDirectory,
+                              received: AppGroup.stateDirectory.appendingPathComponent(ReceivedTakes.fileName))
+        if let s = settingsStore.load() {
+            let (mine, fromFile) = Self.withPushSecrets(s)
+            settings = mine.mitStandardServer()
+            pushSecretsFromFile = fromFile
+        } else {
+            settingsReadable = false
+        }
+        transfers = TransferService(
+            box: box,
+            pins: PinBook(url: AppGroup.coreDirectory.appendingPathComponent("transfer-pins.json")),
+            stagingDir: AppGroup.coreDirectory.appendingPathComponent("staging"),
+            onOutcome: { outcome in Task { @MainActor in AppModel.shared.handle(outcome) } },
+            onFailure: { item in Task { @MainActor in AppModel.shared.transferFailed(item) } },
+            onProgress: { id, sent, expected in
+                Task { @MainActor in AppModel.shared.fortschritt(id, sent, expected) }
+            }
+        )
+        network = NetworkWatcher { _ in Task { @MainActor in await AppModel.shared.networkChanged() } }
+        push = PushService(settings: { AppModel.shared.settings }, update: { AppModel.shared.settings = $0 })
+        push.toNode = { handle, gateway in
+            await AppModel.shared.pushZumPC(handle: handle, gateway: gateway)
+        }
+        push.onStand = { AppModel.shared.pushStand = $0 }
+        recorder.settings = { AppModel.shared.settings }
+        recorder.onQueued = { rec, urgent in AppModel.shared.recordingQueued(rec, urgent: urgent) }
+        lock.enabled = { AppModel.shared.settings.appLock }
+        lock.onUnlock = { AppModel.shared.runDeferredLinks() }
+        // closed from launch on, so a deep link that opens the app waits;
+        // `lock.enabled` would reach for `AppModel.shared`, which is still
+        // being initialised here
+        if settings.appLock { lock.close() }
+        recorder.onSecondMicTake = { rec, started, duration in AppModel.shared.secondMicTake(rec, started, duration) }
+        radioMic.connect = { await AppModel.shared.connect() }
+        radioMic.language = { AppModel.shared.settings.language }
+        radioMic.recorderBusy = { AppModel.shared.recorder.isRecording }
+        status.onChange = { s in AppModel.shared.watch.send(s) }
+        watch.onFile = { Task { @MainActor in AppModel.shared.importShared() } }
+        watch.onCommand = { cmd in await AppModel.shared.watchCommand(cmd) }
+    }
+
+    /// Opens the core and connects everything. Called once at launch,
+    /// also for background launches (transfer events, pushes, BG tasks).
+    func start() {
+        guard !started else { return }
+        #if DEBUG
+        if let sample = SampleData.active { openSample(sample) }
+        #endif
+        if !settingsReadable, let s = settingsStore.load() {
+            settingsReadable = true
+            // the assignment saves the file, now without the handle
+            settings = Self.withPushSecrets(s).0.mitStandardServer()
+        } else if pushSecretsFromFile, settingsReadable {
+            // rewrite the file without the handle an older build kept in it
+            try? settingsStore.save(settings)
+        }
+        pushSecretsFromFile = false
+        do {
+            box.set(try CoreHost.open(dataDir: AppGroup.coreDirectory, settings: settings, secrets: secrets))
+        } catch {
+            // e.g. woken before the first unlock; the next activation retries
+            openError = userMessage(error)
+            archiveUnavailable = true
+            return
+        }
+        started = true
+        openError = nil
+        archiveUnavailable = false
+        RecordingCommands.handler = recorder
+        RadioMicCommands.handler = radioMic
+        transfers.activate()
+        network.start()
+        watch.activate()
+        lock.lockIfEnabled()
+        reloadAll()
+        observeRecorder()
+        Task {
+            await recorder.recoverPending()
+            importShared()
+            await pump()
+        }
+    }
+
+    // MARK: - App lifecycle
+
+    func didBecomeActive() {
+        start()
+        importShared()
+        reloadAll()
+        Task {
+            await connect()
+            await pump()
+            if route != nil { await syncNow(quiet: true) }
+        }
+        push.registerIfWanted()
+    }
+
+    func didEnterBackground() {
+        lock.lockIfEnabled()
+        if !recorder.isRecording {
+            // no iroh endpoint or route kept open while the app sleeps;
+            // finished before iOS suspends the app
+            let task = UIApplication.shared.beginBackgroundTask(withName: "suspend")
+            Task {
+                await core?.suspend()
+                UIApplication.shared.endBackgroundTask(task)
+            }
+        }
+        BackgroundScheduler.schedule(needsWork: queue.contains { $0.stage.key.isOpen },
+                                     awaitsResult: queue.contains { $0.stage == .waiting || $0.stage == .transcribing })
+    }
+
+    // MARK: - Loading
+
+    func reloadAll() {
+        #if DEBUG
+        if let sample = SampleData.active {
+            showSample(sample)
+            revision += 1
+            return
+        }
+        #endif
+        reloadRecordings()
+        reloadQueue()
+        guard let core else { return }
+        nodes = (try? core.pairedNodes()) ?? []
+        adoptConnectServer()
+        conflicts = (try? core.conflicts()) ?? []
+        projects = (try? core.projects()) ?? []
+        route = core.route()
+        revision += 1
+    }
+
+    /// The active PC's Connect server is the one in use while none is
+    /// entered: its bridge mailbox, relay and push gateway are there. Only
+    /// as the fallback, never stored: an address from a ticket goes when
+    /// its PC is unpaired or another becomes active.
+    private func adoptConnectServer() {
+        let c = AppSettings.normalizedURL(nodes.first(where: \.active)?.connectUrl) ?? BuildConfig.connectURL
+        if c != settings.fallbackConnectURL { settings.fallbackConnectURL = c }
+    }
+
+    func reloadRecordings() {
+        #if DEBUG
+        if let sample = SampleData.active { return showSample(sample) }
+        #endif
+        guard let core else { return }
+        recordings = (try? core.recordings(filter: filter.listFilter)) ?? []
+    }
+
+    func reloadQueue() {
+        #if DEBUG
+        if let sample = SampleData.active { return showSample(sample) }
+        #endif
+        guard let core else { return }
+        // stores the current cause (rules, route) on every open item
+        _ = try? core.evaluateQueue(conditions: network.conditions)
+        queue = mitFortschritt((try? core.queue(includeFinished: true)) ?? [])
+        status.publish(recorder: recorder, queue: queue, recordings: recordings, pc: pcStand)
+    }
+
+    /// An item reached the PC's transcript or summary: the archive has new
+    /// text, so the list, the open detail and the result card load again,
+    /// also when the news came with a queue reload and not a transfer
+    /// outcome or a sync.
+    private func fertigGeworden(seit alt: [QueueItem]) {
+        func fertig(_ q: [QueueItem]) -> Set<String> {
+            Set(q.filter { $0.stage == .transcribed || $0.stage == .summarized }.map { "\($0.id)·\($0.stage)" })
+        }
+        guard !fertig(queue).isSubset(of: fertig(alt)) else { return }
+        reloadRecordings()
+        revision += 1
+    }
+
+    /// The active PC for the widgets: its name and whether it answered.
+    var pcStand: (name: String, erreichbar: Bool)? {
+        nodes.isEmpty ? nil : (routeName, route != nil)
+    }
+
+    func detail(_ id: String) -> RecordingDetail? {
+        #if DEBUG
+        if let d = SampleData.active?.detail(id) { return d }
+        #endif
+        return try? core?.recording(id: id)
+    }
+
+    func search(_ text: String) -> [SearchHit] {
+        guard let core, !text.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
+        return (try? core.search(query: text, limit: 50, includeTrash: filter == .trash)) ?? []
+    }
+
+    // MARK: - Edits (each reloads what it touched)
+
+    func perform(_ action: (NurVoiceCore) throws -> Void) {
+        guard let core else { return }
+        do {
+            try action(core)
+            reloadAll()
+        } catch {
+            toast = userMessage(error)
+        }
+    }
+
+    // MARK: - Network and queue
+
+    /// Finds the way to the active node (home network first) and keeps it.
+    func connect() async {
+        #if DEBUG
+        if let sample = SampleData.active { return showSample(sample) }
+        #endif
+        guard let core, !nodes.isEmpty else { route = nil; return }
+        prueft = true
+        defer {
+            prueft = false
+            geprueftMs = nowMs()
+        }
+        let found = await BonjourBrowser.discover()
+        heimnetz = found.gesperrt ? .gesperrt : .erlaubt
+        do {
+            route = try await core.connect(lan: found.services)
+            routeProblem = nil
+            routeFehler = nil
+            versuchteWege = []
+            await push.handOverToNode()
+        } catch MobileError.Unreachable(let reason, _, let attempts) {
+            route = nil
+            routeProblem = reason
+            routeFehler = nil
+            versuchteWege = attempts
+        } catch {
+            route = nil
+            routeProblem = nil
+            versuchteWege = []
+            routeFehler = userMessage(error)
+        }
+        reloadQueue()
+        if route != nil { await refreshJobs() }
+    }
+
+    /// Asks the PC how the items it holds stand and takes the answers in:
+    /// results that came while nobody polled (suspended app, iroh only)
+    /// close their items, a job the PC forgot is sent again.
+    func refreshJobs() async {
+        guard let core else { return }
+        let outcomes = (try? await core.refreshJobs()) ?? []
+        for o in outcomes where o.notice != nil {
+            if let notice = o.notice { await Notifier.show(notice) }
+        }
+        reloadAll()
+        if outcomes.contains(where: { $0.item?.stage == .recorded }) { await pump() }
+    }
+
+    /// Starts whatever the queue allows on the background session. Calls
+    /// that arrive while one runs make it plan once more and wait for it,
+    /// so a burst (six imports, several transfers ending) costs a pump or
+    /// two and nothing asked for is skipped.
+    func pump() async {
+        if let running = pumpTask {
+            pumpAgain = true
+            await running.value
+            return
+        }
+        let task = Task { @MainActor in
+            repeat {
+                pumpAgain = false
+                await transfers.pump(conditions: network.conditions)
+            } while pumpAgain
+            // no suspension between the last check and this
+            pumpTask = nil
+        }
+        pumpTask = task
+        await task.value
+        reloadQueue()
+    }
+
+    private func networkChanged() async {
+        reloadQueue()
+        guard network.conditions.network != .none else { return }
+        // also off iroh or a VPN address when Wi-Fi comes: the home network
+        // lets the background session send
+        let besser = route == nil || route?.path != .homeNetwork && network.conditions.network == .wifi
+        if UIApplication.shared.applicationState == .active, besser { await connect() }
+        await pump()
+    }
+
+    private func handle(_ outcome: TransferOutcome) {
+        if let notice = outcome.notice {
+            Task { await Notifier.show(notice) }
+            if notice.kind == .transcriptReady {
+                if !recorder.isRecording { recorder.activity.end(state: .init(state: "done")) }
+            }
+        }
+        if let item = outcome.item {
+            updateActivity(for: item)
+            hochgeladen[item.id] = nil
+            if outcome.followUp.isEmpty, item.stage == .waiting || item.stage == .transcribing {
+                abholenNachNeustart()
+            }
+        }
+        reloadAll()
+        if outcome.syncSuggested, UIApplication.shared.applicationState == .active {
+            Task { await syncNow(quiet: true) }
+        }
+        // a transfer ended: its slot is free for items the last plan left
+        // out (`limit`), e.g. the fifth of six imports
+        Task { await pump() }
+    }
+
+    private func transferFailed(_ item: QueueItem?) {
+        if let item { hochgeladen[item.id] = nil }
+        reloadQueue()
+        Task { await pump() }
+    }
+
+    /// An upload ended at the PC but no result poll followed: the system
+    /// relaunched the app for the session's events, and a fresh process
+    /// knows no way to the PC yet. Finds one and starts the poll within
+    /// the background time iOS grants, then lets go of it again.
+    private func abholenNachNeustart() {
+        guard let core, core.route() == nil, !nodes.isEmpty else { return }
+        Task {
+            let task = UIApplication.shared.beginBackgroundTask(withName: "result") {}
+            defer { UIApplication.shared.endBackgroundTask(task) }
+            await connect()
+            await pump()
+            if UIApplication.shared.applicationState != .active, !recorder.isRecording {
+                await core.suspend()
+                route = nil
+            }
+        }
+    }
+
+    /// Bytes of a running transfer (upload of an item, or audio download).
+    private func fortschritt(_ id: TransferID, _ sent: UInt64, _ expected: UInt64) {
+        switch id {
+        case .upload(let item), .bridgeUpload(let item):
+            hochgeladen[item] = (sent, expected)
+            queue = mitFortschritt(queue)
+        case .download(let hash):
+            audioGeladen[hash] = expected > 0 ? min(1, Double(sent) / Double(expected)) : nil
+            if sent >= expected { audioGeladen[hash] = nil }
+        default: break
+        }
+    }
+
+    /// The core's items with the bytes the session reported for uploads
+    /// that are running: an item planned for later stays "recorded" in the
+    /// core until its task runs, so a moving one shows as uploading.
+    private func mitFortschritt(_ items: [QueueItem]) -> [QueueItem] {
+        hochgeladen = hochgeladen.filter { id, _ in
+            items.contains { $0.id == id && $0.stage.key.isOpen && $0.stage.key <= .uploading }
+        }
+        guard !hochgeladen.isEmpty else { return items }
+        return items.map { item in
+            guard let (sent, expected) = hochgeladen[item.id], expected > 0, sent > 0 else { return item }
+            var i = item
+            i.stage = .uploading
+            i.retryAtMs = nil
+            i.sent = UInt64(Double(i.size) * min(1, Double(sent) / Double(expected)))
+            return i
+        }
+    }
+    private func updateActivity(for item: QueueItem) {
+        guard recorder.activity.isActive, !recorder.isRecording, recorder.handedOver.first == item.recording else { return }
+        switch item.stage {
+        case .waiting: recorder.activity.update(.init(state: "queued", position: item.position.map(Int.init)))
+        case .transcribing: recorder.activity.update(.init(state: "running"))
+        case .failed: recorder.activity.end(state: .init(state: "failed"))
+        default: break
+        }
+    }
+
+    /// A finished recording was queued. In the foreground the background
+    /// session takes it. In the background a fresh background-session
+    /// upload would wait at the system's discretion, so the upload is first
+    /// tried directly within the background time iOS grants.
+    private func recordingQueued(_ recording: String, urgent: Bool) {
+        reloadAll()
+        guard UIApplication.shared.applicationState != .active, let core else {
+            // phones paired before the app asked after pairing get asked here,
+            // when a recording first goes to the PC
+            if !nodes.isEmpty { askForNotifications() }
+            Task { await pump() }
+            return
+        }
+        let items = queue.filter { $0.recording == recording && $0.stage == .recorded }
+        Task {
+            let task = UIApplication.shared.beginBackgroundTask(withName: "upload") {}
+            defer { UIApplication.shared.endBackgroundTask(task) }
+            for item in items {
+                // a failure leaves the item for the background session below
+                _ = try? await core.uploadNow(item: item.id)
+            }
+            // uploads that failed, and the result long polls of those that worked
+            await pump()
+            reloadAll()
+        }
+    }
+
+    func setUrgent(_ item: QueueItem, _ urgent: Bool) {
+        perform { _ = try $0.setUrgent(item: item.id, urgent: urgent) }
+        Task { await pump() }
+    }
+
+    func retry(_ item: QueueItem) {
+        if abgebrochen == item.id { abgebrochen = nil }
+        perform { _ = try $0.retry(item: item.id) }
+        Task {
+            // a try waiting on the session for its start time goes now
+            await transfers.cancel(item: item.id)
+            await connect()
+            await pump()
+        }
+    }
+
+    func cancel(_ item: QueueItem) {
+        perform { _ = try $0.cancel(item: item.id) }
+        Task { await transfers.cancel(item: item.id) }
+        hochgeladen[item.id] = nil
+        abgebrochen = item.id
+        abgebrochenTask?.cancel()
+        abgebrochenTask = Task {
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            abgebrochen = nil
+        }
+    }
+
+    /// "rückgängig" after a cancel: the item goes on its way again.
+    func rueckgaengig(_ item: QueueItem) {
+        abgebrochenTask?.cancel()
+        abgebrochen = nil
+        retry(item)
+    }
+
+    /// Pull to refresh in the collection and on "stand.": find the way,
+    /// start what waits, sync.
+    func aktualisieren() async {
+        await connect()
+        await pump()
+        await syncNow()
+    }
+
+    /// Pushes via Connect are on (and a server is known).
+    var pushAn: Bool {
+        #if DEBUG
+        if SampleData.active == .erweitert { return true }
+        #endif
+        return settings.pushActive
+    }
+
+    /// Hands the push handle to the active PC and keeps how it answered.
+    private func pushZumPC(handle: String?, gateway: String?) async {
+        guard let core else { return }
+        do {
+            try await core.setPushHandle(handle: handle, gateway: gateway)
+            if handle != nil { pushStand = .angemeldet }
+        } catch MobileError.Http(let status, let message) where (400..<500).contains(status) && status != 401 {
+            pushStand = .abgelehnt(message)
+        } catch {
+            pushStand = .pcOffen
+        }
+    }
+
+    func transcribe(_ recording: String, urgent: Bool) {
+        perform { _ = try $0.enqueueTranscription(recording: recording, urgent: urgent, language: settings.language) }
+        Task { await pump() }
+    }
+
+    /// Uploads and waits for the result in the foreground, any route
+    /// (also iroh, which the background session cannot use).
+    func uploadNow(_ item: QueueItem) async {
+        guard let core else { return }
+        do {
+            _ = try await core.uploadNow(item: item.id)
+            reloadQueue()
+            let outcome = try await core.pollResult(item: item.id, waitS: 55)
+            handle(outcome)
+        } catch {
+            toast = userMessage(error)
+            reloadQueue()
+        }
+    }
+
+    func syncNow(quiet: Bool = false) async {
+        guard let core, !syncing else { return }
+        syncing = true
+        defer { syncing = false }
+        do {
+            lastSync = try await core.syncNow()
+            if secondMic.link() > 0 {
+                toast = "Zweites Mikrofon zum Gespräch des PCs gelegt."
+                // the new tracks go to the PC with the next round
+                _ = try? await core.syncNow()
+            }
+            reloadAll()
+            if !quiet, let s = lastSync {
+                toast = s.receivedOps + s.sentOps == 0 ? "Alles abgeglichen." :
+                    "Abgeglichen: \(s.receivedOps) empfangen, \(s.sentOps) gesendet."
+            }
+        } catch {
+            if !quiet { toast = userMessage(error) }
+        }
+    }
+
+    // MARK: - PC clipboard
+
+    /// The PCs a text can go to: every paired node that is a PC (not only
+    /// a router), the active one first.
+    var zwischenablagePCs: [PairedNode] {
+        nodes.filter { $0.roles.contains(.collection) || $0.roles.contains(.compute) }
+            .sorted { $0.active && !$1.active }
+    }
+
+    /// Puts `text` on the clipboard of `node` (default: the active PC).
+    /// Another PC becomes the active one first, as when it is chosen on
+    /// its page, so the route goes there.
+    func inZwischenablage(_ text: String, auf node: PairedNode? = nil) async throws {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core else { throw MobileError.NotPaired }
+        if let node, !node.active {
+            try core.setActiveNode(device: node.device)
+            reloadAll()
+            route = nil
+        }
+        if route == nil { await connect() }
+        try await core.sendToClipboard(text: text)
+    }
+
+    /// The settings with the push handle from the keychain; one still in
+    /// the file (older builds) moves there first. The flag says the file
+    /// has to be written again without it.
+    private static func withPushSecrets(_ loaded: AppSettings) -> (AppSettings, Bool) {
+        var s = loaded
+        var fromFile = false
+        if s.pushHandle != nil {
+            fromFile = PushSecrets.save(handle: s.pushHandle, token: s.pushToken)
+        } else if let kept = PushSecrets.load() {
+            s.pushHandle = kept.handle
+            s.pushToken = kept.token
+        }
+        return (s, fromFile)
+    }
+
+    // MARK: - Pairing
+
+    /// Redeems the ticket's one-time code at the PC (home network first,
+    /// then the ticket's addresses and iroh) and keeps the node.
+    /// `askNotifications` false: the caller asks itself (the pairing sheet's
+    /// third step explains why before the system prompt).
+    func pair(code: String, askNotifications: Bool = true) async -> Result<PairedNode, Error> {
+        // a sheet left open (or opened) under the lock must not pair
+        guard !lock.isLocked else { return .failure(AppLockedError()) }
+        guard let core else { return .failure(MobileError.NotPaired) }
+        do {
+            let found = await BonjourBrowser.discover()
+            heimnetz = found.gesperrt ? .gesperrt : .erlaubt
+            let node = try await core.pair(code: code, lan: found.services)
+            reloadAll()
+            if askNotifications { askForNotifications() }
+            Task {
+                await connect()
+                await pump()
+                await syncNow(quiet: true)
+            }
+            return .success(node)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Asks for notification permission once a PC is paired, the moment
+    /// "Transkript fertig" starts to mean something; never cold at launch.
+    /// With permission, the device token for pushes via Connect follows.
+    private func askForNotifications() {
+        guard !askedForNotifications else { return }
+        Task { await requestNotifications() }
+    }
+
+    /// Asks for the notification permission now (once per run) and, with
+    /// it, registers for pushes via Connect. True when it was granted.
+    @discardableResult
+    func requestNotifications() async -> Bool {
+        askedForNotifications = true
+        guard await Notifier.requestPermission() else { return false }
+        push.registerIfWanted()
+        return true
+    }
+
+    // MARK: - Deep links
+
+    /// Shows a recording in the collection tab, from a notification tap,
+    /// the queue or any other screen, whether or not that tab was shown yet.
+    func showRecording(_ id: String) {
+        tab = .collection
+        if collectionPath != [.recording(id)] { collectionPath = [.recording(id)] }
+    }
+
+    /// Shows "stand." (what is on its way to the PC), which replaced the
+    /// queue tab: the status widget and the record screen's PC line go here.
+    func showStand() {
+        tab = .collection
+        if collectionPath != [.stand] { collectionPath = [.stand] }
+    }
+
+    /// Runs a deep link, or keeps it until the lock opens.
+    func open(_ link: DeepLink) {
+        guard let link = deferredLinks.admit(link, locked: lock.isLocked) else { return }
+        run(link)
+    }
+
+    private func runDeferredLinks() {
+        for link in deferredLinks.release() { run(link) }
+    }
+
+    private func run(_ link: DeepLink) {
+        switch link {
+        case .record(let kind, let key):
+            // only the app's own widgets start the microphone; any other
+            // opener of the link just brings the app up
+            guard let key, let mine = AppGroup.widgetKey(create: false), key == mine else { return }
+            Task {
+                do {
+                    try await recorder.start(kind: kind, origin: "widget")
+                } catch {
+                    toast = userMessage(error)
+                }
+            }
+        case .pair(let code):
+            pendingPairingCode = code
+        case .queue:
+            showStand()
+        case .radioMic:
+            showRadioMic = true
+        }
+    }
+
+    // MARK: - Outside the app: widgets, watch, second microphone
+
+    /// Publishes the status on every recorder change (start, stop,
+    /// interruption, marker), event-driven like the rest.
+    private func observeRecorder() {
+        withObservationTracking {
+            _ = recorder.journal
+            _ = recorder.isFinishing
+        } onChange: {
+            Task { @MainActor in
+                let m = AppModel.shared
+                m.status.publish(recorder: m.recorder, queue: m.queue, recordings: m.recordings, pc: m.pcStand)
+                m.observeRecorder()
+            }
+        }
+    }
+
+    private func secondMicTake(_ recording: String, _ startedMs: UInt64, _ durationMs: UInt64) {
+        secondMic.remember(recording: recording, startedMs: startedMs, durationMs: durationMs)
+        reloadAll()
+        toast = "Aufgenommen. Die Spur kommt zum Gespräch des PCs, sobald es abgeglichen ist."
+        Task { await syncNow(quiet: true) }
+    }
+
+    /// Start, stop or marker from the watch. Starting needs the app in the
+    /// foreground (iOS refuses the microphone otherwise); false then.
+    func watchCommand(_ cmd: WatchCommand) async -> Bool {
+        do {
+            switch cmd {
+            case .startOnPhone:
+                guard UIApplication.shared.applicationState == .active else { return false }
+                try await recorder.start(kind: .note, origin: "watch")
+            case .stopOnPhone:
+                try await recorder.stop()
+            case .markerOnPhone:
+                recorder.marker(label: nil)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Share extension
+
+    func importShared() {
+        guard let core else { return }
+        let ids = ShareInbox.drain(into: core, directory: AppGroup.inboxDirectory)
+        if !ids.isEmpty {
+            toast = ids.count == 1 ? "1 geteilte Datei übernommen." : "\(ids.count) geteilte Dateien übernommen."
+            reloadAll()
+            Task { await pump() }
+        }
+    }
+
+    // MARK: - Background work (BGTask, silent push, transfer events)
+
+    /// What a background wake-up does: find a route (the one from before
+    /// was dropped by `suspend()` when the app left the foreground), start
+    /// pending transfers on it, sync, and start what the sync asked for.
+    /// Without the route the plans could only take the bridge, and direct
+    /// uploads would wait for the next time the app is opened.
+    func backgroundWork() async -> Bool {
+        start()
+        guard let core else { return false }
+        importShared()
+        if core.route() == nil { await connect() }
+        await pump()
+        if route != nil { await syncNow(quiet: true) }
+        await pump()
+        reloadAll()
+        // like didEnterBackground: no route or iroh endpoint kept while asleep;
+        // the started background-session tasks carry their own URLs
+        if UIApplication.shared.applicationState != .active, !recorder.isRecording {
+            await core.suspend()
+            route = nil
+        }
+        return true
+    }
+
+    // MARK: - Settings
+
+    private func settingsChanged(from old: AppSettings) {
+        if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken {
+            PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken)
+        }
+        if settingsReadable {
+            do {
+                try settingsStore.save(settings)
+            } catch {
+                toast = "Einstellungen konnten nicht gespeichert werden."
+            }
+        }
+        guard started, let core else { return }
+        if CoreHost.needsReopen(from: old, to: settings) {
+            Task {
+                await core.suspend()
+                do {
+                    box.set(try CoreHost.open(dataDir: AppGroup.coreDirectory, settings: settings, secrets: secrets))
+                    openError = nil
+                    archiveUnavailable = false
+                } catch {
+                    openError = userMessage(error)
+                    archiveUnavailable = true
+                }
+                reloadAll()
+            }
+        } else {
+            try? CoreHost.applyLive(settings, to: core)
+        }
+        if old.pushActive != settings.pushActive || old.effectiveConnectURL != settings.effectiveConnectURL {
+            if settings.pushActive {
+                // Connect's alerts need the permission; silent pushes do not
+                Task {
+                    await Notifier.requestPermission()
+                    push.registerIfWanted()
+                }
+            } else {
+                Task { await push.unregister() }
+            }
+        }
+    }
+}
+
+#if DEBUG
+extension AppModel {
+    /// Shows a screenshot scene (`-nvSample`) instead of the core's data.
+    func showSample(_ sample: SampleData) {
+        nodes = sample.nodes
+        route = sample.route
+        routeProblem = sample == .standweg ? .nodeOffline : nil
+        versuchteWege = sample == .standweg ? SampleData.versuchteWege : []
+        geprueftMs = sample == .standweg ? nowMs() - 90_000 : nil
+        if sample.mitWeg { abgebrochen = 7 }
+        prueft = sample == .standprueft
+        if sample == .unterwegs { hochgeladen[1] = (4_300_000, 12_000_000) }
+        if sample == .erweitert {
+            pushStand = .abgelehnt("push gateway https://push.example.org is not allowed")
+        }
+        let all = sample.recordings
+        recordings = filter == .trash ? [] : all
+        queue = mitFortschritt(sample.queue)
+        conflicts = []
+        projects = []
+        if let j = sample.journal, recorder.journal == nil { recorder.showSample(j) }
+        if let z = sample.zuletzt, recorder.zuletzt == nil { recorder.showSample(zuletzt: z) }
+    }
+
+    /// Selects the tab, path and sheet of a scene once at launch.
+    func openSample(_ sample: SampleData) {
+        showSample(sample)
+        switch sample {
+        case .sammlung, .unterwegs, .offline: tab = .collection
+        case .stand, .standweg, .standprueft:
+            tab = .collection
+            collectionPath = [.stand]
+        case .koppeln, .gekoppelt: showPairing = true
+        case .detail, .jog, .scheibezu, .detailvorab, .detailwartet, .export:
+            tab = .collection
+            collectionPath = [.recording("r-einkauf")]
+        case .geraet:
+            tab = .collection
+            collectionPath = [.stand, .geraet(SampleData.node.device)]
+        case .einweisung:
+            tab = .record
+            einweisung = Einweisung()
+        case .datenschutz:
+            tab = .record
+            einweisung = Einweisung(schritt: .datenschutz)
+        case .einstellungen: tab = .settings
+        case .geraete:
+            tab = .settings
+            settingsPath = [.seite(.geraete)]
+        case .uebertragung:
+            tab = .settings
+            settingsPath = [.seite(.uebertragung)]
+        case .erweitert:
+            tab = .settings
+            settingsPath = [.seite(.erweitert)]
+        default: tab = .record
+        }
+        if sample == .pcfertig || sample == .detailvorab {
+            // the PC's transcript "arrives" while the screen is open
+            Task {
+                try? await Task.sleep(for: .seconds(1.2))
+                SampleData.pcDa = true
+                reloadAll()
+            }
+        }
+    }
+}
+#endif
+
+/// What the collection tab's navigation stack can show.
+enum CollectionRoute: Hashable {
+    case recording(String)
+    /// "stand.": devices, what is on its way, what finished today.
+    case stand
+    /// A paired PC's page (make active, unpair), by device id.
+    case geraet(String)
+}
+
+/// The lists of the collection screen.
+enum CollectionFilter: Hashable {
+    case inbox
+    case all
+    case project(String)
+    case tag(String)
+    case trash
+
+    var listFilter: ListFilter {
+        var f = ListFilter(inboxOnly: false, project: nil, tag: nil, kind: nil, trash: false, limit: 500, offset: 0)
+        switch self {
+        case .inbox: f.inboxOnly = true
+        case .all: break
+        case .project(let p): f.project = p
+        case .tag(let t): f.tag = t
+        case .trash: f.trash = true
+        }
+        return f
+    }
+
+    var title: String {
+        switch self {
+        case .inbox: "Eingang"
+        case .all: "Alle"
+        case .project(let p): p
+        case .tag(let t): "#\(t)"
+        case .trash: "Papierkorb"
+        }
+    }
+}
+
+/// The local network permission, as far as a Bonjour browse tells it.
+enum Heimnetz {
+    /// Not browsed yet.
+    case unbekannt
+    case erlaubt
+    /// Refused (or not answered yet): no home network, only iroh, a VPN
+    /// address or the bridge.
+    case gesperrt
+}
+
+/// Settings of this build (Info.plist, filled from project.yml).
+enum BuildConfig {
+    /// The Connect server of the build (`NURVOICE_CONNECT_URL`), if any.
+    static var connectURL: String? {
+        AppSettings.normalizedURL(Bundle.main.object(forInfoDictionaryKey: "NurVoiceConnectURL") as? String)
+    }
+}
+
+extension AppSettings {
+    /// These settings with the build's Connect server as the fallback.
+    func mitStandardServer() -> AppSettings {
+        var s = self
+        s.fallbackConnectURL = BuildConfig.connectURL
+        return s
+    }
+}

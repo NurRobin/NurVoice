@@ -1,0 +1,158 @@
+# Hand-written source of the built-in model catalog. The generator
+# (cargo run -p nurvoice-models --example gen_catalog) pins each repository
+# to its current commit, asks the Hugging Face API for size and checksum of
+# every file and writes models.toml next to this file. Edit this file, then
+# run the generator; never edit models.toml by hand.
+#
+# A file can come from another repository than its model (`repo = ...`) and
+# from a subfolder there (`path = ...`); on disk it is always called `name`.
+# `vram_mb` is the peak graphics memory of the transcription child, measured
+# with asr-bench --models on the voice test (RTX 3070 Ti, 2026-11-14).
+# `license` is the SPDX id of the model's license, `author` who made it as
+# that license wants them named, `origin` the original the files were made
+# from (shown on the card and on the page "licenses").
+# `role = "vad"` marks the voice activity model, which is not a speech model
+# to choose but a helper the daemon loads next to Whisper.
+
+[[model]]
+id = "whisper-turbo-q8"
+label = "whisper turbo q8"
+engine = "whisper"
+repo = "ggerganov/whisper.cpp"
+languages = "99"
+note = "accurate, needs little graphics memory."
+license = "MIT"
+author = "OpenAI"
+origin = "github.com/openai/whisper"
+vram_mb = 1332
+files = [{ name = "ggml-large-v3-turbo-q8_0.bin" }]
+
+[[model]]
+id = "whisper-turbo"
+label = "whisper turbo"
+engine = "whisper"
+repo = "ggerganov/whisper.cpp"
+languages = "99"
+note = "like turbo q8, twice the size."
+license = "MIT"
+author = "OpenAI"
+origin = "github.com/openai/whisper"
+files = [{ name = "ggml-large-v3-turbo.bin" }]
+
+[[model]]
+id = "whisper-small"
+label = "whisper small"
+engine = "whisper"
+repo = "ggerganov/whisper.cpp"
+languages = "99"
+note = "small and fast, also without a graphics card. less accurate."
+license = "MIT"
+author = "OpenAI"
+origin = "github.com/openai/whisper"
+files = [{ name = "ggml-small.bin" }]
+
+[[model]]
+id = "silero-vad"
+label = "speech pause detection"
+engine = "silero"
+role = "vad"
+repo = "ggml-org/whisper-vad"
+languages = "all"
+note = "needed for whisper."
+license = "MIT"
+author = "Silero Team"
+origin = "github.com/snakers4/silero-vad"
+files = [{ name = "ggml-silero-v5.1.2.bin" }]
+
+[[model]]
+id = "silero-vad-onnx"
+label = "speech pause detection (onnx)"
+engine = "silero"
+role = "vad"
+repo = "niobures/Silero-VAD"
+languages = "all"
+note = "needed for parakeet, canary and cohere."
+license = "MIT"
+author = "Silero Team"
+origin = "github.com/snakers4/silero-vad"
+# byte for byte the silero_vad.onnx of the official v4.0 release
+# (github.com/snakers4/silero-vad, files/silero_vad.onnx), the v4 interface
+# (h, c) transcribe-rs' SileroVad expects
+files = [{ name = "silero_vad_v4.onnx", path = "models/ailia-models/silero_vad.onnx" }]
+
+[[model]]
+id = "parakeet-v3-int8"
+label = "parakeet v3"
+engine = "parakeet"
+repo = "istupakov/parakeet-tdt-0.6b-v3-onnx"
+languages = "25"
+note = "very fast, also without a graphics card. european languages."
+license = "CC-BY-4.0"
+author = "NVIDIA"
+origin = "huggingface.co/nvidia/parakeet-tdt-0.6b-v3"
+vram_mb = 1002
+files = [
+    { name = "encoder-model.int8.onnx" },
+    { name = "decoder_joint-model.int8.onnx" },
+    { name = "nemo128.onnx" },
+    { name = "vocab.txt" },
+]
+
+[[model]]
+id = "canary-1b-v2-int8"
+label = "canary 1b v2"
+engine = "canary"
+repo = "istupakov/canary-1b-v2-onnx"
+languages = "25"
+note = "european languages, writes numbers as digits."
+license = "CC-BY-4.0"
+author = "NVIDIA"
+origin = "huggingface.co/nvidia/canary-1b-v2"
+vram_mb = 934
+files = [
+    { name = "encoder-model.int8.onnx" },
+    { name = "decoder-model.int8.onnx" },
+    { name = "vocab.txt" },
+    # the canary repository has no preprocessor; it is the same NeMo
+    # 128-mel one the parakeet export ships (transcribe-rs loads nemo128.onnx)
+    { name = "nemo128.onnx", repo = "istupakov/parakeet-tdt-0.6b-v3-onnx" },
+]
+
+[[model]]
+id = "cohere-transcribe-int8"
+label = "cohere transcribe"
+engine = "cohere"
+repo = "tristanripke/cohere-transcribe-onnx-int8"
+languages = "14"
+note = "large and accurate, needs a lot of memory."
+license = "Apache-2.0"
+author = "Cohere Labs"
+origin = "huggingface.co/CohereLabs/cohere-transcribe-03-2026"
+vram_mb = 2532
+files = [
+    { name = "cohere-encoder.int8.onnx" },
+    { name = "cohere-encoder.int8.onnx.data" },
+    { name = "cohere-decoder.int8.onnx" },
+    { name = "tokens.txt" },
+]
+
+[[model]]
+id = "sortformer-v2"
+label = "speaker separation"
+engine = "sortformer"
+role = "diar"
+# NVIDIA's Streaming Sortformer 4spk v2 (CC-BY-4.0). This repository mirrors
+# the ONNX export of parakeet-rs byte for byte (sha256 cc520901…, the file
+# measured for the choice) and carries the licence text as LICENSE.txt; v2.1 is
+# under another licence and not meant. Attribution: NVIDIA Corporation,
+# huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2
+repo = "Recogment/sortformer-4spk-v2-onnx"
+languages = "all"
+note = "tells up to four voices of a gespräch apart, also when only the phone records it. model by NVIDIA (streaming sortformer 4spk v2)."
+license = "CC-BY-4.0"
+author = "NVIDIA"
+origin = "huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2"
+files = [
+    { name = "diar_streaming_sortformer_4spk-v2.onnx" },
+    { name = "LICENSE.txt" },
+]

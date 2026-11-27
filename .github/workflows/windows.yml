@@ -1,0 +1,94 @@
+name: windows
+
+# Pull requests that touch code or the Windows packaging. main is built by
+# dev.yml (the dev build), tags by release.yml.
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'packaging/windows/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/windows.yml'
+  workflow_dispatch:
+    inputs:
+      cuda:
+        description: 'also build the NVIDIA (CUDA) variant'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Tests of the platform-neutral crates
+        run: cargo test --locked -p nurvoice-base -p nurvoice-ipc
+      - name: Vulkan SDK
+        shell: pwsh
+        run: packaging/windows/install-vulkan-sdk.ps1
+      - name: Release build (processor and Vulkan)
+        shell: pwsh
+        run: packaging/windows/build.ps1
+      - name: Zip
+        shell: pwsh
+        run: packaging/windows/make-zip.ps1
+      - name: Setup (Inno Setup 6, preinstalled on the runner image)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version=6.7.1 --no-progress -y }
+          packaging/windows/make-setup.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nurvoice-windows-x64
+          path: |
+            target/packages/*.zip
+            target/packages/*-Setup.exe
+          if-no-files-found: error
+
+  cuda:
+    if: github.event_name == 'workflow_dispatch' && inputs.cuda
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: CUDA toolkit
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
+        with:
+          # ORT's CUDA provider expects CUDA 13 (see crates/nurvoice-asr/Cargo.toml)
+          cuda: '13.0.0'
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
+      - name: Release build (CUDA)
+        run: |
+          cargo build --release --locked -p nurvoiced --bin nurvoiced -p nurvoice-ipc --bin nurvoicectl -p nurvoice-asr --bin nurvoice-asr --no-default-features --features nurvoice-asr/cuda,nurvoice-asr/onnx,nurvoice-asr/ort-cuda
+          cargo build --profile release-ui --locked -p nurvoice-ui
+      - name: Zip
+        shell: pwsh
+        run: packaging/windows/make-zip.ps1 -Suffix cuda
+      - name: Setup (Inno Setup 6, preinstalled on the runner image)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version=6.7.1 --no-progress -y }
+          packaging/windows/make-setup.ps1 -Suffix cuda
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nurvoice-windows-x64-cuda
+          path: |
+            target/packages/*.zip
+            target/packages/*-Setup.exe
+          if-no-files-found: error

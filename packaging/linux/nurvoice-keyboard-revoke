@@ -1,0 +1,45 @@
+#!/bin/bash
+# Takes back what nurvoice-keyboard-access gave: the udev rule and the
+# modules-load entry it wrote under /etc (only files with its marker line,
+# never a package's), the ACLs of the group nurvoice and of its members on
+# /dev/uinput and the keyboards. With --group the group goes as well.
+# Run as root:   sudo nurvoice-keyboard-revoke [--group]
+# scripts/uninstall.sh calls it; the packages do the same in postrm.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH LC_ALL=C
+
+group=0
+case $# in
+  0) ;;
+  1) [ "$1" = --group ] || { echo "usage: nurvoice-keyboard-revoke [--group]" >&2; exit 2; }; group=1 ;;
+  *) echo "usage: nurvoice-keyboard-revoke [--group]" >&2; exit 2 ;;
+esac
+[ "$(id -u)" -eq 0 ] || { echo "nurvoice-keyboard-revoke: needs root" >&2; exit 2; }
+
+marker='# written by nurvoice-keyboard-access'
+for f in /etc/udev/rules.d/70-nurvoice.rules /etc/modules-load.d/nurvoice.conf; do
+  if [ -f "$f" ] && [ "$(head -n1 "$f")" = "${marker}; nurvoice-keyboard-revoke removes it" ]; then
+    rm -f "$f"
+    echo "removed $f"
+  fi
+done
+
+members=$(getent group nurvoice | cut -d: -f4 | tr ',' ' ')
+if command -v setfacl >/dev/null; then
+  for d in /dev/uinput /dev/input/event*; do
+    [ -c "$d" ] || continue
+    setfacl -x g:nurvoice "$d" 2>/dev/null || true
+    for u in $members; do setfacl -x "u:$u" "$d" 2>/dev/null || true; done
+  done
+fi
+# a change event gives the seat's user back the ACLs that uaccess rules grant
+if udevadm control --reload-rules 2>/dev/null; then
+  udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput 2>/dev/null || true
+  udevadm trigger --action=change --subsystem-match=input 2>/dev/null || true
+fi
+
+if [ $group = 1 ] && getent group nurvoice >/dev/null; then
+  groupdel nurvoice
+  echo "removed the group nurvoice"
+fi

@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. From the app, **settings → report** does the same and can attach the diagnostics bundle for you.
+        Security problems: please follow SECURITY.md instead of opening an issue.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Hold Ctrl+Super+Space and say …
+        2. …
+  - type: input
+    id: version
+    attributes:
+      label: NurVoice version
+      description: "`nurvoicectl --version`, or the settings page \"updates\""
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed from
+      options: [Arch package / PKGBUILD, .deb, AppImage, Windows setup or zip, built from source]
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and desktop
+      placeholder: "Fedora 43, GNOME 49 Wayland / Windows 11 24H2"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Speech model and graphics card
+      placeholder: "parakeet v3 on the CPU / whisper turbo on an RTX 3060"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log or diagnostics bundle
+      description: "Attach the zip from the settings page \"my data\" → diagnostics, or paste `journalctl --user -u nurvoiced -b` (Linux). It contains no audio, no transcripts and no keys."

@@ -1,0 +1,1991 @@
+//! The node API inside the daemon (roles collection and compute): the same
+//! HTTP API as the headless server, served by nurvoice-node through
+//! nurvoice-net on loopback, on the network with the pinned certificate,
+//! and over iroh. Off by default (`[node]` in the config).
+//!
+//! Everything runs on one current-thread Tokio runtime in the thread
+//! "node". Nothing in it has a timer of its own while nobody calls: no
+//! polling, no keep-alive (iroh and Bonjour have their own, and both are
+//! opt-in). Peer sync runs only after a local change, once, after
+//! `sync_delay_secs`.
+//!
+//! Besides the protocol's paths the daemon answers `POST /v1/dictation`:
+//! the phone as a wireless microphone. The audio is a dictation like one
+//! from the hotkey (archived as a schnipsel), but its text only goes into
+//! the clipboard, it is never typed into the focused window; the answer is
+//! the text. It takes the token of one of the user's own devices, or no
+//! token over a Unix socket; never tokenless loopback TCP, which every
+//! process on this machine reaches. `POST /v1/clipboard` takes the same
+//! callers and puts a finished text (`{"text": ...}`) on this machine's
+//! clipboard, again without typing it anywhere. And `POST /v1/pair/redeem`,
+//! where a client trades the one-time code of its pairing ticket for its
+//! token.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::{Request, Response, StatusCode};
+use nurvoice_node::{
+    ArchiveHook, ArchiveItem, BoxFuture, CancelToken, ClientInfo, NetHandler, Node, NodeConfig, Peer, TokenStore,
+    TranscribeJob, Transcriber,
+};
+use nurvoice_proto::api::{ApiError, ClipboardRequest, ErrorBody, ErrorCode, Roles, Segment as ApiSegment, TranscriptionJson, TranscriptionVerbose};
+use nurvoice_proto::endpoints::PAIR_REDEEM;
+use nurvoice_proto::pairing::{PairingTicket, REDEEM_REPEAT_SECS, RedeemAnswer, RedeemRequest};
+use nurvoice_proto::sync::{BlobHash, DeviceId, Uid};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::archive::{Archive, Kind, Version};
+use crate::asr::{AsrParams, Transcript};
+use crate::config::{NodeSettings, PeerSettings};
+use crate::sync::{ArchiveSync, OnRemote, Remote, RemoteChange};
+use nurvoice_base::audio::Source;
+
+/// The wireless microphone (nurvoiced only, not part of protocol v1).
+pub const DICTATION: &str = "/v1/dictation";
+
+/// Text from the phone for this machine's clipboard (nurvoiced only, not
+/// part of protocol v1).
+pub use nurvoice_proto::endpoints::CLIPBOARD;
+
+/// Largest body of `POST /v1/clipboard`.
+const MAX_CLIPBOARD_BYTES: usize = 256 << 10;
+
+/// How long the phone waits for the clipboard to take its text.
+const CLIPBOARD_WAIT: Duration = Duration::from_secs(10);
+
+/// Largest dictation upload.
+const MAX_DICTATION_BYTES: usize = 64 << 20;
+
+/// Largest body of `POST /v1/pair/redeem`.
+const MAX_REDEEM_BYTES: usize = 4096;
+
+/// How long the body of `POST /v1/pair/redeem` may take. It is the one
+/// body the node reads from a caller without a token, so a peer that sends
+/// the head and then nothing must not hold its connection for good.
+const REDEEM_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pairing codes one network source may try per [`REDEEM_WINDOW`]. There is
+/// nothing to guess in 244 random bits; this keeps a flood away from the
+/// archive database and the log.
+const REDEEM_TRIES: u32 = 10;
+const REDEEM_WINDOW: Duration = Duration::from_secs(60);
+/// Sources the gate remembers; beyond that the oldest makes room for a
+/// source not seen yet.
+const REDEEM_SOURCES: usize = 4096;
+
+/// How long the phone waits for the text of its dictation.
+const DICTATION_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a peer may hold a sync long poll (it answers sooner when ops
+/// for this archive arrive there; nurvoice-node caps it at 25 minutes).
+const PEER_WAIT_S: u32 = 20 * 60;
+
+// ------------------------------------------------------------------ tokens
+
+/// How long a pairing ticket works when nobody says otherwise.
+pub const PAIRING_VALID_DEFAULT: Duration = Duration::from_secs(10 * 60);
+/// The longest a pairing ticket may work.
+pub const PAIRING_VALID_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The paired clients in the archive (`paired_clients`): a token is kept
+/// only as its SHA-256, looked up on every request, so removing a pairing
+/// takes effect at once. Tickets carry a one-time code instead
+/// (`pairing_codes`, also SHA-256 only) that [`Self::redeem`] trades for a
+/// token. Codes are found by their hash, so no comparison of the secret
+/// itself runs byte by byte; with 244 random bits there is nothing to
+/// guess, and a code is gone after its first use or its expiry.
+pub struct PairedTokens {
+    db: Mutex<Connection>,
+    /// Told the name of a pairing that was removed or replaced, see
+    /// [`Self::on_client_gone`].
+    gone: Mutex<Option<ClientGone>>,
+    /// When each client last made a request.
+    seen: crate::netstate::SeenBook,
+    /// Codes redeemed with an attempt, for a repeat whose first answer got
+    /// lost ([`Self::redeem_attempt_at`]). In memory only.
+    recent: Mutex<Vec<Redeemed>>,
+}
+
+/// A code redeemed with an attempt id: who may repeat it, until when, and
+/// the token it gave last (a repeat replaces exactly that pairing).
+struct Redeemed {
+    code_sha256: String,
+    attempt_sha256: String,
+    name: String,
+    own: bool,
+    token_sha256: String,
+    until: i64,
+}
+
+/// Redeemed codes kept for a repeat; the oldest goes first.
+const REDEEM_REPEAT_KEEP: usize = 32;
+
+type ClientGone = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+/// One pairing as the settings list it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Paired {
+    pub name: String,
+    pub own: bool,
+    pub created_at: i64,
+    /// Its last request with its token (Unix seconds), see `SeenBook`.
+    pub last_seen: Option<i64>,
+}
+
+impl PairedTokens {
+    pub fn open(archive_root: &Path) -> Result<Self> {
+        let db = Connection::open(archive_root.join("nurvoice.db"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        crate::netstate::SeenBook::create_table(&db)?;
+        Ok(Self { db: Mutex::new(db), gone: Mutex::new(None), seen: Default::default(), recent: Mutex::new(Vec::new()) })
+    }
+
+    /// Calls `f` with the name of every pairing that ends from now on:
+    /// removed, or replaced by a new one under the same name. The node
+    /// forgets the push targets and the jobs it keeps under that name, so
+    /// a removed device is not woken any more and the next device of that
+    /// name does not see its predecessor's jobs.
+    pub fn on_client_gone(&self, f: impl Fn(&str, bool) + Send + Sync + 'static) {
+        *self.gone.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(f));
+    }
+
+    /// Never called while the database is locked.
+    fn client_gone(&self, name: &str, removed: bool) {
+        self.seen.forget(name, &self.db());
+        let f = self.gone.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(f) = f {
+            f(name, removed);
+        }
+    }
+
+    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A new token for client `name` (a second pairing under the same name
+    /// replaces the first). Returns the token, which is shown once.
+    pub fn add(&self, name: &str, own: bool, device: Option<DeviceId>) -> Result<String> {
+        let token = {
+            let _repeats = self.forget_repeats(name);
+            insert_token(&self.db(), name, own, device)?
+        };
+        self.client_gone(name, false);
+        Ok(token)
+    }
+
+    /// A one-time pairing code for client `name`, good until `expires_at`
+    /// (Unix seconds). An earlier code for the same name that was not
+    /// redeemed stops working; an existing pairing of the name stays until
+    /// the new code is redeemed.
+    pub fn offer_until(&self, name: &str, own: bool, expires_at: i64) -> Result<String> {
+        let _repeats = self.forget_repeats(name);
+        let code = new_token();
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM pairing_codes WHERE name = ?1 OR expires_at <= unixepoch()", [name])?;
+        tx.execute(
+            "INSERT INTO pairing_codes (code_sha256, name, own, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, unixepoch())",
+            params![BlobHash::of(code.as_bytes()).to_string(), name, own, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(code)
+    }
+
+    /// [`Self::offer_until`] for `valid_for` from now; also returns the expiry.
+    pub fn offer(&self, name: &str, own: bool, valid_for: Duration) -> Result<(String, i64)> {
+        let expires_at = unix_now() + i64::try_from(valid_for.as_secs()).unwrap_or(i64::MAX / 2);
+        Ok((self.offer_until(name, own, expires_at)?, expires_at))
+    }
+
+    /// Trades a pairing code for a token at time `now` (Unix seconds): the
+    /// client's name and its new token, replacing an earlier pairing of
+    /// that name. None for a code that is unknown, used or expired, without
+    /// saying which. A code works once; expired ones go on the way.
+    pub fn redeem_at(&self, code: &str, now: i64) -> Result<Option<(String, String)>> {
+        let out = self.redeem_code_at(code, now)?;
+        if let Some((name, ..)) = &out {
+            // an earlier pairing of the name ended with this one
+            self.client_gone(name, false);
+        }
+        Ok(out.map(|(name, _, token)| (name, token)))
+    }
+
+    /// [`Self::redeem_at`] with the client's `attempt` id. The same code
+    /// with the same attempt within [`REDEEM_REPEAT_SECS`] of the redeem
+    /// gets a fresh token for that pairing, replacing the one whose answer
+    /// got lost; anyone else still gets None. Repeating needs the code and
+    /// the attempt, which only the client that redeemed knows (it travels
+    /// inside TLS with the pinned certificate or iroh), and at most one
+    /// token of the pairing works at any time.
+    ///
+    /// A repeat only replaces the very pairing the earlier redeem made: if
+    /// it was removed or replaced meanwhile, the repeat gets None. The
+    /// `recent` lock is held across the check and the write (lock order
+    /// `recent`, then the database, everywhere), so an unpairing cannot
+    /// fall between them.
+    pub fn redeem_attempt_at(&self, code: &str, attempt: Option<&str>, now: i64) -> Result<Option<(String, String)>> {
+        let Some(attempt) = attempt.map(str::trim).filter(|a| a.len() >= 32) else {
+            return self.redeem_at(code, now);
+        };
+        let code_sha256 = BlobHash::of(code.trim().as_bytes()).to_string();
+        let attempt_sha256 = BlobHash::of(attempt.as_bytes()).to_string();
+        let out = {
+            let mut recent = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+            recent.retain(|r| r.until > now);
+            match recent.iter().position(|r| r.code_sha256 == code_sha256 && r.attempt_sha256 == attempt_sha256) {
+                Some(i) => {
+                    let r = &mut recent[i];
+                    let mut db = self.db();
+                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let same: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM paired_clients WHERE name = ?1 AND token_sha256 = ?2)",
+                        params![r.name, r.token_sha256],
+                        |row| row.get(0),
+                    )?;
+                    if same {
+                        let token = insert_token(&tx, &r.name, r.own, None)?;
+                        tx.commit()?;
+                        r.token_sha256 = BlobHash::of(token.as_bytes()).to_string();
+                        log::info!("pairing of {:?} redeemed again by the same client (its first answer got lost)", r.name);
+                        Some((r.name.clone(), token))
+                    } else {
+                        drop(tx);
+                        recent.remove(i);
+                        None
+                    }
+                }
+                None => {
+                    let got = self.redeem_code_at(code, now)?;
+                    if let Some((name, own, token)) = &got {
+                        if recent.len() >= REDEEM_REPEAT_KEEP {
+                            recent.remove(0);
+                        }
+                        recent.push(Redeemed {
+                            code_sha256,
+                            attempt_sha256,
+                            name: name.clone(),
+                            own: *own,
+                            token_sha256: BlobHash::of(token.as_bytes()).to_string(),
+                            until: now + REDEEM_REPEAT_SECS as i64,
+                        });
+                    }
+                    got.map(|(name, _, token)| (name, token))
+                }
+            }
+        };
+        if let Some((name, _)) = &out {
+            // an earlier pairing of the name ended with this one
+            self.client_gone(name, false);
+        }
+        Ok(out)
+    }
+
+    /// The redeem itself: name, own, token. Takes only the database lock;
+    /// the caller tells [`Self::client_gone`].
+    fn redeem_code_at(&self, code: &str, now: i64) -> Result<Option<(String, bool, String)>> {
+        let hash = BlobHash::of(code.trim().as_bytes()).to_string();
+        let mut db = self.db();
+        // a code nobody offered costs one read: no write lock on the
+        // archive database, nothing an unpaired caller could keep busy
+        let known: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pairing_codes WHERE code_sha256 = ?1)", [&hash], |r| r.get(0))?;
+        if !known {
+            return Ok(None);
+        }
+        // read again inside the transaction: of two callers with the
+        // same code only one finds it
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, bool, i64)> = tx
+            .query_row("SELECT name, own, expires_at FROM pairing_codes WHERE code_sha256 = ?1", [&hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        tx.execute("DELETE FROM pairing_codes WHERE code_sha256 = ?1 OR expires_at <= ?2", params![hash, now])?;
+        let out = match row {
+            Some((name, own, expires_at)) if expires_at > now => {
+                let token = insert_token(&tx, &name, own, None)?;
+                Some((name, own, token))
+            }
+            _ => None,
+        };
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// [`Self::redeem_at`] now.
+    pub fn redeem(&self, code: &str) -> Result<Option<(String, String)>> {
+        self.redeem_at(code, unix_now())
+    }
+
+    /// A redeemed code of `name` can no longer be repeated: the pairing is
+    /// removed or replaced, or a new ticket is out. Keep the guard while
+    /// changing the database, so no repeat runs in between.
+    fn forget_repeats(&self, name: &str) -> std::sync::MutexGuard<'_, Vec<Redeemed>> {
+        let mut recent = self.recent.lock().unwrap_or_else(|p| p.into_inner());
+        recent.retain(|r| r.name != name);
+        recent
+    }
+
+    /// Removes the pairing of `name` and a ticket for it not redeemed yet.
+    pub fn remove(&self, name: &str) -> Result<bool> {
+        let gone = {
+            let _repeats = self.forget_repeats(name);
+            let db = self.db();
+            let codes = db.execute("DELETE FROM pairing_codes WHERE name = ?1", [name])?;
+            db.execute("DELETE FROM paired_clients WHERE name = ?1", [name])? + codes > 0
+        };
+        self.client_gone(name, true);
+        Ok(gone)
+    }
+
+    pub fn list(&self) -> Result<Vec<Paired>> {
+        let db = self.db();
+        let mut st = db.prepare(
+            "SELECT c.name, c.own, c.created_at, s.last_seen FROM paired_clients c
+             LEFT JOIN paired_seen s ON s.name = c.name ORDER BY c.created_at, c.name",
+        )?;
+        let rows = st.query_map([], |r| {
+            let name: String = r.get(0)?;
+            let last_seen = self.seen.last_seen(&name, r.get(3)?);
+            Ok(Paired { name, own: r.get(1)?, created_at: r.get(2)?, last_seen })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+impl TokenStore for PairedTokens {
+    fn authenticate(&self, token: &str) -> Option<ClientInfo> {
+        self.lookup(token).unwrap_or_else(|e| {
+            log::warn!("token lookup: {e}");
+            None
+        })
+    }
+
+    fn lookup(&self, token: &str) -> Result<Option<ClientInfo>, String> {
+        let hash = BlobHash::of(token.as_bytes()).to_string();
+        let row: Option<(String, bool, Option<String>)> = self
+            .db()
+            .query_row("SELECT name, own, device FROM paired_clients WHERE token_sha256 = ?1", [hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((name, ..)) = &row {
+            self.seen.seen(name, || self.db());
+        }
+        Ok(row.map(|(name, own, device)| ClientInfo {
+            device: device.and_then(|d| DeviceId::parse(&d).ok()),
+            ..if own { ClientInfo::own(name) } else { ClientInfo::foreign(name) }
+        }))
+    }
+
+    fn find_by_token_hash(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
+        let rows: Vec<(String, String, bool, Option<String>)> = {
+            let db = self.db();
+            let mut st = match db.prepare("SELECT token_sha256, name, own, device FROM paired_clients") {
+                Ok(st) => st,
+                Err(e) => {
+                    log::warn!("token lookup: {e}");
+                    return None;
+                }
+            };
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .and_then(|rows| rows.collect())
+                .unwrap_or_else(|e| {
+                    log::warn!("token lookup: {e}");
+                    Vec::new()
+                })
+        };
+        let found = rows.into_iter().find(|(hash, ..)| BlobHash::parse(hash).is_ok_and(|h| proves(&h.0)));
+        if let Some((_, name, ..)) = &found {
+            self.seen.seen(name, || self.db());
+        }
+        found
+            .map(|(_, name, own, device)| ClientInfo {
+                device: device.and_then(|d| DeviceId::parse(&d).ok()),
+                ..if own { ClientInfo::own(name) } else { ClientInfo::foreign(name) }
+            })
+    }
+}
+
+fn insert_token(db: &Connection, name: &str, own: bool, device: Option<DeviceId>) -> Result<String> {
+    let token = new_token();
+    db.execute("DELETE FROM paired_clients WHERE name = ?1", [name])?;
+    db.execute(
+        "INSERT INTO paired_clients (token_sha256, name, own, device, created_at) VALUES (?1, ?2, ?3, ?4, unixepoch())",
+        params![BlobHash::of(token.as_bytes()).to_string(), name, own, device.map(|d| d.to_string())],
+    )?;
+    Ok(token)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// 32 random bytes in base32, from two v4 UUIDs' worth of system randomness.
+fn new_token() -> String {
+    let mut b = Vec::with_capacity(32);
+    b.extend_from_slice(DeviceId::new().as_bytes());
+    b.extend_from_slice(DeviceId::new().as_bytes());
+    nurvoice_proto::base32::encode(&b).to_ascii_lowercase()
+}
+
+// ------------------------------------------------------------------ engine
+
+/// What the node asks of the daemon's control loop (service.rs).
+#[derive(Debug)]
+pub struct NodeWork {
+    pub id: u64,
+    /// Shared with the job: a retry after a dictation sends it again as is.
+    pub samples: Arc<[f32]>,
+    pub params: AsrParams,
+    pub class: nurvoice_proto::api::JobClass,
+    /// A gespräch from a phone: one track with every voice on it, told
+    /// apart when the speaker model is here (segments carry `speaker`).
+    pub by_voice: bool,
+    /// The audio came from one of the user's own devices for its own
+    /// recording: what the archive may hold already (`PhoneAudio`).
+    pub phone: Option<PhoneAudio>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Transcript, String>>,
+}
+
+/// The audio of a job from one of the user's own devices that the archive
+/// does not file (no `archive`, no `recording`): the phone keeps the
+/// result as its own transcript of a recording it also syncs here. The
+/// same bytes are that recording's track, so the archive does not
+/// transcribe it a second time, and with one track it takes the result
+/// under the uid the phone gives it (`job_uid(job, "transcript")`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhoneAudio {
+    pub hash: BlobHash,
+    pub job: Uid,
+}
+
+/// The daemon's hands for the node: its transcription queue, its
+/// dictation path, and where changes from other devices go.
+pub trait Daemon: Send + Sync + 'static {
+    /// Queue `work` for the worker under the GPU rules.
+    fn transcribe(&self, work: NodeWork);
+    /// The job `id` was cancelled while queued or running.
+    fn cancel(&self, id: u64);
+    /// A dictation from the phone; the text arrives on `reply`.
+    fn dictation(&self, samples: Vec<f32>, device: Option<String>, reply: mpsc::Sender<Result<String, String>>);
+    /// Text from the phone for the clipboard; the outcome arrives on `reply`.
+    fn clipboard(&self, text: String, device: Option<String>, reply: mpsc::Sender<Result<(), String>>) {
+        let _ = (text, device);
+        let _ = reply.send(Err("no clipboard on this node".into()));
+    }
+    /// Ops from other devices changed these recordings.
+    fn synced(&self, changes: Vec<RemoteChange>);
+    /// What the worker holds now, for `/health`.
+    fn engine_state(&self) -> EngineState {
+        EngineState::default()
+    }
+}
+
+/// The worker as `/health` reports it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineState {
+    /// The model the transcription child holds; `None` while none runs.
+    pub loaded: Option<String>,
+    /// The GPU's memory at the last sample.
+    pub vram: Option<nurvoice_proto::api::Vram>,
+}
+
+/// The speech engine of the node: the daemon's worker, with the dictation
+/// first and the GPU rules (`Service::schedule_queue`).
+pub struct DaemonEngine {
+    daemon: Arc<dyn Daemon>,
+    params: AsrParams,
+    model: String,
+    /// `Config::speaker_model`, looked at per `/health`: a download in the
+    /// app shows up without a restart.
+    speaker_model: std::path::PathBuf,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl DaemonEngine {
+    pub fn new(daemon: Arc<dyn Daemon>, params: AsrParams, model: String, speaker_model: std::path::PathBuf) -> Self {
+        Self { daemon, params, model, speaker_model, next: 1.into() }
+    }
+}
+
+fn api_error(code: ErrorCode, msg: impl Into<String>) -> ApiError {
+    ApiError::new(code, msg.into())
+}
+
+fn audio_error(e: anyhow::Error) -> ApiError {
+    if e.is::<crate::audio_in::Unsupported>() {
+        api_error(ErrorCode::UnsupportedMedia, e.to_string())
+    } else {
+        api_error(ErrorCode::BadRequest, format!("audio: {e:#}"))
+    }
+}
+
+/// The decoded audio of a job, or the reason it cannot be read. Decoded off
+/// the event loop: the node has one thread, and a long file from any paired
+/// client would keep every other request waiting meanwhile.
+async fn samples_of(job: &TranscribeJob) -> Result<Vec<f32>, ApiError> {
+    let (bytes, content_type) = (job.audio.bytes.clone(), job.audio.content_type.clone());
+    tokio::task::spawn_blocking(move || crate::audio_in::decode(&bytes, content_type.as_deref()))
+        .await
+        .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
+        .map_err(audio_error)
+}
+
+/// A worker transcript as the API's verbose answer.
+pub fn verbose(t: &Transcript, language: &str, duration: f64, model: &str) -> TranscriptionVerbose {
+    TranscriptionVerbose {
+        task: "transcribe".into(),
+        language: language.into(),
+        duration,
+        text: t.text.trim().to_string(),
+        segments: t
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ApiSegment {
+                id: i as u32,
+                seek: 0,
+                start: s.start_ms as f64 / 1000.0,
+                end: s.end_ms as f64 / 1000.0,
+                text: s.text.clone(),
+                tokens: Vec::new(),
+                temperature: 0.0,
+                avg_logprob: 0.0,
+                compression_ratio: 0.0,
+                no_speech_prob: 0.0,
+                speaker: s.speaker,
+            })
+            .collect(),
+        words: None,
+        model: Some(model.into()),
+        job_id: None,
+        recording: None,
+    }
+}
+
+impl Transcriber for DaemonEngine {
+    fn transcribe<'a>(&'a self, job: &'a TranscribeJob, cancel: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            let samples: Arc<[f32]> = samples_of(job).await?.into();
+            if job.request.archive && job.request.recording.is_none() {
+                // the archive files these as the new recording's track
+                job.audio.keep_decoded(samples.clone());
+            }
+            let duration = samples.len() as f64 / nurvoice_base::audio::RATE as f64;
+            let mut params = self.params.clone();
+            if let Some(l) = job.request.language.as_deref().filter(|l| !l.trim().is_empty()) {
+                params.language = Some(l.trim().to_string());
+            }
+            if let Some(p) = job.request.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+                params.initial_prompt = Some(p.to_string());
+            }
+            let by_voice = job.request.kind == Some(nurvoice_proto::sync::RecordingKind::Meeting);
+            let phone = match job.foreign_client().is_none() && !job.request.archive && job.request.recording.is_none() {
+                true => {
+                    let bytes = job.audio.bytes.clone();
+                    let hash = tokio::task::spawn_blocking(move || BlobHash::of(&bytes))
+                        .await
+                        .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?;
+                    Some(PhoneAudio { hash, job: Uid::from_bytes(*job.id.as_bytes()) })
+                }
+                false => None,
+            };
+            // a dictation takes the worker in between; the job then starts over
+            loop {
+                let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, by_voice, phone, reply: tx });
+                let result = tokio::select! {
+                    r = rx => r,
+                    _ = cancel.cancelled() => {
+                        self.daemon.cancel(id);
+                        return Err(api_error(ErrorCode::Cancelled, "cancelled"));
+                    }
+                };
+                match result {
+                    Ok(Ok(t)) => {
+                        let lang = params.language.clone().unwrap_or_else(|| nurvoice_base::lang::AUTO.into());
+                        return Ok(verbose(&t, &lang, duration, &self.model));
+                    }
+                    Ok(Err(e)) if e == "aborted" && !cancel.is_cancelled() => continue,
+                    Ok(Err(e)) if e == "aborted" => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
+                    Ok(Err(e)) => return Err(api_error(ErrorCode::Internal, e)),
+                    Err(_) => return Err(api_error(ErrorCode::Busy, "the daemon is shutting down")),
+                }
+            }
+        })
+    }
+
+    fn status(&self) -> nurvoice_node::BackendStatus {
+        let st = self.daemon.engine_state();
+        nurvoice_node::BackendStatus {
+            model: Some(nurvoice_proto::api::ModelStatus {
+                name: st.loaded.clone().unwrap_or_else(|| self.model.clone()),
+                loaded: st.loaded.is_some(),
+                backend: None,
+                speakers: crate::config::speaker_model_ready(&self.speaker_model),
+            }),
+            vram: st.vram,
+        }
+    }
+}
+
+// ----------------------------------------------------------------- archive
+
+/// `archive=true` and `recording=<uid>` of a transcription request.
+#[derive(Clone)]
+pub struct ArchiveStore {
+    inner: Arc<StoreInner>,
+}
+
+struct StoreInner {
+    archive: Mutex<Archive>,
+    daemon: Option<Arc<dyn Daemon>>,
+}
+
+/// What of a finished job goes into the archive.
+struct Filing {
+    /// The job's id: the uids of what it files derive from it.
+    job: Uid,
+    /// Put before the labels of those uids: empty for the user's own jobs,
+    /// "<client>/" for a foreign client's, whose job ids are its own choice.
+    scope: String,
+    recording: Option<Uid>,
+    kind: Option<nurvoice_proto::sync::RecordingKind>,
+    audio: Bytes,
+    content_type: Option<String>,
+    /// What the engine decoded already, if it did.
+    decoded: Option<Arc<[f32]>>,
+    source: Option<String>,
+    result: TranscriptionVerbose,
+}
+
+impl ArchiveStore {
+    pub fn new(archive: Archive, daemon: Option<Arc<dyn Daemon>>) -> Self {
+        Self { inner: Arc::new(StoreInner { archive: Mutex::new(archive), daemon }) }
+    }
+}
+
+impl StoreInner {
+    fn file(&self, f: Filing) -> Result<Option<Uid>> {
+        let a = self.archive.lock().unwrap_or_else(|p| p.into_inner());
+        let result = &f.result;
+        let segments: Vec<nurvoice_base::asr_proto::Segment> = result
+            .segments
+            .iter()
+            .map(|s| nurvoice_base::asr_proto::Segment {
+                start_ms: (s.start * 1000.0) as i64,
+                end_ms: (s.end * 1000.0) as i64,
+                text: s.text.clone(),
+                speaker: s.speaker,
+            })
+            .collect();
+        let version = Version {
+            raw_text: &result.text,
+            text: &result.text,
+            segments: serde_json::to_string(&segments)?,
+            elapsed_ms: 0,
+            words: &result.text,
+            speakers: None,
+        };
+        let language = Some(result.language.clone()).filter(|l| !l.is_empty() && l != nurvoice_base::lang::AUTO);
+        let params = AsrParams { language, ..Default::default() };
+        let model = result.model.clone().unwrap_or_else(|| "node".into());
+        // a job filed twice (here again, or by another node the router
+        // moved it to) files the same uids: nothing doubles
+        let transcript = crate::sync::job_uid(f.job, &format!("{}transcript", f.scope));
+        let id = match f.recording {
+            Some(uid) => {
+                let id = a.id_of(uid)?.ok_or_else(|| anyhow!("no recording {uid}"))?;
+                if !a.has_transcript(transcript)? {
+                    a.add_version_as(transcript, id, &model, &params, &version)?;
+                }
+                id
+            }
+            None => {
+                let samples = match &f.decoded {
+                    Some(s) => s.to_vec(),
+                    None => crate::audio_in::decode(&f.audio, f.content_type.as_deref())?,
+                };
+                let kind = f.kind.map(crate::sync::kind_from_proto).unwrap_or(Kind::Memo);
+                let source = Source::Phone { device: f.source.clone() };
+                let (id, existed) = a.add_recording_for_job(f.job, &f.scope, kind, 1, &[(source, samples)])?;
+                if !existed && !a.has_transcript(transcript)? {
+                    a.add_version_as(transcript, id, &model, &params, &version)?;
+                    if let Some(tag) = f.source.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                        a.set_tags(id, &[tag.to_string()])?;
+                    }
+                }
+                id
+            }
+        };
+        let uid = a.row(id, true)?.and_then(|r| r.uid).and_then(|u| Uid::parse(&u).ok());
+        drop(a);
+        if let Some(d) = &self.daemon {
+            d.synced(vec![RemoteChange { id, change: crate::sync::Change::Updated { transcript: true } }]);
+        }
+        Ok(uid)
+    }
+}
+
+impl ArchiveHook for ArchiveStore {
+    fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>> {
+        let foreign = item.job.foreign_client();
+        if foreign.is_some() && item.job.request.recording.is_some() {
+            return Box::pin(async {
+                Err(api_error(ErrorCode::Forbidden, "only the user's own devices may add to a recording"))
+            });
+        }
+        let filing = Filing {
+            job: Uid::from_bytes(*item.job.id.as_bytes()),
+            scope: item.job.uid_scope(),
+            recording: item.job.request.recording,
+            kind: item.job.request.kind,
+            audio: item.job.audio.bytes.clone(),
+            content_type: item.job.audio.content_type.clone(),
+            decoded: item.job.audio.decoded(),
+            // a foreign client's recordings carry its id, not a tag it names
+            source: match foreign {
+                Some(c) => Some(c.id.clone()),
+                None => item.job.source.clone(),
+            },
+            result: item.result.clone(),
+        };
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            // SQLite and an Opus encode: off the event loop
+            tokio::task::spawn_blocking(move || inner.file(filing))
+                .await
+                .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
+                .map_err(|e| api_error(ErrorCode::Internal, format!("archive: {e:#}")))
+        })
+    }
+}
+
+
+// ------------------------------------------------------------------ handler
+
+/// The node's handler plus the daemon's own path.
+#[derive(Clone)]
+struct DaemonHandler {
+    node: NetHandler,
+    tokens: Arc<PairedTokens>,
+    daemon: Option<Arc<dyn Daemon>>,
+    /// `NodeConfig::local_without_token`, the same for the daemon's path.
+    local_without_token: bool,
+    redeems: Arc<RedeemGate>,
+}
+
+/// Who tries a pairing code: an address (IPv6 by /64) or an iroh endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RedeemSource {
+    V4(std::net::Ipv4Addr),
+    V6([u8; 8]),
+    Iroh([u8; 32]),
+}
+
+impl RedeemSource {
+    /// `None` for this machine (loopback, the Unix socket), which is not
+    /// held back.
+    fn of(peer: Option<&nurvoice_net::Peer>) -> Option<Self> {
+        let ip = match peer? {
+            nurvoice_net::Peer::Tcp(a) | nurvoice_net::Peer::Tls(a) => a.ip().to_canonical(),
+            nurvoice_net::Peer::Iroh(id) => return Some(RedeemSource::Iroh(*id.as_bytes())),
+            nurvoice_net::Peer::Unix => return None,
+        };
+        match ip {
+            _ if ip.is_loopback() => None,
+            std::net::IpAddr::V4(a) => Some(RedeemSource::V4(a)),
+            std::net::IpAddr::V6(a) => {
+                let mut net = [0u8; 8];
+                net.copy_from_slice(&a.octets()[..8]);
+                Some(RedeemSource::V6(net))
+            }
+        }
+    }
+}
+
+/// Counts the pairing codes each network source tried in the running
+/// window. No timer: entries that ran out go when the table is full.
+#[derive(Default)]
+struct RedeemGate {
+    tries: Mutex<std::collections::HashMap<RedeemSource, (std::time::Instant, u32)>>,
+}
+
+impl RedeemGate {
+    /// Whether `source` may try one more code at `now`; counts the try.
+    fn admit(&self, source: RedeemSource, now: std::time::Instant) -> bool {
+        let mut m = self.tries.lock().unwrap_or_else(|p| p.into_inner());
+        let fresh = |since: &std::time::Instant| now.saturating_duration_since(*since) < REDEEM_WINDOW;
+        if let Some((since, n)) = m.get_mut(&source) {
+            if !fresh(since) {
+                (*since, *n) = (now, 0);
+            }
+            if *n >= REDEEM_TRIES {
+                return false;
+            }
+            *n += 1;
+            return true;
+        }
+        if m.len() >= REDEEM_SOURCES {
+            m.retain(|_, (since, _)| fresh(since));
+            if m.len() >= REDEEM_SOURCES {
+                // Full of sources still counting (endpoint ids cost nothing
+                // to make): the oldest goes. Refusing the new source instead
+                // would let a flood of made-up sources keep a real phone
+                // from pairing; the gate only spares database and log.
+                let oldest = m.iter().min_by_key(|(_, (since, _))| *since).map(|(k, _)| *k);
+                if let Some(k) = oldest {
+                    m.remove(&k);
+                }
+            }
+        }
+        m.insert(source, (now, 1));
+        true
+    }
+}
+
+type BoxResponse = Pin<Box<dyn Future<Output = Response<nurvoice_net::Body>> + Send>>;
+
+fn json_response<T: serde::Serialize>(status: StatusCode, v: &T) -> Response<nurvoice_net::Body> {
+    let body = serde_json::to_vec(v).unwrap_or_default();
+    let mut r = Response::new(nurvoice_net::full(body));
+    *r.status_mut() = status;
+    r.headers_mut().insert(hyper::header::CONTENT_TYPE, "application/json".parse().expect("static"));
+    r
+}
+
+fn error_response(e: ApiError) -> Response<nurvoice_net::Body> {
+    let status = StatusCode::from_u16(e.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    json_response(status, &ErrorBody { error: e })
+}
+
+impl nurvoice_net::server::Handler for DaemonHandler {
+    fn call(&self, req: Request<Incoming>) -> impl Future<Output = Response<nurvoice_net::Body>> + Send {
+        let fut: BoxResponse = if req.uri().path() == DICTATION && req.method() == hyper::Method::POST {
+            let this = self.clone();
+            Box::pin(async move { this.dictation(req).await.unwrap_or_else(error_response) })
+        } else if req.uri().path() == CLIPBOARD && req.method() == hyper::Method::POST {
+            let this = self.clone();
+            Box::pin(async move { this.clipboard(req).await.unwrap_or_else(error_response) })
+        } else if req.uri().path() == PAIR_REDEEM && req.method() == hyper::Method::POST {
+            let (tokens, gate) = (self.tokens.clone(), self.redeems.clone());
+            Box::pin(async move { redeem(tokens, gate, req).await.unwrap_or_else(error_response) })
+        } else {
+            let node = self.node.clone();
+            Box::pin(async move { node.call(req).await })
+        };
+        fut
+    }
+}
+
+/// `POST /v1/pair/redeem`: the one call without a token. The answer to a
+/// code that is unknown, used or expired is the same in each case. Not for
+/// web pages: the code comes from a QR code, never from a browser.
+async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
+    let h = req.headers();
+    if h.contains_key(hyper::header::ORIGIN) || h.contains_key("sec-fetch-site") || h.contains_key("sec-fetch-mode") {
+        return Err(api_error(ErrorCode::Forbidden, "a web page cannot pair"));
+    }
+    if let Some(source) = RedeemSource::of(req.extensions().get::<nurvoice_net::Peer>())
+        && !gate.admit(source, std::time::Instant::now())
+    {
+        return Err(api_error(ErrorCode::RateLimited, "too many pairing attempts; try again in a minute").with_retry(REDEEM_WINDOW.as_secs() as u32));
+    }
+    let body = tokio::time::timeout(REDEEM_BODY_TIMEOUT, http_body_util::Limited::new(req.into_body(), MAX_REDEEM_BYTES).collect())
+        .await
+        .map_err(|_| api_error(ErrorCode::BadRequest, "pairing body: not received in time"))?
+        .map_err(|e| api_error(ErrorCode::PayloadTooLarge, format!("pairing body: {e}")))?
+        .to_bytes();
+    let r: RedeemRequest = serde_json::from_slice(&body).map_err(|e| api_error(ErrorCode::BadRequest, format!("pairing body: {e}")))?;
+    let got = tokio::task::spawn_blocking(move || tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()))
+        .await
+        .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
+        .map_err(|e| api_error(ErrorCode::Internal, format!("{e:#}")))?;
+    match got {
+        Some((name, token)) => {
+            log::info!("pairing of {name:?} redeemed");
+            Ok(json_response(StatusCode::OK, &RedeemAnswer { token }))
+        }
+        None => {
+            log::debug!("a pairing code was turned down");
+            Err(api_error(ErrorCode::Forbidden, "invalid or expired pairing code"))
+        }
+    }
+}
+
+impl DaemonHandler {
+    /// Only the token of one of the user's own devices. Without a token only
+    /// over a Unix socket (owner only) and only when `local_without_token`
+    /// allows it, never over loopback TCP: any process here, and a web page
+    /// through DNS rebinding, reaches that, and this text lands in the
+    /// user's clipboard. The node's browser checks (Origin, Sec-Fetch-*,
+    /// Host) apply on top.
+    fn caller(&self, req: &Request<Incoming>) -> Result<Option<ClientInfo>, ApiError> {
+        let peer = dictation_peer(req.extensions().get::<nurvoice_net::Peer>());
+        match nurvoice_node::authenticate(&*self.tokens, self.local_without_token, Some(&peer), req.headers())? {
+            nurvoice_node::Caller::Local => Ok(None),
+            nurvoice_node::Caller::Client(c) if c.own => Ok(Some(c)),
+            nurvoice_node::Caller::Client(_) => Err(api_error(ErrorCode::Forbidden, "only the user's own devices may dictate")),
+        }
+    }
+
+    async fn dictation(self, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
+        let client = self.caller(&req)?;
+        let Some(daemon) = self.daemon.clone() else {
+            return Err(api_error(ErrorCode::ModelUnavailable, "no dictation on this node"));
+        };
+        let ct = req.headers().get(hyper::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        // the media type must name an audio format, before the body is read
+        match crate::audio_in::Format::of_content_type(ct.as_deref().unwrap_or_default()) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(api_error(
+                    ErrorCode::UnsupportedMedia,
+                    "send the audio as audio/wav, audio/ogg, audio/mp4, audio/mpeg, audio/aac or audio/L16",
+                ));
+            }
+            Err(e) => return Err(api_error(ErrorCode::UnsupportedMedia, format!("{e:#}"))),
+        }
+        let body = http_body_util::Limited::new(req.into_body(), MAX_DICTATION_BYTES)
+            .collect()
+            .await
+            .map_err(|e| api_error(ErrorCode::PayloadTooLarge, format!("dictation body: {e}")))?
+            .to_bytes();
+        // off the event loop, like every decode
+        let samples = tokio::task::spawn_blocking(move || crate::audio_in::decode_declared(&body, ct.as_deref()))
+            .await
+            .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
+            .map_err(audio_error)?;
+        let device = client.map(|c| c.id);
+        let (tx, rx) = mpsc::channel();
+        daemon.dictation(samples, device, tx);
+        let text = tokio::task::spawn_blocking(move || rx.recv_timeout(DICTATION_WAIT))
+            .await
+            .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
+            .map_err(|_| api_error(ErrorCode::Busy, "no text in time"))?
+            .map_err(|e| api_error(ErrorCode::Internal, e))?;
+        Ok(json_response(StatusCode::OK, &TranscriptionJson { text }))
+    }
+
+    async fn clipboard(self, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
+        let client = self.caller(&req)?;
+        let Some(daemon) = self.daemon.clone() else {
+            return Err(api_error(ErrorCode::NotFound, "no clipboard on this node"));
+        };
+        let body = http_body_util::Limited::new(req.into_body(), MAX_CLIPBOARD_BYTES)
+            .collect()
+            .await
+            .map_err(|e| api_error(ErrorCode::PayloadTooLarge, format!("clipboard body: {e}")))?
+            .to_bytes();
+        let r: ClipboardRequest =
+            serde_json::from_slice(&body).map_err(|e| api_error(ErrorCode::BadRequest, format!("clipboard body: {e}")))?;
+        if r.text.trim().is_empty() {
+            return Err(api_error(ErrorCode::BadRequest, "no text"));
+        }
+        let (tx, rx) = mpsc::channel();
+        daemon.clipboard(r.text, client.map(|c| c.id), tx);
+        tokio::task::spawn_blocking(move || rx.recv_timeout(CLIPBOARD_WAIT))
+            .await
+            .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
+            .map_err(|_| api_error(ErrorCode::Busy, "the clipboard did not answer in time"))?
+            .map_err(|e| api_error(ErrorCode::Internal, e))?;
+        let mut r = Response::new(nurvoice_net::full(Vec::new()));
+        *r.status_mut() = StatusCode::NO_CONTENT;
+        Ok(r)
+    }
+}
+
+/// The transport of a dictation as the node's rules see it: only the Unix
+/// socket counts as local; loopback TCP is the network here.
+fn dictation_peer(net: Option<&nurvoice_net::Peer>) -> Peer {
+    match net {
+        Some(p) if p.may_skip_token() => Peer::local(),
+        Some(p) => Peer { local: false, ..Peer::from(p) },
+        None => Peer::network(),
+    }
+}
+
+// --------------------------------------------------------------------- host
+
+/// What the running node is reachable at.
+#[derive(Debug, Clone, Default)]
+pub struct Reachable {
+    pub local: Vec<SocketAddr>,
+    pub tls: Vec<SocketAddr>,
+    pub tls_sha256: Option<[u8; 32]>,
+    pub iroh: Option<nurvoice_proto::pairing::IrohAddr>,
+}
+
+/// How to start a node.
+pub struct HostOptions {
+    pub archive_root: PathBuf,
+    pub settings: NodeSettings,
+    /// None: the node does not transcribe (a test of sync alone).
+    pub engine: Option<Arc<dyn Transcriber>>,
+    pub daemon: Option<Arc<dyn Daemon>>,
+    pub watch: Option<crate::archive::Watch>,
+}
+
+/// The node's device id read from the archive's replica, which takes a new
+/// one when a peer shows that this archive was restored from a backup or
+/// copied. Every id it had is kept in `node/device-ids`, so `/health` names
+/// the earlier ones and clients paired under them still find the node.
+pub struct ArchiveIdentity {
+    replica: crate::sync::SharedReplica,
+    file: PathBuf,
+    known: Mutex<Vec<DeviceId>>,
+}
+
+impl ArchiveIdentity {
+    pub fn open(archive: &Archive, file: PathBuf) -> Result<Self> {
+        let known = match std::fs::read_to_string(&file) {
+            Ok(text) => text.lines().filter_map(|l| DeviceId::parse(l.trim()).ok()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(anyhow!("{}: {e}", file.display())),
+        };
+        let id = Self { replica: archive.replica.clone(), file, known: Mutex::new(known) };
+        id.current()?;
+        Ok(id)
+    }
+
+    /// The replica's id now; a new one is added to the file.
+    fn current(&self) -> Result<DeviceId> {
+        let d = crate::sync::lock(&self.replica).device();
+        let mut known = self.known.lock().unwrap_or_else(|p| p.into_inner());
+        if !known.contains(&d) {
+            known.push(d);
+            let text: String = known.iter().map(|k| format!("{k}\n")).collect();
+            std::fs::write(&self.file, text).with_context(|| format!("{}", self.file.display()))?;
+            if known.len() > 1 {
+                log::warn!("node: the archive stamps under the new device id {d} from now on");
+            }
+        }
+        Ok(d)
+    }
+}
+
+impl nurvoice_node::Identity for ArchiveIdentity {
+    fn device(&self) -> DeviceId {
+        self.current().unwrap_or_else(|e| {
+            log::warn!("node: device ids: {e:#}");
+            crate::sync::lock(&self.replica).device()
+        })
+    }
+
+    fn former(&self) -> Vec<DeviceId> {
+        let now = self.device();
+        self.known.lock().unwrap_or_else(|p| p.into_inner()).iter().copied().filter(|d| *d != now).collect()
+    }
+}
+
+/// The running node; dropping it stops the thread and closes every port.
+pub struct NodeHost {
+    node: Node,
+    identity: Arc<ArchiveIdentity>,
+    name: String,
+    roles: Roles,
+    tokens: Arc<PairedTokens>,
+    reachable: Reachable,
+    urls: Vec<String>,
+    /// The public half of the bridge key, while the bridge is on.
+    bridge_key: Option<[u8; 32]>,
+    /// `[node.notify] connect_url`, handed to new clients in the ticket.
+    connect_url: Option<String>,
+    p2p: Option<nurvoice_net::p2p::P2p>,
+    /// What its connections do, for the status.
+    net: Arc<crate::netstate::NetBoard>,
+    /// The node thread's runtime, for work the daemon hands it.
+    rt: tokio::runtime::Handle,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for NodeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeHost").field("device", &nurvoice_node::Identity::device(&*self.identity)).field("reachable", &self.reachable).finish_non_exhaustive()
+    }
+}
+
+fn host_name() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "NurVoice".into())
+}
+
+fn parse_addrs(list: &[String]) -> Result<Vec<SocketAddr>> {
+    list.iter().map(|a| a.trim().parse::<SocketAddr>().with_context(|| format!("node address {a:?}"))).collect()
+}
+
+impl NodeHost {
+    pub fn start(opts: HostOptions) -> Result<Self> {
+        let s = opts.settings.clone();
+        let urls = s.urls.clone();
+        let root = opts.archive_root.clone();
+        let archive = Archive::open(&root)?.watched(opts.watch.clone());
+        // changes from peers that a crash or a broken round left out of the rows
+        match archive.project_pending() {
+            Ok(c) if !c.is_empty() => {
+                if let Some(d) = &opts.daemon {
+                    d.synced(c);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("sync: projecting earlier changes: {e:#}"),
+        }
+        let device = archive.device();
+        let key_dir = root.join("node");
+        std::fs::create_dir_all(&key_dir)?;
+        let identity = Arc::new(ArchiveIdentity::open(&archive, key_dir.join("device-ids"))?);
+        let name = s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(host_name);
+        let roles = Roles::COLLECTION | Roles::COMPUTE;
+        let tokens = Arc::new(PairedTokens::open(&root)?);
+        let local = parse_addrs(&s.bind)?;
+        let tls = parse_addrs(&s.tls_bind)?;
+        for a in &local {
+            anyhow::ensure!(a.ip().is_loopback(), "node: plain HTTP only on loopback, not {a}");
+        }
+        let cert = if tls.is_empty() { None } else { Some(nurvoice_net::tls::NodeCert::load_or_create(&key_dir, std::slice::from_ref(&name))?) };
+        let relays = relay_policy(&s.relays, s.relay_fallback)?;
+        let bridge = match s.bridge_url() {
+            Some(url) => {
+                let key = nurvoice_node::bridge::worker::load_or_create_key(&key_dir.join("bridge.key"))
+                    .with_context(|| format!("node: bridge key in {}", key_dir.display()))?;
+                Some((url.to_string(), key))
+            }
+            None => None,
+        };
+        let bridge_key = bridge.as_ref().map(|(_, k)| k.public());
+        let connect_url = s.connect_url().map(str::to_string);
+        let peers = s.peers.iter().map(|p| remote_of(p, &relays)).collect::<Result<Vec<_>>>()?;
+        let net = crate::netstate::NetBoard::new(s.peers.iter().map(|p| p.iroh.clone().unwrap_or_else(|| p.url.clone())).collect());
+        let net2 = net.clone();
+        if let Some(p) = s.peers.iter().find(|p| p.iroh.is_some()) {
+            anyhow::ensure!(s.iroh, "node: peer {:?} is reached over iroh, but iroh is off", p.iroh.as_deref().unwrap_or_default());
+        }
+
+        type Ready = (Node, Reachable, Option<nurvoice_net::p2p::P2p>, tokio::runtime::Handle);
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready>>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let daemon = opts.daemon.clone();
+        let engine = opts.engine.clone();
+        let tokens2 = tokens.clone();
+        let watch = opts.watch.clone();
+        let cfg_name = name.clone();
+        let identity2 = identity.clone();
+        let thread = std::thread::Builder::new().name("node".into()).spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e.into()));
+                    return;
+                }
+            };
+            let handle = rt.handle().clone();
+            rt.block_on(async move {
+                let on_remote: OnRemote = {
+                    let daemon = daemon.clone();
+                    Arc::new(move |changes: &[RemoteChange]| {
+                        if let Some(d) = &daemon {
+                            d.synced(changes.to_vec());
+                        }
+                    })
+                };
+                let started = async {
+                    let mut cfg = NodeConfig::new(device, cfg_name, roles);
+                    cfg.version = env!("CARGO_PKG_VERSION").into();
+                    cfg.local_without_token = s.local_without_token;
+                    let push = Arc::new(nurvoice_node::PushBook::open(&key_dir.join("push.json")));
+                    let notifier = {
+                        let book = push.clone();
+                        let net = net2.clone();
+                        nurvoice_node::Notifier::new(notify_config(&s.notify), device)?
+                            .on_target_gone(move |t| book.forget(t))
+                            .on_delivery(move |d| net.push(d))
+                    };
+                    let sync = ArchiveSync::new(archive.reopen()?, on_remote.clone());
+                    let mut b = Node::builder(cfg)
+                        .tokens(tokens2.clone())
+                        .archive(Arc::new(ArchiveStore::new(archive.reopen()?, daemon.clone())))
+                        .sync(Arc::new(sync.clone()))
+                        .blobs(Arc::new(sync))
+                        .notifier(notifier)
+                        .push_book(push)
+                        .identity(identity2);
+                    if let Some(e) = engine {
+                        b = b.transcriber(e);
+                    }
+                    let node = b.build();
+                    // a pairing that ends takes its push targets and jobs along
+                    tokens2.on_client_gone({
+                        let forget = node.client_forgetter();
+                        move |name: &str, removed: bool| forget(name, removed)
+                    });
+                    if let Some((url, key)) = bridge {
+                        let worker = nurvoice_node::bridge::worker::BridgeWorker::new(node.clone(), key, &url)
+                            .map_err(|e| anyhow!("node: bridge: {e}"))?
+                            .remember_in(&key_dir.join("bridge.done"))
+                            .on_state({
+                                let net = net2.clone();
+                                move |st| net.bridge(st)
+                            });
+                        // ends with the runtime, when the node stops
+                        tokio::spawn(worker.run());
+                    }
+                    let handler = DaemonHandler {
+                        node: node.net_handler(),
+                        tokens: tokens2.clone(),
+                        daemon: daemon.clone(),
+                        local_without_token: s.local_without_token,
+                        redeems: Arc::default(),
+                    };
+                    let mut reach = Reachable::default();
+                    for a in local {
+                        let l = tokio::net::TcpListener::bind(a).await.with_context(|| format!("node on {a}"))?;
+                        reach.local.push(l.local_addr()?);
+                        tokio::spawn(nurvoice_net::server::serve_tcp(l, handler.clone()));
+                    }
+                    if let Some(cert) = &cert {
+                        for a in tls {
+                            let l = tokio::net::TcpListener::bind(a).await.with_context(|| format!("node (TLS) on {a}"))?;
+                            reach.tls.push(l.local_addr()?);
+                            tokio::spawn(nurvoice_net::server::serve_tls(l, cert.acceptor()?, handler.clone()));
+                        }
+                        reach.tls_sha256 = Some(cert.fingerprint());
+                    }
+                    let mut p2p = None;
+                    if s.iroh {
+                        let key = nurvoice_net::keys::load_or_create_secret_key(&key_dir.join("iroh.key"))?;
+                        let mut pc = nurvoice_net::p2p::P2pConfig::new(key);
+                        pc.accept = true;
+                        pc.relays = relays;
+                        pc.direct = !s.iroh_relay_only;
+                        let p = nurvoice_net::p2p::P2p::bind(pc).await?;
+                        reach.iroh = Some(p.ticket_addr());
+                        let (p2, h) = (p.clone(), handler.clone());
+                        tokio::spawn(async move { p2.serve(h).await });
+                        tokio::spawn(crate::netstate::watch_relay(p.clone(), net2.clone()));
+                        p2p = Some(p);
+                    }
+                    Ok::<_, anyhow::Error>((node, reach, p2p))
+                };
+                let (node, reach, p2p) = match started.await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                // home network: announced while the node runs, again after
+                // each change of this host's addresses
+                let _announcer = match (&s.bonjour, reach.tls.first(), &cert) {
+                    (true, Some(addr), Some(cert)) => {
+                        let a = nurvoice_net::discovery::Announcement {
+                            device,
+                            name: name_for_bonjour(&s),
+                            roles,
+                            port: addr.port(),
+                            fingerprint_short: Some(cert.fingerprint_short()),
+                        };
+                        let filter = nurvoice_net::discovery::InterfaceFilter {
+                            only: s.bonjour_interfaces.clone(),
+                            ignore: s.bonjour_ignore.clone(),
+                        };
+                        // the addresses shown in the settings follow the announcement
+                        let (board, tls, settings) = (net2.clone(), reach.tls.clone(), s.clone());
+                        nurvoice_net::discovery::Announcer::start(&a, filter)
+                            .map_err(|e| log::warn!("Bonjour: {e}"))
+                            .ok()
+                            .map(|a| a.follow_network_then(move || board.set_lan(true, lan_addrs(&tls, &settings))))
+                    }
+                    _ => None,
+                };
+                net2.set_lan(_announcer.is_some(), lan_addrs(&reach.tls, &s));
+                let _ = ready_tx.send(Ok((node, reach, p2p.clone(), handle)));
+                if !peers.is_empty() {
+                    let timing = (Duration::from_secs(s.sync_delay_secs), Duration::from_secs(s.peer_retry_secs.max(1)));
+                    tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone()));
+                }
+                let _ = stop_rx.await;
+                if let Some(p) = p2p {
+                    p.close().await;
+                }
+            });
+        })?;
+        let (node, reachable, p2p, rt) = ready_rx.recv().map_err(|_| anyhow!("the node thread ended"))??;
+        log::info!(
+            "node API on {:?} (local) {:?} (network{}), iroh {}",
+            reachable.local,
+            reachable.tls,
+            if opts.settings.bonjour { ", announced" } else { "" },
+            if reachable.iroh.is_some() { "on" } else { "off" }
+        );
+        Ok(Self { node, identity, name, roles, tokens, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) })
+    }
+
+    /// What the node's connections do (home network, relay, bridge, push, peers).
+    pub fn net(&self) -> &Arc<crate::netstate::NetBoard> {
+        &self.net
+    }
+
+    pub fn node(&self) -> &Node {
+        &self.node
+    }
+
+    pub fn reachable(&self) -> &Reachable {
+        &self.reachable
+    }
+
+    /// The node's bridge public key, while the Connect bridge is on.
+    pub fn bridge_key(&self) -> Option<[u8; 32]> {
+        self.bridge_key
+    }
+
+    pub fn tokens(&self) -> &PairedTokens {
+        &self.tokens
+    }
+
+    /// The node's iroh endpoint, when iroh is on (paths to peers, relay state).
+    pub fn p2p(&self) -> Option<&nurvoice_net::p2p::P2p> {
+        self.p2p.as_ref()
+    }
+
+    /// A pairing ticket for a new client: a one-time code that works for
+    /// `valid_for` (at most [`PAIRING_VALID_MAX`]) and everything the client
+    /// needs to find and trust this node, as the QR code carries it. A
+    /// ticket for the same name not redeemed yet stops working. Also
+    /// returns when the code expires (Unix seconds).
+    pub fn pair(&self, client: &str, own: bool, valid_for: Duration) -> Result<(PairingTicket, i64)> {
+        let client = client.trim();
+        anyhow::ensure!(!client.is_empty(), "the client needs a name");
+        anyhow::ensure!(!valid_for.is_zero(), "a pairing ticket must be valid for some time");
+        anyhow::ensure!(valid_for <= PAIRING_VALID_MAX, "a pairing ticket is valid for at most 24 hours");
+        let (code, expires_at) = self.tokens.offer(client, own, valid_for)?;
+        let ticket = PairingTicket {
+            device: nurvoice_node::Identity::device(&*self.identity),
+            name: self.name.clone(),
+            roles: self.roles,
+            addrs: self.urls.clone(),
+            token: String::new(),
+            pairing_code: Some(code),
+            tls_sha256: self.reachable.tls_sha256,
+            iroh: self.reachable.iroh.clone(),
+            bridge_key: self.bridge_key,
+            connect_url: self.connect_url.clone(),
+        };
+        Ok((ticket, expires_at))
+    }
+
+    /// Pairs this node as a client of another one from that node's ticket
+    /// and answers the `[[node.peers]]` entry to sync with it. A one-time
+    /// code is redeemed; a ticket with a token keeps it. The entry names
+    /// the way that worked: the home network (Bonjour, when the ticket pins
+    /// a certificate), the ticket's URLs, then iroh (needs `iroh` on here).
+    pub fn redeem_peer(&self, ticket: &str) -> Result<PeerSettings> {
+        let t: PairingTicket = ticket.trim().parse().map_err(|e| anyhow!("{e}"))?;
+        let p2p = self.p2p.clone();
+        let (tx, rx) = mpsc::channel();
+        self.rt.spawn(async move {
+            // ends here, not behind the caller's back: a code redeemed after
+            // the caller gave up would be an answer nobody reads
+            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("no answer from the other node in time; the same ticket may be tried again")));
+            let _ = tx.send(r);
+        });
+        rx.recv_timeout(PEER_PAIRING_WAIT + Duration::from_secs(5)).map_err(|_| anyhow!("no answer from the other node in time"))?
+    }
+}
+
+/// How long [`NodeHost::redeem_peer`] waits in all.
+const PEER_PAIRING_WAIT: Duration = Duration::from_secs(90);
+
+async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>) -> Result<PeerSettings> {
+    use nurvoice_net::client::Route;
+    use nurvoice_net::route::{NodeTarget, Selector};
+    let target = NodeTarget::from_ticket(&t, &nurvoice_net::relay::n0_relays()).map_err(|e| anyhow!("{e}"))?;
+    let lan = match t.tls_sha256 {
+        Some(_) => nurvoice_net::discovery::browse_async(Duration::from_secs(3), Some(t.device)).await.unwrap_or_else(|e| {
+            log::debug!("pairing: Bonjour: {e}");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    let selector = Selector::new(nurvoice_net::client::Client::new(p2p));
+    let (token, route) = match t.pairing_code.as_deref() {
+        Some(code) => {
+            // a fresh attempt per run: the TOML entry printed by an earlier
+            // run stays good, a run that lost its answer needs a new ticket
+            let r = selector.redeem(&target, code, &lan).await.map_err(|e| anyhow!("{e}"))?;
+            (r.token, r.route)
+        }
+        None if !t.token.is_empty() => {
+            let s = selector.select(&target, &lan).await.map_err(|e| anyhow!("{e}"))?;
+            (t.token.clone(), s.route)
+        }
+        None => anyhow::bail!("the ticket carries neither a pairing code nor a token"),
+    };
+    Ok(match route {
+        Route::Tcp(r) => PeerSettings {
+            url: r.url(),
+            fingerprint: r.pin.as_ref().map(nurvoice_proto::pairing::fingerprint_hex),
+            token,
+            ..Default::default()
+        },
+        Route::Iroh(addr) => PeerSettings {
+            iroh: Some(addr.id.to_string()),
+            relays: t.iroh.map(|i| i.relays).unwrap_or_default(),
+            token,
+            ..Default::default()
+        },
+    })
+}
+
+impl Drop for NodeHost {
+    fn drop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The addresses the node answers at on the home network: each TLS port on
+/// the interfaces Bonjour would announce, or the bound address itself when
+/// it names one.
+fn lan_addrs(tls: &[SocketAddr], s: &NodeSettings) -> Vec<String> {
+    let filter = nurvoice_net::discovery::InterfaceFilter { only: s.bonjour_interfaces.clone(), ignore: s.bonjour_ignore.clone() };
+    let host = nurvoice_net::discovery::host_addrs();
+    let picked: Vec<std::net::IpAddr> = filter.select(&host).into_iter().map(|a| a.ip).filter(|ip| !ip.is_loopback() && !nurvoice_net::discovery::is_link_local(*ip)).collect();
+    let mut out = Vec::new();
+    for a in tls {
+        if a.ip().is_unspecified() {
+            for ip in picked.iter().filter(|ip| ip.is_ipv4() == a.is_ipv4() || a.is_ipv6()) {
+                out.push(SocketAddr::new(*ip, a.port()).to_string());
+            }
+        } else if !a.ip().is_loopback() {
+            out.push(a.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn name_for_bonjour(s: &NodeSettings) -> String {
+    s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(host_name)
+}
+
+fn relay_policy(relays: &[String], fallback: bool) -> Result<nurvoice_net::relay::RelayPolicy> {
+    use nurvoice_net::relay::RelayPolicy;
+    if relays.iter().any(|r| r.trim().eq_ignore_ascii_case("none")) {
+        return Ok(RelayPolicy::disabled());
+    }
+    if relays.is_empty() {
+        return Ok(RelayPolicy::default());
+    }
+    let urls = RelayPolicy::parse_urls(relays.iter().map(String::as_str)).map_err(|e| anyhow!(e))?;
+    Ok(if fallback { RelayPolicy::with_primary(urls) } else { RelayPolicy::only(urls) })
+}
+
+fn notify_config(n: &crate::config::NotifySettings) -> nurvoice_node::NotifyConfig {
+    let url = |u: &str| u.trim().to_string();
+    nurvoice_node::NotifyConfig {
+        webhooks: n
+            .webhooks
+            .iter()
+            .filter(|h| !h.url.trim().is_empty())
+            .map(|h| nurvoice_node::Webhook { url: url(&h.url), bearer: h.token.clone() })
+            .collect(),
+        ntfy: n
+            .ntfy
+            .iter()
+            .filter(|h| !h.url.trim().is_empty())
+            .map(|h| nurvoice_node::Ntfy { token: h.token.clone(), ..nurvoice_node::Ntfy::new(url(&h.url)) })
+            .collect(),
+        connect_url: n.connect_url.as_deref().map(url).filter(|u| !u.is_empty()),
+        ..Default::default()
+    }
+}
+
+fn remote_of(p: &PeerSettings, own_relays: &nurvoice_net::relay::RelayPolicy) -> Result<Remote> {
+    if let Some(id) = p.iroh.as_deref().map(str::trim) {
+        anyhow::ensure!(p.url.trim().is_empty(), "peer {id}: give url or iroh, not both");
+        let endpoint: nurvoice_net::iroh::EndpointId = id.parse().map_err(|e| anyhow!("peer {id}: iroh endpoint id: {e}"))?;
+        let relays = if p.relays.is_empty() {
+            own_relays.all()
+        } else {
+            nurvoice_net::relay::RelayPolicy::parse_urls(p.relays.iter().map(String::as_str)).map_err(|e| anyhow!("peer {id}: {e}"))?
+        };
+        let addr = nurvoice_net::iroh::EndpointAddr::from_parts(endpoint, relays.into_iter().map(nurvoice_net::iroh::TransportAddr::Relay));
+        return Ok(Remote { route: nurvoice_net::client::Route::Iroh(addr), token: p.token.clone() });
+    }
+    let pin = match p.fingerprint.as_deref() {
+        Some(f) => Some(nurvoice_proto::pairing::parse_hex32(f).ok_or_else(|| anyhow!("peer {}: bad fingerprint", p.url))?),
+        None => None,
+    };
+    let route = nurvoice_net::client::TcpRoute::parse(&p.url, pin)?;
+    Ok(Remote { route: nurvoice_net::client::Route::Tcp(route), token: p.token.clone() })
+}
+
+/// Syncs with the configured peers after local changes: waits for a change,
+/// lets `delay` pass so changes in a row go together, then one sync per
+/// peer. At start once, for what changed while the daemon was off. A failed
+/// round is tried once more after `retry`, then not until the next
+/// change. After a good round a long poll waits at each peer for ops from
+/// other devices (a phone that went through the swarm cache), which start
+/// the next round; it ends when the peer is gone and comes back with the
+/// next good round.
+async fn peer_sync(
+    root: PathBuf,
+    watch: Option<crate::archive::Watch>,
+    peers: Vec<Remote>,
+    (delay, retry): (Duration, Duration),
+    p2p: Option<nurvoice_net::p2p::P2p>,
+    on_remote: OnRemote,
+    net: Arc<crate::netstate::NetBoard>,
+) {
+    let archive = match Archive::open(&root) {
+        Ok(a) => Arc::new(Mutex::new(a.watched(watch))),
+        Err(e) => return log::error!("peer sync: {e:#}"),
+    };
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    net.set_nudge(nudge.clone());
+    {
+        let n = nudge.clone();
+        archive.lock().unwrap_or_else(|p| p.into_inner()).on_local_change(Some(Arc::new(move || n.notify_one())));
+    }
+    let client = nurvoice_net::client::Client::new(p2p);
+    let (rounds, _) = tokio::sync::watch::channel(0u64);
+    let mut waiters: Vec<Option<tokio::task::JoinHandle<()>>> = peers.iter().map(|_| None).collect();
+    // after a failure: whether its one retry ran already
+    let (mut failed, mut retried) = (false, false);
+    // per peer: whether the last round failed, so a peer that stays away is reported once
+    let mut down = vec![false; peers.len()];
+    nudge.notify_one();
+    loop {
+        if failed && !retried {
+            tokio::select! {
+                _ = nudge.notified() => {}
+                _ = tokio::time::sleep(retry) => retried = true,
+            }
+        } else {
+            nudge.notified().await;
+            retried = false;
+        }
+        tokio::time::sleep(delay).await;
+        failed = false;
+        for (i, (p, waiter)) in peers.iter().zip(waiters.iter_mut()).enumerate() {
+            let r = crate::sync::sync_with(&archive, &client, p).await;
+            net.peer_round(i, r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+            match r {
+                Ok(r) => {
+                    let idle = r.sent_ops == 0 && r.received_ops == 0 && r.changes.is_empty() && r.blobs_up == 0 && r.blobs_down == 0;
+                    if std::mem::take(&mut down[i]) {
+                        log::info!("sync with {}: works again", p.route);
+                    }
+                    log::log!(
+                        if idle { log::Level::Debug } else { log::Level::Info },
+                        "synced with {}: {} op(s) out, {} in, {} recording(s) changed, audio {} up {} down",
+                        p.route,
+                        r.sent_ops,
+                        r.received_ops,
+                        r.changes.len(),
+                        r.blobs_up,
+                        r.blobs_down
+                    );
+                    if !r.changes.is_empty() {
+                        on_remote(&r.changes);
+                    }
+                    if waiter.as_ref().is_none_or(|w| w.is_finished()) {
+                        *waiter = Some(tokio::spawn(wait_at_peer(
+                            archive.clone(),
+                            client.clone(),
+                            p.clone(),
+                            nudge.clone(),
+                            rounds.subscribe(),
+                        )));
+                    }
+                }
+                Err(e) => {
+                    // a peer that is off or out of reach is normal: warn when it drops out, not at every retry
+                    if std::mem::replace(&mut down[i], true) {
+                        log::debug!("sync with {}: {e:#}", p.route);
+                    } else {
+                        log::warn!("sync with {}: {e:#}", p.route);
+                    }
+                    failed = true;
+                }
+            }
+        }
+        rounds.send_modify(|n| *n += 1);
+    }
+}
+
+/// An empty answer to the long poll sooner than this is a peer (or
+/// something between) that does not hold the poll.
+const QUICK_EMPTY: Duration = Duration::from_secs(PEER_WAIT_S as u64 / 2);
+/// Rest after the first quick empty answer, doubling up to `MAX_REST`.
+const FIRST_REST: Duration = Duration::from_secs(5);
+const MAX_REST: Duration = Duration::from_secs(10 * 60);
+/// Quick empty answers in a row before the waiting there ends.
+const MAX_QUICK_EMPTY: u32 = 8;
+
+/// The pace of the long poll at one peer, so a peer that answers at once
+/// with nothing does not keep this one busy in a loop.
+#[derive(Debug, Default)]
+struct PollPace {
+    quick_empty: u32,
+}
+
+impl PollPace {
+    /// After an empty answer that took `took`: the rest before the next
+    /// poll, or None to stop waiting at this peer.
+    fn after_empty(&mut self, took: Duration) -> Option<Duration> {
+        if took >= QUICK_EMPTY {
+            self.quick_empty = 0;
+            return Some(Duration::ZERO);
+        }
+        self.quick_empty += 1;
+        if self.quick_empty > MAX_QUICK_EMPTY {
+            return None;
+        }
+        Some(FIRST_REST.saturating_mul(1 << (self.quick_empty - 1)).min(MAX_REST))
+    }
+}
+
+/// The long poll at one peer: asks it to answer once it holds ops this
+/// archive lacks, then nudges a sync round and waits for it. Ends on any
+/// error, when a round after a wake brought nothing (ops the archive
+/// cannot take would wake it again at once), and after a run of empty
+/// answers that came back at once (`PollPace`).
+async fn wait_at_peer(
+    archive: Arc<Mutex<Archive>>,
+    client: nurvoice_net::client::Client,
+    peer: Remote,
+    nudge: Arc<tokio::sync::Notify>,
+    mut rounds: tokio::sync::watch::Receiver<u64>,
+) {
+    let state = || crate::sync::on_archive(&archive, |a| a.version_vector().map(|v| (a.device(), v)));
+    let mut pace = PollPace::default();
+    loop {
+        let (device, have) = match state().await {
+            Ok(s) => s,
+            Err(e) => return log::warn!("waiting at {}: {e:#}", peer.route),
+        };
+        let asked = std::time::Instant::now();
+        match crate::sync::wait_for_ops(&client, &peer, device, have.clone(), PEER_WAIT_S).await {
+            Ok(false) => match pace.after_empty(asked.elapsed()) {
+                Some(rest) if rest.is_zero() => {}
+                Some(rest) => tokio::time::sleep(rest).await,
+                None => {
+                    return log::warn!(
+                        "{} keeps answering the long poll at once with nothing; no more waiting there until the next change",
+                        peer.route
+                    );
+                }
+            },
+            Ok(true) => {
+                pace = PollPace::default();
+                rounds.mark_unchanged();
+                nudge.notify_one();
+                if rounds.changed().await.is_err() {
+                    return;
+                }
+                if state().await.is_ok_and(|(_, now)| now == have) {
+                    return log::warn!("{} holds ops this archive cannot take; no more waiting there until the next change", peer.route);
+                }
+            }
+            Err(e) => return log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A table full of made-up sources (iroh endpoint ids cost nothing)
+    /// must not keep a source it has not seen from trying a code.
+    #[test]
+    fn a_full_redeem_gate_still_admits_a_new_source() {
+        let gate = RedeemGate::default();
+        let now = std::time::Instant::now();
+        for i in 0..REDEEM_SOURCES as u32 + 10 {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            assert!(gate.admit(RedeemSource::Iroh(id), now), "source {i}");
+        }
+        assert!(gate.tries.lock().unwrap().len() <= REDEEM_SOURCES);
+        // and one source is still held to its share
+        let phone = RedeemSource::V4([192, 0, 2, 7].into());
+        for _ in 0..REDEEM_TRIES {
+            assert!(gate.admit(phone, now));
+        }
+        assert!(!gate.admit(phone, now));
+        assert!(gate.admit(phone, now + REDEEM_WINDOW));
+    }
+
+    use super::*;
+    use nurvoice_node::{Audio, Progress};
+    use nurvoice_proto::api::{JobClass, JobId, TranscriptionRequest};
+
+    fn token_store() -> (tempfile::TempDir, PairedTokens) {
+        let dir = tempfile::tempdir().unwrap();
+        Archive::open(dir.path()).unwrap();
+        let t = PairedTokens::open(dir.path()).unwrap();
+        (dir, t)
+    }
+
+    #[test]
+    fn a_pairing_code_is_redeemed_once_for_a_token() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let code = t.offer_until("iphone", true, now + 600).unwrap();
+        assert!(t.authenticate(&code).is_none(), "the code is no bearer token");
+        assert!(t.list().unwrap().is_empty(), "nobody is paired before the code is redeemed");
+        let (name, token) = t.redeem_at(&code, now).unwrap().expect("redeemed");
+        assert_eq!(name, "iphone");
+        assert_ne!(token, code);
+        let c = t.authenticate(&token).expect("the token works");
+        assert!(c.own && c.id == "iphone");
+        assert!(t.authenticate(&code).is_none(), "not even after redeeming");
+        assert_eq!(t.redeem_at(&code, now).unwrap(), None, "a second redemption is turned down");
+        assert_eq!(t.redeem_at(&format!(" {code}\n"), now).unwrap(), None);
+        assert!(t.authenticate(&token).is_some(), "a rejected repeat leaves the pairing alone");
+    }
+
+    #[test]
+    fn a_lost_redeem_answer_is_recovered_by_the_same_attempt_only() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let attempt = "a".repeat(32);
+        let code = t.offer_until("iphone", true, now + 60).unwrap();
+        let (_, lost) = t.redeem_attempt_at(&code, Some(&attempt), now).unwrap().expect("redeemed");
+        // the answer never arrived; the client asks again
+        let (name, token) = t.redeem_attempt_at(&code, Some(&attempt), now + 5).unwrap().expect("the same client again");
+        assert_eq!(name, "iphone");
+        assert!(t.authenticate(&lost).is_none(), "the lost token stops working");
+        assert!(t.authenticate(&token).unwrap().own);
+        // also after the code itself expired, within the repeat window
+        assert!(t.redeem_attempt_at(&code, Some(&attempt), now + 120).unwrap().is_some());
+        // someone else with the code: another attempt, none, or a short one
+        assert_eq!(t.redeem_attempt_at(&code, Some(&"b".repeat(32)), now + 5).unwrap(), None);
+        assert_eq!(t.redeem_attempt_at(&code, None, now + 5).unwrap(), None);
+        assert_eq!(t.redeem_attempt_at(&code, Some("a"), now + 5).unwrap(), None);
+        // the window ends
+        assert_eq!(t.redeem_attempt_at(&code, Some(&attempt), now + REDEEM_REPEAT_SECS as i64 + 1).unwrap(), None);
+        // unpairing ends it at once
+        let code = t.offer_until("ipad", true, now + 60).unwrap();
+        t.redeem_attempt_at(&code, Some(&attempt), now).unwrap().expect("redeemed");
+        assert!(t.remove("ipad").unwrap());
+        assert_eq!(t.redeem_attempt_at(&code, Some(&attempt), now + 1).unwrap(), None, "unpaired stays unpaired");
+        assert!(t.list().unwrap().iter().all(|p| p.name != "ipad"));
+    }
+
+    #[test]
+    fn a_repeat_never_brings_back_a_removed_or_replaced_pairing() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let attempt = "c".repeat(32);
+        // unpaired between the redeem and the repeat
+        let code = t.offer_until("iphone", true, now + 60).unwrap();
+        t.redeem_attempt_at(&code, Some(&attempt), now).unwrap().expect("redeemed");
+        assert!(t.remove("iphone").unwrap());
+        assert_eq!(t.redeem_attempt_at(&code, Some(&attempt), now + 1).unwrap(), None);
+        assert!(t.list().unwrap().is_empty(), "the pairing stays removed");
+        // removed after the redeem by a way that did not clear the repeat
+        // (as when an unpairing fell between the redeem's commit and its
+        // entry): the pairing it would replace is gone, so nothing comes back
+        let code = t.offer_until("ipad", true, now + 60).unwrap();
+        t.redeem_attempt_at(&code, Some(&attempt), now).unwrap().expect("redeemed");
+        t.db().execute("DELETE FROM paired_clients WHERE name = 'ipad'", []).unwrap();
+        assert_eq!(t.redeem_attempt_at(&code, Some(&attempt), now + 1).unwrap(), None);
+        assert!(t.list().unwrap().is_empty(), "removed stays removed");
+        // replaced by another pairing of the name: the repeat leaves it alone
+        let code = t.offer_until("watch", true, now + 60).unwrap();
+        t.redeem_attempt_at(&code, Some(&attempt), now).unwrap().expect("redeemed");
+        let newer = t.add("watch", true, None).unwrap();
+        assert_eq!(t.redeem_attempt_at(&code, Some(&attempt), now + 1).unwrap(), None);
+        assert!(t.authenticate(&newer).is_some(), "the newer pairing keeps working");
+    }
+
+    #[test]
+    fn an_unpairing_racing_a_repeat_always_ends_unpaired() {
+        let (_dir, t) = token_store();
+        let t = Arc::new(t);
+        let now = unix_now();
+        let attempt = "d".repeat(32);
+        for _ in 0..50 {
+            let code = t.offer_until("iphone", true, now + 60).unwrap();
+            t.redeem_attempt_at(&code, Some(&attempt), now).unwrap().expect("redeemed");
+            let repeat = {
+                let (t, code, attempt) = (t.clone(), code.clone(), attempt.clone());
+                std::thread::spawn(move || t.redeem_attempt_at(&code, Some(&attempt), now + 1).unwrap())
+            };
+            t.remove("iphone").unwrap();
+            let _ = repeat.join().unwrap();
+            assert!(t.list().unwrap().is_empty(), "a repeat undid the unpairing");
+        }
+    }
+
+    #[test]
+    fn an_expired_pairing_code_is_turned_down_and_gone() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let code = t.offer_until("iphone", true, now + 600).unwrap();
+        assert_eq!(t.redeem_at(&code, now + 600).unwrap(), None, "expired at the second it ends");
+        assert_eq!(t.redeem_at(&code, now).unwrap(), None, "and deleted on the way");
+        let (code, expires_at) = t.offer("ipad", false, Duration::from_secs(120)).unwrap();
+        assert!((now + 119..=now + 121).contains(&expires_at), "{expires_at}");
+        assert_eq!(t.redeem_at(&code, expires_at + 1).unwrap(), None);
+        assert!(t.list().unwrap().is_empty());
+        assert_eq!(t.redeem_at("unknown", now).unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_ticket_voids_the_unredeemed_one_and_redeeming_replaces_the_pairing() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let old_token = t.add("iphone", true, None).unwrap();
+        let first = t.offer_until("iphone", false, now + 600).unwrap();
+        let other = t.offer_until("ipad", true, now + 600).unwrap();
+        let second = t.offer_until("iphone", false, now + 600).unwrap();
+        assert!(t.authenticate(&old_token).is_some(), "a ticket alone changes nothing");
+        assert_eq!(t.redeem_at(&first, now).unwrap(), None, "voided by the newer ticket");
+        let (_, token) = t.redeem_at(&second, now).unwrap().expect("the newer ticket works");
+        assert!(t.authenticate(&old_token).is_none(), "the earlier pairing of the name is replaced");
+        assert!(!t.authenticate(&token).unwrap().own, "as a foreign service, as the ticket said");
+        assert!(t.redeem_at(&other, now).unwrap().is_some(), "another name's ticket is untouched");
+        let unredeemed = t.offer_until("watch", true, now + 600).unwrap();
+        assert!(t.remove("watch").unwrap(), "unpairing drops a ticket not redeemed yet");
+        assert_eq!(t.redeem_at(&unredeemed, now).unwrap(), None);
+    }
+
+    #[test]
+    fn a_dictation_without_token_is_local_only_over_the_unix_socket() {
+        let lo: SocketAddr = "127.0.0.1:7472".parse().unwrap();
+        assert_eq!(dictation_peer(Some(&nurvoice_net::Peer::Unix)), Peer::local());
+        for p in [nurvoice_net::Peer::Tcp(lo), nurvoice_net::Peer::Tls(lo)] {
+            assert!(!dictation_peer(Some(&p)).local, "{p:?}");
+        }
+        assert!(!dictation_peer(None).local);
+    }
+
+    #[test]
+    fn a_peer_is_reached_by_url_or_by_iroh_id() {
+        use nurvoice_net::client::Route;
+        let own = relay_policy(&["https://relay.example.org".into()], true).unwrap();
+        assert_eq!(own.all().len(), 5, "the own relay and the public ones as fallback");
+        assert_eq!(relay_policy(&["https://relay.example.org".into()], false).unwrap().all().len(), 1, "only the own relay");
+        let id = nurvoice_net::iroh::SecretKey::generate().public();
+        let peer = |url: &str, iroh: Option<String>, relays: Vec<String>| PeerSettings { url: url.into(), iroh, relays, token: "t".into(), ..Default::default() };
+
+        let Route::Iroh(addr) = remote_of(&peer("", Some(id.to_string()), vec![]), &own).unwrap().route else { panic!("not iroh") };
+        assert_eq!(addr.id, id);
+        // the address keeps its relays as a set, so their order is iroh's
+        let mut want = own.all();
+        want.sort();
+        assert_eq!(addr.relay_urls().cloned().collect::<Vec<_>>(), want, "this node's relays when the peer names none");
+        let Route::Iroh(addr) = remote_of(&peer("", Some(id.to_string()), vec!["https://other.example.org".into()]), &own).unwrap().route else {
+            panic!("not iroh")
+        };
+        assert_eq!(addr.relay_urls().map(|u| u.to_string()).collect::<Vec<_>>(), ["https://other.example.org/"]);
+        assert!(remote_of(&peer("http://127.0.0.1:1", Some(id.to_string()), vec![]), &own).is_err(), "one way per peer");
+        assert!(remote_of(&peer("", Some("not-a-key".into()), vec![]), &own).is_err());
+        assert!(matches!(remote_of(&peer("http://127.0.0.1:1", None, vec![]), &own).unwrap().route, Route::Tcp(_)));
+    }
+
+    #[test]
+    fn a_peer_that_answers_the_long_poll_at_once_is_slowed_then_left() {
+        let mut pace = PollPace::default();
+        assert_eq!(pace.after_empty(QUICK_EMPTY), Some(Duration::ZERO), "a held poll that ran out");
+        let rests: Vec<_> = (0..MAX_QUICK_EMPTY).map(|_| pace.after_empty(Duration::from_millis(5)).unwrap()).collect();
+        assert_eq!(rests[0], FIRST_REST);
+        assert!(rests.windows(2).all(|w| w[1] >= w[0] && w[1] <= MAX_REST), "{rests:?}");
+        assert_eq!(*rests.last().unwrap(), MAX_REST);
+        assert_eq!(pace.after_empty(Duration::from_millis(5)), None, "no endless loop");
+        // a poll that was held again resets the count
+        let mut pace = PollPace { quick_empty: 5 };
+        assert_eq!(pace.after_empty(QUICK_EMPTY * 2), Some(Duration::ZERO));
+        assert_eq!(pace.after_empty(Duration::ZERO), Some(FIRST_REST));
+    }
+
+    fn job(id: JobId, client: Option<ClientInfo>, archive: bool, recording: Option<Uid>) -> TranscribeJob {
+        let wav = crate::audio_in::wav_bytes(&[0.1; 1600]).unwrap();
+        TranscribeJob {
+            id,
+            class: JobClass::Own,
+            request: TranscriptionRequest { archive, recording, job_id: Some(id), ..Default::default() },
+            audio: Audio::new(Bytes::from(wav), None, Some("audio/wav".into())),
+            source: Some("phone".into()),
+            progress: Progress::default(),
+            client,
+        }
+    }
+
+    fn said(text: &str) -> TranscriptionVerbose {
+        let t = Transcript { text: text.into(), segments: vec![], elapsed: Duration::ZERO };
+        verbose(&t, "de", 0.1, "fake")
+    }
+
+    #[tokio::test]
+    async fn a_foreign_client_files_only_under_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("nurvoice-node-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ArchiveStore::new(Archive::open(&dir).unwrap(), None);
+        let id = JobId::new();
+        let own = job(id, Some(ClientInfo::own("iphone")), true, None);
+        let mine = store.store(ArchiveItem { job: &own, result: &said("meins") }).await.unwrap().unwrap();
+
+        // the same job id from a foreign service: a recording of its own
+        let n8n = ClientInfo::foreign("n8n");
+        let foreign = job(id, Some(n8n.clone()), true, None);
+        let theirs = store.store(ArchiveItem { job: &foreign, result: &said("fremd") }).await.unwrap().unwrap();
+        assert_ne!(theirs, mine, "a chosen job id does not reach another recording");
+        // the local user (no client) files like the own devices
+        let local = job(JobId::new(), None, true, None);
+        assert!(store.store(ArchiveItem { job: &local, result: &said("lokal") }).await.unwrap().is_some());
+
+        // nothing goes onto a recording of the user
+        let onto = job(JobId::new(), Some(n8n), false, Some(mine));
+        let e = store.store(ArchiveItem { job: &onto, result: &said("angehängt") }).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Forbidden);
+        let own_onto = job(JobId::new(), Some(ClientInfo::own("laptop")), false, Some(mine));
+        assert_eq!(store.store(ArchiveItem { job: &own_onto, result: &said("zweite") }).await.unwrap(), Some(mine));
+
+        let a = Archive::open(&dir).unwrap();
+        let rows = a.list(10).unwrap();
+        let row = |uid: Uid| rows.iter().find(|r| r.uid.as_deref() == Some(uid.to_string().as_str())).unwrap().clone();
+        assert_eq!(row(theirs).tags, vec!["n8n".to_string()], "tagged with its id, not the source it named");
+        assert_eq!(a.transcripts(row(mine).id).unwrap().len(), 2, "meins and zweite, not angehängt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn the_archive_takes_the_engines_samples_instead_of_decoding_again() {
+        let dir = std::env::temp_dir().join(format!("nurvoice-node-decoded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ArchiveStore::new(Archive::open(&dir).unwrap(), None);
+        let mut j = job(JobId::new(), None, true, None);
+        // bytes no decoder reads: only the samples the engine left can be filed
+        j.audio = Audio::new(Bytes::from_static(b"not audio at all"), None, None);
+        assert!(store.store(ArchiveItem { job: &j, result: &said("x") }).await.is_err());
+        j.audio.keep_decoded(vec![0.1f32; 1600].into());
+        assert!(store.store(ArchiveItem { job: &j, result: &said("x") }).await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

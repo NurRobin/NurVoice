@@ -1,0 +1,631 @@
+//! The job queue: priority classes, idempotent job ids, preemption for a
+//! dictation, waiting for a result.
+//!
+//! Nothing here runs while the queue is idle: a job starts when it arrives
+//! or when another one ends, and waiting clients park on a watch channel.
+//!
+//! Order: smaller [`JobClass`] first, first come first served within a
+//! class. At most `concurrency` jobs run; a dictation never waits for that
+//! limit, and while one runs (or while the daemon reports a hotkey
+//! dictation) no other job starts. Running jobs of the configured class and
+//! lower ones are preempted for a dictation: cancelled and put back at
+//! their old place, to start over later.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::FutureExt;
+use nurvoice_proto::api::{
+    ApiError, ErrorCode, Job, JobClass, JobId, JobState, TranscriptionRequest, TranscriptionVerbose,
+};
+use nurvoice_proto::sync::BlobHash;
+use tokio::sync::watch;
+
+use crate::auth::{Caller, ClientInfo, Owner, restrict_request};
+use crate::backend::{
+    ArchiveHook, ArchiveItem, Audio, CancelToken, Progress, TranscribeJob, Transcriber,
+};
+use crate::config::{Identity, NodeConfig};
+use crate::notify::Notifier;
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// A job to put in the queue.
+#[derive(Debug)]
+pub struct Submission {
+    pub request: TranscriptionRequest,
+    pub audio: Audio,
+    pub class: JobClass,
+    pub owner: Owner,
+    /// The submitting client (for push targets); `None` for local jobs.
+    pub client: Option<ClientInfo>,
+}
+
+impl Submission {
+    /// A job of `caller`, classed by its token's standing and the requested
+    /// priority.
+    pub fn from_caller(caller: &Caller, request: TranscriptionRequest, audio: Audio) -> Self {
+        Self {
+            class: JobClass::for_request(request.priority, caller.own()),
+            owner: caller.owner(),
+            client: caller.client().cloned(),
+            request,
+            audio,
+        }
+    }
+
+    /// A hotkey dictation of the local daemon: the highest class.
+    pub fn dictation(request: TranscriptionRequest, audio: Audio) -> Self {
+        Self {
+            class: JobClass::Dictation,
+            owner: Owner::Local,
+            client: None,
+            request,
+            audio,
+        }
+    }
+}
+
+struct Entry {
+    /// Stored state; `position`, `progress` and `retry_after_s` are filled
+    /// in when read.
+    job: Job,
+    seq: u64,
+    owner: Owner,
+    fingerprint: BlobHash,
+    /// The work while the job is not final; dropped at the end so the
+    /// audio does not stay in memory.
+    work: Option<Arc<TranscribeJob>>,
+    cancel: CancelToken,
+    preempted: bool,
+    user_cancelled: bool,
+    tx: watch::Sender<JobState>,
+    client: Option<ClientInfo>,
+}
+
+#[derive(Default)]
+struct State {
+    jobs: HashMap<JobId, Entry>,
+    pending: BTreeSet<(JobClass, u64, JobId)>,
+    /// Running jobs other than dictations.
+    running: usize,
+    dictations: usize,
+    /// The daemon reports a hotkey dictation outside the queue.
+    dictation_hold: bool,
+    seq: u64,
+    /// Final jobs in the order they ended, for pruning.
+    finished: VecDeque<JobId>,
+}
+
+/// Numbers for `/health`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueStats {
+    pub queued: u32,
+    pub running: Option<JobClass>,
+    pub dictation_active: bool,
+}
+
+pub(crate) struct Queue {
+    identity: Arc<dyn Identity>,
+    concurrency: usize,
+    max_queued: usize,
+    preempt_from: Option<JobClass>,
+    keep_finished: usize,
+    keep_finished_ms: u64,
+    poll_hint_s: u32,
+    foreign_active_jobs: usize,
+    state: Mutex<State>,
+    transcriber: Arc<dyn Transcriber>,
+    archive: Option<Arc<dyn ArchiveHook>>,
+    notifier: Option<Arc<Notifier>>,
+    rt: tokio::runtime::Handle,
+}
+
+impl Queue {
+    pub(crate) fn new(
+        cfg: &NodeConfig,
+        identity: Arc<dyn Identity>,
+        transcriber: Arc<dyn Transcriber>,
+        archive: Option<Arc<dyn ArchiveHook>>,
+        notifier: Option<Arc<Notifier>>,
+        rt: tokio::runtime::Handle,
+    ) -> Self {
+        Self {
+            identity,
+            concurrency: cfg.concurrency.max(1),
+            max_queued: cfg.max_queued,
+            preempt_from: cfg.preempt_for_dictation,
+            keep_finished: cfg.keep_finished,
+            keep_finished_ms: cfg.keep_finished_ms,
+            poll_hint_s: cfg.poll_hint_s,
+            foreign_active_jobs: cfg.foreign_active_jobs.max(1),
+            state: Mutex::new(State::default()),
+            transcriber,
+            archive,
+            notifier,
+            rt,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // a panic while holding the lock leaves consistent data behind
+        // (every update is a few field writes), so keep going
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn transcriber(&self) -> &dyn Transcriber {
+        &*self.transcriber
+    }
+
+    pub(crate) fn notifier(&self) -> Option<&Notifier> {
+        self.notifier.as_deref()
+    }
+
+    /// Queues a job, or returns the existing one with the same id
+    /// (`false` in the second field). Same id with other audio or from
+    /// another client is a conflict. A job that failed or was cancelled
+    /// does not answer a repeated submit: that is a retry, and the job
+    /// runs again under its id.
+    pub(crate) fn submit(self: &Arc<Self>, mut sub: Submission) -> Result<(Job, bool), ApiError> {
+        // also for submissions that did not come through the HTTP handler
+        restrict_request(sub.client.as_ref(), &mut sub.request)?;
+        // not unwrap_or_default: JobId::default() is the nil UUID
+        let id = match sub.request.job_id {
+            Some(id) => id,
+            None => JobId::new(),
+        };
+        let job = {
+            let mut st = self.lock();
+            self.prune(&mut st);
+            if let Some(e) = st.jobs.get(&id) {
+                if e.owner != sub.owner || e.fingerprint != sub.audio.hash {
+                    return Err(ApiError::new(
+                        ErrorCode::Conflict,
+                        "job_id is already used for other content",
+                    )
+                    .with_param("job_id"));
+                }
+                if !matches!(e.job.state, JobState::Failed | JobState::Cancelled) {
+                    return Ok((self.view(&st, e), false));
+                }
+                st.jobs.remove(&id);
+                st.finished.retain(|f| *f != id);
+            }
+            if sub.class != JobClass::Dictation {
+                self.room(&st, sub.client.as_ref())?;
+            }
+            st.seq += 1;
+            let seq = st.seq;
+            let source = sub
+                .request
+                .source
+                .clone()
+                .or_else(|| sub.client.as_ref().map(|c| c.id.clone()));
+            let job = Job {
+                id,
+                state: JobState::Queued,
+                class: sub.class,
+                position: None,
+                progress: None,
+                created_ms: now_ms(),
+                started_ms: None,
+                finished_ms: None,
+                source: source.clone(),
+                archive: sub.request.archive,
+                recording: sub.request.recording,
+                node: Some(self.identity.device()),
+                result: None,
+                error: None,
+                retry_after_s: None,
+            };
+            let work = TranscribeJob {
+                id,
+                class: sub.class,
+                request: TranscriptionRequest {
+                    job_id: Some(id),
+                    source: source.clone(),
+                    ..sub.request
+                },
+                audio: sub.audio,
+                source,
+                progress: Progress::new(),
+                client: sub.client.clone(),
+            };
+            let (tx, _) = watch::channel(JobState::Queued);
+            let entry = Entry {
+                job,
+                seq,
+                owner: sub.owner,
+                fingerprint: work.audio.hash,
+                work: Some(Arc::new(work)),
+                cancel: CancelToken::new(),
+                preempted: false,
+                user_cancelled: false,
+                tx,
+                client: sub.client,
+            };
+            st.pending.insert((sub.class, seq, id));
+            st.jobs.insert(id, entry);
+            if sub.class == JobClass::Dictation {
+                self.preempt(&mut st);
+            }
+            self.view(&st, &st.jobs[&id])
+        };
+        self.pump();
+        Ok((job, true))
+    }
+
+    /// Whether one more job of `client` (not a dictation) would be taken:
+    /// the queue has room, and a foreign client is below its share.
+    fn room(&self, st: &State, client: Option<&ClientInfo>) -> Result<(), ApiError> {
+        let busy = |msg: &str| ApiError::new(ErrorCode::Busy, msg).with_retry(self.poll_hint_s.max(1));
+        let waiting = st
+            .pending
+            .iter()
+            .filter(|(c, _, _)| *c != JobClass::Dictation)
+            .count();
+        if waiting >= self.max_queued {
+            return Err(busy("the queue is full"));
+        }
+        if let Some(c) = client.filter(|c| !c.own) {
+            let owner = Owner::Client(c.id.clone());
+            let active = st
+                .jobs
+                .values()
+                .filter(|e| e.owner == owner && !e.job.state.is_final())
+                .count();
+            if active >= self.foreign_active_jobs {
+                return Err(busy("too many jobs of this client at once"));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::room`] before an upload's body is read, so a full queue
+    /// costs the node no memory. A job the caller already has under `known`
+    /// is answered from the queue and needs no room.
+    pub(crate) fn check_room(&self, caller: &Caller, known: Option<&JobId>) -> Result<(), ApiError> {
+        let st = self.lock();
+        if let Some(e) = known.and_then(|id| st.jobs.get(id))
+            && e.owner == caller.owner()
+        {
+            return Ok(());
+        }
+        self.room(&st, caller.client())
+    }
+
+    /// Drops every job of the paired client `client`: queued ones are
+    /// taken out, running ones cancelled, finished ones forgotten. For a
+    /// pairing that was removed or replaced, so that whoever is paired
+    /// under the name next finds nothing of its predecessor.
+    pub(crate) fn forget_owner(&self, client: &str) {
+        let owner = Owner::Client(client.to_string());
+        let mut st = self.lock();
+        let ids: Vec<JobId> = st
+            .jobs
+            .iter()
+            .filter(|(_, e)| e.owner == owner)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            let Some(e) = st.jobs.remove(&id) else {
+                continue;
+            };
+            match e.job.state {
+                JobState::Queued => {
+                    st.pending.remove(&(e.job.class, e.seq, id));
+                }
+                // `finish` finds no entry and only frees the slot
+                JobState::Running => e.cancel.cancel(),
+                _ => st.finished.retain(|f| *f != id),
+            }
+            if !e.job.state.is_final() {
+                e.tx.send_replace(JobState::Cancelled);
+            }
+        }
+    }
+
+    /// The daemon records or transcribes a hotkey dictation outside the
+    /// queue: hold new jobs back (and preempt) until it reports the end.
+    pub(crate) fn set_dictation_active(self: &Arc<Self>, active: bool) {
+        {
+            let mut st = self.lock();
+            st.dictation_hold = active;
+            if active {
+                self.preempt(&mut st);
+            }
+        }
+        if !active {
+            self.pump();
+        }
+    }
+
+    pub(crate) fn stats(&self) -> QueueStats {
+        let st = self.lock();
+        QueueStats {
+            queued: st.pending.len() as u32,
+            running: st
+                .jobs
+                .values()
+                .filter(|e| e.job.state == JobState::Running)
+                .map(|e| e.job.class)
+                .min(),
+            dictation_active: st.dictation_hold || st.dictations > 0,
+        }
+    }
+
+    /// The job as `caller` may see it.
+    pub(crate) fn get(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        let st = self.lock();
+        match st.jobs.get(id) {
+            Some(e) if caller.may_access(&e.owner) => Ok(self.view(&st, e)),
+            _ => Err(job_not_found()),
+        }
+    }
+
+    /// The caller's jobs, oldest first.
+    pub(crate) fn list(&self, caller: &Caller) -> Vec<Job> {
+        let st = self.lock();
+        let mut jobs: Vec<Job> = st
+            .jobs
+            .values()
+            .filter(|e| caller.may_access(&e.owner))
+            .map(|e| self.view(&st, e))
+            .collect();
+        jobs.sort_by_key(|j| (j.created_ms, j.id));
+        jobs
+    }
+
+    /// Waits up to `wait` for the job to become final, then returns it.
+    /// `None` waits as long as it takes.
+    pub(crate) async fn wait(
+        &self,
+        id: &JobId,
+        caller: &Caller,
+        wait: Option<Duration>,
+    ) -> Result<Job, ApiError> {
+        let mut rx = {
+            let st = self.lock();
+            match st.jobs.get(id) {
+                Some(e) if caller.may_access(&e.owner) => e.tx.subscribe(),
+                _ => return Err(job_not_found()),
+            }
+        };
+        match wait {
+            None => {
+                let _ = rx.wait_for(|s| s.is_final()).await;
+            }
+            Some(d) if !d.is_zero() => {
+                let _ = tokio::time::timeout(d, rx.wait_for(|s| s.is_final())).await;
+            }
+            Some(_) => {}
+        }
+        self.get(id, caller)
+    }
+
+    /// Cancels a queued or running job; a final job is returned unchanged.
+    pub(crate) fn cancel(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        let mut st = self.lock();
+        let Some(e) = st.jobs.get_mut(id) else {
+            return Err(job_not_found());
+        };
+        if !caller.may_access(&e.owner) {
+            return Err(job_not_found());
+        }
+        match e.job.state {
+            JobState::Queued => {
+                let key = (e.job.class, e.seq, *id);
+                e.job.state = JobState::Cancelled;
+                e.job.finished_ms = Some(now_ms());
+                e.job.error = Some(cancelled_error());
+                e.work = None;
+                e.tx.send_replace(JobState::Cancelled);
+                st.pending.remove(&key);
+                st.finished.push_back(*id);
+            }
+            JobState::Running => {
+                e.user_cancelled = true;
+                e.cancel.cancel();
+            }
+            _ => {}
+        }
+        let e = &st.jobs[id];
+        Ok(self.view(&st, e))
+    }
+
+    fn view(&self, st: &State, e: &Entry) -> Job {
+        let mut j = e.job.clone();
+        match j.state {
+            JobState::Queued => {
+                let pos = st.pending.range(..(j.class, e.seq, j.id)).count();
+                j.position = Some(pos as u32);
+                j.retry_after_s = Some(self.poll_hint_s);
+            }
+            JobState::Running => {
+                j.progress = e.work.as_ref().and_then(|w| w.progress.get());
+                j.retry_after_s = Some(self.poll_hint_s);
+            }
+            _ => {}
+        }
+        j
+    }
+
+    fn preempt(&self, st: &mut State) {
+        let Some(from) = self.preempt_from else {
+            return;
+        };
+        for e in st.jobs.values_mut() {
+            if e.job.state == JobState::Running
+                && e.job.class != JobClass::Dictation
+                && e.job.class >= from
+                && !e.preempted
+            {
+                log::info!("job {} ({:?}) yields to a dictation", e.job.id, e.job.class);
+                e.preempted = true;
+                e.cancel.cancel();
+            }
+        }
+    }
+
+    fn prune(&self, st: &mut State) {
+        let cutoff = now_ms().saturating_sub(self.keep_finished_ms);
+        while let Some(id) = st.finished.front().copied() {
+            let old = st
+                .jobs
+                .get(&id)
+                .is_none_or(|e| e.job.finished_ms.unwrap_or(0) < cutoff);
+            if st.finished.len() > self.keep_finished || old {
+                st.finished.pop_front();
+                st.jobs.remove(&id);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Starts whatever may start now.
+    fn pump(self: &Arc<Self>) {
+        let mut start = Vec::new();
+        {
+            let mut st = self.lock();
+            while let Some(&(class, seq, id)) = st.pending.first() {
+                let dictation = class == JobClass::Dictation;
+                if !dictation
+                    && (st.dictations > 0 || st.dictation_hold || st.running >= self.concurrency)
+                {
+                    break;
+                }
+                st.pending.remove(&(class, seq, id));
+                if dictation {
+                    st.dictations += 1;
+                } else {
+                    st.running += 1;
+                }
+                let e = st.jobs.get_mut(&id).expect("pending job has an entry");
+                e.job.state = JobState::Running;
+                e.job.started_ms = Some(now_ms());
+                e.tx.send_replace(JobState::Running);
+                let work = e.work.clone().expect("pending job has its work");
+                start.push((id, work, e.cancel.clone()));
+            }
+        }
+        for (id, work, cancel) in start {
+            let q = Arc::clone(self);
+            self.rt.spawn(async move { q.run(id, work, cancel).await });
+        }
+    }
+
+    async fn run(self: Arc<Self>, id: JobId, work: Arc<TranscribeJob>, cancel: CancelToken) {
+        let res = AssertUnwindSafe(self.transcribe(&work, cancel.clone()))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(ApiError::new(
+                    ErrorCode::Internal,
+                    "the transcription engine panicked",
+                ))
+            });
+        self.finish(id, &work, &cancel, res);
+        self.pump();
+    }
+
+    async fn transcribe(
+        &self,
+        work: &TranscribeJob,
+        cancel: CancelToken,
+    ) -> Result<TranscriptionVerbose, ApiError> {
+        let mut r = self.transcriber.transcribe(work, cancel).await?;
+        r.job_id = Some(work.id);
+        if work.request.archive || work.request.recording.is_some() {
+            match &self.archive {
+                Some(hook) => match hook
+                    .store(ArchiveItem {
+                        job: work,
+                        result: &r,
+                    })
+                    .await
+                {
+                    Ok(uid) => r.recording = uid,
+                    Err(e) => log::warn!("job {}: archiving failed: {e}", work.id),
+                },
+                None => log::warn!(
+                    "job {}: archive requested, but this node has no archive",
+                    work.id
+                ),
+            }
+        }
+        Ok(r)
+    }
+
+    fn finish(
+        &self,
+        id: JobId,
+        work: &TranscribeJob,
+        cancel: &CancelToken,
+        res: Result<TranscriptionVerbose, ApiError>,
+    ) {
+        let ended = {
+            let mut st = self.lock();
+            if work.class == JobClass::Dictation {
+                st.dictations -= 1;
+            } else {
+                st.running -= 1;
+            }
+            let Some(e) = st.jobs.get_mut(&id) else {
+                return;
+            };
+            if e.preempted && !e.user_cancelled && res.is_err() {
+                // back to its old place; starts over when the dictation is done
+                e.preempted = false;
+                e.cancel = CancelToken::new();
+                e.job.state = JobState::Queued;
+                e.job.started_ms = None;
+                work.progress.set(0.0);
+                e.tx.send_replace(JobState::Queued);
+                let key = (e.job.class, e.seq, id);
+                st.pending.insert(key);
+                return;
+            }
+            e.job.finished_ms = Some(now_ms());
+            match res {
+                Ok(r) => {
+                    e.job.state = JobState::Done;
+                    e.job.recording = r.recording.or(e.job.recording);
+                    e.job.result = Some(r);
+                }
+                Err(_) if e.user_cancelled && cancel.is_cancelled() => {
+                    e.job.state = JobState::Cancelled;
+                    e.job.error = Some(cancelled_error());
+                }
+                Err(err) => {
+                    e.job.state = JobState::Failed;
+                    e.job.error = Some(err);
+                }
+            }
+            e.work = None;
+            e.tx.send_replace(e.job.state);
+            let ended =
+                (e.job.class != JobClass::Dictation).then(|| (e.job.clone(), e.client.clone()));
+            st.finished.push_back(id);
+            ended
+        };
+        if let (Some((job, client)), Some(n)) = (ended, &self.notifier) {
+            n.job_finished(&job, client.as_ref());
+        }
+    }
+}
+
+fn job_not_found() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "job not found")
+}
+
+fn cancelled_error() -> ApiError {
+    ApiError::new(ErrorCode::Cancelled, "the job was cancelled")
+}

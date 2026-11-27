@@ -1,0 +1,8 @@
+.claude/
+.env
+*.local
+/target/
+.impeccable/
+# scratch work and private notes next to the source: never part of it
+.mac/
+/spikes/

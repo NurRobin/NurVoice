@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    # the rule is gone, but the ACLs it and nurvoice-keyboard-access set stay
+    # on the device nodes until they are created again; take them back now
+    members=$(getent group nurvoice | cut -d: -f4 | tr ',' ' ')
+    for d in /dev/uinput /dev/input/event*; do
+        [ -c "$d" ] || continue
+        setfacl -x g:nurvoice "$d" 2>/dev/null || true
+        for u in $members; do setfacl -x "u:$u" "$d" 2>/dev/null || true; done
+    done
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || true
+        # gives the seat's user back what uaccess rules grant
+        udevadm trigger --action=change --subsystem-match=input --subsystem-match=misc || true
+    fi
+fi
+if [ "$1" = purge ] && getent group nurvoice >/dev/null; then
+    groupdel nurvoice || true
+fi
+exit 0

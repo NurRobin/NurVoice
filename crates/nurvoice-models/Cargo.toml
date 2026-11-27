@@ -1,0 +1,50 @@
+[package]
+name = "nurvoice-models"
+description = "Speech model catalog, local detection and verified downloads from Hugging Face"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["download"]
+# HTTP, checksums and disk space; the transcription child only needs the
+# catalog and the local detection to pick its engine
+download = ["dep:ureq", "dep:sha2", "dep:sha1", "dep:fs4", "dep:nurvoice-platform", "dep:serde_json", "dep:minisign-verify"]
+
+[dependencies]
+nurvoice-base = { path = "../nurvoice-base", default-features = false }
+# only the system proxy lookup (WinHTTP on Windows), no daemon backends
+nurvoice-platform = { path = "../nurvoice-platform", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+sha2 = { version = "0.10", optional = true }
+sha1 = { version = "0.10", optional = true }
+fs4 = { version = "0.13", optional = true }
+# the release endpoint's answer (update notice)
+serde_json = { version = "1", optional = true }
+# the signature over SHA256SUMS of a release (self-update)
+minisign-verify = { version = "0.3", optional = true }
+
+[dev-dependencies]
+
+[[test]]
+name = "download"
+required-features = ["download"]
+
+[[test]]
+name = "release"
+required-features = ["download"]
+
+[[test]]
+name = "update"
+required-features = ["download"]
+
+[[example]]
+name = "gen_catalog"
+required-features = ["download"]
+
+[[example]]
+name = "fetch"
+required-features = ["download"]

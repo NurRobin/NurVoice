@@ -1,0 +1,26 @@
+[package]
+name = "nurvoice-sync"
+description = "NurVoice replica sync engine: op log, version vectors, merged state per recording, storage behind a trait"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A library without network, threads or timers: the daemon, the headless
+# server, the router cache and the iOS core drive it. Storage is a trait;
+# the SQLite store is a feature so a core with its own storage can leave it out.
+[features]
+default = ["sqlite", "hash"]
+sqlite = ["dep:rusqlite"]
+# job_uid (SHA-256 through nurvoice-proto)
+hash = ["nurvoice-proto/hash"]
+
+[dependencies]
+nurvoice-proto = { path = "../nurvoice-proto", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

@@ -1,0 +1,592 @@
+//! The router against fake nodes on loopback: order, load and dictation
+//! checks, failover under the same job id, exactly one result, the
+//! client's fallback.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use common::*;
+use nurvoice_node::{Node, NodeConfig};
+use nurvoice_proto::api::{Health, Job, JobClass, JobId, JobState, Roles};
+use nurvoice_proto::endpoints::{WANTS_HEADER, WANTS_SPEAKERS, job_result_path};
+use nurvoice_proto::sync::DeviceId;
+use nurvoice_server::router::{FALLBACK_HEADER, Link, NodeEntry, RouterConfig};
+
+fn job(r: &Reply) -> Job {
+    serde_json::from_slice(&r.body).unwrap_or_else(|e| panic!("no job ({e}): {}", r.text()))
+}
+
+async fn result(rs: &RouterServer, id: &JobId, token: &str) -> Job {
+    loop {
+        let r = get(&rs.route, &job_result_path(id, 55), Some(token)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        let j = job(&r);
+        if j.state.is_final() {
+            return j;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_are_tried_in_order() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let r = upload(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "text")],
+        b"hallo",
+    )
+    .await;
+    assert_eq!((r.status.as_u16(), r.text().as_str()), (200, "A: hallo\n"));
+    assert!(b.engine.started().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gespraech_goes_to_a_node_with_speaker_separation_and_health_shows_the_nodes() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    let fb = Fake::new("B");
+    fb.speakers.store(true, Ordering::SeqCst);
+    let b = FakeNode::start(fb, 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    // anything else goes in configuration order
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"notiz").await;
+    assert_eq!(r.text(), "A: notiz\n");
+    // a gespräch says so before the upload: B can tell the voices apart
+    let wants = [(WANTS_HEADER, WANTS_SPEAKERS.to_string())];
+    let fields = [("response_format", "text"), ("kind", "meeting")];
+    let r = upload_with(&rs.route, Some(PHONE), &fields, b"runde", &wants).await;
+    assert_eq!(r.text(), "B: runde\n");
+    // without such a node it still runs, in order
+    let rs_a = router_server(vec![a.entry()], quick()).await;
+    let r = upload_with(&rs_a.route, Some(PHONE), &fields, b"allein", &wants).await;
+    assert_eq!(r.text(), "A: allein\n");
+
+    // the router's /health carries its nodes for an own client
+    let h: Health = serde_json::from_slice(&get(&rs.route, "/health", Some(PHONE)).await.body).unwrap();
+    let names: Vec<&str> = h.hosts.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["A", "B"]);
+    let hb = h.hosts[1].health.as_ref().expect("B answered");
+    assert_eq!(hb.device, Some(b.device));
+    assert!(hb.model.as_ref().unwrap().speakers && h.hosts[1].seen_ms.is_some());
+    assert!(h.speakers() && !h.hosts[0].health.as_ref().unwrap().speakers());
+    // a node that went away stays listed, without health
+    b.kill();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let h: Health = serde_json::from_slice(&get(&rs.route, "/health", Some(PHONE)).await.body).unwrap();
+    assert_eq!(h.hosts.len(), 2);
+    assert!(h.hosts[1].health.is_none() && !h.speakers());
+    // nobody else learns about them
+    let h: Health = serde_json::from_slice(&get(&rs.route, "/health", None).await.body).unwrap();
+    assert!(h.hosts.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_node_is_passed_over_for_a_free_one() {
+    let (fa, gate_a) = Fake::gated("A");
+    let a = FakeNode::start(fa, 10).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let first = upload(&rs.route, Some(PHONE), &[("async", "true")], b"lang").await;
+    assert_eq!(first.status, 202, "{}", first.text());
+    let first = job(&first);
+    until("A runs the first job", || a.engine.started().len() == 1).await;
+    // A works on something: the free B takes the next job
+    let r = upload(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "text")],
+        b"kurz",
+    )
+    .await;
+    assert_eq!(r.text(), "B: kurz\n");
+    gate_a.add_permits(1);
+    let done = result(&rs, &first.id, PHONE).await;
+    assert_eq!(done.result.unwrap().text, "A: lang");
+    assert_eq!(done.node, Some(a.device));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictating_node_comes_last_and_keeps_dictation_first() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    a.node.set_dictation_active(true);
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"x").await;
+    assert_eq!(r.text(), "B: x\n");
+    assert!(
+        a.engine.started().is_empty(),
+        "nothing may start next to a dictation"
+    );
+
+    // with only the dictating node, the job waits behind the dictation there
+    let rs = router_server(vec![a.entry()], quick()).await;
+    let r = upload(&rs.route, Some(PHONE), &[("async", "true")], b"y").await;
+    let id = job(&r).id;
+    until("A has the job", || a.node.job(&id).is_ok()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(a.node.job(&id).unwrap().state, JobState::Queued);
+    assert!(a.engine.started().is_empty());
+    a.node.set_dictation_active(false);
+    assert_eq!(result(&rs, &id, PHONE).await.result.unwrap().text, "A: y");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_dies_mid_job_fails_over_with_the_same_id_and_one_result() {
+    let (fa, _gate_a) = Fake::gated("A");
+    let a = FakeNode::start(fa, 10).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let id = JobId::new();
+    let id_s = id.to_string();
+    let r = upload(
+        &rs.route,
+        Some(PHONE),
+        &[("async", "true"), ("job_id", &id_s)],
+        b"wichtig",
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    until("A runs the job", || a.engine.started().len() == 1).await;
+    a.kill();
+    let done = result(&rs, &id, PHONE).await;
+    assert_eq!(done.state, JobState::Done);
+    assert_eq!(done.id, id);
+    assert_eq!(done.node, Some(b.device));
+    let res = done.result.unwrap();
+    assert_eq!(res.text, "B: wichtig");
+    assert_eq!(res.job_id, Some(id));
+    // B got the job under the client's id
+    assert_eq!(b.node.job(&id).unwrap().state, JobState::Done);
+    // the same upload again: the one result, no new work anywhere
+    let again = upload_with(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "text")],
+        b"wichtig",
+        &[("Idempotency-Key", id_s.clone())],
+    )
+    .await;
+    assert_eq!(again.text(), "B: wichtig\n");
+    assert_eq!(b.engine.started().len(), 1);
+    let list = get(&rs.route, "/v1/jobs", Some(PHONE)).await.json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_model_fails_over() {
+    let fa = Fake::new("A");
+    fa.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let a = FakeNode::start(fa, 10).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"z").await;
+    assert_eq!(r.text(), "B: z\n");
+    assert_eq!(a.engine.started().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_node_is_skipped() {
+    let dead = FakeNode::start(Fake::new("dead"), 10).await;
+    dead.kill();
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![dead.entry(), b.entry()], quick()).await;
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"q").await;
+    assert_eq!(r.text(), "B: q\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_clients_fallback_is_the_last_stage() {
+    let dead = FakeNode::start(Fake::new("dead"), 10).await;
+    dead.kill();
+    let own = FakeNode::start(Fake::new("own"), 12).await;
+    let rs = router_server(
+        vec![dead.entry()],
+        RouterConfig {
+            allow_fallback: true,
+            fallback_loopback: true,
+            ..quick()
+        },
+    )
+    .await;
+    // without the header: no node
+    let r = upload(&rs.route, Some(PHONE), &[], b"f").await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "no_node");
+    // the fallback is loopback, so it needs no token
+    let r = upload_with(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "text")],
+        b"f",
+        &[(FALLBACK_HEADER, format!("http://{}", own.addr))],
+    )
+    .await;
+    assert_eq!(r.text(), "own: f\n");
+    // a foreign client may not name one
+    let r = upload_with(
+        &rs.route,
+        Some(FOREIGN),
+        &[],
+        b"f",
+        &[(FALLBACK_HEADER, format!("http://{}", own.addr))],
+    )
+    .await;
+    assert_eq!(r.status, 503);
+    assert_eq!(own.engine.started().len(), 1);
+    // by default the router's own machine is no fallback, in no spelling
+    let strict = router_server(
+        vec![dead.entry()],
+        RouterConfig {
+            allow_fallback: true,
+            ..quick()
+        },
+    )
+    .await;
+    let port = own.addr.port();
+    let pin = "; pin=".to_string() + &"07".repeat(32);
+    for url in [
+        format!("http://{}", own.addr),
+        format!("https://127.0.0.1:{port}{pin}"),
+        format!("https://localhost:{port}{pin}"),
+        format!("https://[::ffff:127.0.0.1]:{port}{pin}"),
+        format!("https://[::ffff:7f00:1]:{port}{pin}"),
+        format!("https://[::1]:{port}{pin}"),
+        format!("https://0.0.0.0:{port}{pin}"),
+        format!("https://169.254.169.254:{port}{pin}"),
+        format!("https://10.0.0.1:{port}{pin}"),
+    ] {
+        let r = upload_with(&strict.route, Some(PHONE), &[], b"f", &[(FALLBACK_HEADER, url.clone())]).await;
+        assert_eq!(r.status, 403, "{url}: {}", r.text());
+    }
+    assert_eq!(own.engine.started().len(), 1);
+    // without allow_fallback the header is not looked at
+    let off = router_server(vec![dead.entry()], quick()).await;
+    let r = upload_with(
+        &off.route,
+        Some(PHONE),
+        &[],
+        b"f",
+        &[(FALLBACK_HEADER, format!("http://{}", own.addr))],
+    )
+    .await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert_eq!(own.engine.started().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_in_the_process_sees_the_client_not_the_local_user() {
+    let engine = Fake::new("here");
+    let node = Node::builder(NodeConfig::new(
+        DeviceId::from_bytes([20; 16]),
+        "here",
+        Roles::COMPUTE,
+    ))
+    .tokens(Arc::new(client_tokens()))
+    .transcriber(engine.clone())
+    .build();
+    let entry = NodeEntry {
+        name: "here".into(),
+        link: Link::Local(node),
+    };
+    let rs = router_server(vec![entry], quick()).await;
+    let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], b"x").await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let j = job(&r);
+    let done = result(&rs, &j.id, FOREIGN).await;
+    assert_eq!(done.state, JobState::Done, "{:?}", done.error);
+    assert_eq!(engine.classes(), [JobClass::Foreign], "a forwarded job is not local");
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"y").await;
+    assert_eq!(r.text(), "here: y\n");
+    assert_ne!(engine.classes()[1], JobClass::Foreign);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_in_the_process_keeps_taking_jobs_past_max_queue() {
+    let engine = Fake::new("here");
+    let node = Node::builder(NodeConfig::new(
+        DeviceId::from_bytes([21; 16]),
+        "here",
+        Roles::COMPUTE,
+    ))
+    .tokens(Arc::new(client_tokens()))
+    .transcriber(engine.clone())
+    .build();
+    let entry = NodeEntry {
+        name: "here".into(),
+        link: Link::Local(node),
+    };
+    let cfg = quick();
+    let jobs = cfg.max_queue + 2;
+    let rs = router_server(vec![entry], cfg).await;
+    // one after the other: the node is free again before each next job
+    for n in 0..jobs {
+        let audio = format!("job {n}");
+        let r = upload(
+            &rs.route,
+            Some(PHONE),
+            &[("response_format", "text")],
+            audio.as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            (r.status.as_u16(), r.text()),
+            (200, format!("here: {audio}\n")),
+            "job {n} of {jobs}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_jobs_stay_foreign_on_the_node() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    let rs = router_server(vec![a.entry()], quick()).await;
+    let r = upload(
+        &rs.route,
+        Some(FOREIGN),
+        &[("async", "true"), ("priority", "urgent")],
+        b"n",
+    )
+    .await;
+    let j = job(&r);
+    assert_eq!(j.class, JobClass::Foreign);
+    let done = result(&rs, &j.id, FOREIGN).await;
+    assert_eq!(done.source.as_deref(), Some("n8n"));
+    let at_node = a.node.job(&j.id).unwrap();
+    assert_eq!(at_node.class, JobClass::Foreign);
+    assert_eq!(at_node.source.as_deref(), Some("n8n"));
+    // another client does not see it
+    let r = get(&rs.route, &format!("/v1/jobs/{}", j.id), Some(PHONE)).await;
+    assert_eq!(r.status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn errors_of_the_client_are_not_failed_over() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let r = upload(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "nonsense")],
+        b"n",
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = upload(&rs.route, None, &[], b"n").await;
+    // loopback TCP without a token is no local user (a proxy on the same
+    // host looks like loopback): only the Unix socket is
+    assert_eq!(r.status, 401, "{}", r.text());
+    let r = upload(&rs.route, Some("stale"), &[], b"n").await;
+    assert_eq!(r.status, 401);
+    assert_eq!(r.json()["error"]["code"], "invalid_token");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_reaches_the_node() {
+    let (fa, _gate) = Fake::gated("A");
+    let a = FakeNode::start(fa, 10).await;
+    let rs = router_server(vec![a.entry()], quick()).await;
+    let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"c").await);
+    until("A runs the job", || a.engine.started().len() == 1).await;
+    let r = send(
+        &rs.route,
+        request("DELETE", &format!("/v1/jobs/{}", j.id), Some(PHONE))
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(job(&r).state, JobState::Cancelled);
+    until("A cancelled it too", || {
+        a.node
+            .job(&j.id)
+            .is_ok_and(|x| x.state == JobState::Cancelled)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_counts_the_routers_jobs() {
+    let (fa, gate) = Fake::gated("A");
+    let a = FakeNode::start(fa, 10).await;
+    let rs = router_server(vec![a.entry()], quick()).await;
+    let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"h").await);
+    let h = get(&rs.route, "/health", Some(PHONE)).await.json();
+    assert_eq!(h["queue_len"], 1);
+    assert_eq!(h["roles"], serde_json::json!(["router"]));
+    gate.add_permits(1);
+    result(&rs, &j.id, PHONE).await;
+    let h = get(&rs.route, "/health", Some(PHONE)).await.json();
+    assert_eq!(h["queue_len"], 0);
+}
+
+fn cancel(rs: &RouterServer, id: &JobId) -> impl std::future::Future<Output = Reply> {
+    send(
+        &rs.route,
+        request("DELETE", &format!("/v1/jobs/{id}"), Some(PHONE))
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_after_failure_or_cancel_runs_again() {
+    let (fa, gate) = Fake::gated("A");
+    fa.fail.store(true, Ordering::SeqCst);
+    let a = FakeNode::start(fa, 10).await;
+    let cfg = RouterConfig {
+        down_for: Duration::ZERO,
+        ..quick()
+    };
+    let rs = router_server(vec![a.entry()], cfg).await;
+    let id = JobId::new();
+    let key = [("Idempotency-Key", id.to_string())];
+    let post = || upload_with(&rs.route, Some(PHONE), &[("async", "true")], b"r", &key);
+    assert_eq!(post().await.status, 202);
+    assert_eq!(result(&rs, &id, PHONE).await.state, JobState::Failed);
+    // the model is back: the same upload is a retry, not the stored failure
+    a.engine.fail.store(false, Ordering::SeqCst);
+    gate.add_permits(1);
+    assert_eq!(post().await.status, 202);
+    let done = result(&rs, &id, PHONE).await;
+    assert_eq!(done.state, JobState::Done, "{:?}", done.error);
+    assert_eq!(done.result.unwrap().text, "A: r");
+    assert_eq!(a.engine.started().len(), 2);
+
+    let id = JobId::new();
+    let key = [("Idempotency-Key", id.to_string())];
+    let post = || upload_with(&rs.route, Some(PHONE), &[("async", "true")], b"c", &key);
+    assert_eq!(post().await.status, 202);
+    until("A runs it", || a.engine.started().len() == 3).await;
+    assert_eq!(job(&cancel(&rs, &id).await).state, JobState::Cancelled);
+    until("A cancelled it", || {
+        a.node.job(&id).is_ok_and(|x| x.state == JobState::Cancelled)
+    })
+    .await;
+    assert_eq!(post().await.status, 202);
+    until("A runs it again", || a.engine.started().len() == 4).await;
+    gate.add_permits(1);
+    assert_eq!(result(&rs, &id, PHONE).await.state, JobState::Done);
+}
+
+/// The node behind a front that holds every upload back for `delay`.
+async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
+    use nurvoice_net::server::Handler;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = l.local_addr().unwrap();
+    let h = node.node.net_handler();
+    tokio::spawn(nurvoice_net::server::serve_tcp(
+        l,
+        move |req: hyper::Request<hyper::body::Incoming>| {
+            let h = h.clone();
+            async move {
+                if req.method() == hyper::Method::POST {
+                    tokio::time::sleep(delay).await;
+                }
+                h.call(req).await
+            }
+        },
+    ));
+    let mut target = node.target();
+    target.urls = vec![format!("http://{front}")];
+    NodeEntry {
+        name: node.engine.name.clone(),
+        link: Link::Remote {
+            target,
+            foreign_token: None,
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_while_placing_reaches_the_node() {
+    let (fa, _gate) = Fake::gated("A");
+    let a = FakeNode::start(fa, 10).await;
+    let entry = slow_to_accept(&a, Duration::from_millis(700)).await;
+    let rs = router_server(vec![entry], quick()).await;
+    let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"weg").await);
+    // the node has not answered the upload yet
+    assert!(a.node.job(&j.id).is_err());
+    assert_eq!(job(&cancel(&rs, &j.id).await).state, JobState::Cancelled);
+    until("A cancelled it too", || {
+        a.node.job(&j.id).is_ok_and(|x| x.state == JobState::Cancelled)
+    })
+    .await;
+}
+
+/// An upload whose second half follows after `pause`.
+async fn slow_upload(rs: &RouterServer, audio: &[u8], pause: Duration) -> Reply {
+    use hyper::body::Frame;
+    let (ct, body) = multipart(&[("async", "true")], audio);
+    let body = bytes::Bytes::from(body);
+    let (first, second) = (body.slice(..body.len() / 2), body.slice(body.len() / 2..));
+    let chunks = futures_util::stream::unfold(0, move |i| {
+        let (first, second) = (first.clone(), second.clone());
+        async move {
+            match i {
+                0 => Some((Ok::<_, std::convert::Infallible>(Frame::data(first)), 1)),
+                1 => {
+                    tokio::time::sleep(pause).await;
+                    Some((Ok(Frame::data(second)), 2))
+                }
+                _ => None,
+            }
+        }
+    });
+    let req = request("POST", "/v1/audio/transcriptions", Some(PHONE))
+        .header("content-type", ct)
+        .body(http_body_util::StreamBody::new(chunks))
+        .unwrap();
+    let resp = rs.route.send(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = nurvoice_net::client::read_body(resp, 1 << 20).await.unwrap();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_client_does_not_take_the_node_out() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    let cfg = RouterConfig {
+        upload_timeout: Duration::from_millis(1500),
+        answer_timeout: Duration::from_millis(300),
+        ..quick()
+    };
+    let rs = router_server(vec![a.entry()], cfg).await;
+    // slower than a node may take to answer, within the upload limit
+    let r = slow_upload(&rs, b"langsam", Duration::from_millis(800)).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let done = result(&rs, &job(&r).id, PHONE).await;
+    assert_eq!(done.result.unwrap().text, "A: langsam");
+    // slower than the upload limit: the job fails, the node stays in service
+    let r = slow_upload(&rs, b"zu langsam", Duration::from_millis(2000)).await;
+    let failed = result(&rs, &job(&r).id, PHONE).await;
+    assert_eq!(failed.state, JobState::Failed);
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"danach").await;
+    assert_eq!(r.text(), "A: danach\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_limit_starts_once_the_node_has_the_whole_upload() {
+    let a = FakeNode::start(Fake::new("A"), 10).await;
+    // the node reads nothing for a while: with an upload larger than the
+    // socket buffers the router is still sending long after the client
+    // finished
+    let entry = slow_to_accept(&a, Duration::from_millis(1200)).await;
+    let cfg = RouterConfig {
+        answer_timeout: Duration::from_millis(400),
+        ..quick()
+    };
+    let rs = router_server(vec![entry], cfg).await;
+    let audio = vec![b'x'; 48 << 20];
+    let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], &audio).await);
+    until("A has the job", || a.node.job(&j.id).is_ok()).await;
+}

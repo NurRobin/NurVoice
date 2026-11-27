@@ -1,0 +1,96 @@
+[package]
+name = "nurvoice-platform"
+description = "NurVoice backends per operating system behind the nurvoice-base ports"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Only nurvoice-base plus dependencies gated to their OS, none of them needing a
+# C compiler for a foreign target, so the backends of every OS type-check from
+# any host with `cargo check --target`. Never depend on nurvoiced (rusqlite, opus).
+[features]
+default = ["backends"]
+# The daemon's backends (grab, uinput, PipeWire, overlay, NVML, D-Bus). The UI
+# leaves them out and only takes `keylabels` and `service`.
+backends = [
+    "nurvoice-base/dsp",
+    "dep:log", "dep:evdev", "dep:libc", "dep:nix", "dep:pipewire", "dep:nvml-wrapper",
+    "dep:smithay-client-toolkit", "dep:wayland-client", "dep:serde", "dep:serde_json", "dep:zbus", "dep:tokio",
+    "dep:cpal", "dep:notify-rust", "dep:wasapi", "dep:windows", "dep:x11rb", "sound", "clipboard", "keylabels",
+]
+# The clipboard (`clipboard::system`): wl-copy or arboard on Linux, arboard
+# elsewhere. The UI takes this without the daemon's backends.
+clipboard = ["dep:log", "dep:arboard"]
+# Feedback sounds (`sound::player`): PipeWire on Linux, cpal elsewhere. The UI
+# takes this without the daemon's backends.
+sound = ["dep:log", "dep:pipewire", "dep:cpal"]
+# What the keys of the active layout print (xkbcommon on Linux), for the UI
+# and for the daemon's paste chord
+keylabels = ["dep:xkbcommon"]
+
+[dependencies]
+nurvoice-base = { path = "../nurvoice-base", default-features = false }
+anyhow = "1"
+# Linux: X11 only (XWayland included); the Wayland side stays with wl-copy
+arboard = { version = "3.7", default-features = false, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log = { version = "0.4", optional = true }
+evdev = { version = "0.13", optional = true }
+libc = { version = "0.2", optional = true }
+nix = { version = "0.32", features = ["ioctl", "poll", "signal"], optional = true }
+# v0_3_49 for the requested size of a playback buffer
+pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
+nvml-wrapper = { version = "0.13", optional = true }
+smithay-client-toolkit = { version = "0.21", default-features = false, optional = true }
+wayland-client = { version = "0.31", optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+# D-Bus adapter: tokio backend on a current-thread runtime, never async-io (its blocking pool wakes every 500 ms when idle)
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
+xkbcommon = { version = "0.9", optional = true }
+# the recording pill as an X11 window where the compositor has no layer shell
+x11rb = { version = "0.13", features = ["shape", "randr"], optional = true }
+
+# Windows and macOS: capture through cpal (WASAPI, CoreAudio, both with
+# loopback for the desktop sound)
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+log = { version = "0.4", optional = true }
+cpal = { version = "0.18.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# ServiceControl asks the daemon over its pipe (Ping, Shutdown)
+nurvoice-ipc = { path = "../nurvoice-ipc" }
+nvml-wrapper = { version = "0.13", optional = true }
+# toasts through WinRT (tauri-winrt-notification); macOS needs objc2 instead
+notify-rust = { version = "4.19", default-features = false, optional = true }
+# process loopback (one app) and the echo-cancelled microphone of a gespräch
+wasapi = { version = "0.27", optional = true }
+windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Variant"], optional = true }
+
+[dev-dependencies]
+nurvoice-ipc = { path = "../nurvoice-ipc" }
+
+# examples/pill-probe: KWin's fake input for the pill test in a nested KWin
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+
+[[example]]
+name = "pill-probe"
+required-features = ["backends"]
+
+[[example]]
+name = "watchdog-probe"
+required-features = ["backends"]
+
+[[example]]
+name = "play_sound"
+required-features = ["sound"]
+
+# a stand-in tray host for tests/e2e-tray.sh and tests/idle-measure.sh
+[[example]]
+name = "sni-watcher"
+required-features = ["backends"]

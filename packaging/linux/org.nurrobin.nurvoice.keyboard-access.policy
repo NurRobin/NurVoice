@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- The password prompt of "SET UP" in NurVoice (pkexec nurvoice-keyboard-access USER).
+     stage.sh puts the program's path into exec.path. -->
+<policyconfig>
+  <vendor>NurVoice</vendor>
+  <vendor_url>https://github.com/NurRobin/NurVoice</vendor_url>
+  <icon_name>nurvoice</icon_name>
+  <action id="org.nurrobin.nurvoice.keyboard-access">
+    <description>Give NurVoice access to the keyboard</description>
+    <description xml:lang="de">NurVoice Zugriff auf die Tastatur geben</description>
+    <message>NurVoice reads every key to recognize its shortcuts and creates keys to paste. Nothing of it leaves this computer. Allowing this for your user needs an administrator.</message>
+    <message xml:lang="de">NurVoice liest jede Taste, um seine Kürzel zu erkennen, und erzeugt Tasten zum Einfügen. Nichts davon verlässt diesen Rechner. Das für deinen Benutzer zu erlauben, braucht einen Administrator.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/nurvoice/nurvoice-keyboard-access</annotate>
+  </action>
+</policyconfig>

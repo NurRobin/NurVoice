@@ -1,0 +1,127 @@
+name: linux
+
+# Checks of every pull request and of main. All jobs start at once; tests,
+# lint and packages each keep their own build cache. Tags are built by
+# release.yml, main is also published as the dev build by dev.yml.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**', '.github/ISSUE_TEMPLATE/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # the build packages of all Rust jobs (glibc 2.39, PipeWire 1.0)
+  APT_PACKAGES: >-
+    build-essential cmake clang libclang-dev pkg-config libssl-dev patchelf
+    libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev dbus
+    libxkbcommon-dev libwayland-dev libfontconfig1-dev libfreetype-dev
+
+jobs:
+  private:
+    # names, personal paths, host names and tracker keys stay out of the tree
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Nothing private in the tree
+        # the word list is a repository secret; pull requests from forks get
+        # no secrets and run the generic checks only
+        env:
+          PRIVATE_WORDS: ${{ secrets.PRIVATE_WORDS }}
+        run: scripts/check-private.sh
+
+  licenses:
+    # every crate's license is allowed by deny.toml (all combine with
+    # GPL-3.0-or-later) and THIRD-PARTY-LICENSES.md plus the app's list are current
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+        with:
+          tool: cargo-about@0.9.3,cargo-deny@0.21.0
+      - name: License check and lists
+        run: scripts/licenses.sh --check
+      - name: Known vulnerabilities and where the crates come from
+        run: cargo deny check advisories sources
+
+  test:
+    # pipewire-rs 0.10 needs the PipeWire 1.0 headers of 24.04; the packages
+    # run where glibc >= 2.39
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System libraries
+        run: |
+          # shellcheck disable=SC2086
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Tests
+        # nurvoice-asr without CUDA: the runner has no CUDA toolkit
+        run: |
+          cargo test --locked --workspace --exclude nurvoice-asr
+          cargo test --locked -p nurvoice-asr --no-default-features --features onnx
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System libraries
+        run: |
+          # shellcheck disable=SC2086
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-msvc,aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Clippy (warnings fail)
+        run: |
+          cargo clippy --locked --workspace --exclude nurvoice-asr -- -D warnings
+          cargo clippy --locked -p nurvoice-asr --no-default-features --features onnx -- -D warnings
+      - name: Type-check for Windows and macOS
+        run: |
+          for t in x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            cargo check --locked -p nurvoice-base -p nurvoice-ipc -p nurvoice-platform --target "$t"
+            cargo check --locked -p nurvoice-ai -p nurvoice-models --no-default-features --target "$t"
+          done
+
+  packages:
+    # same system as the release; runs alongside the tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System libraries
+        # APT_PACKAGES is a word list on purpose
+        run: |
+          # shellcheck disable=SC2086
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES desktop-file-utils file
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Release build (CPU)
+        run: packaging/linux/build.sh
+      - name: .deb
+        run: packaging/deb/build-deb.sh
+      - name: Check the .deb
+        run: |
+          deb=$(ls target/packages/*.deb)
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+      - name: AppImage
+        run: packaging/appimage/build-appimage.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nurvoice-linux-x86_64
+          path: target/packages/*
+          if-no-files-found: error

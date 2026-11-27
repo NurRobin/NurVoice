@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Feedback by mail
+    url: mailto:feedback@nurrobin.de
+    about: Questions, praise or anything else that is not a bug or a wish.
+  - name: Security problem
+    url: https://github.com/NurRobin/NurVoice/security/advisories/new
+    about: Report privately; please do not open a public issue.

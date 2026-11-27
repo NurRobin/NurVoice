@@ -1,0 +1,280 @@
+//! The push gateway: register a token for an anonymous handle, wake a
+//! handle, forget a handle.
+
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode};
+use nurvoice_proto::api::{ApiError, ErrorCode};
+use nurvoice_proto::connect::{PushHandle, PushRegister, PushRegistered, WakeHandle, WakeResult};
+
+use crate::apns::{PushSender, SendOutcome, build_message};
+use crate::attest::AttestationVerifier;
+use crate::config::{AttestMode, PushConfig};
+use crate::http::{Failure, HttpResult};
+use crate::limit::{IpKey, RateLimiter, retry_secs};
+use crate::store::{HandleKey, Registration, Store, handle_key, log_tag, valid_handle};
+
+/// Shortest and longest APNs token accepted, in hex digits.
+const TOKEN_HEX_MIN: usize = 32;
+const TOKEN_HEX_MAX: usize = 400;
+
+pub struct PushService {
+    pub store: Store,
+    pub sender: Box<dyn PushSender>,
+    pub attest_mode: AttestMode,
+    pub attest: Option<Box<dyn AttestationVerifier>>,
+    pub topics: Vec<String>,
+    pub limit_per_hour: u32,
+    per_handle: RateLimiter<HandleKey>,
+    register_per_ip: RateLimiter<IpKey>,
+}
+
+impl PushService {
+    pub fn new(
+        cfg: &PushConfig,
+        store: Store,
+        sender: Box<dyn PushSender>,
+        attest_mode: AttestMode,
+        attest: Option<Box<dyn AttestationVerifier>>,
+        max_tracked: usize,
+    ) -> Self {
+        Self {
+            store,
+            sender,
+            attest_mode,
+            attest,
+            topics: cfg.topics.clone(),
+            limit_per_hour: cfg.limit_per_hour,
+            per_handle: RateLimiter::new(
+                cfg.limit_per_hour,
+                Duration::from_secs(3600),
+                cfg.burst,
+                max_tracked,
+            ),
+            register_per_ip: RateLimiter::new(
+                cfg.register_per_ip_per_hour,
+                Duration::from_secs(3600),
+                cfg.register_per_ip_per_hour.clamp(1, 10),
+                max_tracked,
+            ),
+        }
+    }
+
+    pub fn register(&self, ip: IpKey, body: &Bytes) -> HttpResult<PushRegistered> {
+        self.register_per_ip
+            .check(&ip, Instant::now())
+            .map_err(|wait| {
+                Failure(
+                    ApiError::new(
+                        ErrorCode::RateLimited,
+                        "too many registrations from this address",
+                    )
+                    .with_retry(retry_secs(wait)),
+                )
+            })?;
+        let req: PushRegister = parse_json(body)?;
+        let token = normalize_token(&req.token).ok_or_else(|| {
+            ApiError::new(ErrorCode::BadRequest, "token must be the APNs token in hex")
+                .with_param("token")
+        })?;
+        if !valid_topic(&req.topic) {
+            return Err(
+                ApiError::new(ErrorCode::BadRequest, "topic must be a bundle id")
+                    .with_param("topic")
+                    .into(),
+            );
+        }
+        if !self.topics.is_empty() && !self.topics.contains(&req.topic) {
+            return Err(ApiError::new(
+                ErrorCode::Forbidden,
+                "this gateway does not serve that app",
+            )
+            .with_param("topic")
+            .into());
+        }
+        let attested = self.check_attestation(req.attestation.as_deref(), &token, &req.topic)?;
+        let reg = Registration {
+            token,
+            platform: req.platform,
+            channel: req.channel,
+            topic: req.topic,
+        };
+        let handle = self.store.register(&reg, req.previous.as_ref(), attested)?;
+        tracing::info!(handle = log_tag(&handle_key(&handle)), "registered");
+        Ok(PushRegistered {
+            handle,
+            limit_per_hour: self.limit_per_hour,
+        })
+    }
+
+    /// Refuses (mode `require`) or lets through; `true` only for a valid
+    /// attestation of this token and topic.
+    fn check_attestation(
+        &self,
+        attestation: Option<&str>,
+        token: &str,
+        topic: &str,
+    ) -> HttpResult<bool> {
+        if self.attest_mode == AttestMode::Off {
+            return Ok(false);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let result = match (attestation, &self.attest) {
+            (None, _) => Err("no attestation".to_string()),
+            (Some(_), None) => Err("no verifier configured".to_string()),
+            (Some(a), Some(v)) => v.verify(a, token, topic, now),
+        };
+        match (result, self.attest_mode) {
+            (Ok(()), _) => Ok(true),
+            (Err(reason), AttestMode::Log) => {
+                tracing::info!(
+                    reason = reason.as_str(),
+                    "attestation not valid (accepted, mode log)"
+                );
+                Ok(false)
+            }
+            (Err(reason), _) => {
+                tracing::info!(
+                    reason = reason.as_str(),
+                    "registration refused: attestation"
+                );
+                Err(ApiError::new(ErrorCode::Forbidden, "attestation required")
+                    .with_param("attestation")
+                    .into())
+            }
+        }
+    }
+
+    pub async fn wake(&self, body: &Bytes) -> HttpResult<WakeResult> {
+        let req: WakeHandle = parse_json(body)?;
+        let key = self.known_key(&req.handle)?;
+        let reg = self.store.lookup(&key)?.ok_or_else(handle_not_found)?;
+        let tag = log_tag(&key);
+        self.per_handle
+            .check(&key, Instant::now())
+            .map_err(|wait| {
+                tracing::debug!(handle = tag.as_str(), "wake throttled");
+                Failure(
+                    ApiError::new(ErrorCode::RateLimited, "wake limit of this handle reached")
+                        .with_retry(retry_secs(wait)),
+                )
+            })?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let msg = build_message(&reg, &req, now)?;
+        match self.sender.send(&msg, &tag).await {
+            SendOutcome::Delivered => Ok(WakeResult { delivered: true }),
+            SendOutcome::Disabled => Ok(WakeResult { delivered: false }),
+            SendOutcome::Gone => {
+                self.store.remove(&key)?;
+                tracing::info!(handle = tag.as_str(), "token gone, handle removed");
+                Err(handle_not_found().into())
+            }
+            SendOutcome::Throttled => Err(Failure(
+                ApiError::new(ErrorCode::RateLimited, "APNs throttles this device").with_retry(600),
+            )),
+            SendOutcome::Rejected(reason) => {
+                tracing::warn!(
+                    handle = tag.as_str(),
+                    reason = reason.as_str(),
+                    "APNs rejected"
+                );
+                Err(Failure::new(
+                    ErrorCode::Internal,
+                    format!("APNs rejected the push: {reason}"),
+                ))
+            }
+            SendOutcome::Failed(reason) => {
+                tracing::warn!(
+                    handle = tag.as_str(),
+                    reason = reason.as_str(),
+                    "APNs failed"
+                );
+                Err(Failure(
+                    ApiError::new(ErrorCode::Busy, "APNs not reachable, try again").with_retry(30),
+                ))
+            }
+        }
+    }
+
+    pub fn unregister(&self, headers: &HeaderMap) -> HttpResult<StatusCode> {
+        let handle = crate::http::bearer(headers)
+            .map(|h| PushHandle(h.to_string()))
+            .ok_or_else(|| {
+                Failure::new(
+                    ErrorCode::InvalidToken,
+                    "the handle goes in Authorization: Bearer",
+                )
+            })?;
+        let key = self.known_key(&handle)?;
+        if self.store.remove(&key)? {
+            tracing::info!(handle = log_tag(&key), "unregistered");
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(handle_not_found().into())
+        }
+    }
+
+    fn known_key(&self, handle: &PushHandle) -> HttpResult<HandleKey> {
+        if valid_handle(handle) {
+            Ok(handle_key(handle))
+        } else {
+            Err(handle_not_found().into())
+        }
+    }
+}
+
+/// The node forgets a handle on this answer.
+fn handle_not_found() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "unknown handle").with_param("handle")
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(body: &Bytes) -> HttpResult<T> {
+    serde_json::from_slice(body)
+        .map_err(|e| Failure::new(ErrorCode::BadRequest, format!("invalid JSON: {e}")))
+}
+
+/// Lower-case hex of a plausible APNs token, or None.
+pub fn normalize_token(t: &str) -> Option<String> {
+    let t = t.trim();
+    (t.len().is_multiple_of(2)
+        && (TOKEN_HEX_MIN..=TOKEN_HEX_MAX).contains(&t.len())
+        && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| t.to_ascii_lowercase())
+}
+
+/// Bundle-id shaped: letters, digits, dots and dashes.
+pub fn valid_topic(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 200
+        && t.contains('.')
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens() {
+        assert_eq!(normalize_token(&"AB".repeat(32)), Some("ab".repeat(32)));
+        assert_eq!(normalize_token("abc"), None);
+        assert_eq!(normalize_token(&"zz".repeat(32)), None);
+        assert_eq!(normalize_token(&"a".repeat(65)), None);
+    }
+
+    #[test]
+    fn topics() {
+        assert!(valid_topic("app.example.voice"));
+        assert!(!valid_topic("app/example"));
+        assert!(!valid_topic("noperiod"));
+        assert!(!valid_topic(""));
+    }
+}

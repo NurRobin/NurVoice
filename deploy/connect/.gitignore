@@ -1,0 +1,7 @@
+# local configuration and the APNs key stay on the host
+connect.toml
+secrets/
+# the host's own values for deploy/connect/vps (see vps/site.env.example)
+vps/site.env
+# vps/connect.toml is the template of that deployment and is tracked
+!vps/connect.toml

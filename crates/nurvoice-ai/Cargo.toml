@@ -1,0 +1,38 @@
+[package]
+name = "nurvoice-ai"
+description = "AI titles and summaries: OpenAI- and Anthropic-compatible HTTP clients, a program runner and API keys in the system keyring"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The only HTTP client in the daemon: it reaches nothing but the configured URL
+# (no redirects). TLS from the system certificate store like nurvoice-models.
+[features]
+default = ["tls"]
+# rustls with the platform verifier; ring needs a C compiler for the target,
+# so `cargo check --no-default-features --target ...` is how this crate is
+# type-checked for Windows and macOS from Linux (HTTP only without it)
+tls = ["ureq/rustls", "ureq/platform-verifier"]
+
+[dependencies]
+nurvoice-base = { path = "../nurvoice-base", default-features = false }
+serde_json = "1"
+log = "0.4"
+ureq = { version = "3", default-features = false, features = ["json"] }
+keyring-core = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Secret Service over libdbus, synchronous: no async runtime and no extra
+# thread. The zbus store pulls zbus with default features (async-io), which
+# would wake every 500 ms and switch the daemon's D-Bus adapter over too
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = "1.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }

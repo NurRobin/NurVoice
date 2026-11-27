@@ -1,0 +1,2 @@
+# group whose members may use keyboards and /dev/uinput (70-nurvoice.rules)
+g nurvoice - -

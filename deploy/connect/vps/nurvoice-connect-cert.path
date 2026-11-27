@@ -1,0 +1,10 @@
+[Unit]
+Description=NurVoice Connect: watch the proxy's certificate for the Connect domain
+
+[Path]
+# install.sh puts the host's NVC_CERT_FILE here
+PathChanged=@NVC_CERT_FILE@
+Unit=nurvoice-connect-cert.service
+
+[Install]
+WantedBy=multi-user.target

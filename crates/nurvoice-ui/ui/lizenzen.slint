@@ -1,0 +1,138 @@
+// The settings page "lizenzen": NurVoice's own license, the speech models
+// with license and attribution (CC-BY wants the maker named), the bundled
+// fonts and the libraries compiled into the programs, grouped by license.
+// The state lives in the global `Lizenzen`; src/lizenzen.rs fills it.
+
+import { T, Label, Leise, Abschnitt } from "bausteine.slint";
+
+// one entry: a model, a font or a group of libraries
+export struct LizenzZeile {
+    name: string,
+    // SPDX expression ("CC-BY-4.0", "MIT OR Apache-2.0")
+    lizenz: string,
+    // who made it and where it comes from; for a library group the crate names
+    text: string,
+}
+
+export global Lizenzen {
+    in property <string> version;
+    in property <[LizenzZeile]> modelle;
+    in property <[LizenzZeile]> schriften;
+    in property <[LizenzZeile]> bibliotheken;
+    // the file with every license text next to the programs; "" when it is not there
+    in property <string> datei;
+    callback datei-oeffnen();
+}
+
+component Zeile inherits VerticalLayout {
+    in property <LizenzZeile> e;
+    in property <bool> trenner: true;
+    HorizontalLayout {
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: 24px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+            spacing: 4px;
+            Text {
+                text: root.e.name;
+                font-size: T.s-text;
+                font-weight: 350;
+                color: T.ink;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: root.e.text;
+                font-size: T.s-fein;
+                color: T.faint;
+                wrap: word-wrap;
+            }
+        }
+
+        Label {
+            horizontal-stretch: 0;
+            vertical-alignment: top;
+            text: root.e.lizenz;
+            color: T.ink;
+        }
+    }
+
+    if root.trenner: Rectangle {
+        height: 1px;
+        background: T.rule;
+    }
+}
+
+export component LizenzenSeite inherits VerticalLayout {
+    Abschnitt {
+        titel: @tr("NURVOICE");
+        erster: true;
+        Zeile {
+            e: {
+                name: @tr("nurvoice {}", Lizenzen.version),
+                lizenz: "GPL-3.0-or-later",
+                text: @tr("free software: you may use, change and pass it on under the GNU General Public License, version 3 or later. it comes without any warranty. source code: github.com/NurRobin/NurVoice"),
+            };
+            trenner: false;
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("SPEECH MODELS");
+        HorizontalLayout {
+            padding-top: 12px;
+            Text {
+                text: @tr("downloaded separately from hugging face; each keeps its own license. nurvoice does not change them.");
+                font-size: T.s-fein;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+        }
+
+        for e[i] in Lizenzen.modelle: Zeile {
+            e: e;
+            trenner: i < Lizenzen.modelle.length - 1;
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("FONTS");
+        for e[i] in Lizenzen.schriften: Zeile {
+            e: e;
+            trenner: i < Lizenzen.schriften.length - 1;
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("LIBRARIES");
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 6px;
+            spacing: 24px;
+            Text {
+                horizontal-stretch: 1;
+                text: Lizenzen.datei != "" ? @tr("compiled into the programs. the full license texts with their copyright notices: {}", Lizenzen.datei) : @tr("compiled into the programs. the full license texts with their copyright notices are in THIRD-PARTY-LICENSES.md next to the programs.");
+                font-size: T.s-fein;
+                color: T.muted;
+                wrap: word-wrap;
+            }
+
+            if Lizenzen.datei != "": VerticalLayout {
+                alignment: start;
+                Leise {
+                    text: @tr("OPEN");
+                    clicked => {
+                        Lizenzen.datei-oeffnen();
+                    }
+                }
+            }
+        }
+
+        for e[i] in Lizenzen.bibliotheken: Zeile {
+            e: e;
+            trenner: i < Lizenzen.bibliotheken.length - 1;
+        }
+    }
+}

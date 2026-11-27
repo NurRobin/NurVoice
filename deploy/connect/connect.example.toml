@@ -1,0 +1,84 @@
+# NurVoice Connect, example configuration (no secrets in here).
+# Copy to connect.toml next to docker-compose.yml and adjust.
+# Check it with:  nurvoice-connect --config connect.toml --check
+
+# HTTP API for push (and the bridge). TLS comes from the reverse proxy in
+# front of the container.
+listen = "0.0.0.0:8080"
+data_dir = "/var/lib/nurvoice-connect"
+# Rate limits count the address of the TCP peer. Behind a reverse proxy
+# that appends X-Forwarded-For, trust the header, but only on connections
+# from the proxy's addresses as this service sees them (with Docker's
+# published ports: the gateway of the container network). The service
+# refuses to start with trust and no trusted_proxies.
+# Behind a proxy WITHOUT this, every client arrives from the proxy's one
+# address and shares one limit: a single client can use it up for all.
+trust_forwarded_for = false
+#trusted_proxies = ["172.30.0.1/32"]
+
+[limits]
+per_ip_per_minute = 120
+per_ip_burst = 60
+
+[push]
+enabled = true
+limit_per_hour = 60
+burst = 10
+register_per_ip_per_hour = 30
+# Bundle ids this gateway serves; empty serves any.
+topics = []
+
+# Without this section push runs in "disabled" mode: registrations and wakes
+# are accepted, nothing is sent, the log says what would have gone out.
+# The key file is mounted as a Docker secret, never copied into the image.
+#[push.apns]
+#key_path = "/run/secrets/apns_key.p8"
+#key_id = "ABCDE12345"
+#team_id = "TEAMID1234"
+
+[attest]
+# off | log | require
+mode = "off"
+app_ids = []
+allow_development = false
+
+[relay]
+enabled = true
+# Plain HTTP behind the reverse proxy (WebSocket upgrade on /relay).
+http_bind = "[::]:3340"
+access = "everyone"
+endpoints = []
+max_clients = 10000
+max_connections_per_endpoint = 4
+rx_bytes_per_second = 2097152
+rx_burst_bytes = 8388608
+
+# Terminate TLS in the relay itself instead (needed for QUIC address
+# discovery on UDP):
+#quic_bind = "[::]:7842"
+#[relay.tls]
+#mode = "letsencrypt"
+#https_bind = "[::]:443"
+#hostnames = ["relay.example.org"]
+#contact = "ops@example.org"
+#cache_dir = "/var/lib/nurvoice-connect/acme"
+
+[bridge]
+# Mailboxes for background uploads from phones without a direct route;
+# off by default, stores ciphertext only.
+enabled = false
+max_object_bytes = 536870912
+max_mailbox_bytes = 2147483648
+max_total_bytes = 21474836480
+ttl_hours = 72
+max_waiters = 1024
+# uploads streaming in at once, in total and per client address
+max_uploads = 64
+max_uploads_per_ip = 4
+# after the grace period an upload must average at least this rate
+min_upload_bytes_per_second = 8192
+upload_grace_secs = 30
+# what one client address may store within ttl_hours (deletes do not give
+# it back; each object counts at least 256 KiB): uploads are anonymous, so
+# this keeps one source from filling max_total_bytes
+max_bytes_per_ip = 2147483648

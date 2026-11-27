@@ -1,0 +1,12 @@
+[
+ "Tomorrow we need to compare the shipping costs for the garden furniture and pick one of the three offers.",
+ "Could you check whether the backup server is still running? I think the health check reports a timeout.",
+ "We should put the new search behind a feature flag and roll it out to everyone next week.",
+ "Remind me to shut down the computer tonight, but only after all the backups have finished.",
+ "Okay, the main problem is that the connection drops, and then the client does not reconnect cleanly.",
+ "The second screen of the onboarding is basically empty, so we have to fill it before the release.",
+ "After lunch I want to write a short summary of the workshop and send the action items to the team.",
+ "The new release is almost ready, but the build pipeline is still red because one unit test keeps failing.",
+ "Please move the dentist appointment from Tuesday to Thursday morning and let me know if that works.",
+ "Let us deploy the update tonight, but please keep a rollback plan in case the database migration fails."
+]

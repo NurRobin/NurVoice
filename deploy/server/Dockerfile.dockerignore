@@ -1,0 +1,13 @@
+# Build context is the repository root; only sources are needed
+# (assets/sounds is compiled into nurvoice-base).
+target
+**/target
+# hidden directories: git metadata, local tool state
+.*
+dist
+spikes
+docs
+packaging
+tests
+assets/*
+!assets/sounds

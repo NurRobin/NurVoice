@@ -1,0 +1,46 @@
+Voice test set: ten English sentences (sentences.json) as wav/s00.wav ...
+wav/s09.wav, 16 kHz mono, 16 bit, 5 to 7.5 s each. Used by tests/e2e-daemon.sh,
+tests/e2e-gpu-idle.sh and asr-bench; e2e.env names the language and the words
+the e2e tests look for.
+
+Synthetic speech, no recording of a person: generated on 2026-11-14 with
+scripts/voice-set.py through kokoro-onnx 0.6.1 (MIT) and the Kokoro-82M
+text-to-speech model (hexgrad/Kokoro-82M, Apache-2.0; model-files-v1.0:
+kokoro-v1.0.onnx sha256 7d5df8ec..., voices-v1.0.bin sha256 bca610b8...),
+voices af_heart, am_michael, bf_emma and bm_george, speed 1.0, then with ffmpeg
+silence trimmed, 0.3 s lead-in, 0.4 s tail, 16 kHz mono s16.
+
+To regenerate (needs network once for the model files, then runs offline):
+  mkdir -p /tmp/kokoro && cd /tmp/kokoro
+  curl -LO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx
+  curl -LO https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin
+  uv venv venv && VIRTUAL_ENV=$PWD/venv uv pip install kokoro-onnx==0.6.1 soundfile
+  venv/bin/python -I <repo>/scripts/voice-set.py /tmp/kokoro <repo>/tests/voice
+
+Own recordings work the same way: a directory with wav/sNN.wav and
+sentences.json (and an e2e.env when the expected words differ), passed as the
+first argument or as NURVOICE_VOICE_DIR.
+
+Conversation set for the diarization measurement: dialogs.json is
+the whole recipe (voices, 30 sentences per language, seed, gaps, overlap);
+scripts/dialog-set.py turns it into 16 conversations, de and en with 2, 3, 4
+and 5 voices, each once without and once with overlapping turns (40 % of the
+turns start 0.4 to 1.5 s early), 40 to 145 s each, 16 kHz mono, plus the
+reference RTTM and manifest.json. Nothing of it is committed; it is
+regenerated into a cache directory:
+  C=~/.cache/nurvoice-diar
+  English: Kokoro-82M as above (kokoro/kokoro-v1.0.onnx, voices-v1.0.bin),
+    voices am_michael, af_heart, bm_george, bf_emma, am_adam.
+  German: Piper voices from rhasspy/piper-voices (piper/<name>.onnx and
+    .onnx.json from huggingface.co/rhasspy/piper-voices/resolve/main/de/de_DE/...):
+    de_DE-thorsten-medium (Thorsten-Voice, CC0), de_DE-kerstin-medium (CC0),
+    de_DE-mls-medium speakers 16, 15 and 0 (Multilingual LibriSpeech, CC-BY-4.0).
+  uv venv $C/tts/venv && VIRTUAL_ENV=$C/tts/venv uv pip install kokoro-onnx==0.6.1 piper-tts==1.3.0 soundfile numpy
+  flock /tmp/ml-heavy.lock $C/tts/venv/bin/python -I scripts/dialog-set.py $C/tts $C/set
+Then the measurement (models under $C/models: sherpa/ with
+sherpa-onnx-pyannote-segmentation-3-0/model.onnx and the 3D-Speaker embedding
+models from the sherpa-onnx releases speaker-segmentation-models and
+speaker-recongition-models; sortformer/diar_streaming_sortformer_4spk-v2.onnx
+from huggingface.co/altunenes/parakeet-rs):
+  cargo build --release -p nurvoice-diar --features bench
+  flock /tmp/ml-heavy.lock target/release/diar-bench $C/set

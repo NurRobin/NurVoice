@@ -1,0 +1,353 @@
+// New versions (src/update.rs): one line above the list when a newer version
+// is out, and the settings page "updates": channel, the versions of the
+// channel, update now, and whether the app looks by itself (off, notify,
+// install automatically). The app asks the release page only when the user
+// said yes, or for a click on CHECK NOW.
+
+import { T, Label, Led, Leise, Optionen, EZeile, Abschnitt } from "bausteine.slint";
+
+// one published version in the list of the page
+export struct UpdVersion {
+    version: string,
+    // "neu" newer than this program, "jetzt" this one, "alt" older
+    art: string,
+    // the rolling dev build
+    dev: bool,
+}
+
+export global Neuheit {
+    // the newer version the line names; "" hides the line
+    in property <string> version;
+    // its release page
+    in property <string> seite;
+    // the version this program is
+    in property <string> eigene;
+    // installed from a package or from source: the page shows the command
+    // that updates it instead of installing
+    in property <bool> paket;
+    // the line in the list may install with one click (setup, AppImage)
+    in property <bool> kann;
+    // update_check is on
+    in property <bool> an;
+    // the sentence under the mode
+    in property <string> zustand;
+    // what this installation is and how it updates ("windows setup", ...)
+    in property <string> art;
+    // the command for package and source installations; "" otherwise
+    in property <string> befehl;
+    // CHECK NOW runs; what it found ("" before)
+    in property <bool> sucht;
+    in property <string> ergebnis;
+    // 0 stable, 1 beta, 2 dev
+    in property <int> kanal;
+    // 0 off, 1 notify, 2 automatic
+    in property <int> modus;
+    // the versions of the channel, newest first; empty until looked
+    in property <[UpdVersion]> versionen;
+    // an update runs: what it does, how far (0..1, -1 unknown)
+    in property <bool> laeuft;
+    in property <string> schritt;
+    in property <float> fortschritt: -1;
+    in property <string> fehler;
+    // the failed installation can be tried again
+    in property <bool> erneut;
+    // index into versionen of an older version that waits for "go back"; -1 none
+    in property <int> zurueck: -1;
+
+    callback seite-oeffnen();
+    callback wegklicken();
+    callback jetzt();
+    callback kanal-waehlen(int);
+    callback modus-waehlen(int);
+    // installs versionen[i]; an older one asks first (zurueck)
+    callback installieren(int);
+    callback zurueck-bestaetigen();
+    callback zurueck-abbrechen();
+    // the newest newer version of the channel
+    callback aktualisieren();
+    callback abbrechen();
+    callback erneut-versuchen();
+    callback befehl-kopieren();
+}
+
+// the line between the list's header and the list
+export component NeuheitZeile inherits HorizontalLayout {
+    height: 40px;
+    padding-left: 48px;
+    padding-right: 48px;
+    spacing: 14px;
+    VerticalLayout {
+        alignment: center;
+        Led {
+            farbe: T.signal;
+        }
+    }
+
+    Text {
+        horizontal-stretch: 0;
+        text: Neuheit.laeuft ? Neuheit.schritt : @tr("nurvoice {} is out.", Neuheit.version);
+        font-size: T.s-klein;
+        color: T.ink;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+
+    if Neuheit.kann && !Neuheit.laeuft: Leise {
+        text: @tr("UPDATE NOW");
+        clicked => {
+            Neuheit.aktualisieren();
+        }
+    }
+    if Neuheit.seite != "" && !Neuheit.laeuft: Leise {
+        text: @tr("RELEASE PAGE");
+        clicked => {
+            Neuheit.seite-oeffnen();
+        }
+    }
+    if !Neuheit.laeuft: Leise {
+        text: @tr("DISMISS");
+        clicked => {
+            Neuheit.wegklicken();
+        }
+    }
+}
+
+// a bar that fills from the left; under 0 a walking light instead
+component Balken inherits Rectangle {
+    in property <float> wert;
+    height: 4px;
+    background: T.sunken;
+    if root.wert >= 0: Rectangle {
+        x: 0;
+        width: parent.width * min(1, root.wert);
+        background: T.signal;
+    }
+}
+
+// one version of the channel: number, what it is to this program, the action
+component VersionZeile inherits VerticalLayout {
+    in property <UpdVersion> v;
+    in property <int> nr;
+    in property <bool> letzte;
+    HorizontalLayout {
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: root.v.art == "jetzt" ? T.gruen : root.v.art == "neu" ? T.signal : transparent;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 0;
+            text: root.v.version;
+            font-size: T.s-klein;
+            color: T.ink;
+            vertical-alignment: center;
+        }
+
+        Label {
+            text: root.v.art == "jetzt" ? @tr("INSTALLED") : root.v.art == "neu" ? @tr("NEWER") : @tr("OLDER");
+            color: T.faint;
+            vertical-alignment: center;
+        }
+
+        if root.v.dev: Label {
+            text: @tr("DEV BUILD");
+            color: T.faint;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        if root.v.art != "jetzt" && !Neuheit.paket: Leise {
+            text: root.v.art == "neu" ? @tr("INSTALL") : @tr("GO BACK");
+            enabled: !Neuheit.laeuft;
+            clicked => {
+                Neuheit.installieren(root.nr);
+            }
+        }
+    }
+
+    if !root.letzte: Rectangle {
+        height: 1px;
+        background: T.rule;
+    }
+}
+
+// the settings page "updates"
+export component NeuheitSeite inherits VerticalLayout {
+    Abschnitt {
+        titel: @tr("THIS VERSION");
+        erster: true;
+        EZeile {
+            titel: Neuheit.eigene;
+            hinweis: Neuheit.art;
+            trenner: Neuheit.befehl != "";
+        }
+
+        if Neuheit.befehl != "": EZeile {
+            titel: @tr("update with");
+            hinweis: Neuheit.befehl;
+            trenner: false;
+            Leise {
+                text: @tr("COPY");
+                clicked => {
+                    Neuheit.befehl-kopieren();
+                }
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("NEW VERSIONS");
+        EZeile {
+            titel: @tr("channel");
+            schluessel: "update_channel";
+            hinweis: Neuheit.kanal == 0 ? @tr("finished releases only.") : Neuheit.kanal == 1 ? @tr("also release candidates and betas before a release.") : @tr("every build of the main branch: newest, least tested.");
+            Optionen {
+                optionen: [@tr("STABLE"), @tr("BETA"), @tr("DEV")];
+                gewaehlt: Neuheit.kanal;
+                enabled: !Neuheit.laeuft;
+                waehlen(i) => {
+                    Neuheit.kanal-waehlen(i);
+                }
+            }
+        }
+
+        EZeile {
+            titel: @tr("look by itself");
+            schluessel: "update_check";
+            hinweis: Neuheit.zustand;
+            trenner: !Neuheit.paket;
+            Optionen {
+                // a package installation only notifies; its system installs
+                optionen: Neuheit.paket ? [@tr("OFF"), @tr("NOTIFY")] : [@tr("OFF"), @tr("NOTIFY"), @tr("AUTOMATIC")];
+                gewaehlt: Neuheit.modus;
+                waehlen(i) => {
+                    Neuheit.modus-waehlen(i);
+                }
+            }
+        }
+
+        EZeile {
+            titel: @tr("look now");
+            hinweis: Neuheit.sucht ? @tr("looking…") : Neuheit.ergebnis != "" ? Neuheit.ergebnis : @tr("one request to the release page, also while it is off.");
+            trenner: Neuheit.versionen.length > 0 || Neuheit.laeuft || Neuheit.fehler != "";
+            HorizontalLayout {
+                spacing: 20px;
+                if Neuheit.kann && !Neuheit.laeuft && Neuheit.version != "": Leise {
+                    text: @tr("UPDATE NOW");
+                    clicked => {
+                        Neuheit.aktualisieren();
+                    }
+                }
+                Leise {
+                    text: @tr("CHECK NOW");
+                    enabled: !Neuheit.sucht && !Neuheit.laeuft;
+                    clicked => {
+                        Neuheit.jetzt();
+                    }
+                }
+            }
+        }
+
+        if Neuheit.laeuft: VerticalLayout {
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 14px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: Neuheit.schritt;
+                    font-size: T.s-klein;
+                    color: T.ink;
+                    wrap: word-wrap;
+                }
+
+                Leise {
+                    text: @tr("CANCEL");
+                    clicked => {
+                        Neuheit.abbrechen();
+                    }
+                }
+            }
+
+            Balken {
+                wert: Neuheit.fortschritt;
+            }
+        }
+
+        if Neuheit.fehler != "" && !Neuheit.laeuft: HorizontalLayout {
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Led {
+                    farbe: T.signal;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: Neuheit.fehler;
+                font-size: T.s-fein;
+                color: T.ink;
+                wrap: word-wrap;
+            }
+
+            if Neuheit.erneut: Leise {
+                horizontal-stretch: 0;
+                text: @tr("AGAIN");
+                clicked => {
+                    Neuheit.erneut-versuchen();
+                }
+            }
+        }
+
+        if Neuheit.zurueck >= 0: VerticalLayout {
+            padding-top: 14px;
+            padding-bottom: 14px;
+            spacing: 10px;
+            Text {
+                text: @tr("go back to {}? an older version may not read what a newer one wrote into the settings or the archive. your recordings stay.", Neuheit.versionen[Neuheit.zurueck].version);
+                font-size: T.s-fein;
+                color: T.ink;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 20px;
+                Leise {
+                    text: @tr("CANCEL");
+                    clicked => {
+                        Neuheit.zurueck-abbrechen();
+                    }
+                }
+
+                Leise {
+                    text: @tr("GO BACK");
+                    warnend: true;
+                    clicked => {
+                        Neuheit.zurueck-bestaetigen();
+                    }
+                }
+            }
+        }
+
+        for v[i] in Neuheit.versionen: VersionZeile {
+            v: v;
+            nr: i;
+            letzte: i == Neuheit.versionen.length - 1;
+        }
+    }
+}

@@ -1,0 +1,49 @@
+# Example systemd unit for a NurVoice headless server on a VM.
+#   install -m755 nurvoice-server nurvoice-asr-cpu /usr/lib/nurvoice/
+#   install -Dm640 server.toml /etc/nurvoice-server/server.toml
+#   cp nurvoice-server.service /etc/systemd/system/ && systemctl enable --now nurvoice-server
+# Pairing link for a client:
+#   sudo -u nurvoice-server /usr/lib/nurvoice/nurvoice-server --config /etc/nurvoice-server/server.toml --ticket phone
+# (with DynamicUser: systemd-run -p DynamicUser=yes -p StateDirectory=nurvoice-server ...)
+
+[Unit]
+Description=NurVoice headless server (worker, router, cache)
+Documentation=file:///etc/nurvoice-server/server.toml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/nurvoice/nurvoice-server --config /etc/nurvoice-server/server.toml
+DynamicUser=yes
+# data_dir = "/var/lib/nurvoice-server" in server.toml
+StateDirectory=nurvoice-server
+StateDirectoryMode=0700
+ConfigurationDirectory=nurvoice-server
+Restart=on-failure
+RestartSec=5
+
+# The worker's budget on a 4 GB VM; the model leaves memory after
+# unload_after_secs without jobs.
+MemoryHigh=800M
+MemoryMax=1200M
+# Transcription is background work.
+Nice=5
+CPUWeight=50
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1248 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: nurvoice-ui\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "WAITING"
+msgstr "WARTET"
+
+msgid "NEWEST FIRST"
+msgstr "NEUESTE ZUERST"
+
+msgid "READY"
+msgstr "BEREIT"
+
+msgid "RECORDING"
+msgstr "AUFNAHME"
+
+msgid "recording."
+msgstr "aufnahme."
+
+msgid "MICROPHONE"
+msgstr "MIKROFON"
+
+msgid "microphone."
+msgstr "mikrofon."
+
+msgid "RECOGNITION"
+msgstr "ERKENNUNG"
+
+msgid "recognition."
+msgstr "erkennung."
+
+msgid "MODELS"
+msgstr "MODELLE"
+
+msgid "models."
+msgstr "modelle."
+
+msgid "AI"
+msgstr "KI"
+
+msgid "ai for notes."
+msgstr "ki für notizen."
+
+msgid "SOUND"
+msgstr "KLANG"
+
+msgid "sound."
+msgstr "klang."
+
+msgid "DISPLAY"
+msgstr "ANZEIGE"
+
+msgid "display."
+msgstr "anzeige."
+
+msgid "SERVICE"
+msgstr "DIENST"
+
+msgid "service."
+msgstr "dienst."
+
+msgid "RECORDINGS"
+msgstr "AUFNAHMEN"
+
+msgid "SNIPPETS"
+msgstr "SCHNIPSEL"
+
+msgid "NOTES"
+msgstr "NOTIZEN"
+
+msgid "START"
+msgstr "STARTEN"
+
+msgid "SETTINGS"
+msgstr "EINSTELLUNGEN"
+
+msgid "LIGHT"
+msgstr "HELL"
+
+msgid "DARK"
+msgstr "DUNKEL"
+
+msgid "search."
+msgstr "suchen."
+
+msgid "+ NEW NOTE"
+msgstr "+ NEUE NOTIZ"
+
+msgid "nothing found."
+msgstr "nichts gefunden."
+
+msgid "RESET"
+msgstr "ZURÜCKSETZEN"
+
+msgid "no snippets yet."
+msgstr "noch kein schnipsel."
+
+msgid "no notes yet."
+msgstr "noch keine notiz."
+
+msgid "no recordings yet."
+msgstr "noch keine aufnahme."
+
+msgid "← BACK"
+msgstr "← ZURÜCK"
+
+msgid "‹ PREVIOUS"
+msgstr "‹ VORIGE"
+
+msgid "NEXT ›"
+msgstr "NÄCHSTE ›"
+
+msgid "OVERVIEW"
+msgstr "ÜBERBLICK"
+
+msgid "TRANSCRIPT"
+msgstr "TRANSKRIPT"
+
+msgid "NOTE"
+msgstr "NOTIZ"
+
+msgid "AI QUEUED"
+msgstr "KI WARTET"
+
+msgid "AI SUMMARIZING … {}"
+msgstr "KI FASST ZUSAMMEN … {}"
+
+msgid "BY AI"
+msgstr "VON DER KI"
+
+msgid "AI ERROR"
+msgstr "KI-FEHLER"
+
+msgid "TASKS"
+msgstr "AUFGABEN"
+
+msgid "OPEN QUESTIONS"
+msgstr "OFFENE FRAGEN"
+
+msgid "SUMMARIZE AGAIN"
+msgstr "NEU ZUSAMMENFASSEN"
+
+msgid "SUMMARIZING"
+msgstr "WIRD ZUSAMMENGEFASST"
+
+msgid "To this recording's note"
+msgstr "Zur Notiz dieser Aufnahme"
+
+msgid "To a new note"
+msgstr "In neue Notiz"
+
+msgid "Copy"
+msgstr "Kopieren"
+
+msgid "WITH MODEL"
+msgstr "MIT MODELL"
+
+msgid "VERSIONS"
+msgstr "FASSUNGEN"
+
+msgid "first line is the title."
+msgstr "erste zeile ist der titel."
+
+msgid "your note. quote by right-clicking the transcript."
+msgstr "eigene notiz. zitate per rechtsklick im transkript."
+
+msgid "STOP"
+msgstr "STOPP"
+
+msgid "PLAY"
+msgstr "PLAY"
+
+msgid "from the start"
+msgstr "von vorn"
+
+msgid "COPY"
+msgstr "KOPIEREN"
+
+msgid "with times"
+msgstr "mit zeit"
+
+msgid "COPIED"
+msgstr "KOPIERT"
+
+msgid "HOW TO"
+msgstr "ANLEITUNG"
+
+msgid "SHORTCUTS"
+msgstr "TASTENKÜRZEL"
+
+msgid "SNIPPET"
+msgstr "SCHNIPSEL"
+
+msgid "paste directly"
+msgstr "direkt einfügen"
+
+msgid "the text always lands in the clipboard too."
+msgstr "der text landet immer auch in der zwischenablage."
+
+msgid "paste with"
+msgstr "einfügen mit"
+
+msgid "terminals usually need ctrl+shift+v."
+msgstr "terminals brauchen meist strg+shift+v."
+
+msgid "CTRL+V"
+msgstr "STRG+V"
+
+msgid "CTRL+SHIFT+V"
+msgstr "STRG+SHIFT+V"
+
+msgid "SHIFT+INSERT"
+msgstr "SHIFT+EINFG"
+
+msgid "MEMO"
+msgstr "MEMO"
+
+msgid "memo to the clipboard"
+msgstr "memo in die zwischenablage"
+
+msgid "only memos transcribed right away."
+msgstr "nur memos, die sofort transkribiert werden."
+
+msgid "INPUT"
+msgstr "EINGANG"
+
+msgid "microphone"
+msgstr "mikrofon"
+
+msgid "SIGNAL"
+msgstr "SIGNAL"
+
+msgid "gain"
+msgstr "verstärkung"
+
+msgid "OFF"
+msgstr "AUS"
+
+msgid "noise suppression"
+msgstr "rauschunterdrückung"
+
+msgid "CHECK"
+msgstr "TEST"
+
+msgid "microphone test"
+msgstr "mikrofontest"
+
+msgid "say a sentence."
+msgstr "sprich einen satz."
+
+msgid "recognizing …"
+msgstr "wird erkannt …"
+
+msgid "LISTEN"
+msgstr "ANHÖREN"
+
+msgid "TEST"
+msgstr "TESTEN"
+
+msgid "AGAIN"
+msgstr "NOCHMAL"
+
+msgid "LANGUAGE"
+msgstr "SPRACHE"
+
+msgid "language"
+msgstr "sprache"
+
+msgid "OWN WORDS"
+msgstr "EIGENE WÖRTER"
+
+msgid "LONG RECORDINGS"
+msgstr "LANGE AUFNAHMEN"
+
+msgid "transcribe right away up to"
+msgstr "sofort transkribieren bis"
+
+msgid "longer ones wait until the graphics card is free."
+msgstr "längere warten, bis die grafikkarte frei ist."
+
+msgid "ALWAYS"
+msgstr "IMMER"
+
+msgid "free graphics memory"
+msgstr "freier grafikspeicher"
+
+msgid "0.5 GB"
+msgstr "0,5 GB"
+
+msgid "SPEECH MODEL"
+msgstr "SPRACHMODELL"
+
+msgid "model"
+msgstr "modell"
+
+msgid "OPEN FOLDER"
+msgstr "ORDNER ÖFFNEN"
+
+msgid "GRAPHICS CARD"
+msgstr "GRAFIKKARTE"
+
+msgid "graphics card via vulkan"
+msgstr "grafikkarte über vulkan"
+
+msgid "parakeet, canary and cohere on the graphics card"
+msgstr "parakeet, canary und cohere auf der grafikkarte"
+
+msgid "SUMMARIES"
+msgstr "ZUSAMMENFASSUNGEN"
+
+msgid "FEEDBACK"
+msgstr "RÜCKMELDUNG"
+
+msgid "volume"
+msgstr "lautstärke"
+
+msgid "LOW"
+msgstr "LEISE"
+
+msgid "MEDIUM"
+msgstr "MITTEL"
+
+msgid "HIGH"
+msgstr "LAUT"
+
+msgid "NOTICES"
+msgstr "HINWEISE"
+
+msgid "recording indicator"
+msgstr "aufnahme-anzeige"
+
+msgid "tray symbol"
+msgstr "tray-symbol"
+
+msgid "notifications"
+msgstr "mitteilungen"
+
+msgid "MOTION"
+msgstr "BEWEGUNG"
+
+msgid "reduce motion"
+msgstr "weniger bewegung"
+
+msgid "BACKGROUND"
+msgstr "HINTERGRUND"
+
+msgid "start at login"
+msgstr "beim anmelden starten"
+
+msgid "service"
+msgstr "dienst"
+
+msgid "RESTART"
+msgstr "NEU STARTEN"
+
+msgid "SETUP"
+msgstr "EINRICHTUNG"
+
+msgid "guided setup"
+msgstr "einrichtungs-assistent"
+
+msgid "{} WAITING"
+msgstr "{} WARTET"
+
+msgid "To note “{}”"
+msgstr "In Notiz „{}“"
+
+msgid "“{}”"
+msgstr "„{}“"
+
+msgid "this much has to be free. {}"
+msgstr "so viel muss frei sein. {}"
+
+msgid "CANCEL"
+msgstr "ABBRECHEN"
+
+msgid "welcome to nurvoice."
+msgstr "willkommen bei nurvoice."
+
+msgid "snippet"
+msgstr "schnipsel"
+
+msgid "memo"
+msgstr "memo"
+
+msgid "conversation"
+msgstr "gespräch"
+
+msgid "where things are."
+msgstr "wo was liegt."
+
+msgid "IN THE APP"
+msgstr "IN DER APP"
+
+msgid "recordings"
+msgstr "aufnahmen"
+
+msgid "memos and conversations."
+msgstr "memos und gespräche."
+
+msgid "all snippets."
+msgstr "alle schnipsel."
+
+msgid "notes"
+msgstr "notizen"
+
+msgid "your own texts with quotes."
+msgstr "eigene texte mit zitaten."
+
+msgid "settings"
+msgstr "einstellungen"
+
+msgid "also with the comma key."
+msgstr "auch mit der komma-taste."
+
+msgid "shortcuts work with the window closed too."
+msgstr "die kürzel wirken auch bei geschlossenem fenster."
+
+msgid "the speech model."
+msgstr "das sprachmodell."
+
+msgid "RECOMMENDED"
+msgstr "EMPFOHLEN"
+
+msgid "SELECTED"
+msgstr "GEWÄHLT"
+
+msgid "FEWER"
+msgstr "WENIGER"
+
+msgid "OTHER MODELS"
+msgstr "ANDERE MODELLE"
+
+msgid "the microphone."
+msgstr "das mikrofon."
+
+msgid "the service is not running: no microphone list, no test."
+msgstr "der dienst läuft nicht: keine mikrofonliste, kein test."
+
+msgid "record from"
+msgstr "aufnehmen von"
+
+msgid "the shortcuts."
+msgstr "die tastenkürzel."
+
+msgid "titles and summaries for memos and conversations. their transcripts go to an ai provider of your choice for that, snippets never."
+msgstr "titel und zusammenfassung für memos und gespräche. dafür gehen deren transkripte an einen ki-anbieter deiner wahl, schnipsel nie."
+
+msgid "DO YOU WANT THIS?"
+msgstr "MÖCHTEST DU DAS?"
+
+msgid "ai titles and summaries"
+msgstr "ki-titel und zusammenfassungen"
+
+msgid "NO, THANKS"
+msgstr "NEIN, DANKE"
+
+msgid "YES"
+msgstr "JA"
+
+msgid "your first snippet."
+msgstr "dein erster schnipsel."
+
+msgid "TRY IT"
+msgstr "AUSPROBIEREN"
+
+msgid "speak now."
+msgstr "sprich jetzt."
+
+msgid "ready."
+msgstr "bereit."
+
+msgid "stops by itself after 15 seconds."
+msgstr "endet nach 15 sekunden von selbst."
+
+msgid "RECORD"
+msgstr "AUFNEHMEN"
+
+msgid "SHOWN ONLY, NOT PASTED"
+msgstr "NUR ANGEZEIGT, NICHT EINGEFÜGT"
+
+msgid "all set."
+msgstr "alles bereit."
+
+msgid "SUMMARY"
+msgstr "ZUSAMMENFASSUNG"
+
+msgid "SKIP"
+msgstr "ÜBERSPRINGEN"
+
+msgid "DONE"
+msgstr "FERTIG"
+
+msgid "NEXT"
+msgstr "WEITER"
+
+msgid "SYSTEM"
+msgstr "SYSTEM"
+
+msgid "interface"
+msgstr "oberfläche"
+
+msgid "HIDE"
+msgstr "ZUKLAPPEN"
+
+msgid "LIST ({})"
+msgstr "LISTE ({})"
+
+msgid "DEFAULT"
+msgstr "STANDARD"
+
+msgid "sends the transcripts of memos and conversations to the provider. never snippets."
+msgstr "schickt die transkripte von memos und gesprächen an den anbieter. schnipsel nie."
+
+msgid "provider"
+msgstr "anbieter"
+
+msgid "type"
+msgstr "art"
+
+msgid "prompt and transcript on stdin, answer as json on stdout."
+msgstr "prompt und transkript auf stdin, antwort als json auf stdout."
+
+msgid "endpoint /v1/messages"
+msgstr "endpunkt /v1/messages"
+
+msgid "endpoint /v1/chat/completions"
+msgstr "endpunkt /v1/chat/completions"
+
+msgid "OPENAI-COMPATIBLE"
+msgstr "OPENAI-KOMPATIBEL"
+
+msgid "ANTHROPIC-COMPATIBLE"
+msgstr "ANTHROPIC-KOMPATIBEL"
+
+msgid "PROGRAM"
+msgstr "PROGRAMM"
+
+msgid "address"
+msgstr "adresse"
+
+msgid "program and arguments"
+msgstr "programm und argumente"
+
+msgid "started without a shell. {{model}} stands for the model."
+msgstr "ohne shell gestartet. {{model}} steht für das modell."
+
+msgid "e.g. claude"
+msgstr "z. b. claude"
+
+msgid "e.g. -p --output-format json --model {{model}}"
+msgstr "z. b. -p --output-format json --model {{model}}"
+
+msgid "api key"
+msgstr "api-key"
+
+msgid "paste key"
+msgstr "schlüssel einfügen"
+
+msgid "connection"
+msgstr "verbindung"
+
+msgid "LOADING …"
+msgstr "LÄDT …"
+
+msgid "LOAD MODELS"
+msgstr "MODELLE LADEN"
+
+msgid "SAMPLE TITLE · ANSWER IN {}"
+msgstr "BEISPIELTITEL · ANTWORT IN {}"
+
+msgid "TEST FAILED"
+msgstr "TEST FEHLGESCHLAGEN"
+
+msgid "model for titles"
+msgstr "modell für titel"
+
+msgid "a small model is enough."
+msgstr "ein kleines modell reicht."
+
+msgid "e.g. haiku"
+msgstr "z. b. haiku"
+
+msgid "e.g. claude-haiku-5-5"
+msgstr "z. b. claude-haiku-5-5"
+
+msgid "model for summaries"
+msgstr "modell für zusammenfassung"
+
+msgid "empty: the same as for titles."
+msgstr "leer: dasselbe wie für den titel."
+
+msgid "e.g. sonnet"
+msgstr "z. b. sonnet"
+
+msgid "e.g. claude-sonnet-5-5"
+msgstr "z. b. claude-sonnet-5-5"
+
+msgid "prompts"
+msgstr "prompts"
+
+msgid "{{language}} is your language, {{glossary}} your own words. the service adds the json format."
+msgstr "{{language}} ist deine sprache, {{glossary}} deine eigenen wörter. das json-format hängt der dienst an."
+
+msgid "COLLAPSE"
+msgstr "ZUKLAPPEN"
+
+msgid "EDIT"
+msgstr "BEARBEITEN"
+
+msgid "TITLE"
+msgstr "TITEL"
+
+msgid "summarize from"
+msgstr "zusammenfassen ab"
+
+msgid "shorter recordings only get a title."
+msgstr "kürzere aufnahmen bekommen nur einen titel."
+
+msgid "{} WORDS"
+msgstr "{} WÖRTER"
+
+msgid "NOT SAVED"
+msgstr "NICHT GESPEICHERT"
+
+msgid "DISCARD"
+msgstr "VERWERFEN"
+
+msgid "SAVING …"
+msgstr "SPEICHERT …"
+
+msgid "SAVE"
+msgstr "SPEICHERN"
+
+msgid "DELETE"
+msgstr "LÖSCHEN"
+
+msgid "wrong"
+msgstr "falsch"
+
+msgid "right"
+msgstr "richtig"
+
+msgid "ADD"
+msgstr "HINZUFÜGEN"
+
+msgid "NO KEYBOARD ACCESS"
+msgstr "KEINE TASTATURRECHTE"
+
+msgid "NO SPEECH MODEL"
+msgstr "KEIN SPRACHMODELL"
+
+msgid "speech model"
+msgstr "sprachmodell"
+
+msgid "NurVoice reads every key to recognize its shortcuts, and it creates keys to paste. Nothing of it leaves this computer."
+msgstr "NurVoice liest jede Taste, um seine Kürzel zu erkennen, und erzeugt Tasten zum Einfügen. Nichts davon verlässt diesen Rechner."
+
+msgid "Your user may not do that yet, so the shortcuts do nothing."
+msgstr "Dein Benutzer darf das noch nicht, deshalb tun die Kürzel nichts."
+
+msgid "SET UP"
+msgstr "EINRICHTEN"
+
+msgid "asks for an administrator password …"
+msgstr "fragt nach einem administrator-passwort …"
+
+msgid "done. the shortcuts work."
+msgstr "erledigt. die kürzel funktionieren."
+
+msgid "done. log out and back in once, then the shortcuts work."
+msgstr "erledigt. einmal ab- und wieder anmelden, dann funktionieren die kürzel."
+
+msgid "not set up: the password prompt was cancelled."
+msgstr "nicht eingerichtet: die passwortabfrage wurde abgebrochen."
+
+msgid "or run once in a terminal, then log out and back in:"
+msgstr "oder einmal im terminal ausführen, danach ab- und wieder anmelden:"
+
+msgid "keyboard access."
+msgstr "tastaturzugriff."
+
+msgid "KEYBOARD ACCESS"
+msgstr "TASTATURZUGRIFF"
+
+msgid "run once in a terminal, then log out and back in:"
+msgstr "einmal im terminal ausführen, danach ab- und wieder anmelden:"
+
+msgid "CLOSE"
+msgstr "SCHLIESSEN"
+
+msgid "SAVED"
+msgstr "GESPEICHERT"
+
+msgid "PRESS NOW …"
+msgstr "JETZT DRÜCKEN …"
+
+msgid "CHANGE"
+msgstr "ÄNDERN"
+
+msgid "HOLD"
+msgstr "HALTEN"
+
+msgid "TAP"
+msgstr "TIPPEN"
+
+msgid "2× TAP"
+msgstr "2× TIPPEN"
+
+msgid "preset"
+msgstr "vorlage"
+
+msgid "CUSTOM"
+msgstr "EIGENE"
+
+msgid "ACTIVE"
+msgstr "AKTIV"
+
+msgid "SIZE"
+msgstr "GRÖSSE"
+
+msgid "GRAPHICS MEMORY"
+msgstr "GRAFIKSPEICHER"
+
+msgid "LANGUAGES"
+msgstr "SPRACHEN"
+
+msgid "CAN"
+msgstr "KANN"
+
+msgid "STARTED, {}"
+msgstr "ANGEFANGEN, {}"
+
+msgid "REALLY DELETE?"
+msgstr "WIRKLICH LÖSCHEN?"
+
+msgid "RESUME"
+msgstr "WEITERLADEN"
+
+msgid "DOWNLOAD"
+msgstr "HERUNTERLADEN"
+
+msgid "COMING SOON"
+msgstr "KOMMT BALD"
+
+msgid "USE"
+msgstr "VERWENDEN"
+
+msgid "demonstrate"
+msgstr "vorführen"
+
+msgid "HOLD WHILE YOU SPEAK"
+msgstr "HALTEN, SOLANGE DU SPRICHST"
+
+msgid "TAP TWICE · ONCE ENDS"
+msgstr "ZWEIMAL TIPPEN · EINMAL BEENDET"
+
+msgid "TAP · AGAIN ENDS"
+msgstr "TIPPEN · NOCHMAL BEENDET"
+
+msgid "KEYS"
+msgstr "TASTEN"
+
+msgid "TEXT"
+msgstr "TEXT"
+
+msgid "ARCHIVE"
+msgstr "ARCHIV"
+
+msgid "PASTED"
+msgstr "EINGEFÜGT"
+
+msgid "ARCHIVED"
+msgstr "IM ARCHIV"
+
+msgid "CONVERSATION"
+msgstr "GESPRÄCH"
+
+msgid "conversation."
+msgstr "gespräch."
+
+msgid "SERVICE OFF"
+msgstr "DIENST AUS"
+
+msgid "SERVICE READY"
+msgstr "DIENST BEREIT"
+
+msgid "OTHER SIDE"
+msgstr "GEGENSEITE"
+
+msgid "NAMES"
+msgstr "NAMEN"
+
+msgid "RECENTLY"
+msgstr "ZULETZT"
+
+msgid "OK"
+msgstr "OK"
+
+msgid "SHORTCUT"
+msgstr "KÜRZEL"
+
+msgid "FORGET"
+msgstr "VERGESSEN"
+
+msgid "FORGET ALL"
+msgstr "ALLE VERGESSEN"
+
+msgid "Only record other people with their consent. The rules depend on where you are."
+msgstr "Nimm andere nur mit ihrem Einverständnis auf. Die Regeln hängen davon ab, wo du bist."
+
+msgid "a new source records from now on; what came before stays."
+msgstr "eine neue quelle nimmt ab jetzt auf; was davor war, bleibt."
+
+msgid "apps show up here while they play sound."
+msgstr "apps erscheinen hier, solange sie ton ausgeben."
+
+msgid "this system can only record the whole desktop."
+msgstr "dieses system kann nur den ganzen desktop aufnehmen."
+
+msgid "my name"
+msgstr "mein name"
+
+msgid "the microphone's name in the transcript."
+msgstr "der name des mikrofons im transkript."
+
+msgid "remembered names"
+msgstr "gemerkte namen"
+
+msgid "none yet. names are suggested again for the same source."
+msgstr "noch keine. namen werden für dieselbe quelle wieder vorgeschlagen."
+
+msgid "suggested again for the same source."
+msgstr "werden für dieselbe quelle wieder vorgeschlagen."
+
+msgid "other side"
+msgstr "gegenüber"
+
+msgid "several names with commas."
+msgstr "mehrere namen mit komma."
+
+msgid "that is you."
+msgstr "das bist du."
+
+msgid "sound comes from a loudspeaker. echo cancellation keeps it out of your track."
+msgstr "der ton kommt aus einem lautsprecher. die echo-unterdrückung hält ihn aus deiner spur."
+
+msgid "sound comes from a loudspeaker. headphones keep the other side out of your track."
+msgstr "der ton kommt aus einem lautsprecher. mit kopfhörern bleibt die gegenseite aus deiner spur."
+
+msgid "DATA"
+msgstr "DATEN"
+
+msgid "my data."
+msgstr "meine daten."
+
+msgid "STORAGE"
+msgstr "SPEICHERORTE"
+
+msgid "OPEN"
+msgstr "ÖFFNEN"
+
+msgid "WHAT LEAVES THIS COMPUTER"
+msgstr "WAS DEN RECHNER VERLÄSST"
+
+msgid "KEEP AUDIO"
+msgstr "AUDIO BEHALTEN"
+
+msgid "snippet audio"
+msgstr "audio der schnipsel"
+
+msgid "FOREVER"
+msgstr "IMMER"
+
+msgid "7 DAYS"
+msgstr "7 TAGE"
+
+msgid "30 DAYS"
+msgstr "30 TAGE"
+
+msgid "90 DAYS"
+msgstr "90 TAGE"
+
+msgid "REMEMBERED NAMES"
+msgstr "GEMERKTE NAMEN"
+
+msgid "EXPORT"
+msgstr "EXPORT"
+
+msgid "all recordings"
+msgstr "alle aufnahmen"
+
+msgid "as markdown notes with their audio, in a new folder. one recording: export in its sheet."
+msgstr "als markdown-notizen mit ihrem audio, in einem neuen ordner. eine aufnahme: export in ihrem blatt."
+
+msgid "EXPORTING …"
+msgstr "EXPORTIERT …"
+
+msgid "EXPORT ALL"
+msgstr "ALLE EXPORTIEREN"
+
+msgid "INTO"
+msgstr "NACH"
+
+msgid "DIAGNOSTICS"
+msgstr "DIAGNOSE"
+
+msgid "CRASH REPORT"
+msgstr "ABSTURZBERICHT"
+
+msgid "VIEW"
+msgstr "ANSEHEN"
+
+msgid "DISMISS"
+msgstr "VERWERFEN"
+
+msgid "diagnostics bundle"
+msgstr "diagnose-paket"
+
+msgid "a zip for passing on: version, system, status, settings without keys or replacements, the last log lines, crash reports, graphics card, microphones and models. never in it: audio, transcripts, notes, keys. nothing is sent; you pass the file on yourself."
+msgstr "ein zip zum weitergeben: version, system, status, einstellungen ohne schlüssel und ersetzungen, die letzten protokollzeilen, absturzberichte, grafikkarte, mikrofone und modelle. nie darin: audio, transkripte, notizen, schlüssel. nichts wird verschickt; die datei gibst du selbst weiter."
+
+msgid "SHOW"
+msgstr "ZEIGEN"
+
+msgid "delete all recordings"
+msgstr "alle aufnahmen löschen"
+
+msgid "into the trash, on your other devices too; their notes in the note folder go. settings and models stay."
+msgstr "in den papierkorb, auch auf deinen anderen geräten; ihre notizen im notizordner gehen. einstellungen und modelle bleiben."
+
+msgid "DELETE ALL …"
+msgstr "ALLES LÖSCHEN …"
+
+msgid "type {} to confirm."
+msgstr "zum bestätigen {} eintippen."
+
+msgid "+ TAGS"
+msgstr "+ TAGS"
+
+msgid "KEEP AS NOTE"
+msgstr "ALS NOTIZ BEHALTEN"
+
+msgid "NOTE FOLDER"
+msgstr "NOTIZORDNER"
+
+msgid "OPEN NOTE"
+msgstr "NOTIZ ÖFFNEN"
+
+msgid "SWITCHING …"
+msgstr "STELLT UM …"
+
+msgid "copy audio"
+msgstr "audio kopieren"
+
+msgid "memos and conversations as notes"
+msgstr "memos und gespräche als notizen"
+
+msgid "off: notes hold only text; the audio stays in the archive. applies to notes written from now on."
+msgstr "aus: notizen enthalten nur text; das audio bleibt im archiv. gilt für notizen, die ab jetzt geschrieben werden."
+
+msgid "one markdown file each with its audio; obsidian opens the folder as a vault. snippets only when you keep one as a note."
+msgstr "je eine markdown-datei mit ihrem audio; obsidian öffnet den ordner als vault. schnipsel nur, wenn du einen als notiz behältst."
+
+msgid "place"
+msgstr "ort"
+
+msgid "tags, separated by spaces. enter saves."
+msgstr "tags, durch leerzeichen getrennt. enter speichert."
+
+msgid "N STARTS A NEW NOTE"
+msgstr "N BEGINNT EINE NEUE NOTIZ"
+
+msgid "PEAK"
+msgstr "SPITZE"
+
+msgid "RECOGNIZING"
+msgstr "TRANSKRIBIERT …"
+
+msgid "input level"
+msgstr "eingangspegel"
+
+msgid "VERIFIED"
+msgstr "GEPRÜFT"
+
+msgid "SPEAKERS"
+msgstr "SPRECHER"
+
+msgid "Listen to {}"
+msgstr "{} anhören"
+
+msgid "nurvoice {} is out."
+msgstr "nurvoice {} ist erschienen."
+
+msgid "RELEASE PAGE"
+msgstr "VERSIONSSEITE"
+
+msgid "NEW VERSIONS"
+msgstr "NEUE VERSIONEN"
+
+
+msgid "look now"
+msgstr "jetzt nachsehen"
+
+msgid "looking…"
+msgstr "sieht nach …"
+
+msgid "one request to the release page, also while it is off."
+msgstr "eine anfrage an die versionsseite, auch wenn es aus ist."
+
+msgid "CHECK NOW"
+msgstr "JETZT NACHSEHEN"
+
+msgid "check for new versions?"
+msgstr "auf neue versionen prüfen?"
+
+msgid "when it starts, at most once a day, the app asks github for the newest version and tells you. it only installs by itself if you turn that on in the settings. github just sees your ip address."
+msgstr "beim start, höchstens einmal am tag, fragt die app github nach der neuesten version und sagt dir bescheid. von selbst installiert sie nur, wenn du das in den einstellungen einschaltest. github sieht dabei nur deine ip-adresse."
+
+msgid "LICENSES"
+msgstr "LIZENZEN"
+
+msgid "licenses."
+msgstr "lizenzen."
+
+msgid "LICENSE"
+msgstr "LIZENZ"
+
+msgid "BY"
+msgstr "VON"
+
+msgid "NURVOICE"
+msgstr "NURVOICE"
+
+msgid "nurvoice {}"
+msgstr "nurvoice {}"
+
+msgid "free software: you may use, change and pass it on under the GNU General Public License, version 3 or later. it comes without any warranty. source code: github.com/NurRobin/NurVoice"
+msgstr "freie software: du darfst sie nach der GNU General Public License, version 3 oder später, benutzen, ändern und weitergeben. sie kommt ohne jede gewährleistung. quelltext: github.com/NurRobin/NurVoice"
+
+msgid "SPEECH MODELS"
+msgstr "SPRACHMODELLE"
+
+msgid "downloaded separately from hugging face; each keeps its own license. nurvoice does not change them."
+msgstr "werden getrennt von hugging face geladen und behalten ihre eigene lizenz. nurvoice verändert sie nicht."
+
+msgid "FONTS"
+msgstr "SCHRIFTEN"
+
+msgid "LIBRARIES"
+msgstr "BIBLIOTHEKEN"
+
+msgid "compiled into the programs. the full license texts with their copyright notices: {}"
+msgstr "in die programme kompiliert. die vollständigen lizenztexte mit ihren urheberrechtsvermerken: {}"
+
+msgid "compiled into the programs. the full license texts with their copyright notices are in THIRD-PARTY-LICENSES.md next to the programs."
+msgstr "in die programme kompiliert. die vollständigen lizenztexte mit ihren urheberrechtsvermerken stehen in THIRD-PARTY-LICENSES.md neben den programmen."
+
+msgid "UPDATES"
+msgstr "UPDATES"
+
+msgid "updates."
+msgstr "updates."
+
+msgid "THIS VERSION"
+msgstr "DIESE VERSION"
+
+msgid "update with"
+msgstr "aktualisieren mit"
+
+msgid "channel"
+msgstr "kanal"
+
+msgid "finished releases only."
+msgstr "nur fertige versionen."
+
+msgid "also release candidates and betas before a release."
+msgstr "auch release-kandidaten und betas vor einer version."
+
+msgid "every build of the main branch: newest, least tested."
+msgstr "jeder build des hauptzweigs: am neuesten, am wenigsten getestet."
+
+msgid "STABLE"
+msgstr "STABIL"
+
+msgid "BETA"
+msgstr "BETA"
+
+msgid "DEV"
+msgstr "DEV"
+
+msgid "look by itself"
+msgstr "von selbst nachsehen"
+
+msgid "NOTIFY"
+msgstr "MELDEN"
+
+msgid "AUTOMATIC"
+msgstr "AUTOMATISCH"
+
+msgid "UPDATE NOW"
+msgstr "JETZT AKTUALISIEREN"
+
+msgid "INSTALLED"
+msgstr "INSTALLIERT"
+
+msgid "NEWER"
+msgstr "NEUER"
+
+msgid "OLDER"
+msgstr "ÄLTER"
+
+msgid "DEV BUILD"
+msgstr "DEV-BUILD"
+
+msgid "INSTALL"
+msgstr "INSTALLIEREN"
+
+msgid "GO BACK"
+msgstr "ZURÜCK"
+
+msgid "go back to {}? an older version may not read what a newer one wrote into the settings or the archive. your recordings stay."
+msgstr "zurück zu {}? eine ältere version liest womöglich nicht, was eine neuere in die einstellungen oder das archiv geschrieben hat. deine aufnahmen bleiben."
+
+msgid "feedback."
+msgstr "feedback."
+
+msgid "what is it about?"
+msgstr "worum geht es?"
+
+msgid "everything is read, nothing is collected automatically."
+msgstr "alles wird gelesen, nichts wird automatisch gesammelt."
+
+msgid "PROBLEM"
+msgstr "PROBLEM"
+
+msgid "IDEA OR PRAISE"
+msgstr "IDEE ODER LOB"
+
+msgid "what happened, and what did you expect? the steps that lead there help most."
+msgstr "was ist passiert, und was hättest du erwartet? am meisten helfen die schritte, die dahin führen."
+
+msgid "what would help you, what do you like, what bothers you?"
+msgstr "was würde dir helfen, was gefällt dir, was stört dich?"
+
+msgid "rather speak? click into the field and hold {}, as for any dictation."
+msgstr "lieber sprechen? klick ins feld und halte {}, wie bei jedem diktat."
+
+msgid "attach the diagnostics bundle"
+msgstr "diagnose-paket anhängen"
+
+msgid "version, system, settings without keys, the last log lines. no audio, no transcripts."
+msgstr "version, system, einstellungen ohne schlüssel, die letzten protokollzeilen. kein audio, keine transkripte."
+
+msgid "needs the service; start it in the top bar."
+msgstr "braucht den dienst; starte ihn oben in der leiste."
+
+msgid "goes along: {}, the diagnostics bundle."
+msgstr "geht mit: {}, das diagnose-paket."
+
+msgid "goes along: {}."
+msgstr "geht mit: {}."
+
+msgid "PREPARING …"
+msgstr "BEREITE VOR …"
+
+msgid "WRITE AN EMAIL"
+msgstr "MAIL SCHREIBEN"
+
+msgid "SAVE AS FILE"
+msgstr "ALS DATEI SPEICHERN"
+
+msgid "your mail program opens with the message to feedback@nurrobin.de; it is sent only when you send it there."
+msgstr "dein mailprogramm öffnet sich mit der nachricht an feedback@nurrobin.de; verschickt wird sie erst, wenn du sie dort abschickst."
+
+msgid "REPORT"
+msgstr "FEEDBACK"
+
+msgid "YOUR MESSAGE"
+msgstr "DEINE NACHRICHT"
+
+msgid "DEVICES"
+msgstr "GERÄTE"
+
+msgid "devices."
+msgstr "geräte."
+
+msgid "NETWORK ACCESS"
+msgstr "NETZZUGANG"
+
+msgid "devices may connect"
+msgstr "geräte dürfen sich verbinden"
+
+msgid "PAIR"
+msgstr "KOPPELN"
+
+msgid "device name"
+msgstr "gerätename"
+
+msgid "OWN"
+msgstr "EIGENES"
+
+msgid "FOREIGN"
+msgstr "FREMDES"
+
+msgid "CREATING …"
+msgstr "ERSTELLT …"
+
+msgid "CREATE CODE"
+msgstr "CODE ERSTELLEN"
+
+msgid "PAIRED"
+msgstr "GEKOPPELT"
+
+msgid "EXPIRED"
+msgstr "ABGELAUFEN"
+
+msgid "VALID FOR {}"
+msgstr "GÜLTIG NOCH {}"
+
+msgid "no paired devices"
+msgstr "keine gekoppelten geräte"
+
+msgid "UNPAIR NOW"
+msgstr "JETZT ENTKOPPELN"
+
+msgid "UNPAIR"
+msgstr "ENTKOPPELN"
+
+msgid "SYNC"
+msgstr "ABGLEICH"
+
+msgid "SYNCING …"
+msgstr "GLEICHT AB …"
+
+msgid "SYNC NOW"
+msgstr "JETZT ABGLEICHEN"
+
+msgid "CONNECTIONS"
+msgstr "VERBINDUNGEN"
+
+msgid "not running"
+msgstr "läuft nicht"

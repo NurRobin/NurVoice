@@ -1,0 +1,1584 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: nurvoice\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "no ai provider set."
+msgstr "kein ki-anbieter eingestellt."
+
+msgid "the url has to start with http:// or https://: {url}"
+msgstr "die url muss mit http:// oder https:// beginnen: {url}"
+
+msgid "the url names no host: {url}"
+msgstr "die url nennt keinen host: {url}"
+
+msgid "no program set."
+msgstr "kein programm eingestellt."
+
+msgid "api_key_ref is only the name of the keyring entry, not the key itself."
+msgstr "api_key_ref ist nur der name des eintrags im schlüsselbund, nicht der schlüssel selbst."
+
+msgid "no model set for the title."
+msgstr "kein modell für den titel eingestellt."
+
+msgid "the program reports an error: {error}"
+msgstr "das programm meldet einen fehler: {error}"
+
+msgid "the answer contains no json object: {answer}"
+msgstr "die antwort enthält kein json-objekt: {answer}"
+
+msgid "\"{key}\" is not text but {other}"
+msgstr "„{key}“ ist kein text, sondern {other}"
+
+msgid "\"{key}\" is missing in the answer"
+msgstr "„{key}“ fehlt in der antwort"
+
+msgid "\"{key}\" contains something other than text: {other}"
+msgstr "„{key}“ enthält etwas anderes als text: {other}"
+
+msgid "\"{key}\" is not a list but {other}"
+msgstr "„{key}“ ist keine liste, sondern {other}"
+
+msgid "the title is empty"
+msgstr "der titel ist leer"
+
+msgid "the overview is empty"
+msgstr "der überblick ist leer"
+
+msgid "Claude API (Anthropic)"
+msgstr "Claude-API (Anthropic)"
+
+msgid "Anthropic-compatible proxy"
+msgstr "Anthropic-kompatibler Proxy"
+
+msgid "Claude Code as a program (claude -p)"
+msgstr "Claude Code als Programm (claude -p)"
+
+msgid "Codex as a program (codex exec)"
+msgstr "Codex als Programm (codex exec)"
+
+msgid "Ollama (local)"
+msgstr "Ollama (lokal)"
+
+msgid "LM Studio (local)"
+msgstr "LM Studio (lokal)"
+
+msgid "Ctrl"
+msgstr "Strg"
+
+msgid "Space"
+msgstr "Leertaste"
+
+msgid "Backspace"
+msgstr "Rücktaste"
+
+msgid "Insert"
+msgstr "Einfg"
+
+msgid "Delete"
+msgstr "Entf"
+
+msgid "Home"
+msgstr "Pos1"
+
+msgid "End"
+msgstr "Ende"
+
+msgid "PgUp"
+msgstr "Bild↑"
+
+msgid "PgDn"
+msgstr "Bild↓"
+
+msgid "Scroll Lock"
+msgstr "Rollen"
+
+msgid "Menu"
+msgstr "Menü"
+
+msgid "Print"
+msgstr "Druck"
+
+msgid "CTRL"
+msgstr "STRG"
+
+msgid "SHIFT"
+msgstr "SHIFT"
+
+msgid "SPACE"
+msgstr "LEERTASTE"
+
+msgid "BACKSPACE"
+msgstr "RÜCKTASTE"
+
+msgid "INSERT"
+msgstr "EINFG"
+
+msgid "DELETE"
+msgstr "ENTF"
+
+msgid "HOME"
+msgstr "POS1"
+
+msgid "END"
+msgstr "ENDE"
+
+msgid "PG UP"
+msgstr "BILD↑"
+
+msgid "PG DN"
+msgstr "BILD↓"
+
+msgid "SCROLL LOCK"
+msgstr "ROLLEN"
+
+msgid "MENU"
+msgstr "MENÜ"
+
+msgid "PRINT"
+msgstr "DRUCK"
+
+msgid "no json ({error}): {answer}"
+msgstr "kein json ({error}): {answer}"
+
+msgid "the model refused the request"
+msgstr "das modell hat die anfrage abgelehnt"
+
+msgid "no text in the answer: {answer}"
+msgstr "kein text in der antwort: {answer}"
+
+msgid "no model list: {answer}"
+msgstr "keine modell-liste: {answer}"
+
+msgid "the server redirects; NurVoice follows no redirect, enter the target url"
+msgstr "der server leitet um; NurVoice folgt keiner umleitung, bitte die ziel-url eintragen"
+
+msgid "no text"
+msgstr "ohne text"
+
+msgid "the keyring is not reachable: {error}"
+msgstr "der schlüsselbund ist nicht erreichbar: {error}"
+
+msgid "no name for the entry"
+msgstr "kein name für den eintrag"
+
+msgid "no entry \"{name}\" (service {service}) in the keyring"
+msgstr "kein eintrag „{name}“ (dienst {service}) im schlüsselbund"
+
+msgid "{program} does not start: {error}"
+msgstr "{program} lässt sich nicht starten: {error}"
+
+msgid "working folder {folder}: {error}"
+msgstr "arbeitsordner {folder}: {error}"
+
+msgid "{program} ends with {status}: {why}"
+msgstr "{program} endet mit {status}: {why}"
+
+msgid "{program} prints nothing ({stderr})"
+msgstr "{program} gibt nichts aus ({stderr})"
+
+msgid "setting: {error}"
+msgstr "einstellung: {error}"
+
+msgid "the provider refuses the key ({message})"
+msgstr "der anbieter lehnt den schlüssel ab ({message})"
+
+msgid "the provider answers with {status}: {message}"
+msgstr "der anbieter antwortet mit {status}: {message}"
+
+msgid "no connection to the provider: {error}"
+msgstr "keine verbindung zum anbieter: {error}"
+
+msgid "the provider did not answer in time"
+msgstr "der anbieter hat nicht rechtzeitig geantwortet"
+
+msgid "unusable answer: {error}"
+msgstr "unbrauchbare antwort: {error}"
+
+msgid "program: {error}"
+msgstr "programm: {error}"
+
+msgid "api key: {error}"
+msgstr "api-schlüssel: {error}"
+
+msgid "a program provider has no model list; the model is in the arguments"
+msgstr "ein programm-anbieter hat keine modell-liste; das modell steht in den argumenten"
+
+msgid "Conversation recording"
+msgstr "Gespräch läuft"
+
+msgid "Conversation saved"
+msgstr "Gespräch gespeichert"
+
+msgid "In the clipboard"
+msgstr "In der Zwischenablage"
+
+msgid "Memo in the clipboard"
+msgstr "Memo in der Zwischenablage"
+
+msgid "Memo recording"
+msgstr "Memo läuft"
+
+msgid "Memo saved"
+msgstr "Memo gespeichert"
+
+msgid "NurVoice is recording"
+msgstr "NurVoice nimmt auf"
+
+msgid "Not pasted"
+msgstr "Nicht eingefügt"
+
+msgid "Nothing recognized"
+msgstr "Nichts erkannt"
+
+msgid "NurVoice: error"
+msgstr "NurVoice: Fehler"
+
+msgid "Snippet failed"
+msgstr "Schnipsel fehlgeschlagen"
+
+msgid "No speech model"
+msgstr "Kein Sprachmodell"
+
+msgid "Download one in NurVoice: settings, models."
+msgstr "Lade eines in NurVoice: Einstellungen, Modelle."
+
+msgid "The window in front runs with administrator rights."
+msgstr "Das Fenster im Vordergrund läuft mit Administratorrechten."
+
+msgid "Transcript ready"
+msgstr "Transkript fertig"
+
+msgid "Transcription failed"
+msgstr "Transkription fehlgeschlagen"
+
+msgid "a conversation is already running."
+msgstr "ein gespräch läuft schon."
+
+msgid "ai titles and summaries are off."
+msgstr "ki-titel und zusammenfassungen sind aus."
+
+msgid "model {model} cannot transcribe."
+msgstr "modell {model} kann nicht transkribieren."
+
+msgid "model {model} is neither in the catalog nor a path."
+msgstr "modell {model} gibt es weder im katalog noch als pfad."
+
+msgid "model {model} is not in the model folder."
+msgstr "modell {model} liegt nicht im modellordner."
+
+msgid "model {model} is not (fully) downloaded."
+msgstr "modell {model} ist nicht (vollständig) heruntergeladen."
+
+msgid "no conversation is running."
+msgstr "es läuft kein gespräch."
+
+msgid "no microphone test is running."
+msgstr "kein mikrofontest läuft."
+
+msgid "no recording {id}."
+msgstr "keine aufnahme {id}."
+
+msgid "recording {id} has no transcript."
+msgstr "aufnahme {id} hat kein transkript."
+
+msgid "release to stop."
+msgstr "loslassen beendet es."
+
+msgid "snippets get no ai notes."
+msgstr "schnipsel bekommen keine ki-notizen."
+
+msgid "tap {chord} to stop."
+msgstr "{chord} antippen beendet es."
+
+msgid "the note folder is not running."
+msgstr "der notizordner läuft nicht."
+
+msgid "the note folder is off."
+msgstr "der notizordner ist aus."
+
+msgid "the saved key only works for the saved provider; enter the key for another one."
+msgstr "der gespeicherte schlüssel gilt nur für den gespeicherten anbieter; für einen anderen bitte den schlüssel mitgeben."
+
+msgid "the speech model is busy; the text does not come in time."
+msgstr "das sprachmodell ist gerade beschäftigt, der text kommt nicht rechtzeitig."
+
+msgid "the transcript is empty."
+msgstr "das transkript ist leer."
+
+msgid "the transcription worker is not running."
+msgstr "die transkription läuft nicht."
+
+msgid "there is no transcript yet."
+msgstr "es gibt noch kein transkript."
+
+msgid "this system can only record the whole desktop."
+msgstr "auf diesem system lässt sich nur der ganze desktop aufnehmen."
+
+msgid "{chord} stops it."
+msgstr "{chord} beendet es."
+
+msgid "{secs} s. Transcribed once the graphics card is free."
+msgstr "{secs} s. Wird transkribiert, sobald die Grafikkarte frei ist."
+
+msgid "{why} The text is in the clipboard."
+msgstr "{why} Der Text liegt in der Zwischenablage."
+
+msgid "the other side of the conversation"
+msgstr "die gegenseite des gesprächs"
+
+msgid "the server refuses to resume"
+msgstr "server lehnt das fortsetzen ab"
+
+msgid "the server resumes at the wrong place"
+msgstr "server setzt an der falschen stelle fort"
+
+msgid "NurVoice is saving the running recording"
+msgstr "NurVoice sichert die laufende Aufnahme"
+
+msgid "SYSTEM DEFAULT"
+msgstr "STANDARD DES SYSTEMS"
+
+msgid "{mic} (NOT CONNECTED)"
+msgstr "{mic} (NICHT ANGESCHLOSSEN)"
+
+msgid "{model}, not downloaded yet"
+msgstr "{model}, noch nicht geladen"
+
+msgid "{model}, as before"
+msgstr "{model}, wie bisher"
+
+msgid "{mic}, noise suppression"
+msgstr "{mic}, rauschunterdrückung"
+
+msgid "{default}snippet {snippet} · memo {memo} · conversation {conversation}"
+msgstr "{default}schnipsel {snippet} · memo {memo} · gespräch {conversation}"
+
+msgid "default: "
+msgstr "standard: "
+
+msgid "on"
+msgstr "an"
+
+msgid "on, via {provider}"
+msgstr "an, über {provider}"
+
+msgid "off"
+msgstr "aus"
+
+msgid "on, as before"
+msgstr "an, wie bisher"
+
+msgid "model"
+msgstr "modell"
+
+msgid "microphone"
+msgstr "mikrofon"
+
+msgid "shortcuts"
+msgstr "tastenkürzel"
+
+msgid "ai for notes"
+msgstr "ki für notizen"
+
+msgid "graphics card: {name}, {memory}."
+msgstr "grafikkarte: {name}, {memory}."
+
+msgid "graphics card: {name}. recognition runs on the processor."
+msgstr "grafikkarte: {name}. die erkennung läuft auf dem prozessor."
+
+msgid "no graphics card found. recognition runs on the processor."
+msgstr "keine grafikkarte erkannt. die erkennung läuft auf dem prozessor."
+
+msgid "no model downloaded yet."
+msgstr "noch kein modell geladen."
+
+msgid "ai: {error}"
+msgstr "ki: {error}"
+
+msgid "could not save the key: {error}"
+msgstr "der schlüssel ließ sich nicht speichern: {error}"
+
+msgid "not saved: {error}"
+msgstr "nicht gespeichert: {error}"
+
+msgid "set up."
+msgstr "eingerichtet."
+
+msgid "the service is not running."
+msgstr "der dienst läuft nicht."
+
+msgid "esc cancels."
+msgstr "esc bricht ab."
+
+msgid "the service did not answer."
+msgstr "der dienst hat nicht geantwortet."
+
+msgid "could not set the new model: {error}"
+msgstr "das neue modell ließ sich nicht eintragen: {error}"
+
+msgid "the service restarts with the chosen model …"
+msgstr "der dienst startet mit dem gewählten modell neu …"
+
+msgid "runs with the chosen model for now, until DONE."
+msgstr "läuft vorläufig mit dem gewählten modell, bis FERTIG."
+
+msgid "the service does not start. journalctl --user -u nurvoiced shows why."
+msgstr "der dienst startet nicht. journalctl --user -u nurvoiced zeigt, warum."
+
+msgid "api key for this provider missing."
+msgstr "api-key für diesen anbieter fehlt."
+
+msgid "a program gets no api key."
+msgstr "ein programm bekommt keinen api-key."
+
+msgid "timeout: no answer from the provider."
+msgstr "zeitüberschreitung: keine antwort vom anbieter."
+
+msgid "connection to the service lost: {error}"
+msgstr "verbindung zum dienst abgebrochen: {error}"
+
+msgid "unexpected answer from the service: {error}"
+msgstr "unerwartete antwort vom dienst: {error}"
+
+msgid "OWN PROVIDER"
+msgstr "EIGENER ANBIETER"
+
+msgid "address of the proxy"
+msgstr "adresse des proxys"
+
+msgid "e.g. http://localhost:11434, without /v1"
+msgstr "z. b. http://localhost:11434, ohne /v1"
+
+msgid "saved. leave empty to keep it."
+msgstr "gespeichert. leer lassen, um ihn zu behalten."
+
+msgid "http:// sends the key and your recordings unencrypted. use https:// unless the server is in your own network."
+msgstr "http:// schickt den schlüssel und deine aufnahmen unverschlüsselt. nimm https://, wenn der server nicht in deinem eigenen netz steht."
+
+msgid "kept in the system keyring, never in the config file."
+msgstr "liegt im schlüsselbund des systems, nie in der config-datei."
+
+msgid "only if the server asks for one."
+msgstr "nur, wenn der server einen verlangt."
+
+msgid "no models found. enter one by hand."
+msgstr "keine modelle gefunden. von hand eintragen."
+
+msgid "1 model loaded."
+msgstr "1 modell geladen."
+
+msgid "{n} models loaded."
+msgstr "{n} modelle geladen."
+
+msgid "models not loaded: {error}"
+msgstr "modelle nicht geladen: {error}"
+
+msgid "the key could not be saved: {error}"
+msgstr "der schlüssel ließ sich nicht speichern: {error}"
+
+msgid "ai form missing."
+msgstr "ki-formular fehlt."
+
+msgid "AUTOMATIC"
+msgstr "AUTOMATISCH"
+
+msgid "SERVICE OFF"
+msgstr "DIENST AUS"
+
+msgid "not running. the shortcuts do nothing."
+msgstr "läuft nicht. die tastenkürzel wirken nicht."
+
+msgid "HOLDS 1 KEYBOARD"
+msgstr "HÄLT 1 TASTATUR"
+
+msgid "NO KEYBOARD"
+msgstr "KEINE TASTATUR"
+
+msgid "NO SPEECH MODEL"
+msgstr "KEIN SPRACHMODELL"
+
+msgid "no keyboard found. the shortcuts do nothing."
+msgstr "keine tastatur gefunden. die tastenkürzel wirken nicht."
+
+msgid "HOLDS {count} KEYBOARDS"
+msgstr "HÄLT {count} TASTATUREN"
+
+msgid "SHORTCUTS ACTIVE"
+msgstr "KÜRZEL AKTIV"
+
+msgid "NO KEYBOARD ACCESS"
+msgstr "KEINE TASTATURRECHTE"
+
+msgid "no access to the keyboard. the shortcuts do nothing."
+msgstr "kein zugriff auf die tastatur. die tastenkürzel wirken nicht."
+
+msgid "SERVICE RUNNING"
+msgstr "DIENST LÄUFT"
+
+msgid "RECORDING"
+msgstr "NIMMT AUF"
+
+msgid "RECOGNIZING"
+msgstr "TRANSKRIBIERT …"
+
+msgid "PASTED"
+msgstr "EINGEFÜGT"
+
+msgid "COPIED"
+msgstr "KOPIERT"
+
+msgid "{rate} · {time} left"
+msgstr "{rate} · noch {time}"
+
+msgid "READY"
+msgstr "BEREIT"
+
+msgid "Idea for the shopping list, sort the items by the aisles in the supermarket and tick them off while shopping.\n\nalso the list should show who added something last."
+msgstr "Idee für die Einkaufsliste, Einträge nach Gängen im Supermarkt sortieren und beim einkaufen abhaken.\n\nAusserdem sollte die Liste zeigen wer zuletzt etwas eingetragen hat."
+
+msgid "Idea for the shopping list: sort the items by the aisles in the supermarket and tick them off while shopping.\n\nAlso, the list should show who added something last."
+msgstr "Idee für die Einkaufsliste: Einträge nach Gängen im Supermarkt sortieren und beim Einkaufen abhaken.\n\nAußerdem sollte die Liste zeigen, wer zuletzt etwas eingetragen hat."
+
+msgid "Decisions on the home page\n\n> Then let's keep it clearly structured, everything labelled, calm sections and exactly one accent colour.\n> — Direction for the home page, conversation\n\nExactly. One accent colour, nothing else.\n\n> The list shows who added something last.\n> — Sort the shopping list by aisle, memo\n\nGoes for the home page too: new things on top, with names."
+msgstr "Entscheidungen zur Startseite\n\n> Dann lass uns eher klar gegliedert bleiben, also alles beschriftet, ruhige Abschnitte und genau eine Akzentfarbe.\n> — Richtung für die Startseite, gespräch\n\nGenau so. Eine Akzentfarbe, sonst nichts.\n\n> Die Liste zeigt, wer zuletzt etwas eingetragen hat.\n> — Einkaufsliste nach Gängen sortieren, memo\n\nGilt auch für die Startseite: Neues oben, mit Namen."
+
+msgid "workshop"
+msgstr "workshop"
+
+msgid "household"
+msgstr "haushalt"
+
+msgid "idea"
+msgstr "idee"
+
+msgid "Sort the shopping list by aisle"
+msgstr "Einkaufsliste nach Gängen sortieren"
+
+msgid "The shopping list is sorted by the aisles in the supermarket; items can be ticked off while shopping."
+msgstr "Die Einkaufsliste wird nach Gängen im Supermarkt sortiert, Einträge lassen sich beim Einkaufen abhaken."
+
+msgid "The list shows who added something last."
+msgstr "Liste zeigt, wer zuletzt etwas eingetragen hat."
+
+msgid "Could you put the date for the test run into the project plan?"
+msgstr "Kannst du im Projektplan mal den Termin für den Testlauf eintragen?"
+
+msgid "[00:04] Sam: Okay, then let's tackle the home page. The three drafts all look the same, just coloured differently.\n\n[00:11] Mira: Then let's keep it clearly structured, everything labelled, calm sections and exactly one accent colour.\n\n[00:19] Sam: And the news sits on top, one click opens the whole post."
+msgstr "[00:04] Sam: Okay, dann gehen wir die Startseite an. Die drei Entwürfe sehen alle gleich aus, nur anders eingefärbt.\n\n[00:11] Mira: Dann lass uns eher klar gegliedert bleiben, also alles beschriftet, ruhige Abschnitte und genau eine Akzentfarbe.\n\n[00:19] Sam: Und die Neuigkeiten stehen oben, ein Klick öffnet den ganzen Beitrag."
+
+msgid "website"
+msgstr "website"
+
+msgid "draft"
+msgstr "entwurf"
+
+msgid "Direction for the home page"
+msgstr "Richtung für die Startseite"
+
+msgid "NEWEST FIRST"
+msgstr "NEUESTE ZUERST"
+
+msgid "OLDEST FIRST"
+msgstr "ÄLTESTE ZUERST"
+
+msgid "LONGEST FIRST"
+msgstr "LÄNGSTE ZUERST"
+
+msgid "today"
+msgstr "heute"
+
+msgid "yesterday"
+msgstr "gestern"
+
+msgid "monday"
+msgstr "montag"
+
+msgid "tuesday"
+msgstr "dienstag"
+
+msgid "wednesday"
+msgstr "mittwoch"
+
+msgid "thursday"
+msgstr "donnerstag"
+
+msgid "friday"
+msgstr "freitag"
+
+msgid "saturday"
+msgstr "samstag"
+
+msgid "sunday"
+msgstr "sonntag"
+
+msgid "january"
+msgstr "januar"
+
+msgid "february"
+msgstr "februar"
+
+msgid "march"
+msgstr "märz"
+
+msgid "april"
+msgstr "april"
+
+msgid "may"
+msgstr "mai"
+
+msgid "june"
+msgstr "juni"
+
+msgid "july"
+msgstr "juli"
+
+msgid "august"
+msgstr "august"
+
+msgid "september"
+msgstr "september"
+
+msgid "october"
+msgstr "oktober"
+
+msgid "november"
+msgstr "november"
+
+msgid "december"
+msgstr "dezember"
+
+msgid "jan"
+msgstr "jan."
+
+msgid "feb"
+msgstr "feb."
+
+msgid "mar"
+msgstr "märz"
+
+msgid "apr"
+msgstr "apr."
+
+msgid "jun"
+msgstr "juni"
+
+msgid "jul"
+msgstr "juli"
+
+msgid "aug"
+msgstr "aug."
+
+msgid "sep"
+msgstr "sept."
+
+msgid "oct"
+msgstr "okt."
+
+msgid "nov"
+msgstr "nov."
+
+msgid "dec"
+msgstr "dez."
+
+msgid "{month} {day}"
+msgstr "{day}. {month}"
+
+msgid "{month} {day}, {year}"
+msgstr "{day}. {month} {year}"
+
+msgid "{weekday}, {date}"
+msgstr "{weekday}, {date}"
+
+msgid "{hour}:{minute} am"
+msgstr "{hour}:{minute} am"
+
+msgid "{hour}:{minute} pm"
+msgstr "{hour}:{minute} pm"
+
+msgid "{date}, {time}"
+msgstr "{date}, {time}"
+
+msgid "snippet"
+msgstr "schnipsel"
+
+msgid "memo"
+msgstr "memo"
+
+msgid "note"
+msgstr "notiz"
+
+msgid "conversation"
+msgstr "gespräch"
+
+msgid "1 quote"
+msgstr "1 zitat"
+
+msgid "{n} quotes"
+msgstr "{n} zitate"
+
+msgid "ai error"
+msgstr "ki-fehler"
+
+msgid "no text yet."
+msgstr "noch ohne text."
+
+msgid "NOTE"
+msgstr "NOTIZ"
+
+msgid "EDITED {when}"
+msgstr "GEÄNDERT {when}"
+
+msgid "EXAMPLE"
+msgstr "BEISPIEL"
+
+msgid "untitled."
+msgstr "ohne titel."
+
+msgid "transcription failed."
+msgstr "transkription fehlgeschlagen."
+
+msgid "transcribing …"
+msgstr "transkribiert …"
+
+msgid "not transcribed yet."
+msgstr "noch nicht transkribiert."
+
+msgid "untitled"
+msgstr "ohne titel"
+
+msgid "version {n} · {model}{beam} · {secs} s"
+msgstr "fassung {n} · {model}{beam} · {secs} s"
+
+msgid " · current"
+msgstr " · aktuell"
+
+msgid "too short for a summary."
+msgstr "zu kurz für eine zusammenfassung."
+
+msgid "no summary yet."
+msgstr "noch keine zusammenfassung."
+
+msgid "no summary: ai is off."
+msgstr "keine zusammenfassung: ki ist aus."
+
+msgid "MAKING A NEW VERSION"
+msgstr "NEUE FASSUNG WIRD ERSTELLT"
+
+msgid "TRANSCRIBE NOW"
+msgstr "JETZT TRANSKRIBIEREN"
+
+msgid "TRANSCRIBING"
+msgstr "TRANSKRIBIERT …"
+
+msgid "TRANSCRIBE AGAIN"
+msgstr "NOCHMAL TRANSKRIBIEREN"
+
+msgid "NEW VERSION"
+msgstr "NEUE FASSUNG"
+
+msgid "OFF"
+msgstr "AUS"
+
+msgid "SPEECH {speech} DB · NOISE {noise} DB · PEAK {peak} DB"
+msgstr "SPRACHE {speech} DB · RAUSCHEN {noise} DB · SPITZE {peak} DB"
+
+msgid "hardly any signal. wrong microphone, or muted?"
+msgstr "kaum signal. falsches mikrofon oder stummgeschaltet?"
+
+msgid "clipping. less gain."
+msgstr "übersteuert. weniger verstärkung."
+
+msgid "too quiet. more gain."
+msgstr "zu leise. mehr verstärkung."
+
+msgid "a lot of noise. turn on noise suppression."
+msgstr "viel rauschen. rauschunterdrückung einschalten."
+
+msgid "level is fine. no text: {error}"
+msgstr "pegel passt. ohne text: {error}"
+
+msgid "level is fine, but nothing recognized."
+msgstr "pegel passt, aber nichts erkannt."
+
+msgid "sounds good."
+msgstr "klingt gut."
+
+msgid "test failed: {error}"
+msgstr "test fehlgeschlagen: {error}"
+
+msgid "no graphics card found."
+msgstr "keine grafikkarte erkannt."
+
+msgid "MODEL ≈{size}"
+msgstr "MODELL ≈{size}"
+
+msgid "FREE NOW {size}"
+msgstr "GERADE FREI {size}"
+
+msgid "less than the model needs. long recordings may fail."
+msgstr "weniger als das modell braucht. lange aufnahmen können scheitern."
+
+msgid "turning it on runs a short test."
+msgstr "beim einschalten läuft ein kurzer test."
+
+msgid "{name} (NOT CONNECTED)"
+msgstr "{name} (NICHT ANGESCHLOSSEN)"
+
+msgid "the active model detects the language itself."
+msgstr "das aktive modell erkennt die sprache selbst."
+
+msgid "testing …"
+msgstr "test läuft …"
+
+msgid "test passed, {secs} s."
+msgstr "test bestanden, {secs} s."
+
+msgid "test passed, {errors} of {words} words wrong."
+msgstr "test bestanden, {errors} von {words} wörtern falsch."
+
+msgid "test failed, {errors} of {words} words wrong: “{heard}”. stays off."
+msgstr "test nicht bestanden, {errors} von {words} wörtern falsch: „{heard}“. bleibt aus."
+
+msgid "vulkan does not start: {error}. stays off."
+msgstr "vulkan startet nicht: {error}. bleibt aus."
+
+msgid "on the processor; turning it on compares both."
+msgstr "auf dem prozessor; beim einschalten werden beide verglichen."
+
+msgid "test passed: {gpu} ms on the graphics card, {cpu} ms on the processor."
+msgstr "test bestanden: {gpu} ms auf der grafikkarte, {cpu} ms auf dem prozessor."
+
+msgid "the processor is faster here ({cpu} ms against {gpu} ms). stays off."
+msgstr "der prozessor ist hier schneller ({cpu} ms gegen {gpu} ms). bleibt aus."
+
+msgid "cuda does not start for these models: {error}. stays off."
+msgstr "cuda startet für diese modelle nicht: {error}. bleibt aus."
+
+msgid "saved. applies on the next start."
+msgstr "gespeichert. gilt beim nächsten start."
+
+msgid "WAITING FOR THE RECORDING"
+msgstr "WARTET AUF DIE AUFNAHME"
+
+msgid "RESTARTING"
+msgstr "STARTET NEU"
+
+msgid "applied."
+msgstr "übernommen."
+
+msgid "the demo downloads nothing."
+msgstr "in der demo wird nichts geladen."
+
+msgid "{name} downloaded."
+msgstr "{name} geladen."
+
+msgid "download failed: {error}"
+msgstr "laden fehlgeschlagen: {error}"
+
+msgid "the demo deletes nothing."
+msgstr "in der demo wird nichts gelöscht."
+
+msgid "{name} deleted."
+msgstr "{name} gelöscht."
+
+msgid "not deleted: {error}"
+msgstr "nicht gelöscht: {error}"
+
+msgid "window closed"
+msgstr "fenster zu"
+
+msgid "could not change autostart."
+msgstr "autostart ließ sich nicht ändern."
+
+msgid "STARTING"
+msgstr "STARTET"
+
+msgid "service starting."
+msgstr "dienst startet."
+
+msgid "Okay, so the main issue is that the websocket connection drops and then the client does not reconnect cleanly."
+msgstr "Okay, das Hauptproblem ist, dass die Websocket-Verbindung abbricht und der Client sich danach nicht sauber neu verbindet."
+
+msgid "no text."
+msgstr "kein text."
+
+msgid "copied."
+msgstr "kopiert."
+
+msgid "not copied: {error}"
+msgstr "nicht kopiert: {error}"
+
+msgid "select some text first."
+msgstr "erst text markieren."
+
+msgid "quote in this recording's note."
+msgstr "zitat in der notiz dieser aufnahme."
+
+msgid "new note"
+msgstr "neue notiz"
+
+msgid "quote in “{title}”."
+msgstr "zitat in „{title}“."
+
+msgid "version not loaded."
+msgstr "fassung nicht geladen."
+
+msgid "version {n} is current now."
+msgstr "fassung {n} ist jetzt aktuell."
+
+msgid "transcribing now."
+msgstr "wird jetzt transkribiert."
+
+msgid "new version with {model} requested."
+msgstr "neue fassung mit {model} angefordert."
+
+msgid "new version requested."
+msgstr "neue fassung angefordert."
+
+msgid "service: {error}"
+msgstr "dienst: {error}"
+
+msgid "transcribing the waiting ones."
+msgstr "wartende werden transkribiert."
+
+msgid "summarizing again."
+msgstr "wird neu zusammengefasst."
+
+msgid "service not reachable."
+msgstr "dienst nicht erreichbar."
+
+msgid "I see it the same way: after the merge the diff is final."
+msgstr "Sehe ich auch so, nach dem Merge ist der Diff endgültig."
+
+msgid "hold"
+msgstr "halten"
+
+msgid "tap"
+msgstr "tippen"
+
+msgid "2× tap"
+msgstr "2× tippen"
+
+msgid "that is already the shortcut for {name}."
+msgstr "das ist schon das kürzel für {name}."
+
+msgid "{name} already uses this key with {gesture}. tap and 2× tap cannot share it."
+msgstr "{name} nutzt diese taste schon mit {gesture}. tipp und 2× tipp gehen nicht zusammen."
+
+msgid "a held conversation needs a key of its own."
+msgstr "gespräch mit halten braucht eine eigene taste."
+
+msgid "the snippet needs a shortcut."
+msgstr "der schnipsel braucht ein kürzel."
+
+msgid "set the snippet shortcut first."
+msgstr "erst das kürzel für schnipsel festlegen."
+
+msgid "not possible: needs ctrl, alt, shift or {super} plus a key. on their own only f13 to f24, pause, scroll lock and menu work. caps lock never."
+msgstr "geht nicht: braucht strg, alt, shift oder {super} plus eine taste. allein gehen nur f13 bis f24, pause, rollen und menü. die feststelltaste nie."
+
+msgid "unknown gesture"
+msgstr "unbekannte geste"
+
+msgid "{name} has no shortcut yet."
+msgstr "{name} hat noch kein kürzel."
+
+msgid "too big for the graphics card: runs only slowly on the cpu."
+msgstr "zu groß für die grafikkarte: läuft nur langsam auf der cpu."
+
+msgid "no graphics card: runs only slowly on the cpu."
+msgstr "ohne grafikkarte: läuft nur langsam auf der cpu."
+
+msgid "language choice"
+msgstr "sprache wählbar"
+
+msgid "detects the language itself"
+msgstr "erkennt die sprache selbst"
+
+msgid "context prompt"
+msgstr "kontext-prompt"
+
+msgid "timestamps"
+msgstr "zeitstempel"
+
+msgid "translates"
+msgstr "übersetzt"
+
+msgid "accurate, needs little graphics memory."
+msgstr "genau, braucht wenig grafikspeicher."
+
+msgid "like turbo q8, twice the size."
+msgstr "wie turbo q8, doppelt so groß."
+
+msgid "small and fast, also without a graphics card. less accurate."
+msgstr "klein und schnell, auch ohne grafikkarte. ungenauer."
+
+msgid "needed for whisper."
+msgstr "wird für whisper gebraucht."
+
+msgid "needed for parakeet, canary and cohere."
+msgstr "wird für parakeet, canary und cohere gebraucht."
+
+msgid "very fast, also without a graphics card. european languages."
+msgstr "sehr schnell, auch ohne grafikkarte. europäische sprachen."
+
+msgid "european languages, writes numbers as digits."
+msgstr "europäische sprachen, schreibt zahlen als ziffern."
+
+msgid "large and accurate, needs a lot of memory."
+msgstr "groß und genau, braucht viel speicher."
+
+msgid "speech pause detection"
+msgstr "sprachpausen-erkennung"
+
+msgid "speech pause detection (onnx)"
+msgstr "sprachpausen-erkennung (onnx)"
+
+msgid "all"
+msgstr "alle"
+
+msgid "{note} not usable yet."
+msgstr "{note} noch nicht nutzbar."
+
+msgid "own file in the model folder."
+msgstr "eigene datei im modellordner."
+
+msgid "file missing."
+msgstr "datei fehlt."
+
+msgid "models.toml ignored: {error}"
+msgstr "models.toml ignoriert: {error}"
+
+msgid "cancelled"
+msgstr "abgebrochen"
+
+msgid "not enough space in the model folder: needs {needed}, {free} free"
+msgstr "zu wenig platz im modellordner: braucht {needed}, frei sind {free}"
+
+msgid "{file}: checksum does not match, the file was discarded"
+msgstr "{file}: prüfsumme stimmt nicht, die datei wurde verworfen"
+
+msgid "{file}: {got} instead of {want} bytes"
+msgstr "{file}: {got} statt {want} bytes"
+
+msgid "{file}: the server answers {status}"
+msgstr "{file}: der server antwortet mit {status}"
+
+msgid "this is the active model, it stays"
+msgstr "das ist das aktive modell, es bleibt"
+
+msgid "this model is already downloading"
+msgstr "dieses modell wird schon heruntergeladen"
+
+msgid "connection lost after {have} of {total} bytes"
+msgstr "verbindung nach {have} von {total} bytes abgebrochen"
+
+msgid "model {id}: invalid id ({error})"
+msgstr "modell {id}: ungültige id ({error})"
+
+msgid "model {id}: invalid repo {repo} ({error})"
+msgstr "modell {id}: ungültiges repo {repo} ({error})"
+
+msgid "model {id}: invalid revision {revision} ({error})"
+msgstr "modell {id}: ungültige revision {revision} ({error})"
+
+msgid "model {id}: no files"
+msgstr "modell {id}: keine dateien"
+
+msgid "model {id}: invalid file name {file} ({error})"
+msgstr "modell {id}: ungültiger dateiname {file} ({error})"
+
+msgid "model {id}: {file} without a size"
+msgstr "modell {id}: {file} ohne größe"
+
+msgid "model {id}: {file}: invalid repo {repo} ({error})"
+msgstr "modell {id}: {file}: ungültiges repo {repo} ({error})"
+
+msgid "model {id}: {file}: invalid revision {revision} ({error})"
+msgstr "modell {id}: {file}: ungültige revision {revision} ({error})"
+
+msgid "empty or too long"
+msgstr "leer oder zu lang"
+
+msgid "only letters, digits, dot, underscore and hyphen"
+msgstr "nur buchstaben, ziffern, punkt, unterstrich und bindestrich"
+
+msgid "dot at the start or end"
+msgstr "punkt am anfang oder ende"
+
+msgid "reserved device name"
+msgstr "reservierter gerätename"
+
+msgid "expected owner/name"
+msgstr "erwartet besitzer/name"
+
+msgid "expected a commit hash"
+msgstr "erwartet einen commit-hash"
+
+msgid "recognition language"
+msgstr "erkennungssprache"
+
+msgid "automatic"
+msgstr "automatisch"
+
+msgid "WHOLE DESKTOP"
+msgstr "GANZER DESKTOP"
+
+msgid "{name} · NOT PLAYING"
+msgstr "{name} · SPIELT NICHTS"
+
+msgid "me"
+msgstr "ich"
+
+msgid "other side"
+msgstr "gegenüber"
+
+msgid "conversation saved."
+msgstr "gespräch gespeichert."
+
+msgid "no folder chosen for the export."
+msgstr "kein ordner für den export gewählt."
+
+msgid "the folder needs its full path."
+msgstr "der ordner braucht seinen vollen pfad."
+
+msgid "the recording has no text yet; without its audio nothing would be left."
+msgstr "die aufnahme hat noch keinen text; ohne ihr audio bliebe nichts übrig."
+
+msgid "the recording is being transcribed right now; try again in a moment."
+msgstr "die aufnahme wird gerade transkribiert; gleich noch einmal versuchen."
+
+msgid "DELETE ALL"
+msgstr "ALLES LÖSCHEN"
+
+msgid "DELETE EVERYTHING"
+msgstr "ALLES LÖSCHEN"
+
+msgid "DELETE RECORDING"
+msgstr "AUFNAHME LÖSCHEN"
+
+msgid "DISMISS"
+msgstr "VERWERFEN"
+
+msgid "NURVOICE CRASHED"
+msgstr "NURVOICE IST ABGESTÜRZT"
+
+msgid "ONLY THE AUDIO"
+msgstr "NUR DAS AUDIO"
+
+msgid "VIEW"
+msgstr "ANSEHEN"
+
+msgid "ai notes are off: no transcript leaves this computer."
+msgstr "ki-notizen sind aus: kein transkript verlässt den rechner."
+
+msgid "ai notes: the transcripts of memos and conversations go to the program {program} on this computer; what it does with them is up to it."
+msgstr "ki-notizen: die transkripte von memos und gesprächen gehen an das programm {program} auf diesem rechner; was es damit macht, liegt bei ihm."
+
+msgid "ai notes: the transcripts of memos and conversations go to {host}. snippets never do."
+msgstr "ki-notizen: die transkripte von memos und gesprächen gehen an {host}. schnipsel nie."
+
+msgid "all {count} recordings go to the trash, on your other devices too; their notes in the note folder are removed. nurvoicectl empty-trash deletes them for good. settings and models stay."
+msgstr "alle {count} aufnahmen kommen in den papierkorb, auch auf deinen anderen geräten; ihre notizen im notizordner werden entfernt. nurvoicectl empty-trash löscht sie endgültig. einstellungen und modelle bleiben."
+
+msgid "audio deleted. the text stays."
+msgstr "audio gelöscht. der text bleibt."
+
+msgid "crash reports"
+msgstr "absturzberichte"
+
+msgid "delete"
+msgstr "löschen"
+
+msgid "deleted."
+msgstr "gelöscht."
+
+msgid "diagnostics bundle saved."
+msgstr "diagnose-paket gespeichert."
+
+msgid "exported."
+msgstr "exportiert."
+
+msgid "log"
+msgstr "protokoll"
+
+msgid "no diagnostics bundle: {error}"
+msgstr "kein diagnose-paket: {error}"
+
+msgid "not exported: {error}"
+msgstr "nicht exportiert: {error}"
+
+msgid "note folder"
+msgstr "notizordner"
+
+msgid "recordings and transcripts"
+msgstr "aufnahmen und transkripte"
+
+msgid "settings"
+msgstr "einstellungen"
+
+msgid "snippets keep their audio for good. their text always stays."
+msgstr "schnipsel behalten ihr audio für immer. ihr text bleibt sowieso."
+
+msgid "speech models"
+msgstr "sprachmodelle"
+
+msgid "speech models come from hugging face, and only when you download one."
+msgstr "sprachmodelle kommen von hugging face, und nur, wenn du eines lädst."
+
+msgid "the audio of snippets is deleted after {days} days; their text stays. memos, conversations and snippets kept as notes keep theirs."
+msgstr "das audio von schnipseln wird nach {days} tagen gelöscht; ihr text bleibt. memos, gespräche und als notiz behaltene schnipsel behalten ihres."
+
+msgid "the service does not say; it applies the choice once it runs."
+msgstr "der dienst meldet nichts; er übernimmt die wahl, sobald er läuft."
+
+msgid "{count} recordings deleted."
+msgstr "{count} aufnahmen gelöscht."
+
+msgid "{notes} notes and {audio} audio files in {path}"
+msgstr "{notes} notizen und {audio} audiodateien in {path}"
+
+msgid "{program} {version} stopped on {time}: {message}"
+msgstr "{program} {version} ist am {time} stehen geblieben: {message}"
+
+msgid "{report}\n\nthe report stays on this computer; nothing was sent. view it, or pass it on with the diagnostics bundle (settings, data)."
+msgstr "{report}\n\nder bericht bleibt auf diesem rechner; nichts wurde verschickt. ansehen, oder mit dem diagnose-paket weitergeben (einstellungen, daten)."
+
+msgid "{what}: goes to the trash, on your other devices too. its note in the note folder is removed; nurvoicectl restore brings it back until the trash is emptied."
+msgstr "{what}: kommt in den papierkorb, auch auf deinen anderen geräten. ihre notiz im notizordner wird entfernt; nurvoicectl restore holt sie zurück, bis der papierkorb geleert wird."
+
+msgid "No access to /dev/uinput."
+msgstr "Kein Zugriff auf /dev/uinput."
+
+msgid "the note folder is being switched; try again in a moment."
+msgstr "der notizordner wird gerade umgestellt; versuch es gleich noch einmal."
+
+msgid "kept as note: {path}"
+msgstr "als notiz behalten: {path}"
+
+msgid "not kept: {error}"
+msgstr "nicht behalten: {error}"
+
+msgid "note folder off. the notes already there stay."
+msgstr "notizordner aus. die notizen, die schon dort liegen, bleiben."
+
+msgid "notes are written into {path}."
+msgstr "notizen werden nach {path} geschrieben."
+
+msgid "saved. the service applies it when it starts."
+msgstr "gespeichert. der dienst übernimmt es, sobald er startet."
+
+msgid "tags not saved: {error}"
+msgstr "tags nicht gespeichert: {error}"
+
+msgid "the note folder did not switch: {error}"
+msgstr "der notizordner wurde nicht umgestellt: {error}"
+
+msgid "four voices told apart, the most the speaker separation can. with more people on the other side, some share a name."
+msgstr "vier stimmen erkannt, mehr unterscheidet die sprechertrennung nicht. sind auf der gegenseite mehr leute, teilen sich manche einen namen."
+
+msgid "the other side has one name. with the speaker separation from the models page, each voice gets its own."
+msgstr "die gegenseite hat einen namen. mit der sprechertrennung von der modellseite bekommt jede stimme ihren eigenen."
+
+msgid "name saved."
+msgstr "name gespeichert."
+
+msgid "name not saved: {error}"
+msgstr "name nicht gespeichert: {error}"
+
+msgid "speaker separation"
+msgstr "sprechertrennung"
+
+msgid "tells up to four voices of a gespräch apart, also when only the phone records it. model by NVIDIA (streaming sortformer 4spk v2)."
+msgstr "unterscheidet bis zu vier stimmen in einem gespräch, auch wenn nur das handy aufnimmt. modell von NVIDIA (streaming sortformer 4spk v2)."
+
+msgid "not loaded: a gespräch stays at “me” and “other side”, the voices of the other side share one name."
+msgstr "nicht geladen: ein gespräch bleibt bei „ich“ und „gegenüber“, die stimmen der gegenseite teilen sich einen namen."
+
+msgid "only a gespräch has speakers."
+msgstr "nur ein gespräch hat sprecher."
+
+msgid "the gespräch has {n} voice(s) told apart."
+msgstr "im gespräch sind {n} stimme(n) unterschieden."
+
+msgid "nothing else: no telemetry, no usage figures. crash reports and the diagnostics bundle stay here until you pass them on."
+msgstr "sonst nichts: keine telemetrie, keine nutzungszahlen. absturzberichte und das diagnose-paket bleiben hier, bis du sie weitergibst."
+
+msgid "update check: never, your system's packages bring new versions."
+msgstr "update-prüfung: nie, neue versionen bringen die pakete deines systems."
+
+msgid "update check is on: at most once a day, when the app starts, one request to {host} for the newest version number. nothing else is sent; the host sees your ip address."
+msgstr "update-prüfung ist an: höchstens einmal am tag beim start der app eine anfrage an {host} nach der neuesten versionsnummer. sonst wird nichts gesendet; der host sieht deine ip-adresse."
+
+msgid "update check is off: the app does not ask for new versions."
+msgstr "update-prüfung ist aus: die app fragt nicht nach neuen versionen."
+
+msgid "pc as a node: recordings, transcripts and audio go to the devices you paired with it, in the home network or at the addresses you set."
+msgstr "pc als knoten: aufnahmen, transkripte und audio gehen an die geräte, die du mit ihm gekoppelt hast, im heimnetz oder über die adressen, die du eingetragen hast."
+
+msgid "iroh: when no direct way works, the encrypted traffic to paired devices goes through iroh's public relays; they see ip addresses, not content."
+msgstr "iroh: klappt kein direkter weg, läuft der verschlüsselte verkehr zu gekoppelten geräten über die öffentlichen relays von iroh; die sehen ip-adressen, keine inhalte."
+
+msgid "iroh: when no direct way works, the encrypted traffic to paired devices goes through {relays}, failing that through iroh's public relays; they see ip addresses, not content."
+msgstr "iroh: klappt kein direkter weg, läuft der verschlüsselte verkehr zu gekoppelten geräten über {relays}, notfalls über die öffentlichen relays von iroh; die sehen ip-adressen, keine inhalte."
+
+msgid "iroh: when no direct way works, the encrypted traffic to paired devices goes through {relays}; it sees ip addresses, not content."
+msgstr "iroh: klappt kein direkter weg, läuft der verschlüsselte verkehr zu gekoppelten geräten über {relays}; das relay sieht ip-adressen, keine inhalte."
+
+msgid "nurvoice connect at {host}: wakes the phone when a job ends (no text), and passes on what the phone cannot send directly, end-to-end encrypted."
+msgstr "nurvoice connect bei {host}: weckt das handy, wenn ein auftrag fertig ist (ohne text), und reicht weiter, was das handy nicht direkt schicken kann, ende-zu-ende-verschlüsselt."
+
+msgid "nurvoice connect at {host}: wakes the phone when a job ends (no text)."
+msgstr "nurvoice connect bei {host}: weckt das handy, wenn ein auftrag fertig ist (ohne text)."
+
+msgid "peer sync: recordings, transcripts and audio also go to {count} other nodes."
+msgstr "abgleich mit anderen geräten: aufnahmen, transkripte und audio gehen auch an {count} weitere geräte."
+
+msgid "notifications: the end of each job (its state, no text) goes to {hosts}."
+msgstr "mitteilungen: das ende jedes auftrags (nur der status, kein text) geht an {hosts}."
+
+msgid "version {version} is out."
+msgstr "version {version} ist erschienen."
+
+msgid "{version} is the newest version."
+msgstr "{version} ist die neueste version."
+
+msgid "the release page shows nothing: no versions published yet."
+msgstr "die versionsseite zeigt nichts: noch keine versionen veröffentlicht."
+
+msgid "could not reach the release page; see the log."
+msgstr "die versionsseite war nicht erreichbar; mehr im protokoll."
+
+msgid "installed from a package: your system brings new versions."
+msgstr "aus einem paket installiert: neue versionen bringt dein system."
+
+msgid "not looked yet."
+msgstr "noch nicht nachgesehen."
+
+msgid "last looked {date}."
+msgstr "zuletzt nachgesehen {date}."
+
+msgid "this is {version}. at most once a day when the app starts; {when}"
+msgstr "dies ist {version}. höchstens einmal am tag beim start der app; {when}"
+
+msgid "this is {version}. off: the app does not look by itself."
+msgstr "dies ist {version}. aus: die app sieht nicht von selbst nach."
+
+msgid "from {repo}."
+msgstr "aus {repo}."
+
+msgid "by {author}, from {repo}."
+msgstr "von {author}, aus {repo}."
+
+msgid "by {author}. original: {origin}. downloaded from {repo}, a converted copy."
+msgstr "von {author}. original: {origin}. geladen aus {repo}, einer umgewandelten kopie."
+
+msgid "1 library"
+msgstr "1 bibliothek"
+
+msgid "{n} libraries"
+msgstr "{n} bibliotheken"
+
+msgid "the node API is off; switch it on under [node] in the config."
+msgstr "die knoten-schnittstelle ist aus; unter [node] in der konfiguration einschalten."
+
+msgid "a pairing needs a name."
+msgstr "eine kopplung braucht einen namen."
+msgid "a pairing ticket is valid for at least a minute and at most 24 hours."
+msgstr "ein kopplungscode gilt mindestens eine minute und höchstens 24 stunden."
+msgid "the release is not signed; nothing was installed"
+msgstr "die version ist nicht signiert; nichts wurde installiert"
+
+msgid "the signature does not match ({error}); nothing was installed"
+msgstr "die signatur passt nicht ({error}); nichts wurde installiert"
+
+msgid "the signature is for {signed}, not {wanted}; nothing was installed"
+msgstr "die signatur gilt für {signed}, nicht für {wanted}; nichts wurde installiert"
+
+msgid "{file} is not in the signed list; nothing was installed"
+msgstr "{file} steht nicht in der signierten liste; nichts wurde installiert"
+
+msgid "windows, installed by the setup: updates install themselves."
+msgstr "windows, mit dem setup installiert: updates installieren sich selbst."
+
+msgid "appimage {path}: updates replace the file."
+msgstr "appimage {path}: updates ersetzen die datei."
+
+msgid "debian package: download the .deb from the release page, then:"
+msgstr "debian-paket: das .deb von der release-seite laden, dann:"
+
+msgid "arch package: download the package from the release page, then:"
+msgstr "arch-paket: das paket von der release-seite laden, dann:"
+
+msgid "built from source: in the NurVoice folder:"
+msgstr "aus dem quelltext gebaut: im NurVoice-ordner:"
+
+msgid "this is {version}. looks at most once a day when the app starts and installs what it finds once nothing records; {when}"
+msgstr "dies ist {version}. sieht höchstens einmal am tag beim start der app nach und installiert, was es findet, sobald nichts aufnimmt; {when}"
+
+msgid "{version} has no file for this system."
+msgstr "{version} hat keine datei für dieses system."
+
+msgid "something records or transcribes right now; update when it is done."
+msgstr "gerade wird aufgenommen oder transkribiert; aktualisiere, wenn das fertig ist."
+
+msgid "downloading {version}…"
+msgstr "lädt {version} …"
+
+msgid "downloading {version}: {done} of {total} MB"
+msgstr "lade {version}: {done} von {total} MB"
+
+msgid "installing {version}; nurvoice starts again by itself."
+msgstr "installiere {version}; nurvoice startet danach von selbst wieder."
+
+msgid "not installed: {error}"
+msgstr "nicht installiert: {error}"
+
+msgid "cancelling…"
+msgstr "bricht ab …"
+
+msgid "the dev release names {version}, which is no dev build; nothing was installed"
+msgstr "die dev-version nennt {version}, das ist kein dev-build; nichts wurde installiert"
+
+msgid "the download folder {path} is not private; nothing was installed"
+msgstr "der download-ordner {path} ist nicht privat; nichts wurde installiert"
+
+msgid "recording"
+msgstr "nimmt auf"
+
+msgid "error: the speech model does not load"
+msgstr "fehler: das sprachmodell lädt nicht"
+
+msgid "paused"
+msgstr "pausiert"
+
+msgid "loading the speech model …"
+msgstr "lädt das sprachmodell …"
+
+msgid "starting …"
+msgstr "startet …"
+
+msgid "ready, transcribing …"
+msgstr "bereit, transkribiert …"
+
+msgid "ready"
+msgstr "bereit"
+
+msgid "error: no keyboard access"
+msgstr "fehler: kein zugriff auf die tastatur"
+
+msgid "error: no keyboard found"
+msgstr "fehler: keine tastatur gefunden"
+
+msgid "open NurVoice"
+msgstr "NurVoice öffnen"
+
+msgid "resume dictation"
+msgstr "diktat fortsetzen"
+
+msgid "pause dictation"
+msgstr "diktat pausieren"
+
+msgid "open note folder"
+msgstr "notizordner öffnen"
+
+msgid "quit service"
+msgstr "dienst beenden"
+
+msgid "your text, {system}"
+msgstr "dein text, {system}"
+
+msgid "the mail is open in your mail program. thanks!"
+msgstr "die mail ist in deinem mailprogramm offen. danke!"
+
+msgid "the mail is open. please attach {file} from the folder that opened."
+msgstr "die mail ist offen. bitte hänge {file} aus dem geöffneten ordner an."
+
+msgid "the mail is open, without the diagnostics bundle: {error}"
+msgstr "die mail ist offen, ohne diagnose-paket: {error}"
+
+msgid "saved as {file}. send it to {address} when you like."
+msgstr "gespeichert als {file}. schick es an {address}, wann du magst."
+
+msgid "without the diagnostics bundle: {error}"
+msgstr "ohne diagnose-paket: {error}"
+
+msgid "could not save: {error}"
+msgstr "nicht gespeichert: {error}"
+
+msgid "no ai notes are being made for this recording."
+msgstr "für diese aufnahme läuft gerade keine ki-zusammenfassung."
+
+msgid "no other device is set up to sync with."
+msgstr "kein anderes gerät zum abgleichen eingerichtet."
+
+msgid "announced"
+msgstr "angekündigt"
+
+msgid "connect bridge"
+msgstr "connect-brücke"
+
+msgid "connecting …"
+msgstr "verbindet …"
+
+msgid "foreign service"
+msgstr "fremder dienst"
+
+msgid "home network"
+msgstr "heimnetz"
+
+msgid "not announced"
+msgstr "nicht angekündigt"
+
+msgid "notifications"
+msgstr "mitteilungen"
+
+msgid "not seen yet"
+msgstr "noch nicht gesehen"
+
+msgid "not synced yet"
+msgstr "noch nicht abgeglichen"
+
+msgid "own device"
+msgstr "eigenes gerät"
+
+msgid "relay"
+msgstr "relay"
+
+msgid "announced · {addresses}"
+msgstr "angekündigt · {addresses}"
+
+msgid "connected · {relay}"
+msgstr "verbunden · {relay}"
+
+msgid "{error} · next try {time}"
+msgstr "{error} · nächster versuch {time}"
+
+msgid "failed {time}: {error}"
+msgstr "fehlgeschlagen {time}: {error}"
+
+msgid "last seen {time}"
+msgstr "zuletzt gesehen {time}"
+
+msgid "last sent {time}"
+msgstr "zuletzt gesendet {time}"
+
+msgid "last synced {time}"
+msgstr "zuletzt abgeglichen {time}"
+
+msgid "not announced · {addresses}"
+msgstr "nicht angekündigt · {addresses}"
+
+msgid "not connected: {error}"
+msgstr "nicht verbunden: {error}"
+
+msgid "reachable since {time}"
+msgstr "erreichbar seit {time}"
+
+msgid "RECONNECTING SINCE {time}"
+msgstr "VERBINDET NEU SEIT {time}"
