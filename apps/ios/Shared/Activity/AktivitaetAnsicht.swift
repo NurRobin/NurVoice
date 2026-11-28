@@ -55,7 +55,7 @@ extension RecordingActivityAttributes.ContentState {
         case "queued":
             position.map { $0 == 0 ? String(localized: "next in line") : String(localized: "waiting · place \($0 + 1)") }
                 ?? String(localized: "waiting at the pc")
-        case "running": String(localized: "recognizing …")
+        case "running": String(localized: "transcribing …")
         case "done": String(localized: "done")
         case "failed": String(localized: "failed")
         case "cancelled": String(localized: "cancelled")

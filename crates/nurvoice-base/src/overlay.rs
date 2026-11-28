@@ -438,7 +438,7 @@ pub fn paint(canvas: &mut [u8], w: u32, h: u32, scale: f32, f: &Frame) {
     } else if let Some(t) = word(f.look) {
         let x0 = 34.0 * s;
         let room = wf - x0 - 8.0 * s;
-        // a long word (RECOGNIZING) gets smaller dots
+        // a long word (TRANSCRIBING …) gets smaller dots
         pitch = (1.5 * s).min(room / columns(&t).max(1) as f32);
         dots(&t, x0, cy, pitch, &mut ds);
     } else {

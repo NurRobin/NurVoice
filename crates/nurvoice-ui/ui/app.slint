@@ -106,7 +106,7 @@ component Eintrag inherits Rectangle {
                 an: true;
             }
             if root.zeile.erkennt: Label {
-                text: @tr("RECOGNIZING");
+                text: @tr("TRANSCRIBING …");
                 color: T.ink;
             }
             if !root.zeile.wartet && !root.zeile.erkennt: Text {

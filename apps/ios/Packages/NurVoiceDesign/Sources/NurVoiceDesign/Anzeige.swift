@@ -163,7 +163,7 @@ private struct AnzeigeVorschau: View {
             HStack { Anzeige("62", .m); Text(verbatim: "%").nvStil(.klein).foregroundStyle(T.muted) }
             Anzeige("A3F9 2C71", .m)
             HStack(spacing: 10) { Band(fertig: 1, jetzt: 1); Beschriftung("uploading", farbe: T.ink) }
-            HStack(spacing: 10) { Band(fertig: 3, jetzt: 3); Lauflicht(); Beschriftung("recognizing …") }
+            HStack(spacing: 10) { Band(fertig: 3, jetzt: 3); Lauflicht(); Beschriftung("transcribing …") }
             Pegelspur(werte: (0..<80).map { i in
                 i == 70 ? 0.95 : (18...21).contains(i) ? 0 : Float(0.05 + 0.35 * abs(sin(Double(i) * 0.31)))
             })

@@ -174,7 +174,7 @@ private struct LedVorschau: View {
             Zustand(.signal, "failed", verhalten: .blinkt)
             Zustand(.gelb, "waiting for wi-fi")
             Zustand(.gruen, "werkstatt-pc · home network")
-            HStack(spacing: 10) { Lauflicht(); Beschriftung("recognizing …") }
+            HStack(spacing: 10) { Lauflicht(); Beschriftung("transcribing …") }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

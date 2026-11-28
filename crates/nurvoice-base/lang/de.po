@@ -523,7 +523,7 @@ msgstr "DIENST LÄUFT"
 msgid "RECORDING"
 msgstr "NIMMT AUF"
 
-msgid "RECOGNIZING"
+msgid "TRANSCRIBING …"
 msgstr "TRANSKRIBIERT …"
 
 msgid "PASTED"

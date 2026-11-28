@@ -783,7 +783,7 @@ private struct Line: Shape {
 /// After a recording: what it was, its length, and its text once there
 /// (Apple's preview first, then the PC's, swapped in place when it comes).
 /// The state says which text it is: PREVIEW (yellow) while only the phone's
-/// preview is there, AT THE PC / RECOGNIZING while the PC has it, DONE (green)
+/// preview is there, AT THE PC / TRANSCRIBING while the PC has it, DONE (green)
 /// once the PC's transcript is in. Tap opens it; × closes the card.
 private struct ErgebnisAnzeige: View {
     @Environment(AppModel.self) private var model
@@ -860,7 +860,7 @@ private struct ErgebnisAnzeige: View {
         if text, !vorab { return (.gruen, String(localized: "done · \(art)"), false) }
         let item = z.recording.flatMap { model.wegItem(for: $0) }
         let ort: String? = switch item?.stage {
-        case .transcribing?: String(localized: "recognizing …")
+        case .transcribing?: String(localized: "transcribing …")
         case .waiting?: String(localized: "at the pc")
         default: nil
         }
