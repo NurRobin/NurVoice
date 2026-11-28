@@ -18,7 +18,8 @@ ARG FFMPEG=1
 ARG CUDA_VERSION=13.0.3
 ARG RUST_VERSION=1.96
 
-FROM rust:${RUST_VERSION}-bookworm AS build-base-cpu
+# trixie: the static ONNX Runtime that ort links needs glibc 2.38 or newer
+FROM rust:${RUST_VERSION}-trixie AS build-base-cpu
 FROM build-base-cpu AS build-base-none
 FROM build-base-cpu AS build-base-vulkan
 
@@ -36,6 +37,10 @@ RUN apt-get update \
 
 FROM build-base-${ASR} AS build
 ARG ASR
+# whisper.cpp would otherwise tune its processor code to the build machine
+# (AVX-512 on a new desktop) and die with an invalid opcode on an older
+# server; OFF targets AVX2/FMA/F16C (Haswell and newer).
+ENV GGML_NATIVE=OFF
 # whisper.cpp and libopus are built with cmake; bindgen needs libclang
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config \
@@ -50,7 +55,7 @@ RUN cargo build --locked --release -p nurvoice-server --bin nurvoice-server \
       && cp target/release/nurvoice-asr "/out/bin/nurvoice-asr-$ASR"; \
     fi
 
-FROM debian:bookworm-slim AS runtime-cpu
+FROM debian:trixie-slim AS runtime-cpu
 FROM runtime-cpu AS runtime-none
 FROM runtime-cpu AS runtime-vulkan
 # cudart, cuBLAS; the driver library comes from the host through the runtime
