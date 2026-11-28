@@ -8,14 +8,14 @@
 
 **English** · [Deutsch](README.de.md)
 
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#install) [![Windows](https://img.shields.io/badge/windows-experimental-ff5500?style=flat-square)](#install) [![iPhone](https://img.shields.io/badge/iphone-build%20it%20yourself-121212?style=flat-square)](#iphone)
+[![Release](https://img.shields.io/github/v/release/NurRobin/NurVoice?style=flat-square&color=121212&label=release)](https://github.com/NurRobin/NurVoice/releases) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#install) [![Windows](https://img.shields.io/badge/windows-experimental-ff5500?style=flat-square)](#install) [![iPhone](https://img.shields.io/badge/iphone-build%20it%20yourself-121212?style=flat-square)](#iphone)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
   <img src="docs/media/hero-light.webp" width="880" alt="Holding Ctrl+Meta+Space: a small pill shows the microphone level, then three dots, then PASTED, and the sentence appears in the text field. Then an iPhone records a note, it travels to the PC and opens there as a transcript with an AI summary." />
 </picture>
 
-[Install](#install) · [iPhone](#iphone) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Changelog](CHANGELOG.md)
+[Download](https://github.com/NurRobin/NurVoice/releases/latest) · [Install](#install) · [iPhone](#iphone) · [Self-hosting](#self-hosting) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -71,21 +71,35 @@
 </tr>
 </table>
 
+Also in the box: memos and meetings as Markdown in a note folder that Obsidian can open, a tray icon, a setup assistant, a page that shows what is stored where and deletes it, and feedback from inside the app. The desktop app speaks English and German.
+
 ## iPhone
 
-**Record anywhere, your PC transcribes.** At home over your network, away end-to-end encrypted.
+**Record anywhere, your PC transcribes.** At home over your own network, away end-to-end encrypted.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/phone-dark.webp" />
   <img src="docs/media/phone-light.webp" width="880" alt="The iPhone app: first start, comparing the pairing code, the record screen, a recording at 4:35, and the collection with the recordings on their way to the PC." />
 </picture>
 
-First version: build it yourself ([apps/ios](apps/ios/README.md)), TestFlight planned. Interface in German for now.
+- Hold the button for a snippet, tap it for a long note, or record a conversation
+- A push tells you when the transcript is ready
+- Apple Watch app, widgets, Live Activity, Control Center and Shortcuts
+- The queue says why a recording waits and when it tries again
+- The phone can also be a wireless microphone for the PC
+
+Not in the App Store yet: build it yourself ([apps/ios](apps/ios/README.md)), a public TestFlight beta is planned. The interface is German for now.
 
 <details>
 <summary><b>Pair the phone with your PC</b></summary>
 
-In `~/.config/nurvoice/config.toml`:
+1. In the desktop app, open **settings → devices** and switch on "devices may connect".
+2. Type a name for the phone and create a code. A QR code appears; it works once and for 10 minutes.
+3. Scan it with the iPhone app and follow the steps there.
+
+From a terminal, `nurvoicectl pair iphone` prints the same QR code.
+
+At home the phone finds the PC by itself. Away from home it uses an address you configure (a VPN, for example) or an end-to-end encrypted [iroh](https://www.iroh.computer/) connection through a relay, which you switch on in `~/.config/nurvoice/config.toml`:
 
 ```toml
 [node]
@@ -93,12 +107,7 @@ enabled = true
 iroh = true      # reachable away from home through a relay
 ```
 
-```sh
-systemctl --user restart nurvoiced
-nurvoicectl pair iphone      # QR code with a one-time code, valid 10 minutes
-```
-
-Away from home the phone uses an address you configure (a VPN, for example) or an end-to-end encrypted [iroh](https://www.iroh.computer/) connection through a relay. Optional and self-hosted: [NurVoice Connect](deploy/connect) for push wake-ups and background uploads; it only sees ciphertext. Details in [docs/security.md](docs/security.md).
+Push notices and background uploads go through [NurVoice Connect](#self-hosting), which only ever sees ciphertext. Details in [docs/security.md](docs/security.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/iphone-dark.webp" />
@@ -107,18 +116,27 @@ Away from home the phone uses an address you configure (a VPN, for example) or a
 
 </details>
 
+## Self-hosting
+
+Everything the phone talks to can run on your own machines. Both parts are optional.
+
+- **Headless server** (`nurvoice-server`): the PC's transcription service for a machine without a desktop, such as a home server or a container. Roles: *worker* transcribes, *router* is one address for all clients and hands each job to whichever node is free, *cache* keeps sync data until every device has it. Docker and systemd files: [deploy/server](deploy/server).
+- **NurVoice Connect** (`nurvoice-connect`): push wake-ups without content, an iroh relay, and an encrypted mailbox so the phone can upload in the background. It has no accounts and cannot read what it stores. Docker files and a VPS setup: [deploy/connect](deploy/connect).
+
+What each of them can see: [docs/security.md](docs/security.md).
+
 ## Install
 
-Packages are on the [releases page](https://github.com/NurRobin/NurVoice/releases), with `SHA256SUMS`.
+Packages are on the [releases page](https://github.com/NurRobin/NurVoice/releases).
 
 | Platform | Package | Status |
 |---|---|---|
-| Debian, Ubuntu | `nurvoice_*.deb` | used daily (KDE Plasma, Wayland) |
+| Debian, Ubuntu | `nurvoice_*_amd64.deb` | used daily (KDE Plasma, Wayland) |
 | Arch Linux | `nurvoice-*.pkg.tar.zst` or `PKGBUILD` | used daily |
-| Other Linux | `NurVoice-*.AppImage` | used daily |
+| Other Linux | `NurVoice-*-x86_64.AppImage` | used daily |
 | GNOME, X11 sessions | any of the above | automated tests only |
-| Windows 10/11 | `*-untested-Setup.exe` or `.zip` | experimental, never run on real hardware |
-| iPhone | build it yourself | first version |
+| Windows 10/11 | `NurVoice-*-experimental-Setup.exe` or `NurVoice-*-windows-x64-experimental.zip` | experimental: runs on the maintainer's laptop (transcription on the processor); the Vulkan GPU build has not been tried on real hardware yet |
+| iPhone | build it yourself | first version, public TestFlight planned |
 | macOS | | not supported |
 
 Linux: x86-64, glibc 2.39+ (Ubuntu 24.04, Debian 13, current Arch/Fedora), PipeWire, systemd. No graphics card needed.
@@ -141,15 +159,29 @@ systemctl --user enable --now nurvoiced
 
 Key presses are passed on and never stored; the service lets go of the keyboards while the screen is locked. On a shared computer, members of the group can read what others type. AppImage or source build: `./NurVoice.AppImage keyboard-access | sudo bash -s -- "$USER"`, or the rule in `packaging/linux/70-nurvoice.rules`.
 
-**Windows.** Run the setup, or unpack the zip and run `powershell -ExecutionPolicy Bypass -File .\install.ps1`. Installs for your user without administrator rights; the programs are not signed, so SmartScreen may ask once.
+**Windows.** Run the setup, or unpack the zip and run `powershell -ExecutionPolicy Bypass -File .\install.ps1`. Installs for your user without administrator rights; the programs are not signed, so SmartScreen may ask once. On Windows, Super is the Windows key.
 
 **Graphics cards.** With NVIDIA, a CUDA build runs Whisper faster (CUDA 13). The ONNX models stay on the processor unless a self-test finds the graphics card faster (needs cuDNN 9: `NURVOICE_ONNX_GPU=1 scripts/install.sh`). A model needs 0.5 to 3 GB of disk and memory.
 
 </details>
 
+<details>
+<summary><b>Check a download</b></summary>
+
+Every release carries `SHA256SUMS` and its minisign signature `SHA256SUMS.minisig`. In the folder with the downloads:
+
+```sh
+minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+The first line checks that the list comes from the release key, the second that your files match the list. The in-app updates of the AppImage and the Windows setup run the same check before they install anything.
+
+</details>
+
 ## First steps
 
-Open NurVoice; the setup assistant picks the microphone and downloads a model.
+Open NurVoice; the setup assistant picks the microphone and downloads a model. Without a model the app shows NO SPEECH MODEL, and a dictation only brings a notice that points to settings → models.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/welcome-dark.webp" />
@@ -172,6 +204,7 @@ Shortcuts can be changed in the settings. Record other people only with their co
 | Phone recordings | to your own PC only, directly or end-to-end encrypted |
 | Speech model download (Hugging Face) | when you pick a model |
 | Transcripts of memos and meetings | only if you switch on AI summaries, to the provider you choose (local works too) |
+| Push wake-ups for the phone | only with a Connect server set up; they carry no transcript text |
 | Version check (GitHub) | only if you allow it; never for packages |
 | Diagnostics | only as a zip you send yourself |
 
@@ -211,7 +244,7 @@ English is the source, German ships with the app. For a language `xx`, copy `cra
 
 ## Contributing
 
-Reports, translations, tests on other desktops and code are welcome: [CONTRIBUTING.md](CONTRIBUTING.md). Security problems: [SECURITY.md](SECURITY.md). [Code of conduct](CODE_OF_CONDUCT.md).
+Reports, translations, tests on other desktops (and on Windows) and code are welcome: [CONTRIBUTING.md](CONTRIBUTING.md). From the app, **settings → report** sends a report, typed or spoken. Security problems: [SECURITY.md](SECURITY.md). [Code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

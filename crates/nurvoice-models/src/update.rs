@@ -744,6 +744,12 @@ mod tests {
         };
         assert_eq!(Kind::WindowsSetup.pick(&r).unwrap().name, "NurVoice-1.0.0-Setup.exe");
         assert!(Kind::AppImage.pick(&r).unwrap().name.ends_with(".AppImage"));
+        // release.yml marks the Windows files of a tagged release (-Suffix experimental)
+        let tagged = Published {
+            assets: vec![a("NurVoice-1.0.0-windows-x64-experimental.zip"), a("NurVoice-1.0.0-experimental-Setup.exe")],
+            ..r
+        };
+        assert_eq!(Kind::WindowsSetup.pick(&tagged).unwrap().name, "NurVoice-1.0.0-experimental-Setup.exe");
     }
 
     #[test]
