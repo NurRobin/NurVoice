@@ -298,7 +298,7 @@ struct AufnahmeZeile: View {
     }
 
     static func zeit(_ s: RecordingSummary) -> String {
-        s.startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
+        Clock.compact(s.startedAt)
     }
 
     private static func leer(_ t: String?) -> Bool {
@@ -337,7 +337,7 @@ struct AufnahmeZeile: View {
     /// What VoiceOver says for the row: title, kind, time, length, state.
     static func gesprochen(_ s: RecordingSummary, item: QueueItem?) -> String {
         var teile = [s.displayTitle, (s.kind?.key ?? .memo).title,
-                     s.startedAt.formatted(date: .omitted, time: .shortened),
+                     Clock.time(s.startedAt),
                      Anzeige.gesprochen(sekunden: Int(s.durationMs / 1000))]
         if let item { teile.append(Weg(item).wort) }
         return teile.joined(separator: ", ")
@@ -354,8 +354,7 @@ private struct LaufendeZeile: View {
         Button {
             model.tab = .record
         } label: {
-            Eintrag(zeit: Date(timeIntervalSince1970: Double(journal.startedMs) / 1000)
-                        .formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits)),
+            Eintrag(zeit: Clock.compact(Date(timeIntervalSince1970: Double(journal.startedMs) / 1000)),
                     meta: journal.kind.title.lowercased()) {
                 Text("recording right now …").nvStil(.text).foregroundStyle(T.faint)
             } rechts: {

@@ -10,7 +10,7 @@ struct ModemKopf: View {
             Beschriftung("nurvoice")
             Spacer(minLength: 8)
             TimelineView(.everyMinute) { ctx in
-                Anzeige(ctx.date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)), .s,
+                Anzeige(Clock.compact(ctx.date), .s,
                         farbe: T.faint)
             }
             .accessibilityHidden(true)

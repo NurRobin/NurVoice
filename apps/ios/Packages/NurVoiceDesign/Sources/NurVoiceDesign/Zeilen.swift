@@ -73,6 +73,7 @@ public struct Eintrag<Titel: View, Rechts: View, Status: View>: View {
     let rechts: Rechts
     let status: Status
     @ScaledMetric(relativeTo: .footnote) private var zeitSpalte: CGFloat = 42
+    @Environment(\.zeitMuster) private var zeitMuster
     @Environment(\.dynamicTypeSize) private var typeSize
 
     public init(zeit: String, meta: String?, @ViewBuilder titel: () -> Titel,
@@ -97,7 +98,12 @@ public struct Eintrag<Titel: View, Rechts: View, Status: View>: View {
             .padding(.vertical, 12)
         } else {
             HStack(alignment: .firstTextBaseline, spacing: T.Raum.x3) {
-                zeitText.frame(width: zeitSpalte, alignment: .leading)
+                // as wide as the widest time, so every row's title starts alike
+                ZStack(alignment: .leading) {
+                    Text(verbatim: zeitMuster).nvStil(.feinZeit).monospacedDigit().hidden()
+                    zeitText
+                }
+                .frame(minWidth: zeitSpalte, alignment: .leading)
                 // the status line runs under title and duration
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .firstTextBaseline, spacing: T.Raum.x3) {
@@ -260,4 +266,10 @@ private struct ZeilenVorschau: View {
         }
         .background(T.canvas)
     }
+}
+
+public extension EnvironmentValues {
+    /// The widest time the time column of an `Eintrag` shows ("12:58",
+    /// "12:58 p" with 12 hours); the column takes its width.
+    @Entry var zeitMuster: String = "00:00"
 }

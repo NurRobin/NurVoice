@@ -78,7 +78,7 @@ struct ConflictsView: View {
                     model.perform { try $0.resolveNotes(recording: c.recording, notes: c.shown) }
                 }
                 ForEach(c.versions, id: \.stamp) { v in
-                    fassung(String(localized: "other version · \(Date(timeIntervalSince1970: Double(v.atMs) / 1000).formatted(.dateTime.day().month().hour().minute()))"),
+                    fassung(String(localized: "other version · \(Clock.format(Date(timeIntervalSince1970: Double(v.atMs) / 1000), date: "dMMM"))"),
                             v.text) {
                         model.perform { try $0.resolveNotes(recording: c.recording, notes: v.text) }
                     }

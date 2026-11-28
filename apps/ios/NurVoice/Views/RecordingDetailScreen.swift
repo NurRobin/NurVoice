@@ -281,7 +281,7 @@ struct RecordingDetailScreen: View {
         let c = Calendar.current.dateComponents([.day, .month], from: d)
         let tag = c.day ?? 0
         let monat = monate[(c.month ?? 1) - 1]
-        let zeit = d.formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
+        let zeit = Clock.time(d)
         return String(localized: "\(monat) \(tag), \(zeit)", comment: "recording date: month, day, time")
     }
 

@@ -132,9 +132,9 @@ extension AppModel {
         if let s = recordings.first(where: { $0.id == item.recording }) ?? detail(item.recording)?.summary {
             if let t = s.title, !t.isEmpty { return t }
             if let e = s.excerpt, !e.isEmpty { return e }
-            return "\((s.kind?.key ?? .memo).title.lowercased()), \(s.startedAt.formatted(date: .omitted, time: .shortened))"
+            return "\((s.kind?.key ?? .memo).title.lowercased()), \(Clock.time(s.startedAt))"
         }
-        return String(localized: "recording, \(Date(timeIntervalSince1970: Double(item.createdMs) / 1000).formatted(date: .omitted, time: .shortened))")
+        return String(localized: "recording, \(Clock.time(Date(timeIntervalSince1970: Double(item.createdMs) / 1000)))")
     }
 }
 
@@ -221,7 +221,7 @@ private struct Geraete: View {
         guard h.reachable else {
             return h.seenMs.map { ms in
                 let d = Date(timeIntervalSince1970: Double(ms) / 1000)
-                let wann = StandView.heute(ms) ? d.formatted(date: .omitted, time: .shortened)
+                let wann = StandView.heute(ms) ? Clock.time(d)
                     : d.formatted(.dateTime.day().month())
                 return String(localized: "last seen \(wann)")
             }
@@ -315,8 +315,7 @@ private struct WegPruefung: View {
     /// "14:30" today, else "26.11. 14:30" (in the user's locale).
     static func zeit(_ ms: UInt64) -> String {
         let d = Date(timeIntervalSince1970: Double(ms) / 1000)
-        return StandView.heute(ms) ? d.formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
-            : d.formatted(.dateTime.day().month(.defaultDigits).hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
+        return StandView.heute(ms) ? Clock.time(d) : Clock.format(d, date: "dM")
     }
 }
 
@@ -482,8 +481,7 @@ private struct FertigZeile: View {
                 .foregroundStyle(T.ink)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            Beschriftung(Date(timeIntervalSince1970: Double(item.updatedMs) / 1000)
-                .formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits)))
+            Beschriftung(Clock.time(Date(timeIntervalSince1970: Double(item.updatedMs) / 1000)))
         }
         .frame(minHeight: 46)
         .overlay(alignment: .bottom) { Linie() }

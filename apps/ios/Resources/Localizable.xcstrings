@@ -162,7 +162,8 @@
             "value" : "%lld Stunden"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "%lld invalid" : {
       "extractionState" : "manual",
@@ -193,7 +194,8 @@
             "value" : "%lld Minuten"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "%lld missing" : {
       "localizations" : {
@@ -253,7 +255,8 @@
             "value" : "%lld Sekunden"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "%lld seconds back" : {
       "localizations" : {
@@ -263,7 +266,8 @@
             "value" : "%lld Sekunden zurück"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "%lld seconds forward" : {
       "localizations" : {
@@ -273,7 +277,8 @@
             "value" : "%lld Sekunden vor"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "%lld shared files taken in." : {
       "localizations" : {
@@ -354,7 +359,8 @@
             "value" : "1 Stunde"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "1 marker" : {
       "localizations" : {
@@ -374,7 +380,8 @@
             "value" : "1 Minute"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "1 reminder created." : {
       "localizations" : {
@@ -394,7 +401,8 @@
             "value" : "1 Sekunde"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "1 shared file taken in." : {
       "localizations" : {
@@ -646,7 +654,8 @@
             "value" : "Zurück zu %@"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "Back to the inbox" : {
       "localizations" : {
@@ -1036,7 +1045,8 @@
             "value" : "Erklärung: %@"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "Export …" : {
       "localizations" : {
@@ -2161,17 +2171,6 @@
         }
       }
     },
-    "Recognizing …" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Transkribiert …"
-          }
-        }
-      }
-    },
     "Record" : {
       "localizations" : {
         "de" : {
@@ -2343,12 +2342,12 @@
         }
       }
     },
-    "Recording paused: %@. Tap “Resume”." : {
+    "Recording paused: %@. Tap the record key to go on." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aufnahme pausiert: %@. Tippe auf „Fortsetzen“."
+            "value" : "Aufnahme pausiert: %@. Tippe auf die Aufnahmetaste, um weiterzumachen."
           }
         }
       }
@@ -2363,12 +2362,12 @@
         }
       }
     },
-    "Recording stopped, the file could not be written (%@). Free up storage, then “Resume”." : {
+    "Recording stopped, the file could not be written (%@). Free up storage, then tap the record key." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aufnahme angehalten, die Datei ließ sich nicht schreiben (%@). Speicher freigeben, dann „Fortsetzen“."
+            "value" : "Aufnahme angehalten, die Datei ließ sich nicht schreiben (%@). Speicher freigeben, dann auf die Aufnahmetaste tippen."
           }
         }
       }
@@ -3154,6 +3153,16 @@
         }
       }
     },
+    "Time format" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uhrzeitformat"
+          }
+        }
+      }
+    },
     "Timeline" : {
       "localizations" : {
         "de" : {
@@ -3261,6 +3270,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Eilig transkribieren"
+          }
+        }
+      }
+    },
+    "Transcribing …" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkribiert …"
           }
         }
       }
@@ -3667,6 +3687,16 @@
         }
       }
     },
+    "appearance" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "darstellung"
+          }
+        }
+      }
+    },
     "apr" : {
       "localizations" : {
         "de" : {
@@ -3725,6 +3755,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "aug"
+          }
+        }
+      }
+    },
+    "automatic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "automatisch"
           }
         }
       }
@@ -4128,7 +4168,8 @@
             "value" : "punkte"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "english" : {
       "localizations" : {
@@ -4459,7 +4500,8 @@
             "value" : "erst mal nur aufnehmen"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "keep audio on the iphone" : {
       "localizations" : {
@@ -5095,7 +5137,8 @@
             "value" : "an"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "on the iphone" : {
       "localizations" : {
@@ -5571,17 +5614,6 @@
         }
       }
     },
-    "recognizing …" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "transkribiert …"
-          }
-        }
-      },
-      "extractionState" : "manual"
-    },
     "record" : {
       "localizations" : {
         "de" : {
@@ -5730,7 +5762,8 @@
             "value" : "ringe"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "route" : {
       "localizations" : {
@@ -6040,7 +6073,8 @@
             "value" : "spirale"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "stale" : {
       "localizations" : {
@@ -6252,6 +6286,16 @@
         }
       }
     },
+    "time" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "uhrzeit"
+          }
+        }
+      }
+    },
     "to reminders" : {
       "localizations" : {
         "de" : {
@@ -6271,6 +6315,17 @@
           }
         }
       }
+    },
+    "transcribing …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transkribiert …"
+          }
+        }
+      },
+      "extractionState" : "manual"
     },
     "transcript" : {
       "localizations" : {
@@ -6523,7 +6578,8 @@
             "value" : "wartet"
           }
         }
-      }
+      },
+      "extractionState" : "manual"
     },
     "waiting at the pc" : {
       "localizations" : {

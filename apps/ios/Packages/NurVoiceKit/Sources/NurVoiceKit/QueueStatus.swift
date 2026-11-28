@@ -16,7 +16,7 @@ public enum StageKey: String, Sendable, CaseIterable, Comparable {
         case .recorded: tr("Recorded")
         case .uploading: tr("Uploading")
         case .waiting: tr("Waiting at the PC")
-        case .transcribing: tr("Recognizing …")
+        case .transcribing: tr("Transcribing …")
         case .transcribed: tr("Done")
         case .summarized: tr("Summarized")
         case .failed: tr("Failed")
@@ -177,7 +177,7 @@ public enum QueueWords {
             return p == 0 ? tr("next in line") : tr("at the pc · place %lld", Int(p) + 1)
         case .transcribing:
             if let b = blocked, b != .nodeBusy { return b.title.lowercased() }
-            return tr("recognizing …")
+            return tr("transcribing …")
         case .transcribed, .summarized, .failed, .cancelled:
             return stage.title.lowercased()
         }
@@ -187,19 +187,12 @@ public enum QueueWords {
     /// "try 3 · due" once the time passed. `attempts` counts the
     /// failed tries; a try refused as busy counts as one too.
     public static func retry(attempts: UInt32, at: Date, now: Date = Date(),
-                             calendar: Calendar = .current, locale: Locale = .current) -> String {
+                             calendar: Calendar = .current, locale: Locale = .current,
+                             clock: ClockStyle = Clock.style) -> String {
         let nummer = Int(max(attempts + 1, 2))
         guard at > now else { return tr("try %lld · due", nummer) }
-        func format(_ template: String) -> String {
-            let f = DateFormatter()
-            f.calendar = calendar
-            f.timeZone = calendar.timeZone
-            f.locale = locale
-            f.setLocalizedDateFormatFromTemplate(template)
-            return f.string(from: at)
-        }
-        let time = format("jjmm")
-        let when = calendar.isDate(at, inSameDayAs: now) ? time : format("dM") + " " + time
+        let time = Clock.time(at, style: clock, locale: locale, calendar: calendar)
+        let when = calendar.isDate(at, inSameDayAs: now) ? time : Clock.date(at, "dM", locale: locale, calendar: calendar) + " " + time
         return tr("try %lld · %@", nummer, when)
     }
 }

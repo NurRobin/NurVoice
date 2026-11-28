@@ -133,10 +133,10 @@ import FoundationNetworking
         #expect(QueueWords.word(stage: .uploading, blocked: .waitingForWifi, position: nil) == "uploading")
         #expect(QueueWords.word(stage: .uploading, blocked: .noNetwork, position: nil) == "no network")
         #expect(QueueWords.word(stage: .transcribing, blocked: .nodeOffline, position: nil) == "pc not reachable")
-        #expect(QueueWords.word(stage: .transcribing, blocked: .nodeBusy, position: nil) == "recognizing …")
+        #expect(QueueWords.word(stage: .transcribing, blocked: .nodeBusy, position: nil) == "transcribing …")
         #expect(QueueWords.word(stage: .waiting, blocked: nil, position: nil) == "at the pc")
         #expect(QueueWords.word(stage: .uploading, blocked: nil, position: 0) == "uploading")
-        #expect(QueueWords.word(stage: .transcribing, blocked: nil, position: 0) == "recognizing …")
+        #expect(QueueWords.word(stage: .transcribing, blocked: nil, position: 0) == "transcribing …")
         #expect(QueueWords.word(stage: .transcribed, blocked: nil, position: nil) == "done")
     }
 
@@ -318,5 +318,22 @@ import FoundationNetworking
         #expect(!Fingerprint.matches(a, String(repeating: "0e", count: 32)))
         #expect(!Fingerprint.matches(a, "short"))
         #expect(Fingerprint.short(a) == "0f0f0f0f")
+    }
+}
+
+@Suite struct ClockTests {
+    let at = Date(timeIntervalSince1970: 1_764_340_320) // 2025-11-28 14:32 UTC
+    var cal: Calendar { var c = Calendar(identifier: .gregorian); c.timeZone = TimeZone(identifier: "UTC")!; return c }
+
+    @Test func styleOverridesTheLocale() {
+        let de = Locale(identifier: "de_DE"), us = Locale(identifier: "en_US")
+        #expect(Clock.time(at, style: .automatic, locale: de, calendar: cal) == "14:32")
+        #expect(Clock.time(at, style: .h24, locale: us, calendar: cal) == "14:32")
+        #expect(Clock.time(at, style: .h12, locale: us, calendar: cal).hasPrefix("2:32"))
+        #expect(Clock.time(at, style: .automatic, locale: us, calendar: cal).hasPrefix("2:32"))
+        #expect(Clock.uses12Hours(.automatic, locale: us) && !Clock.uses12Hours(.automatic, locale: de))
+        #expect(!Clock.compact(at, style: .h24, locale: us, calendar: cal).contains("p"))
+        #expect(QueueWords.retry(attempts: 2, at: at, now: at - 60, calendar: cal, locale: de, clock: .h12)
+            .hasPrefix("try 3 · 2:32"))
     }
 }

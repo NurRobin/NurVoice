@@ -140,6 +140,7 @@ final class AppModel {
             let (mine, fromFile) = Self.withPushSecrets(s)
             settings = mine.mitStandardServer()
             pushSecretsFromFile = fromFile
+            Clock.style = settings.clock
         } else {
             settingsReadable = false
         }
@@ -857,6 +858,7 @@ final class AppModel {
     // MARK: - Settings
 
     private func settingsChanged(from old: AppSettings) {
+        Clock.style = settings.clock
         if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken {
             PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken)
         }
@@ -947,6 +949,9 @@ extension AppModel {
         case .geraete:
             tab = .settings
             settingsPath = [.seite(.geraete)]
+        case .aufnahmeseite:
+            tab = .settings
+            settingsPath = [.seite(.aufnahme)]
         case .uebertragung:
             tab = .settings
             settingsPath = [.seite(.uebertragung)]

@@ -61,6 +61,8 @@ public struct AppSettings: Codable, Sendable, Equatable {
     public var keepAudioDays: UInt32
     /// Haptic feedback of keys, switches and recording (the desktop's sounds).
     public var haptics: Bool
+    /// 12 or 24 hours for clock times; `.automatic` follows the system.
+    public var clock: ClockStyle
     /// The push handle from Connect, and the token it was issued for. Not
     /// written to the settings file (it wakes this phone and removes its
     /// registration); read from an older file once and moved to the keychain.
@@ -72,7 +74,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         // a new key: the old `bridgeEnabled` was `false` in every stored file
         // because that was the default, not because anyone turned it off
         case bridgeEnabled = "bridge"
-        case appLock, previewTranscript, language, keepAudioDays, haptics, pushHandle, pushToken
+        case appLock, previewTranscript, language, keepAudioDays, haptics, clock, pushHandle, pushToken
     }
 
     public init() {
@@ -87,6 +89,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         language = "de"
         keepAudioDays = 30
         haptics = true
+        clock = .automatic
         pushHandle = nil
         pushToken = nil
     }
@@ -106,6 +109,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? d.language
         keepAudioDays = try c.decodeIfPresent(UInt32.self, forKey: .keepAudioDays) ?? d.keepAudioDays
         haptics = try c.decodeIfPresent(Bool.self, forKey: .haptics) ?? d.haptics
+        clock = (try? c.decodeIfPresent(ClockStyle.self, forKey: .clock)) ?? d.clock
         pushHandle = try c.decodeIfPresent(String.self, forKey: .pushHandle)
         pushToken = try c.decodeIfPresent(String.self, forKey: .pushToken)
     }
@@ -122,6 +126,7 @@ public struct AppSettings: Codable, Sendable, Equatable {
         try c.encode(language, forKey: .language)
         try c.encode(keepAudioDays, forKey: .keepAudioDays)
         try c.encode(haptics, forKey: .haptics)
+        try c.encode(clock, forKey: .clock)
         // pushHandle and pushToken: keychain only
     }
 

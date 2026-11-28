@@ -16,6 +16,9 @@ struct RootView: View {
         model.lock.isLocked || phase != .active && model.settings.appLock
     }
 
+    /// 12:58, the widest time of a day, for the collection's time column.
+    static let mittag = Calendar.current.date(bySettingHour: 12, minute: 58, second: 0, of: Date()) ?? Date()
+
     var body: some View {
         // tapping the tab that is already open goes back to its first page
         TabView(selection: Binding(get: { model.tab }, set: { neu in
@@ -45,6 +48,7 @@ struct RootView: View {
         .environment(\.symbolVariants, .none)
         .environment(\.haptikAn, model.settings.haptics)
         .environment(\.scheibenBild, scheibenBild)
+        .environment(\.zeitMuster, Clock.compact(Self.mittag, style: model.settings.clock))
         .modifier(RecordingAccessory(show: recorder.isRecording && model.tab != .record))
         .environment(pegel)
         .task(id: recorder.isRecording && phase == .active) {

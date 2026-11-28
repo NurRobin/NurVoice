@@ -523,6 +523,13 @@ private struct AufnahmeSeite: View {
                 .padding(.bottom, 10)
                 .overlay(alignment: .bottom) { Linie() }
 
+            SeitenAbschnitt(String(localized: "appearance"))
+            EZeile(String(localized: "time"), gesichert: g.ist("uhr"), linie: false) { EmptyView() }
+            Optionen(String(localized: "Time format"), auswahl: model.einstellung(\.clock, g, "uhr"),
+                     optionen: [(ClockStyle.automatic, String(localized: "automatic")), (.h24, "24 h"), (.h12, "12 h")])
+                .padding(.bottom, 10)
+                .overlay(alignment: .bottom) { Linie() }
+
             SeitenAbschnitt(String(localized: "feedback"))
             EZeile(String(localized: "haptics"), gesichert: g.ist("haptik")) {
                 Schalter(String(localized: "Haptics"), an: model.einstellung(\.haptics, g, "haptik"))
