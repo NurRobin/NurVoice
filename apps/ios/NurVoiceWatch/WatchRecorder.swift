@@ -37,7 +37,7 @@ final class WatchRecorder {
         guard !isRecording else { return }
         lastError = nil
         guard await AVAudioApplication.requestRecordPermission() else {
-            lastError = "NurVoice darf das Mikrofon der Uhr nicht nutzen."
+            lastError = String(localized: "NurVoice may not use the watch's microphone.")
             return
         }
         do {
@@ -67,7 +67,7 @@ final class WatchRecorder {
             link.activeTake = url.lastPathComponent
             link.writeMetadata(for: url, handover: handover!)
         } catch {
-            lastError = "Aufnahme ging nicht: \(error.localizedDescription)"
+            lastError = String(localized: "Recording did not work: \(error.localizedDescription)")
             try? AVAudioSession.sharedInstance().setActive(false)
         }
     }
@@ -126,5 +126,5 @@ extension WatchRecorder {
 enum WatchRecorderError: LocalizedError {
     case couldNotStart
 
-    var errorDescription: String? { "Der Rekorder startet nicht." }
+    var errorDescription: String? { String(localized: "The recorder does not start.") }
 }

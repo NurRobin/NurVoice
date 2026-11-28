@@ -206,6 +206,6 @@ final class AudioCapture: @unchecked Sendable {
 
     enum CaptureError: LocalizedError {
         case noInput
-        var errorDescription: String? { "Kein Mikrofon verfügbar." }
+        var errorDescription: String? { String(localized: "No microphone available.") }
     }
 }

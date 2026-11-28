@@ -1,27 +1,27 @@
 /// The short explanations behind the (i) next to settings and terms.
 /// They are only shown on demand, never as text on a page.
 enum Erklaerung {
-    static let konflikte = "Wurde dieselbe Notiz auf zwei Geräten gleichzeitig geändert, bleiben beide Fassungen erhalten. Hier wählst du, welche gilt."
-    static let abgleich = "Gleicht Titel, Notizen, Tags und Transkripte mit dem PC ab. Das passiert auch von selbst, wenn die App öffnet."
-    static let zertifikat = "Der Fingerabdruck des PCs aus dem Koppeln. Das iPhone spricht nur mit dem PC, der ihn vorzeigt."
-    static let iroh = "Verschlüsselte Direktverbindung zum PC, auch von unterwegs. Klappt kein direkter Weg, hilft ein Relay beim Verbinden; lesen kann es nichts."
-    static let bruecke = "Geht kein direkter Weg zum PC, legt das iPhone die Aufnahme über Connect ab, und der PC holt sie dort. Sie ist Ende-zu-Ende-verschlüsselt wie auf jedem Weg; Connect sieht nur verschlüsselte Daten."
-    static let modus = "Solo: halten für einen Schnipsel, tippen für eine lange Notiz. Gespräch: tippen startet und stoppt, ein PC kann als zweites Mikrofon dazukommen."
-    static let vorab = "Gleich nach der Aufnahme schreibt das iPhone selbst einen schnellen Entwurf. Die genauere Fassung vom PC ersetzt ihn, sobald sie da ist. Nichts verlässt dafür das iPhone."
-    static let wartendeUploads = "Kopien der Aufnahmen, die noch zum PC müssen. Sie verschwinden, sobald der PC sie hat."
-    static let nurHier = "Audio, das noch keinen PC erreicht hat. Es wird nie freigegeben, bevor es sicher am PC liegt."
-    static let freigebbar = "Audio, das sicher am PC liegt und abgeschrieben ist. Die Aufnahme und ihr Text bleiben, nur die Tondatei geht; abspielen geht dann vom PC aus."
-    static let funkmikrofon = "Das iPhone wird zum Mikrofon am PC: Was du sprichst, schreibt der PC sofort ab, auf Wunsch direkt in seine Zwischenablage."
-    static let zweitesMikrofon = "Das iPhone nimmt als zweite Spur zu einem Gespräch auf, das der PC aufnimmt. Beide Spuren werden zusammen abgeschrieben."
+    static var konflikte: String { String(localized: "If the same note was changed on two devices at once, both versions are kept. Here you choose which one counts.") }
+    static var abgleich: String { String(localized: "Syncs titles, notes, tags and transcripts with the PC. This also happens by itself when the app opens.") }
+    static var zertifikat: String { String(localized: "The PC’s fingerprint from pairing. The iPhone only talks to the PC that shows it.") }
+    static var iroh: String { String(localized: "Encrypted direct connection to the PC, also on the go. If no direct way works, a relay helps to connect; it cannot read anything.") }
+    static var bruecke: String { String(localized: "If no direct way to the PC works, the iPhone leaves the recording at Connect, and the PC picks it up there. It is end-to-end encrypted as on every way; Connect only sees encrypted data.") }
+    static var modus: String { String(localized: "Solo: hold for a snippet, tap for a long note. Conversation: tap starts and stops, a PC can join as a second microphone.") }
+    static var vorab: String { String(localized: "Right after recording, the iPhone writes a quick draft itself. The more accurate version from the PC replaces it as soon as it arrives. Nothing leaves the iPhone for this.") }
+    static var wartendeUploads: String { String(localized: "Copies of the recordings that still have to go to the PC. They disappear as soon as the PC has them.") }
+    static var nurHier: String { String(localized: "Audio that has not reached a PC yet. It is never freed before it is safe on the PC.") }
+    static var freigebbar: String { String(localized: "Audio that is safe on the PC and transcribed. The recording and its text stay, only the sound file goes; playback then comes from the PC.") }
+    static var funkmikrofon: String { String(localized: "The iPhone becomes a microphone at the PC: what you say, the PC transcribes right away, directly into its clipboard if you like.") }
+    static var zweitesMikrofon: String { String(localized: "The iPhone records a second track for a conversation the PC records. Both tracks are transcribed together.") }
 
     // MARK: switches of the introduction (and pages 03 and 08)
 
-    static let nurWlan = "Aufnahmen gehen nur im WLAN zum PC. Ist es aus, dürfen sie auch über Mobilfunk, bis zur Grenze in 03 übertragung (Standard 50 MB pro Aufnahme)."
-    static let mobilfunkGrenze = "Größere Aufnahmen warten aufs WLAN. Eilige kannst du in der Sammlung trotzdem sofort senden."
-    static let connect = "NurVoice Connect vermittelt, wenn iPhone und PC sich nicht direkt finden: Weckrufe, Relay und die Brücke. Ohne Eintrag gilt der Server, den der PC beim Koppeln mitgegeben hat. Wer selbst hostet, trägt hier seine Adresse ein."
-    static let meldungen = "Der PC meldet über Connect, wenn ein Transkript fertig ist, und weckt die App für den Upload. Connect erfährt dabei nur eine zufällige Kennung, keinen Inhalt."
-    static let relay = "Hilft beim Aufbau der verschlüsselten iroh-Verbindung, wenn iPhone und PC sich nicht direkt erreichen. Es leitet nur verschlüsselte Pakete weiter."
-    static let weg = "Heimnetz: iPhone und PC im selben Netz. Adresse: über eine eingetragene URL. Direkt: verschlüsselte iroh-Verbindung von Gerät zu Gerät. Relay: dieselbe Verbindung, über ein Relay vermittelt. Brücke: abgelegt bei Connect, der PC holt ab. Verschlüsselt sind alle Wege."
-    static let kiZusammenfassung = "Überblick, Aufgaben und offene Fragen schreibt das Sprachmodell auf deinem PC. Ob und mit welchem Modell, stellst du am PC ein. Das iPhone schickt dafür nichts an fremde Dienste."
-    static let haptik = "Spürbare Rückmeldung für Tasten, Rad und Aufnahme, wie die Klänge am PC."
+    static var nurWlan: String { String(localized: "Recordings only go to the PC on Wi-Fi. If this is off, they may also go over cellular, up to the limit in 03 transfer (default 50 MB per recording).") }
+    static var mobilfunkGrenze: String { String(localized: "Larger recordings wait for Wi-Fi. You can still send urgent ones right away from the collection.") }
+    static var connect: String { String(localized: "NurVoice Connect steps in when iPhone and PC don’t find each other directly: wake-ups, relay and the bridge. Without an entry, the server the PC handed over when pairing applies. If you host it yourself, enter your address here.") }
+    static var meldungen: String { String(localized: "Through Connect, the PC reports when a transcript is ready and wakes the app for the upload. Connect only learns a random identifier, no content.") }
+    static var relay: String { String(localized: "Helps to set up the encrypted iroh connection when iPhone and PC can’t reach each other directly. It only forwards encrypted packets.") }
+    static var weg: String { String(localized: "Home network: iPhone and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted.") }
+    static var kiZusammenfassung: String { String(localized: "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPhone sends nothing to outside services for this.") }
+    static var haptik: String { String(localized: "Tangible feedback for keys, wheel and recording, like the sounds on the PC.") }
 }

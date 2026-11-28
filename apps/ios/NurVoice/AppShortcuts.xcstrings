@@ -1,0 +1,150 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "${applicationName} as second microphone" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "${applicationName} als zweites Mikrofon"
+            ]
+          }
+        }
+      }
+    },
+    "${applicationName} radio mic" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "${applicationName} Funkmikrofon"
+            ]
+          }
+        }
+      }
+    },
+    "${applicationName} recording" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "${applicationName} Aufnahme"
+            ]
+          }
+        }
+      }
+    },
+    "Dictate a note in ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Diktiere eine Notiz in ${applicationName}"
+            ]
+          }
+        }
+      }
+    },
+    "Dictate to the PC with ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Diktiere mit ${applicationName} an den PC"
+            ]
+          }
+        }
+      }
+    },
+    "Long note with ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Lange Notiz mit ${applicationName}"
+            ]
+          }
+        }
+      }
+    },
+    "Record a conversation with ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Nimm ein Gespräch mit ${applicationName} auf"
+            ]
+          }
+        }
+      }
+    },
+    "Record with ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Nimm mit ${applicationName} auf"
+            ]
+          }
+        }
+      }
+    },
+    "Start a recording in ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Starte eine Aufnahme in ${applicationName}"
+            ]
+          }
+        }
+      }
+    },
+    "Stop ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Stopp ${applicationName}"
+            ]
+          }
+        }
+      }
+    },
+    "Stop the recording in ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "Beende die Aufnahme in ${applicationName}"
+            ]
+          }
+        }
+      }
+    },
+    "Toggle ${applicationName}" : {
+      "localizations" : {
+        "de" : {
+          "stringSet" : {
+            "state" : "translated",
+            "values" : [
+              "${applicationName} umschalten"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

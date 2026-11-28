@@ -28,8 +28,8 @@ struct RecordWidget: Widget {
             RecordWidgetView()
                 .containerBackground(T.paper, for: .widget)
         }
-        .configurationDisplayName("Aufnehmen")
-        .description("Lange Notiz aufnehmen")
+        .configurationDisplayName("Record")
+        .description("Record a long note")
         .supportedFamilies([.accessoryCircular, .accessoryRectangular, .systemSmall])
     }
 }
@@ -53,13 +53,13 @@ struct StaticProvider: TimelineProvider {
 struct RecordControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: StatusWidgetKind.recordControl, provider: RecorderValueProvider()) { recording in
-            ControlWidgetToggle("Aufnahme", isOn: recording, action: SetRecordingIntent()) { on in
-                Label(on ? "Läuft" : "Aufnehmen", systemImage: on ? "stop.fill" : "mic.fill")
+            ControlWidgetToggle("Recording", isOn: recording, action: SetRecordingIntent()) { on in
+                Label(on ? "Running" : "Record", systemImage: on ? "stop.fill" : "mic.fill")
             }
             .tint(T.signal)
         }
-        .displayName("NurVoice Aufnahme")
-        .description("Aufnahme an/aus")
+        .displayName("NurVoice recording")
+        .description("Recording on/off")
     }
 }
 
@@ -75,7 +75,7 @@ struct RecorderValueProvider: ControlValueProvider {
 }
 
 /// A button for one kind of recording, chosen when the control is added
-/// (Schnipsel, lange Notiz, Gespräch).
+/// (snippet, long note, conversation).
 struct RecordKindControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         AppIntentControlConfiguration(kind: StatusWidgetKind.kindControl,
@@ -84,8 +84,8 @@ struct RecordKindControl: ControlWidget {
                 Label(config.kind.title, systemImage: config.kind.systemImage)
             }
         }
-        .displayName("NurVoice Art")
-        .description("Aufnahme einer Art")
+        .displayName("NurVoice kind")
+        .description("Recording of one kind")
         .promptsForUserConfiguration()
     }
 }
@@ -93,9 +93,9 @@ struct RecordKindControl: ControlWidget {
 extension RecordingKindIntentValue {
     var title: String {
         switch self {
-        case .memo: "Schnipsel"
-        case .note: "Lange Notiz"
-        case .meeting: "Gespräch"
+        case .memo: String(localized: "Snippet")
+        case .note: String(localized: "Long note")
+        case .meeting: String(localized: "Conversation")
         }
     }
 
@@ -119,8 +119,8 @@ struct StatusWidget: Widget {
             StatusWidgetView(status: entry.status)
                 .containerBackground(T.paper, for: .widget)
         }
-        .configurationDisplayName("NurVoice Stand")
-        .description("Aufnahme, unterwegs, PC")
+        .configurationDisplayName("NurVoice status")
+        .description("Recording, on the way, PC")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular, .accessoryInline])
     }
 }
@@ -148,7 +148,7 @@ struct StatusProvider: TimelineProvider {
 /// The recording's Live Activity on paper, and the Dynamic Island: the
 /// recorder's disc ring (the LED once it stands) and a few level bars
 /// left, the Doto clock right; minimal only the ring or LED. Tapping opens the app (the recording while it runs,
-/// "stand." afterwards).
+/// "status." afterwards).
 struct RecordingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RecordingActivityAttributes.self) { context in

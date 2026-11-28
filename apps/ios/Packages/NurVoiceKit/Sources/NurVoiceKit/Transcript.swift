@@ -45,12 +45,12 @@ public struct TranscriptFollower: Sendable {
     }
 }
 
-/// Speaker labels: the name set by the user, else "Sprecher n" (1-based).
+/// Speaker labels: the name set by the user, else "Speaker n" (1-based).
 public enum SpeakerLabel {
     public static func label(for speaker: UInt32?, names: [UInt32: String]) -> String? {
         guard let s = speaker else { return nil }
         if let n = names[s], !n.trimmingCharacters(in: .whitespaces).isEmpty { return n }
-        return "Sprecher \(s + 1)"
+        return tr("Speaker %lld", Int(s) + 1)
     }
 }
 

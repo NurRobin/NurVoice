@@ -29,9 +29,9 @@ import FoundationNetworking
 
     @Test func speakerLabels() {
         #expect(SpeakerLabel.label(for: nil, names: [:]) == nil)
-        #expect(SpeakerLabel.label(for: 0, names: [:]) == "Sprecher 1")
+        #expect(SpeakerLabel.label(for: 0, names: [:]) == "Speaker 1")
         #expect(SpeakerLabel.label(for: 1, names: [1: "Mia"]) == "Mia")
-        #expect(SpeakerLabel.label(for: 1, names: [1: "  "]) == "Sprecher 2")
+        #expect(SpeakerLabel.label(for: 1, names: [1: "  "]) == "Speaker 2")
     }
 
     @Test func sentencesFromWords() {
@@ -82,16 +82,17 @@ import FoundationNetworking
         #expect(Format.duration(ms: 3_726_000) == "1:02:06")
         #expect(Format.bytes(999) == "999 B")
         #expect(Format.bytes(12_000) == "12 KB")
-        #expect(Format.bytes(3_456_000) == "3,5 MB")
+        #expect(Format.bytes(3_456_000, locale: Locale(identifier: "de_DE")) == "3,5 MB")
+        #expect(Format.bytes(3_456_000, locale: Locale(identifier: "en_US")) == "3.5 MB")
         #expect(Format.bytes(250_000_000) == "250 MB")
-        #expect(Format.bytes(1_200_000_000) == "1,2 GB")
+        #expect(Format.bytes(1_200_000_000, locale: Locale(identifier: "de_DE")) == "1,2 GB")
     }
 
     @Test func actionItems() {
         #expect(ActionItems.clean(["- Angebot schicken", "angebot schicken", "  ", "• Rückruf"]) ==
             ["Angebot schicken", "Rückruf"])
         let md = ActionItems.markdown(title: "Termin", summary: "Kurz.", tasks: ["A"], questions: ["Wann?"])
-        #expect(md == "# Termin\n\nKurz.\n\n## Aufgaben\n- [ ] A\n\n## Offene Fragen\n- Wann?")
+        #expect(md == "# Termin\n\nKurz.\n\n## Tasks\n- [ ] A\n\n## Open questions\n- Wann?")
     }
 }
 
@@ -111,7 +112,7 @@ import FoundationNetworking
             #expect(b.title.count <= 24, "\(b): \(b.title)")
             #expect(b.hint.count <= 45, "\(b): \(b.hint)")
         }
-        #expect(BlockKey.foregroundOnly.title == "Nur bei offener App")
+        #expect(BlockKey.foregroundOnly.title == "Only with the app open")
         #expect(BlockKey.foregroundOnly.fix == .bridgeOn)
         #expect(BlockKey.waitingForWifi.fix == .urgent)
         #expect(BlockKey.relayUnreachable.fix == .relaySettings)
@@ -120,23 +121,23 @@ import FoundationNetworking
 
     @Test func eachItemSaysItsOwnState() {
         // the screenshot: two items, both "next in line"; one was never sent
-        #expect(QueueWords.word(stage: .recorded, blocked: .foregroundOnly, position: nil) == "nur bei offener app")
-        #expect(QueueWords.word(stage: .recorded, blocked: nil, position: nil) == "bereit zum senden")
+        #expect(QueueWords.word(stage: .recorded, blocked: .foregroundOnly, position: nil) == "only with the app open")
+        #expect(QueueWords.word(stage: .recorded, blocked: nil, position: nil) == "ready to send")
         // at the PC but nothing polls it in the background: no old place, no old progress
-        #expect(QueueWords.word(stage: .waiting, blocked: .foregroundOnly, position: 0) == "am pc")
-        #expect(QueueWords.word(stage: .transcribing, blocked: .foregroundOnly, position: nil) == "am pc")
-        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: 0) == "als nächstes dran")
-        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: 2) == "am pc · platz 3")
-        #expect(QueueWords.word(stage: .waiting, blocked: .nodeBusy, position: 1) == "pc beschäftigt · platz 2")
-        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: nil, busy: true) == "pc beschäftigt")
-        #expect(QueueWords.word(stage: .uploading, blocked: .waitingForWifi, position: nil) == "lädt hoch")
-        #expect(QueueWords.word(stage: .uploading, blocked: .noNetwork, position: nil) == "kein netz")
-        #expect(QueueWords.word(stage: .transcribing, blocked: .nodeOffline, position: nil) == "pc nicht erreichbar")
-        #expect(QueueWords.word(stage: .transcribing, blocked: .nodeBusy, position: nil) == "transkribiert …")
-        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: nil) == "am pc")
-        #expect(QueueWords.word(stage: .uploading, blocked: nil, position: 0) == "lädt hoch")
-        #expect(QueueWords.word(stage: .transcribing, blocked: nil, position: 0) == "transkribiert …")
-        #expect(QueueWords.word(stage: .transcribed, blocked: nil, position: nil) == "fertig")
+        #expect(QueueWords.word(stage: .waiting, blocked: .foregroundOnly, position: 0) == "at the pc")
+        #expect(QueueWords.word(stage: .transcribing, blocked: .foregroundOnly, position: nil) == "at the pc")
+        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: 0) == "next in line")
+        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: 2) == "at the pc · place 3")
+        #expect(QueueWords.word(stage: .waiting, blocked: .nodeBusy, position: 1) == "pc busy · place 2")
+        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: nil, busy: true) == "pc busy")
+        #expect(QueueWords.word(stage: .uploading, blocked: .waitingForWifi, position: nil) == "uploading")
+        #expect(QueueWords.word(stage: .uploading, blocked: .noNetwork, position: nil) == "no network")
+        #expect(QueueWords.word(stage: .transcribing, blocked: .nodeOffline, position: nil) == "pc not reachable")
+        #expect(QueueWords.word(stage: .transcribing, blocked: .nodeBusy, position: nil) == "recognizing …")
+        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: nil) == "at the pc")
+        #expect(QueueWords.word(stage: .uploading, blocked: nil, position: 0) == "uploading")
+        #expect(QueueWords.word(stage: .transcribing, blocked: nil, position: 0) == "recognizing …")
+        #expect(QueueWords.word(stage: .transcribed, blocked: nil, position: nil) == "done")
     }
 
     @Test func aBackoffSaysTheTryAndItsTime() {
@@ -145,19 +146,20 @@ import FoundationNetworking
         let now = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 14, minute: 0))!
         let at = cal.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 14, minute: 32))!
         let tomorrow = cal.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 9, minute: 5))!
-        #expect(QueueWords.retry(attempts: 2, at: at, now: now, calendar: cal) == "versuch 3 · 14:32")
-        #expect(QueueWords.retry(attempts: 0, at: at, now: now, calendar: cal) == "versuch 2 · 14:32")
-        #expect(QueueWords.retry(attempts: 2, at: now, now: at, calendar: cal) == "versuch 3 · fällig")
-        #expect(QueueWords.retry(attempts: 1, at: tomorrow, now: now, calendar: cal) == "versuch 2 · 28.11. 09:05")
+        let de = Locale(identifier: "de_DE")
+        #expect(QueueWords.retry(attempts: 2, at: at, now: now, calendar: cal, locale: de) == "try 3 · 14:32")
+        #expect(QueueWords.retry(attempts: 0, at: at, now: now, calendar: cal, locale: de) == "try 2 · 14:32")
+        #expect(QueueWords.retry(attempts: 2, at: now, now: at, calendar: cal, locale: de) == "try 3 · due")
+        #expect(QueueWords.retry(attempts: 1, at: tomorrow, now: now, calendar: cal, locale: de) == "try 2 · 28.11. 09:05")
     }
 
     @Test func aTriedWayReadsInTheAppsWords() {
         #expect(TriedWay("lan https://192.0.2.20:7473: timeout")
-            == TriedWay(way: "heimnetz", route: "https://192.0.2.20:7473", reason: "keine antwort", detail: nil))
+            == TriedWay(way: "home network", route: "https://192.0.2.20:7473", reason: "no answer", detail: nil))
         #expect(TriedWay("url https://10.0.0.5:7473: no_route (network unreachable)")
-            == TriedWay(way: "adresse", route: "https://10.0.0.5:7473", reason: "kein weg dorthin",
+            == TriedWay(way: "address", route: "https://10.0.0.5:7473", reason: "no way there",
                         detail: "network unreachable"))
-        #expect(TriedWay("iroh iroh:ab12: busy (30 s)").reason == "beschäftigt")
+        #expect(TriedWay("iroh iroh:ab12: busy (30 s)").reason == "busy")
         // an older core's text stays readable
         #expect(TriedWay("https://192.0.2.20:7473: Timeout")
             == TriedWay(way: "", route: "https://192.0.2.20:7473", reason: "timeout", detail: nil))

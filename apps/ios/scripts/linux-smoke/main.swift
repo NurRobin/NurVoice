@@ -58,7 +58,7 @@ let quiet = SyncReport(rounds: 1, sentOps: 0, receivedOps: 0, changedRecordings:
 check(quiet.troubleText == nil, "a clean sync shows no trouble")
 var skewed = quiet
 skewed.clockSkewed = 2
-check(skewed.troubleText?.contains("2 mit Uhrzeit") == true, "skewed ops are shown")
+check(skewed.troubleText?.contains("2 with a time") == true, "skewed ops are shown")
 
 // a recording as RecordingController hands it over: two pieces after a call
 let started = nowMs() - 200_000

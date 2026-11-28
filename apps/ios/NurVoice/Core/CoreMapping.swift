@@ -86,15 +86,15 @@ extension MobileError {
     /// The message the app shows.
     var userMessage: String {
         switch self {
-        case .InvalidInput(let m): "Ungültige Eingabe: \(m)"
-        case .NotFound: "Nicht gefunden."
+        case .InvalidInput(let m): tr("Invalid input: %@", m)
+        case .NotFound: tr("Not found.")
         case .NotPaired: BlockKey.notPaired.hint
         case .Unreachable(let reason, _, _): "\(reason.key.title). \(reason.key.hint)"
-        case .Network(let m): "Netzwerkfehler: \(m)"
-        case .Http(let status, let m): status == 401 ? BlockKey.tokenInvalid.hint : "Der PC antwortete mit \(status): \(m)"
-        case .Storage(let m): "Speicherfehler: \(m)"
-        case .Crypto(let m): "Verschlüsselungsfehler: \(m)"
-        case .Secrets(let m): "Der Schlüsselbund ist nicht lesbar (\(m)). Entsperre das iPhone und versuche es erneut."
+        case .Network(let m): tr("Network error: %@", m)
+        case .Http(let status, let m): status == 401 ? BlockKey.tokenInvalid.hint : tr("The PC answered %lld: %@", Int(status), m)
+        case .Storage(let m): tr("Storage error: %@", m)
+        case .Crypto(let m): tr("Encryption error: %@", m)
+        case .Secrets(let m): tr("The keychain cannot be read (%@). Unlock the iPhone and try again.", m)
         }
     }
 }
@@ -103,12 +103,12 @@ extension SyncReport {
     /// What the last sync could not take in as it came, or `nil` if all went in.
     var troubleText: String? {
         var parts: [String] = []
-        if rejected > 0 { parts.append("\(rejected) ungültig") }
-        if conflicting > 0 { parts.append("\(conflicting) widersprüchlich") }
-        if clockSkewed > 0 { parts.append("\(clockSkewed) mit Uhrzeit weit in der Zukunft") }
-        if unconfirmedStubs > 0 { parts.append("\(unconfirmedStubs) gelöschte ohne Bestätigung") }
+        if rejected > 0 { parts.append(tr("%lld invalid", Int(rejected))) }
+        if conflicting > 0 { parts.append(tr("%lld contradictory", Int(conflicting))) }
+        if clockSkewed > 0 { parts.append(tr("%lld with a time far in the future", Int(clockSkewed))) }
+        if unconfirmedStubs > 0 { parts.append(tr("%lld deleted without confirmation", Int(unconfirmedStubs))) }
         guard !parts.isEmpty else { return nil }
-        return "Nicht übernommene Änderungen: " + parts.joined(separator: ", ") + "."
+        return tr("Changes not taken in: %@.", parts.joined(separator: ", "))
     }
 }
 

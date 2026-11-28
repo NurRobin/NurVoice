@@ -188,19 +188,19 @@ private struct TastenVorschau: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Taste("qr-code scannen", art: .primary, symbol: "qrcode", breit: true) {}
-                Taste("aufnehmen", unter: "lange notiz · startet sofort", art: .primary,
+                Taste("record", unter: "long note · starts right away", art: .primary,
                       led: Led(.aus), breit: true, gross: true) {}
                 HStack(spacing: 10) {
-                    Taste("marke", unter: "setzt bei 04:31", breit: true) {}
-                    Taste("eilig", unter: "sofort an den pc", led: Led(.ring), breit: true) {}
+                    Taste("marker", unter: "sets at 04:31", breit: true) {}
+                    Taste("urgent", unter: "straight to the pc", led: Led(.ring), breit: true) {}
                 }
-                Taste("stopp", unter: "sichern und an den pc senden", art: .primary,
+                Taste("stop", unter: "save and send to the pc", art: .primary,
                       symbol: "stop.fill", breit: true) {}
                 HStack {
                     Kappe("iphone")
-                    Taste("jetzt senden") {}
-                    Taste("kopiert", led: Led(.gruen), quittiert: true) {}
-                    Taste("aus") {}.disabled(true)
+                    Taste("send now") {}
+                    Taste("copied", led: Led(.gruen), quittiert: true) {}
+                    Taste("off") {}.disabled(true)
                 }
             }
             .padding(T.Raum.rand)

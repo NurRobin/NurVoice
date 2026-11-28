@@ -16,9 +16,9 @@ public enum RelayChoice: String, Codable, Sendable, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .connect: "NurVoice Connect"
-        case .custom: "Eigenes Relay"
-        case .n0: "Öffentliche n0-Relays"
-        case .off: "Keins (nur Heimnetz und URL)"
+        case .custom: tr("Own relay")
+        case .n0: tr("Public n0 relays")
+        case .off: tr("None (home network and URL only)")
         }
     }
 }

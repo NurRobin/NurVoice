@@ -42,7 +42,7 @@ public struct EZeile<Steuerung: View>: View {
                         InfoKnopf(name, info)
                     }
                     if gesichert {
-                        Zustand(.gruen, "gesichert")
+                        Zustand(.gruen, String(localized: "saved"))
                             .transition(.move(edge: .leading).combined(with: .opacity))
                     }
                 }
@@ -222,34 +222,34 @@ private struct ZeilenVorschau: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Abschnitt("wann")
-                EZeile("nur im wlan", hinweis: "mobilfunk nur für eilige aufnahmen.", gesichert: true) {
-                    Toggle("nur im wlan", isOn: $wlan).labelsHidden().toggleStyle(.schalter)
+                Abschnitt("when")
+                EZeile("only on wi-fi", hinweis: "cellular only for urgent recordings.", gesichert: true) {
+                    Toggle("only on wi-fi", isOn: $wlan).labelsHidden().toggleStyle(.schalter)
                 }
-                EZeile("funkmikrofon", hinweis: "das iphone wird zum mikrofon am pc.") {
-                    Button("verbinden") {}.buttonStyle(.textknopf)
+                EZeile("radio mic", hinweis: "the iphone becomes the pc's microphone.") {
+                    Button("connect") {}.buttonStyle(.textknopf)
                 }
-                Eintrag(zeit: "13:05", meta: "schnipsel · vorab vom iphone") {
-                    Text("rückruf beim vermieter wegen der heizung, am besten vor freitag")
+                Eintrag(zeit: "13:05", meta: "snippet · preview from the iphone") {
+                    Text(verbatim: "rückruf beim vermieter wegen der heizung, am besten vor freitag")
                         .nvStil(.text).foregroundStyle(T.ink)
                 } rechts: {
-                    Text("0:18").nvStil(.feinZeit).foregroundStyle(T.faint)
+                    Text(verbatim: "0:18").nvStil(.feinZeit).foregroundStyle(T.faint)
                 } status: {
                     Statuszeile {
-                        Zustand(.gelb, "wartet auf wlan")
+                        Zustand(.gelb, "waiting for wi-fi")
                     } loesung: {
-                        Button("jetzt senden") {}.buttonStyle(.textknopf)
+                        Button("send now") {}.buttonStyle(.textknopf)
                     }
                 }
                 Linie()
-                Eintrag(zeit: "11:20", meta: "lange notiz") {
-                    Text("noch kein text.").nvStil(.text).foregroundStyle(T.faint)
+                Eintrag(zeit: "11:20", meta: "long note") {
+                    Text("no text yet.").nvStil(.text).foregroundStyle(T.faint)
                 } rechts: {
-                    Text("12:04").nvStil(.feinZeit).foregroundStyle(T.faint)
+                    Text(verbatim: "12:04").nvStil(.feinZeit).foregroundStyle(T.faint)
                 } status: {
                     Statuszeile {
                         Band(fertig: 1, jetzt: 1)
-                        Beschriftung("lädt hoch", farbe: T.ink)
+                        Beschriftung("uploading", farbe: T.ink)
                     } loesung: {
                         Anzeige("62 %", .s, farbe: T.muted)
                     }

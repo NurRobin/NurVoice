@@ -10,8 +10,10 @@
 #     NurVoiceDesign package (SwiftUI, so Apple-only) parses
 #     (swiftc -parse: syntax only; SwiftUI, UIKit, AVFoundation and the
 #     other Apple frameworks do not exist on Linux, so no type check).
+#  4. Every text of the string catalogs has its German translation with
+#     the same placeholders (scripts/check-strings.py).
 #
-#   apps/ios/scripts/check-linux.sh            all three
+#   apps/ios/scripts/check-linux.sh            all four
 #   SKIP_SMOKE=1 apps/ios/scripts/check-linux.sh   without the Rust build
 set -euo pipefail
 
@@ -72,4 +74,7 @@ done < <(find "$ios/NurVoice" "$ios/Shared" "$ios/NurVoiceWidgets" "$ios/NurVoic
     "$ios/NurVoiceNotify" "$ios/NurVoiceWatch" "$ios/Packages/NurVoiceDesign" \
     -name '*.swift' -print0 2>/dev/null)
 echo "parsed $n files"
+
+echo "== 4. string catalogs"
+python3 "$ios/scripts/check-strings.py"
 echo "check-linux: ok"

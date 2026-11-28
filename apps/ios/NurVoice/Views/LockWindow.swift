@@ -54,13 +54,13 @@ struct LockCover: View {
         ZStack {
             Rectangle().fill(T.canvas).ignoresSafeArea()
             VStack(alignment: .leading, spacing: 16) {
-                Zustand(.signal, "gesperrt", tinte: true)
-                Text("nurvoice.").nvStil(.titel).foregroundStyle(T.ink)
+                Zustand(.signal, String(localized: "locked"), tinte: true)
+                Text(verbatim: "nurvoice.").nvStil(.titel).foregroundStyle(T.ink)
                 if let f = model.lock.failed {
                     Text(f).nvStil(.fein).foregroundStyle(T.muted)
                 }
                 if model.lock.isLocked {
-                    Taste("entsperren", art: .primary, breit: true) { Task { await model.lock.unlock() } }
+                    Taste(String(localized: "unlock"), art: .primary, breit: true) { Task { await model.lock.unlock() } }
                 }
             }
             .padding(.horizontal, 32)

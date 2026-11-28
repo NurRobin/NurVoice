@@ -3,7 +3,7 @@ import NurVoiceKit
 import SwiftUI
 import UIKit
 
-/// The "Aufnehmen" tab: the modem while no PC is paired (and the user did
+/// The "Record" tab: the modem while no PC is paired (and the user did
 /// not choose to record without one), else the field recorder. After a
 /// pairing the modem's display turns into the recorder's.
 struct RecordView: View {
@@ -201,7 +201,7 @@ struct Rekorder: View {
         if let z = ergebnis {
             ZwischenablageTaste(z: z) { fehler = $0 }
         } else {
-            ModusTasten("Modus", auswahl: $modus, optionen: RekorderModus.allCases.map { ($0, $0.titel) },
+            ModusTasten(String(localized: "Mode"), auswahl: $modus, optionen: RekorderModus.allCases.map { ($0, $0.titel) },
                         gesperrt: recorder.isRecording || startLaeuft)
         }
     }
@@ -223,7 +223,7 @@ struct Rekorder: View {
     private func scheibenfeld(_ d: CGFloat) -> some View {
         ZStack {
             if let e = model.einweisung, e.schritt == .rad {
-                JogRad(laeuft: false, beschriftung: "Rad zum Üben") { n, _ in
+                JogRad(laeuft: false, beschriftung: String(localized: "Wheel for practice")) { n, _ in
                     e.gedreht(n)
                     return .tick
                 } tippen: {}
@@ -243,14 +243,14 @@ struct Rekorder: View {
                         .onEnded { _ in los() }
                 )
                 .accessibilityElement()
-                .accessibilityLabel("Aufnahmetaste")
+                .accessibilityLabel("Record key")
                 .accessibilityValue(zustandWort)
                 .accessibilityHint(recorder.isRecording ? "" : modus == .solo
-                    ? "Doppeltippen nimmt eine lange Notiz auf. Für einen Schnipsel die Aktion Schnipsel wählen."
-                    : "Doppeltippen startet das Gespräch.")
+                    ? String(localized: "Double-tap records a long note. For a snippet, choose the action Snippet.")
+                    : String(localized: "Double-tap starts the conversation."))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { voiceOverTippen() }
-                .accessibilityAction(named: "Schnipsel") { voiceOverSchnipsel() }
+                .accessibilityAction(named: "Snippet") { voiceOverSchnipsel() }
             }
         }
         .frame(maxWidth: .infinity)
@@ -264,7 +264,7 @@ struct Rekorder: View {
         .animation(T.kurve(T.dauer), value: markeMoeglich)
     }
 
-    /// MARKE is there while a recording is latched (a held snippet ends
+    /// MARKER is there while a recording is latched (a held snippet ends
     /// on release, a mark would be lost in it).
     private var markeMoeglich: Bool {
         recorder.isRecording && model.einweisung == nil && !(gedrueckt && aktion == .halten)
@@ -295,18 +295,18 @@ struct Rekorder: View {
             if model.einweisung != nil {
                 EmptyView()
             } else if recorder.isInterrupted {
-                Zustand(.gelb, "unterbrochen", tinte: true)
-                Beschriftung("tippen = weiter")
+                Zustand(.gelb, String(localized: "interrupted"), tinte: true)
+                Beschriftung(String(localized: "tap = resume"))
             } else if recorder.isRecording && gedrueckt && aktion == .halten {
-                Zustand(.signal, "halten", verhalten: .atmet, tinte: true)
+                Zustand(.signal, String(localized: "hold"), verhalten: .atmet, tinte: true)
             } else if recorder.isRecording {
-                Zustand(.signal, "rast", verhalten: .atmet, tinte: true)
-                Beschriftung("tippen = stopp")
+                Zustand(.signal, String(localized: "latch"), verhalten: .atmet, tinte: true)
+                Beschriftung(String(localized: "tap = stop"))
             } else if modus == .gespraech {
-                Beschriftung("tippen", farbe: T.ink)
+                Beschriftung(String(localized: "tap"), farbe: T.ink)
             } else {
-                Beschriftung("halten", farbe: T.ink)
-                Beschriftung("tippen = rast")
+                Beschriftung(String(localized: "hold"), farbe: T.ink)
+                Beschriftung(String(localized: "tap = latch"))
             }
         }
         .frame(height: 30)
@@ -314,12 +314,12 @@ struct Rekorder: View {
     }
 
     private var zustandWort: String {
-        if recorder.isInterrupted { return "unterbrochen" }
+        if recorder.isInterrupted { return String(localized: "interrupted") }
         if recorder.isRecording {
             let art = recorder.journal?.kind.title ?? ""
-            return "\(art) läuft, \(Anzeige.gesprochen(sekunden: Int(recorder.recordedMs() / 1000)))"
+            return String(localized: "\(art) running, \(Anzeige.gesprochen(sekunden: Int(recorder.recordedMs() / 1000)))")
         }
-        return "bereit, \(modus.titel)"
+        return String(localized: "ready, \(modus.titel)")
     }
 
     // MARK: gestures
@@ -489,12 +489,12 @@ private struct PCKopf: View {
             model.showStand()
         } label: {
             DisplayKopf(led: model.routeLed, links: model.routeName,
-                        rechts: model.nodes.isEmpty ? "nur iphone" : model.routeWort)
+                        rechts: model.nodes.isEmpty ? String(localized: "iphone only") : model.routeWort)
                 .frame(minHeight: 30)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Zeigt, was zum PC unterwegs ist.")
+        .accessibilityHint("Shows what is on its way to the PC.")
     }
 }
 
@@ -521,7 +521,7 @@ private struct SoloAnzeige: View {
                 Spacer(minLength: 0)
                 if recorder.isRecording {
                     Led(recorder.writeError == nil ? .gruen : .signal,
-                        wort: recorder.writeError == nil ? "auf dem iPhone gesichert" : "nicht gesichert")
+                        wort: recorder.writeError == nil ? String(localized: "saved on the iPhone") : String(localized: "not saved"))
                 }
             }
             .frame(height: 82)
@@ -534,7 +534,7 @@ private struct SoloAnzeige: View {
                         Anzeige("\(n)", .s, farbe: T.muted)
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(n == 1 ? "1 Marke" : "\(n) Marken")
+                    .accessibilityLabel(n == 1 ? String(localized: "1 marker") : String(localized: "\(n) markers"))
                 }
             }
             .frame(minHeight: 22)
@@ -573,24 +573,24 @@ private struct SoloAnzeige: View {
     @ViewBuilder
     private var zustand: some View {
         if recorder.isInterrupted {
-            Zustand(.gelb, "unterbrochen", tinte: true)
+            Zustand(.gelb, String(localized: "interrupted"), tinte: true)
         } else if recorder.isRecording, recorder.journal?.kind == .memo, gehalten {
-            Zustand(.signal, "halten · schnipsel", verhalten: .atmet, tinte: true)
+            Zustand(.signal, String(localized: "hold · snippet"), verhalten: .atmet, tinte: true)
         } else if recorder.isRecording {
-            Zustand(.signal, "rast · notiz", verhalten: .atmet, tinte: true)
+            Zustand(.signal, String(localized: "latch · note"), verhalten: .atmet, tinte: true)
         } else if recorder.isFinishing {
             HStack(spacing: 8) {
                 Lauflicht()
-                Beschriftung("sichert", farbe: T.ink)
+                Beschriftung(String(localized: "saving"), farbe: T.ink)
             }
         } else {
-            Zustand(.aus, "bereit")
+            Zustand(.aus, String(localized: "ready"))
         }
     }
 }
 
 /// Conversation: the lanes of a multitrack recorder. Lane 1 is this
-/// iPhone; "+ MIKRO" adds a PC as microphone 2 (the existing second
+/// iPhone; "+ MIC" adds a PC as microphone 2 (the existing second
 /// microphone). Every lane has its name (tap to rename) and an LED:
 /// green ready, orange recording.
 private struct GespraechAnzeige: View {
@@ -637,15 +637,15 @@ private struct GespraechAnzeige: View {
                         Anzeige("\(n)", .s, farbe: T.muted)
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(n == 1 ? "1 Marke" : "\(n) Marken")
+                    .accessibilityLabel(n == 1 ? String(localized: "1 marker") : String(localized: "\(n) markers"))
                     .padding(.trailing, 6)
                 }
                 if recorder.isInterrupted {
-                    Zustand(.gelb, "unterbrochen", tinte: true)
+                    Zustand(.gelb, String(localized: "interrupted"), tinte: true)
                 } else if recorder.isRecording {
-                    Zustand(.signal, "gespräch", verhalten: .atmet, tinte: true)
+                    Zustand(.signal, String(localized: "conversation"), verhalten: .atmet, tinte: true)
                 } else {
-                    Zustand(.aus, "bereit")
+                    Zustand(.aus, String(localized: "ready"))
                 }
             }
             .frame(height: 44)
@@ -653,7 +653,7 @@ private struct GespraechAnzeige: View {
                 Text(fehler).nvStil(.fein).foregroundStyle(T.signal).lineLimit(2)
             } else if let pc = ohneSprechertrennung {
                 // the transcript would be one block: the voices need the model on the PC
-                Zustand(.gelb, "sprechertrennung fehlt auf \(pc.lowercased())")
+                Zustand(.gelb, String(localized: "speaker separation missing on \(pc.lowercased())"))
                     .padding(.bottom, 8)
             }
             VStack(spacing: 0) {
@@ -667,10 +667,10 @@ private struct GespraechAnzeige: View {
                 }
                 .contextMenu {
                     if !recorder.isRecording {
-                        Button("Entfernen", role: .destructive) { pcSpur = "" }
+                        Button("Remove", role: .destructive) { pcSpur = "" }
                     }
                 }
-                .accessibilityAction(named: "Entfernen") { if !recorder.isRecording { pcSpur = "" } }
+                .accessibilityAction(named: "Remove") { if !recorder.isRecording { pcSpur = "" } }
             } else {
                 Button {
                     mikroWahl = true
@@ -678,7 +678,7 @@ private struct GespraechAnzeige: View {
                     HStack(spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "plus").font(.system(size: 11, weight: .bold))
-                            Beschriftung("mikro", farbe: T.ink)
+                            Beschriftung(String(localized: "mic"), farbe: T.ink)
                         }
                         .frame(width: Self.spalte + 16, alignment: .leading)
                         strichel
@@ -688,7 +688,7 @@ private struct GespraechAnzeige: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(recorder.isRecording)
-                .accessibilityLabel("Mikrofon hinzufügen")
+                .accessibilityLabel("Add microphone")
             }
             }
             .overlay {
@@ -705,15 +705,15 @@ private struct GespraechAnzeige: View {
         .onChange(of: pcSpur) { alt, neu in
             if alt.isEmpty, !neu.isEmpty { HaptikGeber.shared.spiele(.spur, an: haptikAn) }
         }
-        .alert("Name der Spur", isPresented: Binding(get: { umbenennen != nil }, set: { if !$0 { umbenennen = nil } })) {
+        .alert("Track name", isPresented: Binding(get: { umbenennen != nil }, set: { if !$0 { umbenennen = nil } })) {
             TextField("Name", text: $name)
-            Button("Sichern") {
+            Button("Set") {
                 if let s = umbenennen {
                     Spuren.setze(name, fuer: s)
                     namen = Spuren.namen()
                 }
             }
-            Button("Abbrechen", role: .cancel) {}
+            Button("Cancel", role: .cancel) {}
         }
     }
 
@@ -760,9 +760,10 @@ private struct GespraechAnzeige: View {
         .frame(height: 40)
         .overlay(alignment: .bottom) { Rectangle().fill(T.rule).frame(height: 1) }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Spur \(nummer), \(geraet)\(eigen.map { ", \($0)" } ?? "")")
-        .accessibilityValue(led == .gruen ? "bereit" : led == .signal ? "nimmt auf" : "nicht verbunden")
-        .accessibilityAction(named: "Umbenennen") {
+        .accessibilityLabel("Track \(nummer), \(geraet)\(eigen.map { ", \($0)" } ?? "")")
+        .accessibilityValue(led == .gruen ? String(localized: "ready")
+            : led == .signal ? String(localized: "recording now") : String(localized: "not connected"))
+        .accessibilityAction(named: "Rename") {
             name = eigen ?? ""
             umbenennen = id
         }
@@ -781,8 +782,8 @@ private struct Line: Shape {
 
 /// After a recording: what it was, its length, and its text once there
 /// (Apple's preview first, then the PC's, swapped in place when it comes).
-/// The state says which text it is: VORAB (yellow) while only the phone's
-/// preview is there, AM PC / IN ARBEIT while the PC has it, FERTIG (green)
+/// The state says which text it is: PREVIEW (yellow) while only the phone's
+/// preview is there, AT THE PC / RECOGNIZING while the PC has it, DONE (green)
 /// once the PC's transcript is in. Tap opens it; × closes the card.
 private struct ErgebnisAnzeige: View {
     @Environment(AppModel.self) private var model
@@ -816,7 +817,7 @@ private struct ErgebnisAnzeige: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Schließen")
+                .accessibilityLabel("Close")
             }
             .frame(height: 44)
             Button {
@@ -844,31 +845,31 @@ private struct ErgebnisAnzeige: View {
             }
             .buttonStyle(.plain)
             .disabled(z.recording == nil)
-            .accessibilityHint("Öffnet die Aufnahme.")
+            .accessibilityHint("Opens the recording.")
         }
     }
 
     private var wort: String {
-        guard let id = z.recording, let item = model.wegItem(for: id) else { return "sichert" }
+        guard let id = z.recording, let item = model.wegItem(for: id) else { return String(localized: "saving") }
         return Weg(item).wort
     }
 
     /// The card's state word: which text it shows and where the PC is.
     private func stand(text: Bool, vorab: Bool) -> (led: Led.Farbe, wort: String, arbeitet: Bool) {
-        let art = z.kind == .memo ? "schnipsel" : z.kind.title.lowercased()
-        if text, !vorab { return (.gruen, "fertig · \(art)", false) }
+        let art = z.kind == .memo ? String(localized: "snippet") : z.kind.title.lowercased()
+        if text, !vorab { return (.gruen, String(localized: "done · \(art)"), false) }
         let item = z.recording.flatMap { model.wegItem(for: $0) }
         let ort: String? = switch item?.stage {
-        case .transcribing?: "transkribiert …"
-        case .waiting?: "am pc"
+        case .transcribing?: String(localized: "recognizing …")
+        case .waiting?: String(localized: "at the pc")
         default: nil
         }
-        if text { return (.gelb, ["vorab", ort ?? art].joined(separator: " · "), ort != nil) }
-        return (.gelb, "gesichert · \(art)", ort != nil)
+        if text { return (.gelb, [String(localized: "preview"), ort ?? art].joined(separator: " · "), ort != nil) }
+        return (.gelb, String(localized: "saved · \(art)"), ort != nil)
     }
 }
 
-/// Under the result: KOPIEREN puts the text onto the iPhone's clipboard
+/// Under the result: COPY puts the text onto the iPhone's clipboard
 /// (writing needs no permission; the paste prompt is the other app's),
 /// the smaller "→ WERKSTATT-PC" onto the active PC's; with more than one
 /// PC that key opens the choice.
@@ -892,20 +893,20 @@ private struct ZwischenablageTaste: View {
                 HStack(spacing: 8) {
                     Image(systemName: kopiert ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 13, weight: .semibold))
-                    Text(kopiert ? "kopiert" : "kopieren").nvStil(.label).lineLimit(1)
+                    Text(kopiert ? String(localized: "copied") : String(localized: "copy")).nvStil(.label).lineLimit(1)
                 }
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 44)
             }
             .buttonStyle(TasteStyle(.primary, quittiert: kopiert))
             .disabled(text == nil)
-            .accessibilityLabel(kopiert ? "Kopiert" : "Kopieren")
+            .accessibilityLabel(kopiert ? String(localized: "Copied") : String(localized: "Copy"))
             if !pcs.isEmpty {
                 Group {
                     if pcs.count > 1 {
                         Menu {
                             ForEach(pcs, id: \.device) { node in
-                                Button(node.active ? "\(node.name) · aktiv" : node.name) { senden(an: node) }
+                                Button(node.active ? String(localized: "\(node.name) · active") : node.name) { senden(an: node) }
                             }
                         } label: {
                             pcInhalt(pcs.first(where: \.active)?.name ?? "pc", wahl: true)
@@ -917,8 +918,8 @@ private struct ZwischenablageTaste: View {
                 }
                 .buttonStyle(TasteStyle(quittiert: gesendet))
                 .disabled(text == nil || sendet)
-                .accessibilityLabel(gesendet ? "In der Zwischenablage des PCs"
-                    : "In die Zwischenablage von \(pcs.count > 1 ? "einem PC" : pcs[0].name)")
+                .accessibilityLabel(gesendet ? String(localized: "In the PC's clipboard")
+                    : String(localized: "To the clipboard of \(pcs.count > 1 ? String(localized: "a PC") : pcs[0].name)"))
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -974,7 +975,7 @@ private struct ZwischenablageTaste: View {
     }
 }
 
-/// The small MARKE key beside the disc (like a recorder's side button):
+/// The small MARKER key beside the disc (like a recorder's side button):
 /// a tap sets a mark at the current time, a long press picks a word for it.
 private struct MarkenTaste: View {
     @Environment(RecordingController.self) private var recorder
@@ -984,7 +985,7 @@ private struct MarkenTaste: View {
         Button {
             setze(nil)
         } label: {
-            Text("marke")
+            Text("marker")
                 .nvStil(.label)
                 .lineLimit(1)
                 .fixedSize()
@@ -993,13 +994,24 @@ private struct MarkenTaste: View {
         }
         .buttonStyle(TasteStyle())
         .contextMenu {
+            // the stored labels stay as they are; the menu shows them translated
             ForEach(["wichtig", "aufgabe", "frage"], id: \.self) { wort in
-                Button(wort) { setze(wort) }
+                Button(Self.titel(wort)) { setze(wort) }
             }
         }
-        .accessibilityLabel("Marke setzen")
-        .accessibilityAction(named: "Marke wichtig") { setze("wichtig") }
-        .accessibilityAction(named: "Marke Aufgabe") { setze("aufgabe") }
+        .accessibilityLabel("Set marker")
+        .accessibilityAction(named: "Marker important") { setze("wichtig") }
+        .accessibilityAction(named: "Marker task") { setze("aufgabe") }
+    }
+
+    /// A marker label in the user's language.
+    static func titel(_ label: String) -> String {
+        switch label {
+        case "wichtig": String(localized: "important")
+        case "aufgabe": String(localized: "task")
+        case "frage": String(localized: "question")
+        default: label
+        }
     }
 
     private func setze(_ label: String?) {

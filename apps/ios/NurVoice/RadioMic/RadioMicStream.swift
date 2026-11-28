@@ -227,10 +227,10 @@ enum RadioMicError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .recorderRunning: "Es läuft gerade eine Aufnahme. Beende sie zuerst."
-        case .badRequest: "Die Adresse des PCs ist ungültig."
-        case .audioFormat: "Das Mikrofon liefert ein Format, das sich nicht umwandeln lässt."
-        case .noRoute: "Der PC ist gerade nicht direkt erreichbar (Heimnetz oder eingetragene Adresse). Über iroh geht das Funkmikrofon nicht."
+        case .recorderRunning: String(localized: "A recording is running. Stop it first.")
+        case .badRequest: String(localized: "The PC's address is invalid.")
+        case .audioFormat: String(localized: "The microphone delivers a format that cannot be converted.")
+        case .noRoute: String(localized: "The PC cannot be reached directly right now (home network or entered address). The radio mic does not work over iroh.")
         }
     }
 }

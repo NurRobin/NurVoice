@@ -164,7 +164,7 @@ final class TransferService: NSObject, @unchecked Sendable {
             // cancelled by the app (item cancelled) or replaced; nothing to report
             return
         }
-        let message = error.map { userMessage($0) } ?? "keine Antwort"
+        let message = error.map { userMessage($0) } ?? String(localized: "No answer")
         let item = try? core.transferFailed(transferId: id, error: message, pinMismatch: pinFailed)
         onFailure(item ?? nil)
     }

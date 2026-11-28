@@ -13,14 +13,14 @@ public enum StageKey: String, Sendable, CaseIterable, Comparable {
 
     public var title: String {
         switch self {
-        case .recorded: "Aufgenommen"
-        case .uploading: "Wird hochgeladen"
-        case .waiting: "Wartet am PC"
-        case .transcribing: "Transkribiert …"
-        case .transcribed: "Fertig"
-        case .summarized: "Zusammengefasst"
-        case .failed: "Fehlgeschlagen"
-        case .cancelled: "Abgebrochen"
+        case .recorded: tr("Recorded")
+        case .uploading: tr("Uploading")
+        case .waiting: tr("Waiting at the PC")
+        case .transcribing: tr("Recognizing …")
+        case .transcribed: tr("Done")
+        case .summarized: tr("Summarized")
+        case .failed: tr("Failed")
+        case .cancelled: tr("Cancelled")
         }
     }
 
@@ -73,37 +73,37 @@ public enum BlockKey: String, Sendable, CaseIterable {
 
     public var title: String {
         switch self {
-        case .notPaired: "Kein PC gekoppelt"
-        case .noNetwork: "Kein Netz"
-        case .waitingForWifi: "Wartet auf WLAN"
-        case .cellularLimit: "Zu groß für Mobilfunk"
-        case .lowPowerMode: "Stromsparmodus"
-        case .nodeOffline: "PC nicht erreichbar"
-        case .nodeBusy: "PC beschäftigt"
-        case .tokenInvalid: "Kopplung ungültig"
-        case .fingerprintMismatch: "Falsches Zertifikat"
-        case .wrongNode: "Anderer PC antwortet"
-        case .relayUnreachable: "Relay nicht erreichbar"
-        case .foregroundOnly: "Nur bei offener App"
+        case .notPaired: tr("No PC paired")
+        case .noNetwork: tr("No network")
+        case .waitingForWifi: tr("Waiting for Wi-Fi")
+        case .cellularLimit: tr("Too large for cellular")
+        case .lowPowerMode: tr("Low Power Mode")
+        case .nodeOffline: tr("PC not reachable")
+        case .nodeBusy: tr("PC busy")
+        case .tokenInvalid: tr("Pairing invalid")
+        case .fingerprintMismatch: tr("Wrong certificate")
+        case .wrongNode: tr("Another PC answers")
+        case .relayUnreachable: tr("Relay not reachable")
+        case .foregroundOnly: tr("Only with the app open")
         }
     }
 
     /// A short way out, for an error message (toast, radio microphone).
-    /// The queue and "stand." show the state word and the fix's button instead.
+    /// The queue and "status." show the state word and the fix's button instead.
     public var hint: String {
         switch self {
-        case .notPaired: "PC per QR-Code koppeln."
-        case .noNetwork: "Geht mit Netz weiter."
-        case .waitingForWifi: "Geht im WLAN weiter."
-        case .cellularLimit: "Geht im WLAN weiter."
-        case .lowPowerMode: "Geht ohne Stromsparmodus weiter."
-        case .nodeOffline: "PC einschalten oder VPN verbinden."
-        case .nodeBusy: "Geht weiter, sobald der PC frei ist."
-        case .tokenInvalid: "Neu koppeln."
-        case .fingerprintMismatch: "Nichts gesendet. Neu koppeln."
-        case .wrongNode: "Neu koppeln."
-        case .relayUnreachable: "Relay in Einstellungen › erweitert prüfen."
-        case .foregroundOnly: "Brücke einschalten oder App offen lassen."
+        case .notPaired: tr("Pair a PC with the QR code.")
+        case .noNetwork: tr("Continues with a network.")
+        case .waitingForWifi: tr("Continues on Wi-Fi.")
+        case .cellularLimit: tr("Continues on Wi-Fi.")
+        case .lowPowerMode: tr("Continues without Low Power Mode.")
+        case .nodeOffline: tr("Turn on the PC or connect the VPN.")
+        case .nodeBusy: tr("Continues as soon as the PC is free.")
+        case .tokenInvalid: tr("Pair again.")
+        case .fingerprintMismatch: tr("Nothing sent. Pair again.")
+        case .wrongNode: tr("Pair again.")
+        case .relayUnreachable: tr("Check the relay in Settings › advanced.")
+        case .foregroundOnly: tr("Turn on the bridge or keep the app open.")
         }
     }
 
@@ -150,52 +150,57 @@ public enum BlockFix: Sendable, Equatable {
     case bridgeOn
 }
 
-/// The words of a queue item's state, as the queue row and "stand." show
+/// The words of a queue item's state, as the queue row and "status." show
 /// them: one state per item, its real one. A position at the PC only for
 /// an item the PC holds and reported a place for. A busy PC is said with
 /// the place; the other reasons replace the stage's words, except the
 /// upload rules for an upload already running (it goes on regardless).
-/// An item at the PC on an iroh-only way says just "am pc": nothing polls
-/// it while the app is closed, so a place or "in arbeit" may be old.
+/// An item at the PC on an iroh-only way says just "at the pc": nothing polls
+/// it while the app is closed, so a place may be old.
 public enum QueueWords {
     public static func word(stage: StageKey, blocked: BlockKey?, position: UInt32?, busy: Bool = false) -> String {
         switch stage {
         case .recorded:
-            return blocked?.title.lowercased() ?? "bereit zum senden"
+            return blocked?.title.lowercased() ?? tr("ready to send")
         case .uploading:
             if let b = blocked, !b.isUploadRule { return b.title.lowercased() }
-            return "lädt hoch"
+            return tr("uploading")
         case .waiting where blocked == .foregroundOnly, .transcribing where blocked == .foregroundOnly:
-            return "am pc"
+            return tr("at the pc")
         case .waiting:
             if let b = blocked, b != .nodeBusy { return b.title.lowercased() }
-            let platz = position.map { $0 == 0 ? "als nächstes dran" : "platz \($0 + 1)" }
+            let platz = position.map { $0 == 0 ? tr("next in line") : tr("place %lld", Int($0) + 1) }
             if blocked == .nodeBusy || busy {
-                return ["pc beschäftigt", platz].compactMap { $0 }.joined(separator: " · ")
+                return [tr("pc busy"), platz].compactMap { $0 }.joined(separator: " · ")
             }
-            guard let p = position else { return "am pc" }
-            return p == 0 ? "als nächstes dran" : "am pc · platz \(p + 1)"
+            guard let p = position else { return tr("at the pc") }
+            return p == 0 ? tr("next in line") : tr("at the pc · place %lld", Int(p) + 1)
         case .transcribing:
             if let b = blocked, b != .nodeBusy { return b.title.lowercased() }
-            return "transkribiert …"
+            return tr("recognizing …")
         case .transcribed, .summarized, .failed, .cancelled:
             return stage.title.lowercased()
         }
     }
 
-    /// The next try of an item waiting on a backoff: "versuch 3 · 14:32",
-    /// "versuch 3 · fällig" once the time passed. `attempts` counts the
+    /// The next try of an item waiting on a backoff: "try 3 · 14:32",
+    /// "try 3 · due" once the time passed. `attempts` counts the
     /// failed tries; a try refused as busy counts as one too.
     public static func retry(attempts: UInt32, at: Date, now: Date = Date(),
-                             calendar: Calendar = .current) -> String {
-        let nummer = max(attempts + 1, 2)
-        guard at > now else { return "versuch \(nummer) · fällig" }
-        let f = DateFormatter()
-        f.calendar = calendar
-        f.timeZone = calendar.timeZone
-        f.locale = Locale(identifier: "de_DE")
-        f.dateFormat = calendar.isDate(at, inSameDayAs: now) ? "HH:mm" : "d.M. HH:mm"
-        return "versuch \(nummer) · \(f.string(from: at))"
+                             calendar: Calendar = .current, locale: Locale = .current) -> String {
+        let nummer = Int(max(attempts + 1, 2))
+        guard at > now else { return tr("try %lld · due", nummer) }
+        func format(_ template: String) -> String {
+            let f = DateFormatter()
+            f.calendar = calendar
+            f.timeZone = calendar.timeZone
+            f.locale = locale
+            f.setLocalizedDateFormatFromTemplate(template)
+            return f.string(from: at)
+        }
+        let time = format("jjmm")
+        let when = calendar.isDate(at, inSameDayAs: now) ? time : format("dM") + " " + time
+        return tr("try %lld · %@", nummer, when)
     }
 }
 
@@ -210,7 +215,7 @@ extension BlockKey {
 /// One way the last route check tried and why it failed, from the core's
 /// `lan https://192.0.2.20:7473: timeout (detail)`.
 public struct TriedWay: Equatable, Sendable {
-    /// "heimnetz", "adresse", "iroh"; empty when the text had no way.
+    /// "home network", "address", "iroh" (localized); empty when the text had no way.
     public var way: String
     public var route: String
     /// The reason in the app's words; empty when unknown.
@@ -230,8 +235,8 @@ public struct TriedWay: Equatable, Sendable {
         way = ""
         if let space = rest.firstIndex(of: " ") {
             switch rest[..<space] {
-            case "lan": way = "heimnetz"
-            case "url": way = "adresse"
+            case "lan": way = tr("home network")
+            case "url": way = tr("address")
             case "iroh": way = "iroh"
             default: break
             }
@@ -254,15 +259,15 @@ public struct TriedWay: Equatable, Sendable {
         reason = Self.reasons[tail] ?? tail.lowercased()
     }
 
-    static let reasons: [String: String] = [
-        "config": "nicht nutzbar",
-        "no_route": "kein weg dorthin",
-        "unreachable": "keine verbindung",
-        "timeout": "keine antwort",
-        "pin_mismatch": "falsches zertifikat",
-        "token_invalid": "kopplung ungültig",
-        "wrong_node": "anderer pc",
-        "busy": "beschäftigt",
-        "protocol": "kein nurvoice",
-    ]
+    static var reasons: [String: String] { [
+        "config": tr("not usable"),
+        "no_route": tr("no way there"),
+        "unreachable": tr("no connection"),
+        "timeout": tr("no answer"),
+        "pin_mismatch": tr("wrong certificate"),
+        "token_invalid": tr("pairing invalid"),
+        "wrong_node": tr("another pc"),
+        "busy": tr("busy"),
+        "protocol": tr("not nurvoice"),
+    ] }
 }

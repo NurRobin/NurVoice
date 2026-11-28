@@ -8,7 +8,7 @@ public struct ExportNote: Sendable, Equatable {
     public struct Satz: Sendable, Equatable {
         public var startMs: UInt64
         public var endMs: UInt64
-        /// The speaker's label ("Sprecher 1", a name), nil for one voice.
+        /// The speaker's label ("Speaker 1", a name), nil for one voice.
         public var sprecher: String?
         public var text: String
 
@@ -87,7 +87,7 @@ public enum ExportFormat: String, CaseIterable, Sendable, Identifiable {
 }
 
 public enum Export {
-    /// "[00:12] Sprecher 1: text" per sentence, or the running text.
+    /// "[00:12] Speaker 1: text" per sentence, or the running text.
     public static func text(_ n: ExportNote, zeiten: Bool) -> String {
         guard zeiten, !n.saetze.isEmpty else { return n.text.trimmingCharacters(in: .whitespacesAndNewlines) + "\n" }
         return n.saetze.map { s in

@@ -2,14 +2,14 @@ import NurVoiceDesign
 import NurVoiceKit
 import SwiftUI
 
-/// The recorder's two modes (the function keys SOLO | GESPRÄCH).
+/// The recorder's two modes (the function keys SOLO | CONVERSATION).
 enum RekorderModus: String, Hashable, CaseIterable {
     case solo, gespraech
 
     var titel: String {
         switch self {
         case .solo: "solo"
-        case .gespraech: "gespräch"
+        case .gespraech: String(localized: "conversation")
         }
     }
 }
@@ -42,13 +42,13 @@ enum Spuren {
 extension AppModel {
     /// Whether a PC can take part right now, as LED and word.
     func mikroZustand(_ node: PairedNode) -> (led: Led.Farbe, wort: String) {
-        if node.active, route != nil { return (.gruen, "bereit") }
+        if node.active, route != nil { return (.gruen, String(localized: "ready")) }
         if node.active, let p = routeProblem { return (p.key.needsPairing ? .signal : .gelb, p.key.title.lowercased()) }
-        return (.aus, "nicht verbunden")
+        return (.aus, String(localized: "not connected"))
     }
 }
 
-/// "+ MIKRO": the user's own devices that can join a conversation as a
+/// "+ MIC": the user's own devices that can join a conversation as a
 /// microphone, each with its LED. PCs come from the pairings; other
 /// iPhones and inviting people are not there yet.
 struct MikroWahl: View {
@@ -62,8 +62,8 @@ struct MikroWahl: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Abschnitt("pc")
                     if model.zwischenablagePCs.isEmpty {
-                        EZeile("kein pc gekoppelt") {
-                            Taste("koppeln") {
+                        EZeile(String(localized: "no pc paired")) {
+                            Taste(String(localized: "pair")) {
                                 dismiss()
                                 model.showPairing = true
                             }
@@ -87,17 +87,17 @@ struct MikroWahl: View {
                         .buttonStyle(.zeile)
                         .accessibilityAddTraits(pc == node.device ? [.isSelected] : [])
                     }
-                    Abschnitt("später").padding(.top, T.Raum.abschnitt)
-                    EZeile("anderes iphone") { Zustand(.aus, "bald") }
+                    Abschnitt(String(localized: "later")).padding(.top, T.Raum.abschnitt)
+                    EZeile(String(localized: "other iphone")) { Zustand(.aus, String(localized: "soon")) }
                         .opacity(0.5)
-                    EZeile("leute einladen") { Zustand(.aus, "bald") }
+                    EZeile(String(localized: "invite people")) { Zustand(.aus, String(localized: "soon")) }
                         .opacity(0.5)
                 }
                 .padding(.horizontal, T.Raum.rand)
                 .padding(.top, 8)
             }
             .background(T.paper)
-            .navigationTitle("mikro.")
+            .navigationTitle("mic.")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

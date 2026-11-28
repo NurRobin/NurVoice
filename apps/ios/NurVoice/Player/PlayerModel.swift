@@ -58,7 +58,7 @@ final class PlayerModel {
         do {
             let item: AVPlayerItem
             if tracks.isEmpty {
-                error = "Zu dieser Aufnahme gibt es kein Audio."
+                error = String(localized: "There is no audio for this recording.")
                 return
             } else if tracks.allSatisfy({ $0.localPath != nil }) {
                 item = AVPlayerItem(asset: try await composition(of: tracks.map(Self.localPiece)))
@@ -137,11 +137,11 @@ final class PlayerModel {
     private static func fetchFailure(_ error: Error) -> String {
         switch error as? MobileError {
         case .Unreachable?, .NotPaired?:
-            "Das Audio liegt nur auf dem PC, und der PC ist gerade nicht erreichbar."
+            String(localized: "The audio is only on the PC, and the PC cannot be reached right now.")
         case .Network(let m)?:
-            "Das Audio konnte nicht vom PC geladen werden: \(m)"
+            String(localized: "The audio could not be loaded from the PC: \(m)")
         default:
-            "Das Audio konnte nicht geladen werden. \(userMessage(error))"
+            String(localized: "The audio could not be loaded. \(userMessage(error))")
         }
     }
 
@@ -155,7 +155,7 @@ final class PlayerModel {
         // microphone from a running recording
         let app = AppModel.shared
         if app.recorder.isRecording || app.radioMic.isStreaming {
-            error = "Während einer Aufnahme spielt nichts ab."
+            error = String(localized: "Nothing plays during a recording.")
             return
         }
         error = nil

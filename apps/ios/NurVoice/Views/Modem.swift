@@ -25,8 +25,8 @@ enum ModemLampen {
     enum Stand: Int { case strom = 1, kamera, code, link, geprueft }
 
     static func reihe(an: Stand?, wartet: Stand? = nil, fehlerBei: Stand? = nil) -> [Lampe] {
-        let namen: [(Stand, String)] = [(.strom, "strom"), (.kamera, "kamera"), (.code, "code"), (.link, "link"),
-                                        (.geprueft, "geprüft")]
+        let namen: [(Stand, String)] = [(.strom, String(localized: "power")), (.kamera, String(localized: "camera")),
+                                        (.code, "code"), (.link, "link"), (.geprueft, String(localized: "verified"))]
         return namen.map { s, name in
             if s == fehlerBei { return Lampe(name, .fehler) }
             if s == wartet { return Lampe(name, .wartet) }
@@ -58,8 +58,8 @@ struct ModemFront: View {
                         Beschriftung("\(model.routeName) · \(model.routeWort)", farbe: T.ink)
                             .padding(.top, 10)
                     } else {
-                        PagerZeile("kein pc", groesse: 46, cursor: true)
-                        Beschriftung("nur auf dem iphone", farbe: T.ink)
+                        PagerZeile(String(localized: "no pc"), groesse: 46, cursor: true)
+                        Beschriftung(String(localized: "only on the iphone"), farbe: T.ink)
                             .padding(.top, 10)
                     }
                     Spacer(minLength: 8)
@@ -74,16 +74,16 @@ struct ModemFront: View {
 
             // where the QR code comes from: on the PC, not on this phone
             VStack(alignment: .leading, spacing: 4) {
-                Beschriftung("am pc")
-                Text("einstellungen › geräte › iphone koppeln")
+                Beschriftung(String(localized: "at the pc"))
+                Text("settings › devices › pair iphone")
                     .nvStil(.klein)
                     .foregroundStyle(T.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Taste("qr-code scannen", art: .primary, symbol: "qrcode", breit: true, hoehe: 47) {
+            Taste(String(localized: "scan qr code"), art: .primary, symbol: "qrcode", breit: true, hoehe: 47) {
                 model.showPairing = true
             }
-            Button("nur aufnehmen", action: nurAufnehmen)
+            Button("just record", action: nurAufnehmen)
                 .buttonStyle(.textknopf(.leise))
                 .frame(maxWidth: .infinity)
         }

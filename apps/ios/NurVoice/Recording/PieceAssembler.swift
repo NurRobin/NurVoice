@@ -14,9 +14,9 @@ enum PieceAssembler {
 
         var errorDescription: String? {
             switch self {
-            case .noReadableSegment: "Kein lesbarer Audioabschnitt."
-            case .exportUnavailable: "Audio konnte nicht zusammengefügt werden."
-            case .audioFile(let step, let status): "Audio konnte nicht zusammengefügt werden (\(step) \(status))."
+            case .noReadableSegment: String(localized: "No readable audio section.")
+            case .exportUnavailable: String(localized: "Audio could not be joined.")
+            case .audioFile(let step, let status): String(localized: "Audio could not be joined (\(step) \(status)).")
             }
         }
     }

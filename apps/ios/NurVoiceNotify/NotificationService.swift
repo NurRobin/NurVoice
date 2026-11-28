@@ -2,7 +2,7 @@ import NurVoiceKit
 import UserNotifications
 
 /// Puts the recording's title into the content-free alerts of NurVoice
-/// Connect and the node ("Transkript fertig: Einkaufsliste"). The push
+/// Connect and the node ("Transcript ready: Einkaufsliste"). The push
 /// carries only a key and a job id; the title comes from the notice index
 /// the app keeps in the App Group, so it never passes through Apple or
 /// Connect. Without an entry the alert keeps the text of the string
@@ -38,7 +38,7 @@ final class NotificationService: UNNotificationServiceExtension {
         } else {
             c.title = "NurVoice"
             c.subtitle = ""
-            c.body = "Neue Mitteilung."
+            c.body = String(localized: "New notice.")
             c.attachments = []
             c.interruptionLevel = .passive
         }

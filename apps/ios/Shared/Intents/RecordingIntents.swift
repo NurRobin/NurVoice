@@ -28,8 +28,8 @@ enum RecordingIntentError: Error, CustomLocalizedStringResourceConvertible {
 
     var localizedStringResource: LocalizedStringResource {
         switch self {
-        case .appNotRunning: "NurVoice konnte die Aufnahme nicht erreichen. Bitte die App öffnen."
-        case .notRecording: "Es läuft gerade keine Aufnahme."
+        case .appNotRunning: "NurVoice could not reach the recording. Please open the app."
+        case .notRecording: "No recording is running."
         }
     }
 }
@@ -39,13 +39,13 @@ enum RecordingKindIntentValue: String, AppEnum {
     case note
     case meeting
 
-    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Art der Aufnahme" }
+    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Kind of recording" }
 
     static var caseDisplayRepresentations: [RecordingKindIntentValue: DisplayRepresentation] {
         [
-            .memo: DisplayRepresentation(title: "Schnipsel", image: .init(systemName: "waveform")),
-            .note: DisplayRepresentation(title: "Lange Notiz", image: .init(systemName: "note.text")),
-            .meeting: DisplayRepresentation(title: "Gespräch", image: .init(systemName: "person.2.wave.2")),
+            .memo: DisplayRepresentation(title: "Snippet", image: .init(systemName: "waveform")),
+            .note: DisplayRepresentation(title: "Long note", image: .init(systemName: "note.text")),
+            .meeting: DisplayRepresentation(title: "Conversation", image: .init(systemName: "person.2.wave.2")),
         ]
     }
 }
@@ -54,16 +54,16 @@ enum RecordingKindIntentValue: String, AppEnum {
 /// from the background is refused by iOS, so the start always happens in
 /// the foreground (Action button, Control Center, Siri, Shortcuts).
 struct StartRecordingIntent: AppIntent {
-    static var title: LocalizedStringResource { "Aufnahme starten" }
+    static var title: LocalizedStringResource { "Start recording" }
     static var description: IntentDescription {
-        IntentDescription("Startet eine neue Aufnahme in NurVoice.")
+        IntentDescription("Starts a new recording in NurVoice.")
     }
     static var openAppWhenRun: Bool { true }
 
-    @Parameter(title: "Art", default: .note)
+    @Parameter(title: "Kind", default: .note)
     var kind: RecordingKindIntentValue
 
-    @Parameter(title: "Gestartet über", default: "shortcut")
+    @Parameter(title: "Started from", default: "shortcut")
     var origin: String
 
     init() {}
@@ -87,7 +87,7 @@ struct StartRecordingIntent: AppIntent {
 /// On purpose without `authenticationPolicy`: it works on the lock screen
 /// and shows nothing of the archive.
 struct StopRecordingIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource { "Aufnahme beenden" }
+    static var title: LocalizedStringResource { "Stop recording" }
     static var isDiscoverable: Bool { true }
 
     init() {}
@@ -104,7 +104,7 @@ struct StopRecordingIntent: LiveActivityIntent {
 /// Sets a marker at the current position; the marker button of the Live
 /// Activity (lock screen included, like stopping).
 struct AddMarkerIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource { "Marke setzen" }
+    static var title: LocalizedStringResource { "Set marker" }
 
     init() {}
 
@@ -120,7 +120,7 @@ struct AddMarkerIntent: LiveActivityIntent {
 /// One button for the Action button and the Control Center: starts a
 /// recording, or stops the running one.
 struct ToggleRecordingIntent: AppIntent {
-    static var title: LocalizedStringResource { "Aufnahme starten oder beenden" }
+    static var title: LocalizedStringResource { "Start or stop recording" }
     static var openAppWhenRun: Bool { true }
 
     init() {}

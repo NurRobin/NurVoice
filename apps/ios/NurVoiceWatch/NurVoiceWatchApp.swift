@@ -93,7 +93,7 @@ struct WatchRecordView: View {
                         } label: {
                             Image(systemName: "iphone")
                         }
-                        .accessibilityLabel("Auf dem iPhone aufnehmen")
+                        .accessibilityLabel("Record on the iPhone")
                     }
                 } else if markeMoeglich {
                     Button {
@@ -103,7 +103,7 @@ struct WatchRecordView: View {
                         Image(systemName: "flag.fill")
                     }
                     .tint(.orange)
-                    .accessibilityLabel("Marke")
+                    .accessibilityLabel("Marker")
                     Spacer()
                 }
             }
@@ -125,26 +125,26 @@ struct WatchRecordView: View {
                 Text(timerInterval: since...Date.distantFuture, countsDown: false)
                     .font(.title2.monospacedDigit())
                 if !recorder.markers.isEmpty {
-                    Label("\(recorder.markers.count)", systemImage: "flag.fill")
+                    Label(String(recorder.markers.count), systemImage: "flag.fill")
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(.orange)
-                        .accessibilityLabel("\(recorder.markers.count) Marken")
+                        .accessibilityLabel("\(recorder.markers.count) markers")
                 }
             }
         } else if let e = recorder.lastError {
             zeile(e, farbe: .red)
         } else if phoneFailed {
             // iOS lets the microphone start only in the foreground
-            zeile("Öffne NurVoice auf dem iPhone, dann geht es von hier.", farbe: .secondary)
+            zeile(String(localized: "Open NurVoice on the iPhone, then it works from here."), farbe: .secondary)
         } else if link.waiting > 0 {
-            Label(link.waiting == 1 ? "1 wartet aufs iPhone" : "\(link.waiting) warten aufs iPhone",
+            Label(link.waiting == 1 ? "1 waiting for the iPhone" : "\(link.waiting) waiting for the iPhone",
                   systemImage: "iphone.and.arrow.forward")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         } else if link.phoneStatus.openItems > 0 {
-            zeile("\(link.phoneStatus.openItems) unterwegs zum PC", farbe: .secondary)
+            zeile(String(localized: "\(link.phoneStatus.openItems) on the way to the PC"), farbe: .secondary)
         } else {
             Color.clear
         }
@@ -172,8 +172,8 @@ struct WatchRecordView: View {
                     .onEnded { _ in los() }
             )
             .accessibilityElement()
-            .accessibilityLabel("Aufnahmetaste")
-            .accessibilityValue(recorder.isRecording ? "\(recorder.kind.title) läuft" : "bereit")
+            .accessibilityLabel("Record key")
+            .accessibilityValue(recorder.isRecording ? "\(recorder.kind.title) running" : "ready")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { voiceOverTippen() }
             .accessibilityAction(named: RecordingKindKey.memo.title) { voiceOverSchnipsel() }
@@ -323,7 +323,7 @@ private struct PhoneRemote: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Label("iPhone nimmt auf", systemImage: "iphone.radiowaves.left.and.right")
+            Label("iPhone is recording", systemImage: "iphone.radiowaves.left.and.right")
                 .font(.headline)
             if let start = link.phoneStatus.clockStartMs, !link.phoneStatus.interrupted {
                 Text(timerInterval: Date(timeIntervalSince1970: Double(start) / 1000)...Date.distantFuture,
@@ -337,14 +337,14 @@ private struct PhoneRemote: View {
                     Image(systemName: "flag.fill")
                 }
                 .tint(.orange)
-                .accessibilityLabel("Marke")
+                .accessibilityLabel("Marker")
                 Button {
                     Task { _ = await link.command(.stopOnPhone) }
                 } label: {
                     Image(systemName: "stop.fill")
                 }
                 .tint(.red)
-                .accessibilityLabel("Stopp")
+                .accessibilityLabel("Stop")
             }
             .disabled(!link.reachable)
         }

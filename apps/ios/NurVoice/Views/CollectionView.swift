@@ -40,7 +40,7 @@ struct CollectionView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(T.canvas)
-            .navigationTitle("sammlung.")
+            .navigationTitle("collection.")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { filterMenu }
             }
@@ -72,42 +72,43 @@ struct CollectionView: View {
                 Statuskarte(led: model.routeLed, links: model.routeName, rechts: model.unterwegsText)
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Zeigt, was gerade zum PC unterwegs ist.")
-            Optionen("Liste", auswahl: Binding(get: { model.filter }, set: { model.filter = $0 }),
+            .accessibilityHint("Shows what is on its way to the PC right now.")
+            Optionen(String(localized: "List"), auswahl: Binding(get: { model.filter }, set: { model.filter = $0 }),
                      optionen: filterOptionen)
         }
         .padding(.top, 14)
     }
 
     private var filterOptionen: [(wert: CollectionFilter, text: String)] {
-        var o: [(wert: CollectionFilter, text: String)] = [(.inbox, "eingang"), (.all, "alle")]
+        var o: [(wert: CollectionFilter, text: String)] = [(.inbox, String(localized: "inbox")), (.all, String(localized: "all"))]
         switch model.filter {
         case .project, .tag: o.append((model.filter, model.filter.title))
         default: break
         }
-        o.append((.trash, "papierkorb"))
+        o.append((.trash, String(localized: "trash")))
         return o
     }
 
     private var filterMenu: some View {
         Menu {
-            Picker("Liste", selection: Binding(get: { model.filter }, set: { model.filter = $0 })) {
-                Label("Eingang", systemImage: "tray").tag(CollectionFilter.inbox)
-                Label("Alle", systemImage: "tray.full").tag(CollectionFilter.all)
+            Picker("List", selection: Binding(get: { model.filter }, set: { model.filter = $0 })) {
+                Label("Inbox", systemImage: "tray").tag(CollectionFilter.inbox)
+                Label("All", systemImage: "tray.full").tag(CollectionFilter.all)
                 ForEach(model.projects, id: \.self) { p in
                     Label(p, systemImage: "folder").tag(CollectionFilter.project(p))
                 }
-                Label("Papierkorb", systemImage: "trash").tag(CollectionFilter.trash)
+                Label("Trash", systemImage: "trash").tag(CollectionFilter.trash)
             }
         } label: {
             Image(systemName: "line.3.horizontal.decrease")
         }
-        .accessibilityLabel("Filter und Projekte")
+        .accessibilityLabel("Filter and projects")
     }
 
     private var leer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(model.filter == .inbox ? "eingang leer." : model.filter == .trash ? "papierkorb leer." : "nichts hier.")
+            Text(model.filter == .inbox ? String(localized: "inbox empty.")
+                 : model.filter == .trash ? String(localized: "trash empty.") : String(localized: "nothing here."))
                 .nvStil(.titelBlatt)
                 .foregroundStyle(T.ink)
         }
@@ -142,12 +143,12 @@ struct CollectionView: View {
     @ViewBuilder
     private func leadingActions(_ r: RecordingSummary) -> some View {
         if model.filter == .trash {
-            Button("Wiederherstellen", systemImage: "arrow.uturn.backward") {
+            Button("Restore", systemImage: "arrow.uturn.backward") {
                 model.perform { try $0.restoreRecording(recording: r.id) }
             }
             .tint(T.gruen)
         } else {
-            Button("Projekt", systemImage: "folder") { filingRecording = r }
+            Button("Project", systemImage: "folder") { filingRecording = r }
                 .tint(T.aktion)
         }
     }
@@ -156,18 +157,18 @@ struct CollectionView: View {
     private func trailingActions(_ r: RecordingSummary) -> some View {
         if model.filter == .trash {
             // no full swipe here: this one cannot be undone
-            Button("Endgültig löschen", systemImage: "trash.slash", role: .destructive) {
+            Button("Delete forever", systemImage: "trash.slash", role: .destructive) {
                 model.perform { try $0.purgeRecording(recording: r.id) }
             }
             .tint(T.signal)
         } else {
-            Button("Papierkorb", systemImage: "trash", role: .destructive) {
+            Button("Trash", systemImage: "trash", role: .destructive) {
                 model.perform { try $0.deleteRecording(recording: r.id) }
             }
             .tint(T.signal)
             if model.filter == .inbox {
-                // "erledigt": out of the inbox without a project name of its own
-                Button("Ablegen", systemImage: "archivebox") {
+                // "done": out of the inbox without a project name of its own
+                Button("File away", systemImage: "archivebox") {
                     model.perform { try $0.setProject(recording: r.id, project: "Archiv") }
                 }
                 // not ink: in dark mode ink is light grey under the white glyph
@@ -178,38 +179,38 @@ struct CollectionView: View {
 
     @ViewBuilder
     private func kontextmenue(_ r: RecordingSummary, item: QueueItem?) -> some View {
-        Button("Öffnen", systemImage: "doc.text") { model.collectionPath.append(.recording(r.id)) }
+        Button("Open", systemImage: "doc.text") { model.collectionPath.append(.recording(r.id)) }
         if let item {
             let w = model.weg(item)
             if let l = Weg.eigeneLoesung(w.loesung) {
                 Button(l.menueTitel, systemImage: "arrow.right.circle") { model.loese(l, item) }
             }
             if item.stage.key.isOpen {
-                Button(item.urgent ? "Nicht mehr eilig" : "Eilig", systemImage: "bolt") {
+                Button(item.urgent ? String(localized: "No longer urgent") : String(localized: "Urgent"), systemImage: "bolt") {
                     model.setUrgent(item, !item.urgent)
                 }
                 Button(Weg.abbrechenTitel(item), systemImage: "xmark.circle", role: .destructive) { model.cancel(item) }
             }
             if Weg.erneutMoeglich(item) {
-                Button("Erneut versuchen", systemImage: "arrow.clockwise") { model.retry(item) }
+                Button("Try again", systemImage: "arrow.clockwise") { model.retry(item) }
             }
         }
         Divider()
         if model.filter == .trash {
-            Button("Wiederherstellen", systemImage: "arrow.uturn.backward") {
+            Button("Restore", systemImage: "arrow.uturn.backward") {
                 model.perform { try $0.restoreRecording(recording: r.id) }
             }
-            Button("Endgültig löschen", systemImage: "trash.slash", role: .destructive) {
+            Button("Delete forever", systemImage: "trash.slash", role: .destructive) {
                 model.perform { try $0.purgeRecording(recording: r.id) }
             }
         } else {
-            Button("Projekt …", systemImage: "folder") { filingRecording = r }
+            Button("Project …", systemImage: "folder") { filingRecording = r }
             if r.project == nil {
-                Button("Ablegen", systemImage: "archivebox") {
+                Button("File away", systemImage: "archivebox") {
                     model.perform { try $0.setProject(recording: r.id, project: "Archiv") }
                 }
             }
-            Button("Papierkorb", systemImage: "trash", role: .destructive) {
+            Button("Trash", systemImage: "trash", role: .destructive) {
                 model.perform { try $0.deleteRecording(recording: r.id) }
             }
         }
@@ -227,7 +228,7 @@ private extension View {
     }
 }
 
-/// A day heading: HEUTE, GESTERN, MONTAG, 23. NOVEMBER, with a rule.
+/// A day heading: TODAY, YESTERDAY, MONDAY, NOVEMBER 23, with a rule.
 private struct Tageskopf: View {
     let titel: String
 
@@ -267,16 +268,16 @@ private struct Tag {
     private static func titel(_ tag: Date, heute: Date, cal: Calendar) -> String {
         let tage = cal.dateComponents([.day], from: tag, to: heute).day ?? 0
         switch tage {
-        case 0: return "heute"
-        case 1: return "gestern"
-        case 2..<7: return tag.formatted(.dateTime.weekday(.wide).locale(Locale(identifier: "de_DE")))
-        default: return tag.formatted(.dateTime.day().month(.wide).locale(Locale(identifier: "de_DE")))
+        case 0: return String(localized: "today")
+        case 1: return String(localized: "yesterday")
+        case 2..<7: return tag.formatted(.dateTime.weekday(.wide))
+        default: return tag.formatted(.dateTime.day().month(.wide))
         }
     }
 }
 
 /// One recording as a row: time, title (title in 450 and the excerpt in
-/// muted, or the phone's preview text, or "noch kein text."), meta line,
+/// muted, or the phone's preview text, or "no text yet."), meta line,
 /// duration, and its way to the PC while it is on it.
 struct AufnahmeZeile: View {
     let summary: RecordingSummary
@@ -297,7 +298,7 @@ struct AufnahmeZeile: View {
     }
 
     static func zeit(_ s: RecordingSummary) -> String {
-        s.startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        s.startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
     }
 
     private static func leer(_ t: String?) -> Bool {
@@ -318,18 +319,18 @@ struct AufnahmeZeile: View {
             Text(e).nvStil(.text).foregroundStyle(T.ink)
         } else {
             // no text yet: what it is and when, so the row is never blank
-            Text("\((summary.kind?.key ?? .memo).title.lowercased()) von \(Self.zeit(summary))")
+            Text("\((summary.kind?.key ?? .memo).title.lowercased()) from \(Self.zeit(summary))")
                 .nvStil(.text).foregroundStyle(T.muted)
         }
     }
 
     static func meta(_ s: RecordingSummary, ohneArt: Bool = false) -> String? {
         var teile = ohneArt ? [] : [(s.kind?.key ?? .memo).title.lowercased()]
-        if s.hasOnlyPreview { teile.append("vorab vom iphone") }
+        if s.hasOnlyPreview { teile.append(String(localized: "preview from the iphone")) }
         if let p = s.project { teile.append(p) }
         if !s.tags.isEmpty { teile.append(s.tags.map { "#\($0)" }.joined(separator: " ")) }
-        if s.conflicts > 0 { teile.append(s.conflicts == 1 ? "1 konflikt" : "\(s.conflicts) konflikte") }
-        if !s.audioOnDevice { teile.append("audio am pc") }
+        if s.conflicts > 0 { teile.append(s.conflicts == 1 ? String(localized: "1 conflict") : String(localized: "\(s.conflicts) conflicts")) }
+        if !s.audioOnDevice { teile.append(String(localized: "audio on the pc")) }
         return teile.isEmpty ? nil : teile.joined(separator: " · ")
     }
 
@@ -354,9 +355,9 @@ private struct LaufendeZeile: View {
             model.tab = .record
         } label: {
             Eintrag(zeit: Date(timeIntervalSince1970: Double(journal.startedMs) / 1000)
-                        .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)),
+                        .formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits)),
                     meta: journal.kind.title.lowercased()) {
-                Text("nimmt gerade auf …").nvStil(.text).foregroundStyle(T.faint)
+                Text("recording right now …").nvStil(.text).foregroundStyle(T.faint)
             } rechts: {
                 HStack(spacing: 7) {
                     Led(.signal, .atmet)
@@ -368,8 +369,8 @@ private struct LaufendeZeile: View {
             }
         }
         .buttonStyle(.zeile)
-        .accessibilityLabel("Nimmt gerade auf, \(journal.kind.title)")
-        .accessibilityHint("Öffnet die laufende Aufnahme.")
+        .accessibilityLabel("Recording right now, \(journal.kind.title)")
+        .accessibilityHint("Opens the running recording.")
     }
 }
 
@@ -379,7 +380,7 @@ struct SnippetText: View {
     let snippet: Snippet
 
     var body: some View {
-        snippet.runs.reduce(Text("")) { acc, run in
+        snippet.runs.reduce(Text(verbatim: "")) { acc, run in
             acc + (run.hit ? Text(run.text).foregroundStyle(T.ink).bold() : Text(run.text))
         }
     }
@@ -399,12 +400,12 @@ struct ProjectPicker: View {
                     HStack {
                         TextField("Name", text: $newProject)
                             .nvStil(.text)
-                        Button("Ablegen") { file(newProject) }
+                        Button("File away") { file(newProject) }
                             .buttonStyle(.textknopf)
                             .disabled(newProject.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 } header: {
-                    Beschriftung("neues projekt")
+                    Beschriftung(String(localized: "new project"))
                 }
                 Section {
                     ForEach(model.projects, id: \.self) { p in
@@ -413,10 +414,10 @@ struct ProjectPicker: View {
                             .foregroundStyle(T.ink)
                     }
                 } header: {
-                    Beschriftung("projekte")
+                    Beschriftung(String(localized: "projects"))
                 }
                 if recording.project != nil {
-                    Button("Zurück in den Eingang") { file(nil) }
+                    Button("Back to the inbox") { file(nil) }
                         .buttonStyle(.textknopf)
                 }
             }
@@ -425,7 +426,7 @@ struct ProjectPicker: View {
             .navigationTitle(recording.displayTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Abbrechen", role: .cancel) { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", role: .cancel) { dismiss() } }
             }
         }
         .presentationDetents([.medium, .large])

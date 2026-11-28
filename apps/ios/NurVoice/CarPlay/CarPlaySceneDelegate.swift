@@ -96,7 +96,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
                 }
             } catch {
                 carOwnsRecording = false
-                stickyStatus = "Konnte nicht starten – siehe iPhone"
+                stickyStatus = String(localized: "Could not start – see iPhone")
             }
             render()
         }
@@ -131,10 +131,10 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let title: String
         switch phase {
         case .recording:
-            title = recorder.isInterrupted ? "Unterbrochen" :
-                carOwnsRecording ? "Nimmt auf – tippe Stopp, wenn du fertig bist" : "Nimmt auf (vom iPhone gestartet)"
+            title = recorder.isInterrupted ? String(localized: "Interrupted") :
+                carOwnsRecording ? String(localized: "Recording – tap Stop when you are done") : String(localized: "Recording (started on the iPhone)")
         case .saving:
-            title = "Wird gesichert …"
+            title = String(localized: "Saving …")
         case .ready:
             title = stickyStatus ?? Self.appTitle
         }
@@ -189,8 +189,8 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
 
     @MainActor
     private func showQueue() {
-        let list = CPListTemplate(title: "Unterwegs zum PC", sections: [queueSection()])
-        list.emptyViewTitleVariants = ["Nichts unterwegs"]
+        let list = CPListTemplate(title: String(localized: "On the way to the PC"), sections: [queueSection()])
+        list.emptyViewTitleVariants = [String(localized: "Nothing on the way")]
         queueList = list
         interfaceController?.pushTemplate(list, animated: true) { _, _ in }
     }
@@ -210,7 +210,7 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
             .map { item -> CPListItem in
                 let stage = item.stage.key
                 let detail = item.blocked.map { $0.key.title } ?? stage.title
-                let li = CPListItem(text: titles[item.recording] ?? "Aufnahme", detailText: detail,
+                let li = CPListItem(text: titles[item.recording] ?? String(localized: "Recording"), detailText: detail,
                                     image: UIImage(systemName: stage.systemImage))
                 return li
             }
@@ -227,22 +227,22 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
         let main: CPGridButton
         switch phase {
         case .ready:
-            main = CPGridButton(titleVariants: ["Aufnehmen"], image: mic) { @Sendable [weak self] _ in
+            main = CPGridButton(titleVariants: [String(localized: "Record")], image: mic) { @Sendable [weak self] _ in
                 Task { @MainActor in self?.toggle() }
             }
         case .recording:
-            main = CPGridButton(titleVariants: ["Stopp"], image: UIImage(systemName: "stop.fill") ?? mic) {
+            main = CPGridButton(titleVariants: [String(localized: "Stop")], image: UIImage(systemName: "stop.fill") ?? mic) {
                 @Sendable [weak self] _ in
                 Task { @MainActor in self?.toggle() }
             }
         case .saving:
-            main = CPGridButton(titleVariants: ["Wird gesichert …"], image: UIImage(systemName: "ellipsis") ?? mic) {
+            main = CPGridButton(titleVariants: [String(localized: "Saving …")], image: UIImage(systemName: "ellipsis") ?? mic) {
                 @Sendable _ in
             }
             main.isEnabled = false
         }
         let open = AppModel.shared.queue.filter { $0.stage.key.isOpen }.count
-        let queue = CPGridButton(titleVariants: [open > 0 ? "Unterwegs (\(open))" : "Unterwegs"],
+        let queue = CPGridButton(titleVariants: [open > 0 ? String(localized: "On the way (\(open))") : String(localized: "On the way")],
                                  image: UIImage(systemName: "arrow.up.circle") ?? mic) { @Sendable [weak self] _ in
             Task { @MainActor in self?.showQueue() }
         }
@@ -254,15 +254,15 @@ final class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegat
     private static func makeVoiceTemplate(onStop: @escaping @MainActor () -> Void) -> CPVoiceControlTemplate {
         let mic = UIImage(systemName: "mic.circle.fill") ?? UIImage()
         let recording = CPVoiceControlState(identifier: StateID.recording, titleVariants: [
-            "Nimmt auf – tippe Stopp, wenn du fertig bist",
-            "Nimmt auf",
+            String(localized: "Recording – tap Stop when you are done"),
+            String(localized: "Recording"),
         ], image: UIImage(systemName: "waveform") ?? mic, repeats: true)
         recording.actionButtons = [
             CPButton(image: UIImage(systemName: "stop.fill") ?? mic) { @Sendable _ in
                 Task { @MainActor in onStop() }
             },
         ]
-        let saving = CPVoiceControlState(identifier: StateID.saving, titleVariants: ["Wird gesichert …"],
+        let saving = CPVoiceControlState(identifier: StateID.saving, titleVariants: [String(localized: "Saving …")],
                                          image: UIImage(systemName: "ellipsis") ?? mic, repeats: true)
         return CPVoiceControlTemplate(voiceControlStates: [recording, saving])
     }

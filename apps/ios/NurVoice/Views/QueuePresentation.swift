@@ -10,23 +10,23 @@ struct Weg {
 
         var titel: String {
             switch self {
-            case .senden: "jetzt senden"
-            case .koppeln: "pc koppeln"
-            case .neuKoppeln: "neu koppeln"
-            case .erneut: "erneut versuchen"
-            case .eilig: "trotzdem senden"
-            case .bruecke: "brücke einschalten"
-            case .relay: "relay einstellen"
-            case .abholen: "aktualisieren"
-            case .jetzt: "jetzt versuchen"
-            case .rueckgaengig: "rückgängig"
+            case .senden: String(localized: "send now")
+            case .koppeln: String(localized: "pair pc")
+            case .neuKoppeln: String(localized: "pair again")
+            case .erneut: String(localized: "try again")
+            case .eilig: String(localized: "send anyway")
+            case .bruecke: String(localized: "turn on bridge")
+            case .relay: String(localized: "set up relay")
+            case .abholen: String(localized: "refresh")
+            case .jetzt: String(localized: "try now")
+            case .rueckgaengig: String(localized: "undo")
             }
         }
 
-        /// The title in a menu: a capital at the start only ("Erneut
-        /// versuchen", not "Erneut Versuchen"), "PC" in capitals.
+        /// The title in a menu: a capital at the start only ("Try again",
+        /// not "Try Again"), "PC" in capitals.
         var menueTitel: String {
-            let t = titel.replacingOccurrences(of: "pc ", with: "PC ")
+            let t = titel.split(separator: " ").map { $0 == "pc" ? "PC" : String($0) }.joined(separator: " ")
             return t.prefix(1).uppercased() + t.dropFirst()
         }
     }
@@ -81,7 +81,7 @@ struct Weg {
         case .failed:
             led = .signal
             verhalten = .blinkt
-            hinweis = item.detail
+            hinweis = item.detail.map(Self.detailText)
             loesung = .erneut
         case .cancelled:
             led = .aus
@@ -125,22 +125,33 @@ struct Weg {
         }
     }
 
+    /// The core's own fixed detail texts in the app's words; anything else
+    /// (the node's or the network's message) as it came.
+    static func detailText(_ detail: String) -> String {
+        switch detail {
+        case "the audio is no longer on this device": String(localized: "the audio is no longer on this device.")
+        case "the node no longer knows the job": String(localized: "the pc no longer knows this recording.")
+        case "the result could not be read": String(localized: "the result could not be read.")
+        default: detail
+        }
+    }
+
     /// The fix as its own menu entry: not when the menu has it anyway, as
-    /// "Erneut versuchen" (retry) or "Eilig" (urgent).
+    /// "Try again" (retry) or "Urgent".
     static func eigeneLoesung(_ l: Weg.Loesung?) -> Weg.Loesung? {
         l == .erneut || l == .jetzt || l == .eilig ? nil : l
     }
 
-    /// "Senden abbrechen" while the audio is still on its way; once the PC
+    /// "Cancel sending" while the audio is still on its way; once the PC
     /// has it, cancelling stops its transcription there. A job that went
     /// over the Connect bridge cannot be stopped from here: the phone only
     /// stops waiting for it.
     static func abbrechenTitel(_ item: QueueItem) -> String {
-        if item.stage == .recorded || item.stage == .uploading { return "Senden abbrechen" }
-        return item.via == .bridge ? "Nicht mehr warten" : "Transkription abbrechen"
+        if item.stage == .recorded || item.stage == .uploading { return String(localized: "Cancel sending") }
+        return item.via == .bridge ? String(localized: "Stop waiting") : String(localized: "Cancel transcription")
     }
 
-    /// "Erneut" in the menus: a failed item, a blocked one, one on a backoff.
+    /// "Retry" in the menus: a failed item, a blocked one, one on a backoff.
     static func erneutMoeglich(_ item: QueueItem) -> Bool {
         item.stage == .failed || item.blocked != nil || (item.stage.key.isOpen && item.retryAtMs != nil)
     }
@@ -200,7 +211,7 @@ extension AppModel {
 struct WegStatus: View {
     @Environment(AppModel.self) private var model
     let item: QueueItem
-    /// Said before the state, e.g. "vorab vom iphone".
+    /// Said before the state, e.g. "preview from the iphone".
     var vorsatz: String?
 
     var body: some View {
@@ -226,16 +237,16 @@ struct WegStatus: View {
             } else if let p = w.prozent {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Anzeige("\(p)", .s)
-                    Text("%").nvStil(.fein).foregroundStyle(T.muted)
+                    Text(verbatim: "%").nvStil(.fein).foregroundStyle(T.muted)
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(p) Prozent")
+                .accessibilityLabel("\(p) percent")
             }
         }
     }
 }
 
-/// "versuch 3 · 14:32", turning into "versuch 3 · fällig" when the time
+/// "try 3 · 14:32", turning into "try 3 · due" when the time
 /// comes (the view redraws then; nothing in the model ticks).
 struct Wiederholung: View {
     let attempts: UInt32

@@ -17,13 +17,13 @@ public struct Sprungtaste: View {
 
     public var body: some View {
         Button(action: action) {
-            Text("\(sekunden)")
+            Text(verbatim: "\(sekunden)")
                 .font(.custom(Schrift.archivoWide, size: 13, relativeTo: .footnote))
                 .monospacedDigit()
                 .dynamicTypeSize(...DynamicTypeSize.xLarge)
         }
         .buttonStyle(SprungtastenStil(vor: vor))
-        .accessibilityLabel("\(sekunden) Sekunden " + (vor ? "vor" : "zurück"))
+        .accessibilityLabel(vor ? String(localized: "\(sekunden) seconds forward") : String(localized: "\(sekunden) seconds back"))
     }
 }
 

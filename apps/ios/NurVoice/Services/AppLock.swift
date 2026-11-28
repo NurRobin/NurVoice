@@ -26,7 +26,7 @@ final class AppLock {
     func unlock() async {
         guard isLocked else { return }
         let ctx = LAContext()
-        ctx.localizedCancelTitle = "Abbrechen"
+        ctx.localizedCancelTitle = String(localized: "Cancel")
         var err: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
             // No passcode on the device: nothing to unlock with.
@@ -34,7 +34,7 @@ final class AppLock {
             return
         }
         do {
-            if try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "NurVoice entsperren") {
+            if try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: String(localized: "Unlock NurVoice")) {
                 failed = nil
                 opened()
             }
@@ -52,5 +52,5 @@ final class AppLock {
 
 /// An action that needs the app unlocked was asked for while it is locked.
 struct AppLockedError: LocalizedError {
-    var errorDescription: String? { "NurVoice ist gesperrt. Bitte zuerst entsperren." }
+    var errorDescription: String? { String(localized: "NurVoice is locked. Please unlock it first.") }
 }

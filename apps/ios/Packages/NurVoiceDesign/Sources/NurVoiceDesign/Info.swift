@@ -29,7 +29,7 @@ public struct InfoKnopf: View {
                 .padding(.vertical, -12)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Erklärung: \(titel)")
+        .accessibilityLabel("Explanation: \(titel)")
         .popover(isPresented: $offen, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 8) {
                 Beschriftung(titel, farbe: T.ink)
@@ -49,7 +49,7 @@ public struct InfoKnopf: View {
 
 #Preview("Info") {
     VStack(alignment: .leading) {
-        EZeile("verschlüsselte brücke", info: "Wenn kein direkter Weg zum PC geht, lädt das iPhone verschlüsselt über Connect hoch. Connect sieht nur verschlüsselte Daten.") {
+        EZeile("encrypted bridge", info: "When no direct way to the PC works, the iPhone uploads encrypted through Connect. Connect only sees encrypted data.") {
             Toggle("", isOn: .constant(true)).labelsHidden().toggleStyle(.schalter)
         }
     }

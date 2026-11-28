@@ -115,7 +115,7 @@ final class RadioMicController: RadioMicCommandHandler {
             let answer = try await st.finish()
             guard (200..<300).contains(answer.status) else {
                 let msg = APIErrorBody.parse(answer.body)?.message ?? "HTTP \(answer.status)"
-                phase = .failed(answer.status == 401 ? BlockKey.tokenInvalid.hint : "Der PC lehnte ab: \(msg)")
+                phase = .failed(answer.status == 401 ? BlockKey.tokenInvalid.hint : String(localized: "The PC refused: \(msg)"))
                 activity.end(state: .init(state: "failed"))
                 return
             }
@@ -148,7 +148,7 @@ final class RadioMicController: RadioMicCommandHandler {
         stream = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         activity.end(state: .init(state: "failed"))
-        phase = .failed(error.map(userMessage) ?? "Der PC hat die Verbindung beendet.")
+        phase = .failed(error.map(userMessage) ?? String(localized: "The PC ended the connection."))
     }
 
     private struct TextAnswer: Decodable {

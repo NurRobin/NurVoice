@@ -19,14 +19,14 @@ struct RecordWidgetView: View {
                 Image(systemName: "mic").font(.title2.weight(.light))
             }
             .widgetURL(AppGroup.recordURL(kind: "note"))
-            .accessibilityLabel("NurVoice aufnehmen")
+            .accessibilityLabel("Record with NurVoice")
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Circle().frame(width: 8, height: 8)
-                    Text("aufnehmen").font(Stil.label.font).tracking(Stil.label.tracking).textCase(.uppercase)
+                    Text("record").font(Stil.label.font).tracking(Stil.label.tracking).textCase(.uppercase)
                 }
-                Text("lange notiz").font(Stil.klein.font)
+                Text("long note").font(Stil.klein.font)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .widgetURL(AppGroup.recordURL(kind: "note"))
@@ -36,14 +36,14 @@ struct RecordWidgetView: View {
             // only `widgetURL` does. Other kinds are in the kind control.
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("nurvoice.")
+                    Text(verbatim: "nurvoice.")
                         .font(.custom(Schrift.archivo200, size: 20, relativeTo: .title3))
                         .foregroundStyle(T.ink)
                     Spacer()
                     Led(.aus)
                 }
                 Spacer(minLength: 8)
-                TastenInhalt("aufnehmen", unter: "lange notiz", led: Led(.aus), breit: true)
+                TastenInhalt(String(localized: "record"), unter: String(localized: "long note"), led: Led(.aus), breit: true)
                     .foregroundStyle(T.onSignal)
                     .background(T.signal, in: RoundedRectangle(cornerRadius: T.Radius.taste))
                     .overlay(RoundedRectangle(cornerRadius: T.Radius.taste).strokeBorder(T.ink, lineWidth: 1))
@@ -54,7 +54,7 @@ struct RecordWidgetView: View {
             }
             .widgetURL(AppGroup.recordURL(kind: "note"))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("NurVoice lange Notiz aufnehmen")
+            .accessibilityLabel("Record a long note with NurVoice")
         }
     }
 }
@@ -70,12 +70,12 @@ struct StatusWidgetView: View {
     }
 
     private var unterwegs: String {
-        status.openItems == 0 ? "alles da" : "\(status.openItems) unterwegs"
+        status.openItems == 0 ? String(localized: "all set") : String(localized: "\(status.openItems) on the way")
     }
 
     private var pcZeile: String {
-        guard status.pcName != nil else { return "kein pc gekoppelt" }
-        return status.pcReachable == true ? "pc erreichbar" : "pc nicht erreichbar"
+        guard status.pcName != nil else { return String(localized: "no pc paired") }
+        return status.pcReachable == true ? String(localized: "pc reachable") : String(localized: "pc not reachable")
     }
 
     private var led: Led.Farbe {
@@ -97,7 +97,7 @@ struct StatusWidgetView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Circle().frame(width: 8, height: 8)
-                    Text(status.recording ? (status.interrupted ? "unterbrochen" : "nimmt auf") : unterwegs)
+                    Text(status.recording ? (status.interrupted ? String(localized: "interrupted") : String(localized: "recording now")) : unterwegs)
                         .font(Stil.label.font).tracking(Stil.label.tracking).textCase(.uppercase)
                 }
                 if status.recording, let since = clockStart, !status.interrupted {
@@ -150,7 +150,7 @@ struct StatusWidgetView: View {
 
     private var kopf: some View {
         HStack {
-            Text("nurvoice.")
+            Text(verbatim: "nurvoice.")
                 .font(.custom(Schrift.archivo200, size: 20, relativeTo: .title3))
                 .foregroundStyle(T.ink)
             Spacer(minLength: 4)
@@ -160,7 +160,8 @@ struct StatusWidgetView: View {
 
     @ViewBuilder private var uhrOderStand: some View {
         if status.recording {
-            Zustand(status.interrupted ? .gelb : .signal, status.interrupted ? "unterbrochen" : "nimmt auf",
+            Zustand(status.interrupted ? .gelb : .signal,
+                    status.interrupted ? String(localized: "interrupted") : String(localized: "recording now"),
                     tinte: true)
             if let since = clockStart, !status.interrupted {
                 Text(timerInterval: since...Date.distantFuture, countsDown: false)
@@ -172,7 +173,7 @@ struct StatusWidgetView: View {
             }
         } else {
             Anzeige(status.openItems == 0 ? "0" : "\(status.openItems)", .m)
-            Beschriftung(status.openItems == 0 ? "alles da" : "unterwegs", farbe: T.ink)
+            Beschriftung(status.openItems == 0 ? String(localized: "all set") : String(localized: "on the way"), farbe: T.ink)
             Text(pcZeile).font(Stil.fein.font).foregroundStyle(T.faint).lineLimit(1)
         }
     }

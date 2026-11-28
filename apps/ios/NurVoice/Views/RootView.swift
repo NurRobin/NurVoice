@@ -22,22 +22,22 @@ struct RootView: View {
             if neu == model.tab { model.zurWurzel(neu) }
             model.tab = neu
         })) {
-            Tab("Aufnehmen", systemImage: "mic", value: AppTab.record) {
+            Tab("Record", systemImage: "mic", value: AppTab.record) {
                 RecordView()
             }
-            Tab("Sammlung", systemImage: "tray", value: AppTab.collection) {
+            Tab("Collection", systemImage: "tray", value: AppTab.collection) {
                 CollectionView()
             }
-            Tab("Einstellungen", systemImage: "gearshape", value: AppTab.settings) {
+            Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
                 SettingsView()
             }
             .badge(model.needsAttention)
-            Tab("Suchen", systemImage: "magnifyingglass", value: AppTab.search, role: .search) {
+            Tab("Search", systemImage: "magnifyingglass", value: AppTab.search, role: .search) {
                 SearchView(query: $suche)
             }
         }
         // on the tab view, so the search tab becomes the system search field
-        .searchable(text: $suche, prompt: "Titel, Notizen, Transkript")
+        .searchable(text: $suche, prompt: "Titles, notes, transcript")
         .tint(T.ink)
         // a screen whose content fits does not move; only taller content scrolls
         .scrollBounceBehavior(.basedOnSize, axes: [.vertical, .horizontal])
@@ -116,13 +116,13 @@ struct RootView: View {
                 // swiping it away would leave the stream running unseen
                 .interactiveDismissDisabled(model.radioMic.isStreaming)
         }
-        .alert("Archiv konnte nicht geöffnet werden", isPresented: Binding(
+        .alert("Couldn’t open the archive", isPresented: Binding(
             get: { model.openError != nil },
             set: { if !$0 { model.openError = nil } }
         )) {
             Button("OK") {}
         } message: {
-            Text(model.openError ?? "")
+            Text(verbatim: model.openError ?? "")
         }
     }
 }
@@ -136,7 +136,7 @@ struct IdentifiedText: Identifiable {
     var id: String { text }
 }
 
-/// The running recording over the tab bar on every tab but "Aufnehmen":
+/// The running recording over the tab bar on every tab but "Record":
 /// LED, kind, clock, level and stop. Tapping it goes back to the recording.
 private struct RecordingAccessory: ViewModifier {
     let show: Bool
@@ -183,15 +183,15 @@ private struct RecordingAccessoryView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(T.ink)
-            .accessibilityLabel("Aufnahme beenden")
+            .accessibilityLabel("Stop recording")
         }
         .padding(.leading, 18)
         .padding(.trailing, 8)
         .contentShape(Rectangle())
         .onTapGesture { model.tab = .record }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Aufnahme läuft")
-        .accessibilityAction(named: "Zur Aufnahme") { model.tab = .record }
+        .accessibilityLabel("Recording in progress")
+        .accessibilityAction(named: "Go to recording") { model.tab = .record }
     }
 }
 

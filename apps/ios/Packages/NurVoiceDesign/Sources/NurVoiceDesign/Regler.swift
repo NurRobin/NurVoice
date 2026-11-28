@@ -109,7 +109,7 @@ private struct ReglerVorschau: View {
 
     var body: some View {
         VStack {
-            Regler("Grenze für Mobilfunk", auswahl: $mb,
+            Regler("Cellular limit", auswahl: $mb,
                    stufen: [(5, "5"), (10, "10"), (20, "20"), (50, "50"), (100, "100"), (0, "∞")])
         }
         .padding(T.Raum.rand)

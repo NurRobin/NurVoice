@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 /// One recording on a paper page: breadcrumbs with kind, date and
-/// length, title, tags, the views TRANSKRIPT · ÜBERBLICK · NOTIZ,
+/// length, title, tags, the views TRANSCRIPT · OVERVIEW · NOTE,
 /// versions, and the player at the bottom with the level timeline as
 /// scrubber. The tab bar is hidden here.
 ///
@@ -38,7 +38,7 @@ struct RecordingDetailScreen: View {
     /// For a moment after the PC's transcript replaced the phone's preview.
     @State private var neuVomPC = false
     @State private var exportieren = RecordingDetailScreen.exportAnfangs
-    /// "Audio laden" from the menu runs (0…1 once the core reports bytes).
+    /// "Load audio" from the menu runs (0…1 once the core reports bytes).
     @State private var audioLaden: Double? = RecordingDetailScreen.audioLadenAnfangs
 
     /// Points of scrolling that take the wheel from open to small.
@@ -85,7 +85,7 @@ struct RecordingDetailScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .navigationTitle(detail?.summary.displayTitle ?? "aufnahme")
+        .navigationTitle(detail?.summary.displayTitle ?? String(localized: "recording"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             // the title stands large on the page, not again in the bar
@@ -103,7 +103,7 @@ struct RecordingDetailScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     header(d)
-                    Optionen("Ansicht", auswahl: $pane, optionen: panes(d))
+                    Optionen(String(localized: "View"), auswahl: $pane, optionen: panes(d))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 12)
                         .padding(.bottom, 4)
@@ -152,33 +152,33 @@ struct RecordingDetailScreen: View {
                       kopieren: { copyText(d) })
         }
         .toolbar { toolbar(d) }
-        .alert("Sprecher benennen", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+        .alert("Name speaker", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $speakerName)
-            Button("Speichern") {
+            Button("Save") {
                 if let s = renaming {
                     let name = speakerName.trimmingCharacters(in: .whitespaces)
                     model.perform { try $0.setSpeakerName(recording: d.summary.id, speaker: s, name: name.isEmpty ? nil : name) }
                 }
             }
-            Button("Abbrechen", role: .cancel) {}
+            Button("Cancel", role: .cancel) {}
         }
         .sheet(isPresented: $exportieren) { ExportBlatt(note: d.exportNote) }
-        .alert("Titel", isPresented: $editingTitle) {
-            TextField("Titel", text: $title)
-            Button("Speichern") {
+        .alert("Title", isPresented: $editingTitle) {
+            TextField("Title", text: $title)
+            Button("Save") {
                 let t = title.trimmingCharacters(in: .whitespaces)
                 model.perform { try $0.setTitle(recording: d.summary.id, title: t.isEmpty ? nil : t) }
             }
-            Button("Abbrechen", role: .cancel) {}
+            Button("Cancel", role: .cancel) {}
         }
     }
 
     /// The overview is there for long notes and conversations; a snippet
     /// has transcript and note only.
     private func panes(_ d: RecordingDetail) -> [(wert: Pane, text: String)] {
-        var p: [(wert: Pane, text: String)] = [(.transcript, "transkript")]
-        if d.summary.kind?.key != .memo { p.append((.summary, "überblick")) }
-        p.append((.notes, "notiz"))
+        var p: [(wert: Pane, text: String)] = [(.transcript, String(localized: "transcript"))]
+        if d.summary.kind?.key != .memo { p.append((.summary, String(localized: "overview"))) }
+        p.append((.notes, String(localized: "note")))
         return p
     }
 
@@ -188,7 +188,7 @@ struct RecordingDetailScreen: View {
                                  Krume(Self.datum(d.summary.startedAt)),
                                  Krume(Format.duration(ms: d.summary.durationMs))])
             if neuVomPC {
-                Zustand(.gruen, "neue fassung vom pc", tinte: true)
+                Zustand(.gruen, String(localized: "new version from the pc"), tinte: true)
                     .padding(.top, 8)
                     .transition(.opacity)
             }
@@ -205,7 +205,7 @@ struct RecordingDetailScreen: View {
             .buttonStyle(.plain)
             .padding(.top, 10)
             .accessibilityAddTraits(.isHeader)
-            .accessibilityHint("Titel ändern")
+            .accessibilityHint("Change title")
             let tags = d.summary.tags.map { "#\($0)" } + (d.summary.project.map { [$0] } ?? [])
             if !tags.isEmpty {
                 Text(tags.joined(separator: "  ")).nvStil(.fein).foregroundStyle(T.faint)
@@ -213,15 +213,15 @@ struct RecordingDetailScreen: View {
             }
             if let t = d.transcript, t.preview {
                 if let item = model.wegItem(for: d.summary.id) {
-                    WegStatus(item: item, vorsatz: "vorab vom iphone")
+                    WegStatus(item: item, vorsatz: String(localized: "preview from the iphone"))
                 } else {
-                    Zustand(.gelb, "vorab vom iphone").padding(.top, 8)
+                    Zustand(.gelb, String(localized: "preview from the iphone")).padding(.top, 8)
                 }
             }
             if let p = ladeFortschritt(d) {
                 HStack(spacing: 10) {
                     Lauflicht()
-                    Beschriftung("lädt audio vom pc", farbe: T.ink)
+                    Beschriftung(String(localized: "loading audio from the pc"), farbe: T.ink)
                     Spacer()
                     Anzeige("\(Int(p * 100)) %", .s, farbe: T.muted)
                 }
@@ -271,11 +271,18 @@ struct RecordingDetailScreen: View {
         }
     }
 
-    /// "23. nov, 08:47", the same in every locale like the desktop.
+    /// "23. nov, 08:47" ("nov 23, 8:47 AM"): short lower-case months like
+    /// the desktop, the time in the locale's format.
     static func datum(_ d: Date) -> String {
-        let monate = ["jan", "feb", "mär", "apr", "mai", "jun", "jul", "aug", "sep", "okt", "nov", "dez"]
-        let c = Calendar.current.dateComponents([.day, .month, .hour, .minute], from: d)
-        return String(format: "%d. %@, %02d:%02d", c.day ?? 0, monate[(c.month ?? 1) - 1], c.hour ?? 0, c.minute ?? 0)
+        let monate = [String(localized: "jan"), String(localized: "feb"), String(localized: "mar"),
+                      String(localized: "apr"), String(localized: "may"), String(localized: "jun"),
+                      String(localized: "jul"), String(localized: "aug"), String(localized: "sep"),
+                      String(localized: "oct"), String(localized: "nov"), String(localized: "dec")]
+        let c = Calendar.current.dateComponents([.day, .month], from: d)
+        let tag = c.day ?? 0
+        let monat = monate[(c.month ?? 1) - 1]
+        let zeit = d.formatted(.dateTime.hour(.twoDigits(amPM: .abbreviated)).minute(.twoDigits))
+        return String(localized: "\(monat) \(tag), \(zeit)", comment: "recording date: month, day, time")
     }
 
     @ToolbarContentBuilder
@@ -284,48 +291,48 @@ struct RecordingDetailScreen: View {
             ShareLink(item: shareText(d), subject: Text(d.summary.displayTitle)) {
                 Image(systemName: "square.and.arrow.up")
             }
-            .accessibilityLabel("Teilen")
+            .accessibilityLabel("Share")
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button {
                     title = d.summary.title ?? ""
                     editingTitle = true
-                } label: { Label("Titel ändern", systemImage: "pencil") }
+                } label: { Label("Change title", systemImage: "pencil") }
                 Button {
                     Zwischenablage.kopiere(d.transcript?.text ?? "")
-                    model.toast = "Transkript kopiert."
-                } label: { Label("Transkript kopieren", systemImage: "doc.on.doc") }
+                    model.toast = String(localized: "Transcript copied.")
+                } label: { Label("Copy transcript", systemImage: "doc.on.doc") }
                 Button {
                     Zwischenablage.kopiere(shareText(d))
-                    model.toast = "Alles kopiert."
-                } label: { Label("Alles kopieren", systemImage: "doc.on.clipboard") }
+                    model.toast = String(localized: "Everything copied.")
+                } label: { Label("Copy everything", systemImage: "doc.on.clipboard") }
                 Button {
                     exportieren = true
-                } label: { Label("Exportieren …", systemImage: "square.and.arrow.down") }
+                } label: { Label("Export …", systemImage: "square.and.arrow.down") }
                 if let text = d.transcript?.text, !text.isEmpty, !model.zwischenablagePCs.isEmpty {
                     let pcs = model.zwischenablagePCs
                     if pcs.count == 1 {
                         Button { anPC(text, pcs[0]) } label: {
-                            Label("An \(pcs[0].name)", systemImage: "arrow.right.circle")
+                            Label("To \(pcs[0].name)", systemImage: "arrow.right.circle")
                         }
                     } else {
                         Menu {
                             ForEach(pcs, id: \.device) { node in
-                                Button(node.active ? "\(node.name) · aktiv" : node.name) { anPC(text, node) }
+                                Button(node.active ? String(localized: "\(node.name) · active") : node.name) { anPC(text, node) }
                             }
-                        } label: { Label("An PC-Zwischenablage", systemImage: "arrow.right.circle") }
+                        } label: { Label("To PC clipboard", systemImage: "arrow.right.circle") }
                     }
                 }
                 Divider()
                 Button {
                     model.transcribe(d.summary.id, urgent: true)
-                } label: { Label("Eilig transkribieren", systemImage: "bolt") }
+                } label: { Label("Transcribe urgently", systemImage: "bolt") }
                 if d.transcripts.count > 1 {
-                    Menu("Fassung") {
-                        Button("Neueste") { model.perform { try $0.setShownTranscript(recording: d.summary.id, transcript: nil) } }
+                    Menu("Version") {
+                        Button("Newest") { model.perform { try $0.setShownTranscript(recording: d.summary.id, transcript: nil) } }
                         ForEach(d.transcripts, id: \.id) { t in
-                            Button(t.preview ? "\(t.model) (Vorab)" : t.model) {
+                            Button(t.preview ? String(localized: "\(t.model) (Preview)") : t.model) {
                                 model.perform { try $0.setShownTranscript(recording: d.summary.id, transcript: t.id) }
                             }
                         }
@@ -335,17 +342,17 @@ struct RecordingDetailScreen: View {
                     get: { d.keepAudio },
                     set: { keep in model.perform { try $0.setKeepAudio(recording: d.summary.id, keep: keep) } }
                 )) {
-                    Label("Audio auf dem iPhone behalten", systemImage: "pin")
+                    Label("Keep audio on the iPhone", systemImage: "pin")
                 }
                 if !d.summary.audioOnDevice {
                     Button {
                         downloadAudio(d)
-                    } label: { Label("Audio laden", systemImage: "arrow.down.circle") }
+                    } label: { Label("Load audio", systemImage: "arrow.down.circle") }
                 }
                 if let item = model.wegItem(for: d.summary.id), item.stage.key.isOpen || Weg.erneutMoeglich(item) {
                     Divider()
                     if Weg.erneutMoeglich(item) {
-                        Button { model.retry(item) } label: { Label("Erneut versuchen", systemImage: "arrow.clockwise") }
+                        Button { model.retry(item) } label: { Label("Try again", systemImage: "arrow.clockwise") }
                     }
                     if item.stage.key.isOpen {
                         Button(role: .destructive) { model.cancel(item) } label: {
@@ -356,11 +363,11 @@ struct RecordingDetailScreen: View {
                 Divider()
                 Button(role: .destructive) {
                     model.perform { try $0.deleteRecording(recording: d.summary.id) }
-                } label: { Label("In den Papierkorb", systemImage: "trash") }
+                } label: { Label("Move to trash", systemImage: "trash") }
             } label: {
                 Image(systemName: "ellipsis")
             }
-            .accessibilityLabel("Mehr")
+            .accessibilityLabel("More")
         }
     }
 
@@ -373,11 +380,11 @@ struct RecordingDetailScreen: View {
         return lines.isEmpty ? t.text : lines.joined(separator: "\n")
     }
 
-    /// KOPIEREN: the transcript's plain text onto the iPhone's clipboard;
-    /// with times it goes through "exportieren".
+    /// COPY: the transcript's plain text onto the iPhone's clipboard;
+    /// with times it goes through "export".
     private func copyText(_ d: RecordingDetail) -> Bool {
         guard let text = d.transcript?.text, !text.isEmpty else {
-            model.toast = "Noch kein Text."
+            model.toast = String(localized: "No text yet.")
             return false
         }
         Zwischenablage.kopiere(text)
@@ -389,24 +396,24 @@ struct RecordingDetailScreen: View {
         parts.append(ActionItems.markdown(title: d.summary.displayTitle, summary: d.latestSummary?.text,
                                           tasks: d.latestSummary?.actionItems ?? [],
                                           questions: d.latestSummary?.openQuestions ?? []))
-        if let t = timedLines(d) { parts.append("## Transkript\n" + t) }
-        if let n = d.notes, !n.isEmpty { parts.append("## Notizen\n" + n) }
+        if let t = timedLines(d) { parts.append(String(localized: "## Transcript") + "\n" + t) }
+        if let n = d.notes, !n.isEmpty { parts.append(String(localized: "## Notes") + "\n" + n) }
         return parts.joined(separator: "\n\n")
     }
 
-    /// The transcript onto a PC's clipboard (the iPhone's own is "kopieren").
+    /// The transcript onto a PC's clipboard (the iPhone's own is "copy").
     private func anPC(_ text: String, _ node: PairedNode) {
         Task {
             do {
                 try await model.inZwischenablage(text, auf: node)
-                model.toast = "In der Zwischenablage von \(node.name)."
+                model.toast = String(localized: "In the clipboard of \(node.name).")
             } catch {
                 model.toast = userMessage(error)
             }
         }
     }
 
-    /// How far "Audio laden" is, while the audio is not on the phone yet:
+    /// How far "Load audio" is, while the audio is not on the phone yet:
     /// the core's bytes, or the background session's for its downloads.
     private func ladeFortschritt(_ d: RecordingDetail) -> Double? {
         #if DEBUG
@@ -455,7 +462,7 @@ struct RecordingDetailScreen: View {
             if !imHintergrund { audioLaden = nil }
             if fetched {
                 model.reloadAll()
-                model.toast = "Audio ist jetzt auf dem iPhone."
+                model.toast = String(localized: "The audio is now on the iPhone.")
             }
         }
     }
@@ -515,7 +522,7 @@ struct RecordingDetailScreen: View {
 
     private func meldeNeueFassung() {
         neuVomPC = true
-        AccessibilityNotification.Announcement("Neue Fassung vom PC").post()
+        AccessibilityNotification.Announcement(String(localized: "New version from the PC")).post()
         Task {
             try? await Task.sleep(for: .seconds(4))
             neuVomPC = false
@@ -526,7 +533,7 @@ struct RecordingDetailScreen: View {
 // MARK: - transcript
 
 /// The transcript as running text in paragraphs: a new paragraph at every
-/// speaker change and every mark (with "■ MARKE · 01:12" above it). Each
+/// speaker change and every mark (with "■ MARKER · 01:12" above it). Each
 /// sentence is a link: tapping it plays from there. The spoken sentence
 /// sits on `sunken`.
 private struct TranscriptPane: View {
@@ -600,7 +607,7 @@ private struct TranscriptPane: View {
             if let m = a.marke {
                 HStack(spacing: 8) {
                     Rectangle().fill(T.signal).frame(width: 6, height: 6)
-                    Beschriftung("marke · \(uhr(ms: m.atMs))" + (m.label.map { " · \($0)" } ?? ""), farbe: T.signal)
+                    Beschriftung(String(localized: "marker · \(uhr(ms: m.atMs))") + (m.label.map { " · \($0)" } ?? ""), farbe: T.signal)
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -611,7 +618,7 @@ private struct TranscriptPane: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint("Sprecher benennen")
+                .accessibilityHint("Name speaker")
             }
             Text(text(a))
                 .nvStil(.gross)
@@ -646,14 +653,15 @@ private struct Versionen: View {
         let alle = detail.transcripts
         if !alle.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
-                Beschriftung("versionen")
+                Beschriftung(String(localized: "versions"))
                     .padding(.bottom, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .overlay(alignment: .bottom) { Linie() }
                 ForEach(Array(alle.enumerated()), id: \.element.id) { i, t in
                     let gezeigt = t.id == detail.transcript?.id
-                    let text = "version \(alle.count - i) · " + (t.preview ? "vorab vom iphone" : t.model)
-                        + (gezeigt ? " · aktuell" : "")
+                    let text = String(localized: "version \(alle.count - i)") + " · "
+                        + (t.preview ? String(localized: "preview from the iphone") : t.model)
+                        + (gezeigt ? " · " + String(localized: "current") : "")
                     Button {
                         guard !gezeigt else { return }
                         model.perform { try $0.setShownTranscript(recording: detail.summary.id, transcript: t.id) }
@@ -694,20 +702,20 @@ private struct SummaryPane: View {
                     .padding(.top, 14)
                 let aufgaben = ActionItems.clean(s.actionItems)
                 if !aufgaben.isEmpty {
-                    Abschnitt("aufgaben", rechts: "\(aufgaben.count)").padding(.top, T.Raum.abschnitt)
+                    Abschnitt(String(localized: "tasks"), rechts: "\(aufgaben.count)").padding(.top, T.Raum.abschnitt)
                     ForEach(aufgaben, id: \.self) { punkt($0) }
-                    Button("in erinnerungen") { exportTasks(s.actionItems) }
+                    Button("to reminders") { exportTasks(s.actionItems) }
                         .buttonStyle(.textknopf)
                         .disabled(exporting)
                         .padding(.top, 6)
                 }
                 let fragen = ActionItems.clean(s.openQuestions)
                 if !fragen.isEmpty {
-                    Abschnitt("offene fragen", rechts: "\(fragen.count)").padding(.top, T.Raum.abschnitt)
+                    Abschnitt(String(localized: "open questions"), rechts: "\(fragen.count)").padding(.top, T.Raum.abschnitt)
                     ForEach(fragen, id: \.self) { punkt($0) }
                 }
             } else {
-                Text("noch kein überblick.")
+                Text("no overview yet.")
                     .nvStil(.titelBlatt)
                     .foregroundStyle(T.faint)
                     .padding(.top, 18)
@@ -731,7 +739,7 @@ private struct SummaryPane: View {
             defer { exporting = false }
             do {
                 let n = try await RemindersExport.add(tasks: tasks, recordingTitle: detail.summary.displayTitle)
-                model.toast = n == 1 ? "1 Erinnerung angelegt." : "\(n) Erinnerungen angelegt."
+                model.toast = n == 1 ? String(localized: "1 reminder created.") : String(localized: "\(n) reminders created.")
             } catch {
                 model.toast = error.localizedDescription
             }
@@ -752,11 +760,11 @@ private struct NotesPane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !detail.noteConflicts.isEmpty {
-                Abschnitt("gleichzeitig geändert").padding(.top, 18)
+                Abschnitt(String(localized: "changed at the same time")).padding(.top, 18)
                 ForEach(detail.noteConflicts, id: \.stamp) { v in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(v.text).nvStil(.text).foregroundStyle(T.ink)
-                        Button("diese fassung behalten") {
+                        Button("keep this version") {
                             model.perform { try $0.resolveNotes(recording: detail.summary.id, notes: v.text) }
                         }
                         .buttonStyle(.textknopf)
@@ -764,14 +772,14 @@ private struct NotesPane: View {
                     .padding(.vertical, 10)
                     .overlay(alignment: .bottom) { Linie() }
                 }
-                Button("meine fassung behalten") {
+                Button("keep my version") {
                     model.perform { try $0.resolveNotes(recording: detail.summary.id, notes: text) }
                 }
                 .buttonStyle(.textknopf)
             }
             HStack(spacing: 10) {
-                Beschriftung("notiz")
-                if gesichert { Zustand(.gruen, "gesichert").transition(.opacity) }
+                Beschriftung(String(localized: "note"))
+                if gesichert { Zustand(.gruen, String(localized: "saved")).transition(.opacity) }
             }
             .frame(minHeight: 24)
             .padding(.top, 18)
@@ -781,9 +789,9 @@ private struct NotesPane: View {
                 .scrollContentBackground(.hidden)
                 .frame(minHeight: 180)
                 .overlay(alignment: .bottom) { Linie() }
-                .accessibilityLabel("Notiz")
+                .accessibilityLabel("Note")
 
-            Abschnitt("tags").padding(.top, T.Raum.abschnitt)
+            Abschnitt(String(localized: "tags")).padding(.top, T.Raum.abschnitt)
             TagEditor(recording: detail.summary.id, tags: detail.summary.tags)
         }
         .nvAnimation(T.dauer, value: gesichert)
@@ -799,7 +807,7 @@ private struct NotesPane: View {
             guard !Task.isCancelled else { return }
             model.perform { try $0.setNotes(recording: detail.summary.id, notes: text.isEmpty ? nil : text) }
             gesichert = true
-            AccessibilityNotification.Announcement("gesichert").post()
+            AccessibilityNotification.Announcement(String(localized: "saved")).post()
             try? await Task.sleep(for: .seconds(2.5))
             gesichert = false
         }
@@ -816,17 +824,17 @@ private struct TagEditor: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(tags, id: \.self) { t in
                 EZeile("#\(t)") {
-                    Button("entfernen") { model.perform { try $0.removeTag(recording: recording, tag: t) } }
+                    Button("remove") { model.perform { try $0.removeTag(recording: recording, tag: t) } }
                         .buttonStyle(.textknopf(.leise))
                 }
             }
             HStack(spacing: 12) {
-                TextField("neuer tag", text: $new)
+                TextField("new tag", text: $new)
                     .textInputAutocapitalization(.never)
                     .nvStil(.text)
                     .foregroundStyle(T.ink)
                     .onSubmit(add)
-                Button("hinzufügen", action: add)
+                Button("add", action: add)
                     .buttonStyle(.textknopf)
                     .disabled(new.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -847,7 +855,7 @@ private struct TagEditor: View {
 
 /// The player on paper at the bottom: the level timeline as scrubber with
 /// playhead and marks, position and remaining time in Doto, the disc with
-/// the round skip keys beside it, and KOPIEREN. The disc is the recorder's disc as a jog wheel: turned it moves
+/// the round skip keys beside it, and COPY. The disc is the recorder's disc as a jog wheel: turned it moves
 /// by seconds, spun by five or ten. `scheibe` places it between open (1:
 /// the wheel with the keys) and small (0: in the time row, where it keeps
 /// turning with the playhead and shows the same marks and pointer); the
@@ -874,7 +882,7 @@ private struct PlayerBar: View {
             if let p = player.fetchProgress {
                 HStack(spacing: 10) {
                     Lauflicht()
-                    Beschriftung("lädt audio vom pc", farbe: T.ink)
+                    Beschriftung(String(localized: "loading audio from the pc"), farbe: T.ink)
                     Spacer()
                     Anzeige("\(Int(p * 100)) %", .s, farbe: T.muted)
                 }
@@ -889,14 +897,14 @@ private struct PlayerBar: View {
             Scrubber(player: player, markers: markers)
             HStack(spacing: 10) {
                 Anzeige(uhr(ms: player.positionMs), .s,
-                        gesprochen: "Position " + Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000)))
+                        gesprochen: String(localized: "Position \(Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000)))"))
                 if player.isStreaming {
-                    Zustand(.gelb, "vom pc")
+                    Zustand(.gelb, String(localized: "from the pc"))
                 }
                 Spacer()
                 let rest = player.durationMs > player.positionMs ? player.durationMs - player.positionMs : 0
                 Anzeige("-" + uhr(ms: rest), .s, farbe: T.muted,
-                        gesprochen: "noch " + Anzeige.gesprochen(sekunden: Int(rest / 1000)))
+                        gesprochen: String(localized: "\(Anzeige.gesprochen(sekunden: Int(rest / 1000))) left"))
             }
             .frame(height: Self.zeile)
             // the disc hangs from the middle of the time row; open, it reaches
@@ -947,7 +955,7 @@ private struct PlayerBar: View {
     static let seite: CGFloat = 60
 
     /// Open, the round skip keys stand beside the wheel and its centre
-    /// plays, so the key row is KOPIEREN alone. The skip keys do not grow
+    /// plays, so the key row is COPY alone. The skip keys do not grow
     /// with the text size, so they fit beside the wheel at every size.
     private var offen: Bool { stufe > 0.5 }
 
@@ -972,7 +980,7 @@ private struct PlayerBar: View {
             if p >= 1 {
                 // one second per detent: the disc stands at the playhead, a
                 // mark's notch reaches the pointer at its time
-                JogRad(laeuft: player.isPlaying, beschriftung: "Jog-Rad",
+                JogRad(laeuft: player.isPlaying, beschriftung: String(localized: "Jog wheel"),
                        wert: Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000)),
                        anzeige: winkel, marken: markenWinkel, spur: spur) { n, _ in
                     let von = player.positionMs
@@ -991,9 +999,9 @@ private struct PlayerBar: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Jog-Rad")
+                .accessibilityLabel("Jog wheel")
                 .accessibilityValue(Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000)))
-                .accessibilityHint("Öffnet das Rad.")
+                .accessibilityHint("Opens the wheel.")
             }
         }
         .frame(width: max(d, T.treffer), height: max(d, T.treffer))
@@ -1015,10 +1023,10 @@ private struct PlayerBar: View {
         }
     }
 
-    /// KOPIEREN copies the plain text; with times it goes through
-    /// "exportieren" in the menu.
+    /// COPY copies the plain text; with times it goes through
+    /// "export" in the menu.
     private var kopie: some View {
-        Taste(kopiert ? "kopiert" : "kopieren", art: .primary, breit: true, hoehe: 60, quittiert: kopiert) {
+        Taste(kopiert ? String(localized: "copied") : String(localized: "copy"), art: .primary, breit: true, hoehe: 60, quittiert: kopiert) {
             if kopieren() {
                 kopiert = true
                 Task {
@@ -1084,8 +1092,8 @@ private struct Scrubber: View {
         .frame(height: 44)
         .padding(.top, 6)
         .accessibilityElement()
-        .accessibilityLabel("Zeitleiste")
-        .accessibilityValue("\(Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000))) von \(Anzeige.gesprochen(sekunden: Int(player.durationMs / 1000)))")
+        .accessibilityLabel("Timeline")
+        .accessibilityValue("\(Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000))) of \(Anzeige.gesprochen(sekunden: Int(player.durationMs / 1000)))")
         .accessibilityAdjustableAction { r in
             player.skip(seconds: r == .increment ? 15 : -15)
         }
@@ -1110,7 +1118,7 @@ private struct NochKeinText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("noch kein text.").nvStil(.titelBlatt).foregroundStyle(T.faint)
+            Text("no text yet.").nvStil(.titelBlatt).foregroundStyle(T.faint)
             if let item = model.wegItem(for: recording) {
                 WegStatus(item: item)
                 if let h = model.weg(item).hinweis {

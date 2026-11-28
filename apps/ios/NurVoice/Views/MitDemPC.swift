@@ -2,9 +2,9 @@ import NurVoiceDesign
 import NurVoiceKit
 import SwiftUI
 
-/// "mit dem pc": the phone as the PC's radio microphone, and as the second
-/// microphone of a conversation the PC records. Shown on "stand." and in
-/// Einstellungen › 01 geräte, not on the record screen.
+/// "with the pc": the phone as the PC's radio microphone, and as the second
+/// microphone of a conversation the PC records. Shown on "status." and in
+/// Settings › 01 devices, not on the record screen.
 struct MitDemPC: View {
     @Environment(AppModel.self) private var model
     @Environment(RecordingController.self) private var recorder
@@ -13,14 +13,16 @@ struct MitDemPC: View {
     var body: some View {
         let ohnePC = model.nodes.isEmpty
         VStack(alignment: .leading, spacing: 0) {
-            EZeile("funkmikrofon", hinweis: ohnePC ? "erst einen pc koppeln." : nil, info: Erklaerung.funkmikrofon) {
-                Button("verbinden") { model.showRadioMic = true }
+            EZeile(String(localized: "radio mic"), hinweis: ohnePC ? String(localized: "pair a pc first.") : nil,
+                   info: Erklaerung.funkmikrofon) {
+                Button("connect") { model.showRadioMic = true }
                     .buttonStyle(.textknopf)
                     .disabled(ohnePC)
             }
-            EZeile("zweites mikrofon", hinweis: ohnePC ? "erst einen pc koppeln." : nil,
+            EZeile(String(localized: "second microphone"), hinweis: ohnePC ? String(localized: "pair a pc first.") : nil,
                    info: Erklaerung.zweitesMikrofon) {
-                Button("starten") { starten() }
+                Button("start") { starten() }
+
                     .buttonStyle(.textknopf)
                     .disabled(ohnePC || recorder.isRecording)
             }

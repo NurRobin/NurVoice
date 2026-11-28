@@ -185,7 +185,7 @@ final class RecordingController: RecordingCommandHandler {
             activity.update(.recording(since: clockStart(j), markers: j.markers.count))
         } catch {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            lastError = "Aufnahme pausiert: \(userMessage(error)). Tippe auf „Fortsetzen“."
+            lastError = String(localized: "Recording paused: \(userMessage(error)). Tap “Resume”.")
         }
     }
 
@@ -250,7 +250,7 @@ final class RecordingController: RecordingCommandHandler {
         do {
             try store.save(j)
         } catch {
-            lastError = "Journal konnte nicht gespeichert werden: \(error.localizedDescription)"
+            lastError = String(localized: "Journal could not be saved: \(error.localizedDescription)")
             if journal != nil { writeError = lastError }
         }
     }
@@ -309,8 +309,7 @@ final class RecordingController: RecordingCommandHandler {
         j.closePiece(at: ms, interrupted: true)
         save(j)
         journal = j
-        lastError = "Aufnahme angehalten, die Datei ließ sich nicht schreiben (\(message)). " +
-            "Speicher freigeben, dann „Fortsetzen“."
+        lastError = String(localized: "Recording stopped, the file could not be written (\(message)). Free up storage, then “Resume”.")
         writeError = lastError
         activity.update(.init(state: "interrupted", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count))
     }
@@ -371,7 +370,7 @@ final class RecordingController: RecordingCommandHandler {
     /// journal, so an interrupted handover continues where it stopped.
     private func handOver(_ start: RecordingJournal) async {
         guard let core = box.core else {
-            lastError = "Archiv nicht geöffnet; die Aufnahme bleibt gesichert und wird beim nächsten Start übernommen."
+            lastError = String(localized: "Archive not open; the recording stays saved and is taken in on the next start.")
             return
         }
         isFinishing = true
@@ -397,7 +396,7 @@ final class RecordingController: RecordingCommandHandler {
                 if let i = j.pieces.firstIndex(where: { $0.index == piece.index }) { j.pieces[i].assembled = name }
                 save(j)
             } catch {
-                lastError = "Zusammenfügen fehlgeschlagen: \(error.localizedDescription)"
+                lastError = String(localized: "Joining failed: \(error.localizedDescription)")
                 save(j)
                 return
             }
@@ -447,7 +446,7 @@ final class RecordingController: RecordingCommandHandler {
             if ownsActivity(j) { activity.update(.init(state: "queued", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count)) }
             onQueued?(rec, j.urgent)
         } catch {
-            lastError = "Übernahme ins Archiv fehlgeschlagen: \(userMessage(error))"
+            lastError = String(localized: "Taking it into the archive failed: \(userMessage(error))")
             save(j)
             return
         }
@@ -479,7 +478,7 @@ final class RecordingController: RecordingCommandHandler {
         case microphoneDenied
 
         var errorDescription: String? {
-            "NurVoice darf das Mikrofon nicht nutzen. Erlaube es in Einstellungen → Datenschutz → Mikrofon."
+            String(localized: "NurVoice may not use the microphone. Allow it in Settings → Privacy & Security → Microphone.")
         }
     }
 }

@@ -20,8 +20,8 @@ struct RadioMicView: View {
                         .foregroundStyle(mic.isStreaming ? T.signal : T.ink)
                 }
                 .disabled(mic.phase == .sending || mic.phase == .connecting)
-                .accessibilityLabel(mic.isStreaming ? "Senden" : "Sprechen")
-                Toggle("In die Zwischenablage des PCs", isOn: $mic.toClipboard)
+                .accessibilityLabel(mic.isStreaming ? Text("Send") : Text("Speak"))
+                Toggle("To the PC's clipboard", isOn: $mic.toClipboard)
                     .toggleStyle(.schalter)
                     .nvStil(.textName)
                     .foregroundStyle(T.ink)
@@ -31,11 +31,11 @@ struct RadioMicView: View {
             }
             .frame(maxWidth: .infinity)
             .background(T.paper)
-            .navigationTitle("funkmikrofon.")
+            .navigationTitle("radio mic.")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Schließen") {
+                    Button("Close") {
                         mic.cancel()
                         dismiss()
                     }
@@ -48,21 +48,21 @@ struct RadioMicView: View {
     @ViewBuilder private var status: some View {
         switch mic.phase {
         case .idle:
-            Zustand(.aus, "bereit")
+            Zustand(.aus, String(localized: "ready"))
         case .connecting:
-            ProgressView("Verbinde mit dem PC …")
+            ProgressView("Connecting to the PC …")
         case .streaming(let since):
             VStack {
                 Text(timerInterval: since...Date.distantFuture, countsDown: false)
                     .font(Stil.anzeige(.l).font)
                     .foregroundStyle(T.ink)
-                Zustand(.signal, "live am pc", verhalten: .atmet, tinte: true)
+                Zustand(.signal, String(localized: "live at the pc"), verhalten: .atmet, tinte: true)
             }
         case .sending:
-            ProgressView("Der PC schreibt …")
+            ProgressView("The PC is writing …")
         case .done(let text):
             VStack(spacing: 12) {
-                Text(text.isEmpty ? "Nichts verstanden." : text)
+                Text(text.isEmpty ? String(localized: "Nothing understood.") : text)
                     .font(.body)
                     .multilineTextAlignment(.leading)
                     .padding()
@@ -71,11 +71,11 @@ struct RadioMicView: View {
                     .foregroundStyle(T.ink)
                     .background(T.sunken, in: RoundedRectangle(cornerRadius: T.Radius.karte))
                 if mic.toClipboard, !text.isEmpty {
-                    Label("An die Zwischenablage des PCs gesendet", systemImage: "checkmark.circle")
+                    Label("Sent to the PC's clipboard", systemImage: "checkmark.circle")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Button("Auch hier kopieren", systemImage: "doc.on.doc") { mic.copyHere() }
+                Button("Copy here too", systemImage: "doc.on.doc") { mic.copyHere() }
                     .disabled(text.isEmpty)
             }
             .padding(.horizontal)
