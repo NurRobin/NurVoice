@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
 sha2 = { version = "0.10", optional = true }
-sha1 = { version = "0.10", optional = true }
+sha1 = { version = "0.11", optional = true }
 fs4 = { version = "0.13", optional = true }
 # the release endpoint's answer (update notice)
 serde_json = { version = "1", optional = true }
