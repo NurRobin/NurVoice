@@ -185,7 +185,7 @@ final class RecordingController: RecordingCommandHandler {
             activity.update(.recording(since: clockStart(j), markers: j.markers.count))
         } catch {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            lastError = String(localized: "Recording paused: \(userMessage(error)). Tap “Resume”.")
+            lastError = String(localized: "Recording paused: \(userMessage(error)). Tap the record key to go on.")
         }
     }
 
@@ -309,7 +309,7 @@ final class RecordingController: RecordingCommandHandler {
         j.closePiece(at: ms, interrupted: true)
         save(j)
         journal = j
-        lastError = String(localized: "Recording stopped, the file could not be written (\(message)). Free up storage, then “Resume”.")
+        lastError = String(localized: "Recording stopped, the file could not be written (\(message)). Free up storage, then tap the record key.")
         writeError = lastError
         activity.update(.init(state: "interrupted", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count))
     }
