@@ -33,7 +33,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # 1.96: newer cargo lays out target/<profile>/build/<crate>/<hash>, and
+      # ort-sys rc.12 then copies its DLLs to build/ instead of next to the programs
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Tests of the platform-neutral crates
         run: cargo test --locked -p nurvoice-base -p nurvoice-ipc
@@ -64,7 +68,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # 1.96: newer cargo lays out target/<profile>/build/<crate>/<hash>, and
+      # ort-sys rc.12 then copies its DLLs to build/ instead of next to the programs
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: CUDA toolkit
         uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36

@@ -9,6 +9,17 @@
 #   packaging\windows\build.ps1
 $ErrorActionPreference = 'Stop'
 $Root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
+# whisper.cpp's Vulkan build nests CMake test projects so deep that MSBuild's
+# file tracker passes MAX_PATH under a checkout like D:\a\NurVoice\NurVoice:
+# build from a drive letter that points at the checkout
+$Drive = $null
+if ("$Root".Length -gt 3) {
+    $Drive = 'NOPQRSTUVWXYZ'.ToCharArray() | ForEach-Object { "${_}:" } | Where-Object { -not (Test-Path "$_\") } | Select-Object -First 1
+    if ($Drive) {
+        subst $Drive "$Root"
+        if ($LASTEXITCODE -ne 0) { $Drive = $null } else { $Root = "$Drive\" }
+    }
+}
 Push-Location $Root
 try {
     function Invoke-Cargo { & cargo.exe @args; if ($LASTEXITCODE -ne 0) { throw "cargo $args failed" } }
@@ -29,4 +40,5 @@ try {
     Invoke-Cargo build --profile release-ui --locked -p nurvoice-ui
 } finally {
     Pop-Location
+    if ($Drive) { subst $Drive /D | Out-Null }
 }
