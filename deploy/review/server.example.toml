@@ -1,0 +1,35 @@
+# Worker for compose.yaml: reachable only through iroh (Connect relay
+# first, n0 as fallback) and the Connect bridge. No secrets in here.
+#   token:  openssl rand -hex 32
+# After printing the ticket (needs the plain token) the token can be
+# replaced by token_sha256 = "<sha256sum of the token>"; a new ticket then
+# needs the plain token again, which is also how the token is rotated.
+
+name = "NurVoice Review"
+data_dir = "/var/lib/nurvoice-server"
+roles = ["worker"]
+
+[listen]
+# inside the container only (docker compose exec ... for a look)
+http = "127.0.0.1:7472"
+iroh = true
+relays = ["https://connect.example.org/"]
+relay_fallback = true
+
+[[tokens]]
+client = "review"
+token = "replace-with-a-random-token"
+
+[worker]
+model = "/models/ggml-large-v3-turbo-q8_0.bin"
+gpu = true
+# no language: whisper detects it
+unload_after_secs = 300
+ffmpeg = "ffmpeg"
+max_queued = 4
+max_upload_mb = 100
+
+[notify]
+# push wakes for paired apps and the bridge mailbox (tickets carry its key)
+connect_url = "https://connect.example.org"
+bridge = true

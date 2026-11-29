@@ -1,0 +1,43 @@
+# A NurVoice worker on an NVIDIA machine that a paired app reaches from
+# anywhere without an open port: iroh through the Connect relay, plus the
+# Connect bridge for iOS background uploads. Worker only, no archive: it
+# keeps nothing but its keys and the jobs of the moment. Built for a shared
+# host (media server next to it): memory and processes capped, no
+# privileges, read-only root.
+#
+#   cp server.example.toml server.toml        # set the token, see there
+#   mkdir models && cp ggml-large-v3-turbo-q8_0.bin models/
+#   docker compose up -d
+#   docker compose run --rm server --config /etc/nurvoice-server/server.toml --ticket review
+#
+# The image: docker build -f deploy/server/Dockerfile --build-arg ASR=cuda
+#   -t nurvoice-server:cuda .   (from the repository root)
+# The host needs the NVIDIA driver and nvidia-container-toolkit.
+
+name: nurvoice-review
+services:
+  server:
+    image: nurvoice-server:cuda
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # The model sits in video memory; the process itself stays below 1 GB.
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=256m
+    volumes:
+      - ./server.toml:/etc/nurvoice-server/server.toml:ro
+      - ./models:/models:ro
+      - data:/var/lib/nurvoice-server
+    # no ports: clients come in through the relay (iroh) or the bridge
+
+volumes:
+  data:
