@@ -3,7 +3,7 @@ name: release
 # A tag v0.1.0-rc1 (or v0.1.0) builds every package and puts them on a
 # release DRAFT: .deb, AppImage, the source archive with its PKGBUILD, the
 # Arch package built from that PKGBUILD, the Windows setup and zip
-# (experimental, untested) and SHA256SUMS. Nothing is published: a person reads the draft
+# (marked experimental), SHA256SUMS and its signature. Nothing is published: a person reads the draft
 # and presses "Publish release". A release that is already published is
 # never touched again.
 # Actions are pinned to a commit, with the tag it was at in a comment: a tag
@@ -154,14 +154,14 @@ jobs:
       - name: Release build (processor and Vulkan)
         shell: pwsh
         run: packaging/windows/build.ps1
-      - name: Zip (marked untested)
+      - name: Zip (marked experimental)
         shell: pwsh
-        run: packaging/windows/make-zip.ps1 -Suffix untested
+        run: packaging/windows/make-zip.ps1 -Suffix experimental
       - name: Setup (Inno Setup 6, preinstalled on the runner image)
         shell: pwsh
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --version=6.7.1 --no-progress -y }
-          packaging/windows/make-setup.ps1 -Suffix untested
+          packaging/windows/make-setup.ps1 -Suffix experimental
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
@@ -233,21 +233,28 @@ jobs:
       - name: Release notes
         env:
           VERSION: ${{ needs.version.outputs.version }}
+        # docs/release-notes/vVERSION.md when there is one (written for the
+        # people who download), else the version's section of CHANGELOG.md
         run: |
-          {
-            awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^## \[/ {exit} on' CHANGELOG.md
-            cat <<'EOF'
+          written=docs/release-notes/v$VERSION.md
+          if [ -f "$written" ]; then
+            cp "$written" notes.md
+          else
+            {
+              awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^## \[/ {exit} on' CHANGELOG.md
+              cat <<'EOF'
 
           ### Downloads
 
           - Debian and Ubuntu: `nurvoice_*.deb`
           - Arch Linux: `nurvoice-*.pkg.tar.zst`, or build `PKGBUILD` with `nurvoice.install` and the source archive next to it
           - other distributions: `NurVoice-*.AppImage`
-          - Windows 10/11: `NurVoice-*-untested-Setup.exe` (installs for the current user, no administrator rights), or `NurVoice-*-windows-x64-untested.zip` with `install.ps1` (**experimental, untested**: neither has run on a real Windows machine)
+          - Windows 10/11 (experimental): `NurVoice-*-experimental-Setup.exe` (installs for the current user, no administrator rights), or `NurVoice-*-windows-x64-experimental.zip` with `install.ps1`
 
-          Check the files with `sha256sum -c SHA256SUMS`.
+          Check the files with `sha256sum -c SHA256SUMS` and the list itself with `minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j`.
           EOF
-          } >notes.md
+            } >notes.md
+          fi
           cat notes.md
       - name: Release draft
         env:

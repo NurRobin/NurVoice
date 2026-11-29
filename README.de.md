@@ -8,14 +8,14 @@
 
 [English](README.md) · **Deutsch**
 
-[![Lizenz: GPL-3.0-or-later](https://img.shields.io/badge/lizenz-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#installieren) [![Windows](https://img.shields.io/badge/windows-experimentell-ff5500?style=flat-square)](#installieren) [![iPhone](https://img.shields.io/badge/iphone-selbst%20bauen-121212?style=flat-square)](#iphone)
+[![Release](https://img.shields.io/github/v/release/NurRobin/NurVoice?style=flat-square&color=121212&label=release)](https://github.com/NurRobin/NurVoice/releases) [![Lizenz: GPL-3.0-or-later](https://img.shields.io/badge/lizenz-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#installieren) [![Windows](https://img.shields.io/badge/windows-experimentell-ff5500?style=flat-square)](#installieren) [![iPhone](https://img.shields.io/badge/iphone-selbst%20bauen-121212?style=flat-square)](#iphone)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
   <img src="docs/media/hero-light.webp" width="880" alt="Strg+Meta+Leertaste wird gehalten: eine kleine Pille zeigt den Mikrofonpegel, dann drei Punkte, dann PASTED, und der Satz erscheint im Textfeld. Danach nimmt ein iPhone eine Notiz auf, sie wandert zum PC und öffnet sich dort als Transkript mit KI-Zusammenfassung." />
 </picture>
 
-[Installieren](#installieren) · [iPhone](#iphone) · [Datenschutz](#was-deinen-rechner-verlässt) · [Sicherheit](docs/security.md) · [Changelog](CHANGELOG.md)
+[Herunterladen](https://github.com/NurRobin/NurVoice/releases/latest) · [Installieren](#installieren) · [iPhone](#iphone) · [Selbst hosten](#selbst-hosten) · [Datenschutz](#was-deinen-rechner-verlässt) · [Sicherheit](docs/security.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -71,7 +71,7 @@
 </tr>
 </table>
 
-Die Desktop-App gibt es auf Deutsch und Englisch; die Bilder zeigen die englische Oberfläche.
+Außerdem dabei: Notizen und Gespräche als Markdown in einem Notizordner, den Obsidian öffnen kann, ein Tray-Symbol, ein Einrichtungsassistent, eine Seite, die zeigt, was wo gespeichert ist, und es löscht, und Feedback direkt aus der App. Die Desktop-App gibt es auf Deutsch und Englisch; die Bilder zeigen die englische Oberfläche.
 
 ## iPhone
 
@@ -82,12 +82,24 @@ Die Desktop-App gibt es auf Deutsch und Englisch; die Bilder zeigen die englisch
   <img src="docs/media/phone-light.webp" width="880" alt="Die iPhone-App: erster Start, Vergleich des Kopplungscodes, der Aufnahme-Bildschirm, eine Aufnahme bei 4:35 und die Sammlung mit den Aufnahmen auf dem Weg zum PC." />
 </picture>
 
-Erste Version: selbst bauen ([apps/ios](apps/ios/README.md)), TestFlight ist geplant.
+- Taste halten für einen Schnipsel, antippen für eine lange Notiz, oder ein Gespräch aufnehmen
+- Ein Push sagt Bescheid, wenn das Transkript fertig ist
+- Apple-Watch-App, Widgets, Live Activity, Kontrollzentrum und Kurzbefehle
+- Die Warteschlange sagt, warum eine Aufnahme wartet und wann sie es wieder versucht
+- Das Handy kann auch Funkmikrofon für den PC sein
+
+Noch nicht im App Store: selbst bauen ([apps/ios](apps/ios/README.md)), eine öffentliche TestFlight-Beta ist geplant. Die Oberfläche ist vorerst deutsch.
 
 <details>
 <summary><b>Handy mit dem PC koppeln</b></summary>
 
-In `~/.config/nurvoice/config.toml`:
+1. In der Desktop-App **Einstellungen → Geräte** öffnen und „geräte dürfen sich verbinden“ einschalten.
+2. Einen Namen fürs Handy eintippen und einen Code erstellen. Es erscheint ein QR-Code; er gilt einmal und 10 Minuten lang.
+3. Mit der iPhone-App scannen und den Schritten dort folgen.
+
+Im Terminal zeigt `nurvoicectl pair iphone` denselben QR-Code.
+
+Zu Hause findet das Handy den PC von selbst. Unterwegs nimmt es eine Adresse, die du einträgst (etwa ein VPN), oder eine Ende-zu-Ende-verschlüsselte [iroh](https://www.iroh.computer/)-Verbindung über ein Relay, die du in `~/.config/nurvoice/config.toml` einschaltest:
 
 ```toml
 [node]
@@ -95,12 +107,7 @@ enabled = true
 iroh = true      # unterwegs über ein Relay erreichbar
 ```
 
-```sh
-systemctl --user restart nurvoiced
-nurvoicectl pair iphone      # QR-Code mit Einmalcode, 10 Minuten gültig
-```
-
-Unterwegs nimmt das Handy eine Adresse, die du einträgst (etwa ein VPN), oder eine Ende-zu-Ende-verschlüsselte [iroh](https://www.iroh.computer/)-Verbindung über ein Relay. Optional und selbst gehostet: [NurVoice Connect](deploy/connect) für Weck-Pushes und Uploads im Hintergrund; es sieht nur Chiffretext. Details in [docs/security.md](docs/security.md) (englisch).
+Push-Meldungen und Uploads im Hintergrund laufen über [NurVoice Connect](#selbst-hosten), das nur Chiffretext sieht. Details in [docs/security.md](docs/security.md) (englisch).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/iphone-dark.webp" />
@@ -109,18 +116,27 @@ Unterwegs nimmt das Handy eine Adresse, die du einträgst (etwa ein VPN), oder e
 
 </details>
 
+## Selbst hosten
+
+Alles, womit das Handy spricht, kann auf deinen eigenen Maschinen laufen. Beide Teile sind optional.
+
+- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server).
+- **NurVoice Connect** (`nurvoice-connect`): Weck-Pushes ohne Inhalt, ein iroh-Relay und ein verschlüsseltes Postfach, über das das Handy im Hintergrund hochladen kann. Es hat keine Konten und kann nicht lesen, was es speichert. Docker-Dateien und eine VPS-Einrichtung: [deploy/connect](deploy/connect).
+
+Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch).
+
 ## Installieren
 
-Die Pakete liegen auf der [Release-Seite](https://github.com/NurRobin/NurVoice/releases), mit `SHA256SUMS`.
+Die Pakete liegen auf der [Release-Seite](https://github.com/NurRobin/NurVoice/releases).
 
 | Plattform | Paket | Stand |
 |---|---|---|
-| Debian, Ubuntu | `nurvoice_*.deb` | täglich im Einsatz (KDE Plasma, Wayland) |
+| Debian, Ubuntu | `nurvoice_*_amd64.deb` | täglich im Einsatz (KDE Plasma, Wayland) |
 | Arch Linux | `nurvoice-*.pkg.tar.zst` oder `PKGBUILD` | täglich im Einsatz |
-| Andere Linux | `NurVoice-*.AppImage` | täglich im Einsatz |
+| Andere Linux | `NurVoice-*-x86_64.AppImage` | täglich im Einsatz |
 | GNOME, X11-Sitzungen | eines der obigen | nur automatisch getestet |
-| Windows 10/11 | `*-untested-Setup.exe` oder `.zip` | experimentell, lief nie auf echter Hardware |
-| iPhone | selbst bauen | erste Version |
+| Windows 10/11 | `NurVoice-*-experimental-Setup.exe` oder `NurVoice-*-windows-x64-experimental.zip` | experimentell: läuft auf dem Laptop des Maintainers (Transkription auf dem Prozessor); der Vulkan-Build für die Grafikkarte ist auf echter Hardware noch nicht ausprobiert |
+| iPhone | selbst bauen | erste Version, öffentliches TestFlight geplant |
 | macOS | | nicht unterstützt |
 
 Linux: x86-64, glibc 2.39+ (Ubuntu 24.04, Debian 13, aktuelles Arch/Fedora), PipeWire, systemd. Keine Grafikkarte nötig.
@@ -143,15 +159,29 @@ systemctl --user enable --now nurvoiced
 
 Tastendrücke werden weitergereicht und nie gespeichert; bei gesperrtem Bildschirm gibt der Dienst die Tastaturen frei. Auf einem geteilten Rechner können Gruppenmitglieder mitlesen, was andere tippen. AppImage oder eigener Build: `./NurVoice.AppImage keyboard-access | sudo bash -s -- "$USER"`, oder die Regel in `packaging/linux/70-nurvoice.rules`.
 
-**Windows.** Setup starten, oder das Zip entpacken und `powershell -ExecutionPolicy Bypass -File .\install.ps1` ausführen. Installiert für deinen Benutzer ohne Administratorrechte; die Programme sind nicht signiert, SmartScreen fragt eventuell einmal.
+**Windows.** Setup starten, oder das Zip entpacken und `powershell -ExecutionPolicy Bypass -File .\install.ps1` ausführen. Installiert für deinen Benutzer ohne Administratorrechte; die Programme sind nicht signiert, SmartScreen fragt eventuell einmal. Super ist unter Windows die Windows-Taste.
 
 **Grafikkarten.** Mit NVIDIA läuft Whisper in einem CUDA-Build schneller (CUDA 13). Die ONNX-Modelle bleiben auf dem Prozessor, außer ein Selbsttest findet die Grafikkarte schneller (braucht cuDNN 9: `NURVOICE_ONNX_GPU=1 scripts/install.sh`). Ein Modell braucht 0,5 bis 3 GB Platte und Speicher.
 
 </details>
 
+<details>
+<summary><b>Download prüfen</b></summary>
+
+Jedes Release hat `SHA256SUMS` und dessen minisign-Signatur `SHA256SUMS.minisig`. Im Ordner mit den Downloads:
+
+```sh
+minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+Die erste Zeile prüft, dass die Liste vom Release-Schlüssel stammt, die zweite, dass deine Dateien zur Liste passen. Die Updates in der App (AppImage und Windows-Setup) machen dieselbe Prüfung, bevor sie etwas installieren.
+
+</details>
+
 ## Erste Schritte
 
-NurVoice öffnen; der Einrichtungsassistent wählt das Mikrofon und lädt ein Modell.
+NurVoice öffnen; der Einrichtungsassistent wählt das Mikrofon und lädt ein Modell. Ohne Modell zeigt die App KEIN SPRACHMODELL, und ein Diktat bringt nur einen Hinweis, der auf Einstellungen → Modelle zeigt.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/welcome-dark.webp" />
@@ -174,6 +204,7 @@ Die Kürzel lassen sich in den Einstellungen ändern. Andere nur mit ihrem Einve
 | Aufnahmen vom Handy | nur an deinen eigenen PC, direkt oder Ende-zu-Ende-verschlüsselt |
 | Sprachmodell (Hugging Face) | wenn du eins auswählst |
 | Transkripte von Notizen und Gesprächen | nur mit eingeschalteter KI-Zusammenfassung, an den Anbieter deiner Wahl (auch lokal) |
+| Weck-Pushes fürs Handy | nur mit eingerichtetem Connect-Server; sie tragen keinen Transkripttext |
 | Versionsabfrage (GitHub) | nur wenn du sie erlaubst; nie bei Paketen |
 | Diagnose | nur als Zip, das du selbst verschickst |
 
@@ -202,11 +233,11 @@ cargo test --workspace
 packaging/deb/build-deb.sh && packaging/appimage/build-appimage.sh  # target/packages
 ```
 
-`scripts/install.sh` und `scripts/install-ui.sh` installieren stattdessen nach `~/.local`. iPhone: [apps/ios/README.md](apps/ios/README.md). Server und Connect: [`deploy/`](deploy). Übersetzen: [englische README](README.md#building-from-source).
+`scripts/install.sh` und `scripts/install-ui.sh` installieren stattdessen nach `~/.local`. iPhone: [apps/ios/README.md](apps/ios/README.md). Server und Connect: [`deploy/`](deploy). Nach einer Änderung an den Abhängigkeiten erneuert `scripts/licenses.sh` die `THIRD-PARTY-LICENSES.md`. Übersetzen: [englische README](README.md#building-from-source).
 
 ## Mitmachen
 
-Fehlerberichte, Übersetzungen, Tests auf anderen Desktops und Code sind willkommen: [CONTRIBUTING.md](CONTRIBUTING.md). Sicherheitsprobleme: [SECURITY.md](SECURITY.md). [Verhaltenskodex](CODE_OF_CONDUCT.md).
+Fehlerberichte, Übersetzungen, Tests auf anderen Desktops (und unter Windows) und Code sind willkommen: [CONTRIBUTING.md](CONTRIBUTING.md). In der App schickt **Einstellungen → Feedback** eine Meldung, getippt oder gesprochen. Sicherheitsprobleme: [SECURITY.md](SECURITY.md). [Verhaltenskodex](CODE_OF_CONDUCT.md).
 
 ## Lizenz
 
