@@ -15,7 +15,7 @@
   <img src="docs/media/hero-light.webp" width="880" alt="Holding Ctrl+Meta+Space: a small pill shows the microphone level, then three dots, then PASTED, and the sentence appears in the text field. Then an iPhone records a note, it travels to the PC and opens there as a transcript with an AI summary." />
 </picture>
 
-[Download](https://github.com/NurRobin/NurVoice/releases/latest) · [Install](#install) · [iPhone](#iphone) · [Self-hosting](#self-hosting) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Changelog](CHANGELOG.md)
+[Download](https://github.com/NurRobin/NurVoice/releases/latest) · [Install](#install) · [iPhone](#iphone) · [Self-hosting](#self-hosting) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Privacy policy](docs/privacy.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -88,7 +88,7 @@ Also in the box: memos and meetings as Markdown in a note folder that Obsidian c
 - The queue says why a recording waits and when it tries again
 - The phone can also be a wireless microphone for the PC
 
-Not in the App Store yet: build it yourself ([apps/ios](apps/ios/README.md)), a public TestFlight beta is planned. The interface is German for now.
+Not in the App Store yet: build it yourself ([apps/ios](apps/ios/README.md)), a public TestFlight beta is planned. The app is in English and German, following the system language.
 
 <details>
 <summary><b>Pair the phone with your PC</b></summary>

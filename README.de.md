@@ -15,7 +15,7 @@
   <img src="docs/media/hero-light.webp" width="880" alt="Strg+Meta+Leertaste wird gehalten: eine kleine Pille zeigt den Mikrofonpegel, dann drei Punkte, dann PASTED, und der Satz erscheint im Textfeld. Danach nimmt ein iPhone eine Notiz auf, sie wandert zum PC und öffnet sich dort als Transkript mit KI-Zusammenfassung." />
 </picture>
 
-[Herunterladen](https://github.com/NurRobin/NurVoice/releases/latest) · [Installieren](#installieren) · [iPhone](#iphone) · [Selbst hosten](#selbst-hosten) · [Datenschutz](#was-deinen-rechner-verlässt) · [Sicherheit](docs/security.md) · [Changelog](CHANGELOG.md)
+[Herunterladen](https://github.com/NurRobin/NurVoice/releases/latest) · [Installieren](#installieren) · [iPhone](#iphone) · [Selbst hosten](#selbst-hosten) · [Datenschutz](#was-deinen-rechner-verlässt) · [Sicherheit](docs/security.md) · [Datenschutzerklärung](docs/privacy.de.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -88,7 +88,7 @@ Außerdem dabei: Notizen und Gespräche als Markdown in einem Notizordner, den O
 - Die Warteschlange sagt, warum eine Aufnahme wartet und wann sie es wieder versucht
 - Das Handy kann auch Funkmikrofon für den PC sein
 
-Noch nicht im App Store: selbst bauen ([apps/ios](apps/ios/README.md)), eine öffentliche TestFlight-Beta ist geplant. Die Oberfläche ist vorerst deutsch.
+Noch nicht im App Store: selbst bauen ([apps/ios](apps/ios/README.md)), eine öffentliche TestFlight-Beta ist geplant. Die App ist auf Englisch und Deutsch, nach Systemsprache.
 
 <details>
 <summary><b>Handy mit dem PC koppeln</b></summary>
