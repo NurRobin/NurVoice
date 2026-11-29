@@ -979,7 +979,7 @@ msgstr "N BEGINNT EINE NEUE NOTIZ"
 msgid "PEAK"
 msgstr "SPITZE"
 
-msgid "RECOGNIZING"
+msgid "TRANSCRIBING …"
 msgstr "TRANSKRIBIERT …"
 
 msgid "input level"

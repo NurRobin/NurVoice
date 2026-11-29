@@ -164,17 +164,17 @@ private struct LedVorschau: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 16) {
-                Led(.signal, wort: "aktiv")
-                Led(.gelb, wort: "wartet")
-                Led(.gruen, wort: "bereit")
-                Led(.aus, wort: "aus")
-                Led(.ring, wort: "nicht gewählt")
+                Led(.signal, wort: "active")
+                Led(.gelb, wort: "waiting")
+                Led(.gruen, wort: "ready")
+                Led(.aus, wort: "off")
+                Led(.ring, wort: "not chosen")
             }
-            Zustand(.signal, "nimmt auf", verhalten: .atmet, tinte: true)
-            Zustand(.signal, "fehlgeschlagen", verhalten: .blinkt)
-            Zustand(.gelb, "wartet auf wlan")
-            Zustand(.gruen, "werkstatt-pc · heimnetz")
-            HStack(spacing: 10) { Lauflicht(); Beschriftung("transkribiert …") }
+            Zustand(.signal, "recording now", verhalten: .atmet, tinte: true)
+            Zustand(.signal, "failed", verhalten: .blinkt)
+            Zustand(.gelb, "waiting for wi-fi")
+            Zustand(.gruen, "werkstatt-pc · home network")
+            HStack(spacing: 10) { Lauflicht(); Beschriftung("transcribing …") }
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

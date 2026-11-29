@@ -121,7 +121,7 @@ pub fn kopf(status: Option<&StatusInfo>) -> (&'static str, String) {
         return ("nimmt-auf", tr("RECORDING").into());
     }
     if s.queued_job_running.is_some() {
-        return ("erkennt", tr("RECOGNIZING").into());
+        return ("erkennt", tr("TRANSCRIBING …").into());
     }
     if s.model_missing {
         return ("modell", tr("NO SPEECH MODEL").into());

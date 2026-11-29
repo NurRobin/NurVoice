@@ -21,9 +21,9 @@ final class Erlaubnisse {
 
         var wort: String {
             switch self {
-            case .erlaubt: "erlaubt"
-            case .fehlt: "fehlt"
-            case .offen: "nicht gefragt"
+            case .erlaubt: String(localized: "allowed")
+            case .fehlt: String(localized: "missing")
+            case .offen: String(localized: "not asked")
             }
         }
     }
@@ -35,11 +35,11 @@ final class Erlaubnisse {
 
         var name: String {
             switch self {
-            case .mikrofon: "mikrofon"
-            case .mitteilungen: "mitteilungen"
-            case .kamera: "kamera"
-            case .erinnerungen: "erinnerungen"
-            case .liveActivities: "live-aktivitäten"
+            case .mikrofon: String(localized: "microphone")
+            case .mitteilungen: String(localized: "notifications")
+            case .kamera: String(localized: "camera")
+            case .erinnerungen: String(localized: "reminders")
+            case .liveActivities: String(localized: "live activities")
             }
         }
 

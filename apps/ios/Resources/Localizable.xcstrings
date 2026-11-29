@@ -1,28 +1,6695 @@
 {
-  "sourceLanguage" : "de",
+  "sourceLanguage" : "en",
   "strings" : {
+    "## Notes" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "## Notizen"
+          }
+        }
+      }
+    },
+    "## Transcript" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "## Transkript"
+          }
+        }
+      }
+    },
+    "%@ %lld, %@" : {
+      "comment" : "recording date: month, day, time",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%2$lld. %1$@, %3$@"
+          }
+        }
+      }
+    },
+    "%@ (Preview)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (Vorab)"
+          }
+        }
+      }
+    },
+    "%@ freed (%u files)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ freigegeben (%u Dateien)."
+          }
+        }
+      }
+    },
+    "%@ from %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ von %@"
+          }
+        }
+      }
+    },
+    "%@ left" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch %@"
+          }
+        }
+      }
+    },
+    "%@ of %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ von %@"
+          }
+        }
+      }
+    },
+    "%@ running" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ läuft"
+          }
+        }
+      }
+    },
+    "%@ running, %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ läuft, %@"
+          }
+        }
+      }
+    },
+    "%@ · %u files" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · %u dateien"
+          }
+        }
+      }
+    },
+    "%@ · active" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · aktiv"
+          }
+        }
+      }
+    },
+    "%lld contradictory" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld widersprüchlich"
+          }
+        }
+      }
+    },
+    "%lld deleted without confirmation" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld gelöschte ohne Bestätigung"
+          }
+        }
+      }
+    },
+    "%lld files handed over. Open NurVoice to send them." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Dateien übergeben. Öffne NurVoice, um sie zu senden."
+          }
+        }
+      }
+    },
+    "%lld hours" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Stunden"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "%lld invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld ungültig"
+          }
+        }
+      }
+    },
+    "%lld markers" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Marken"
+          }
+        }
+      }
+    },
+    "%lld minutes" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Minuten"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "%lld missing" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld fehlt"
+          }
+        }
+      }
+    },
+    "%lld on the way" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld unterwegs"
+          }
+        }
+      }
+    },
+    "%lld on the way to the PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld unterwegs zum PC"
+          }
+        }
+      }
+    },
+    "%lld percent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Prozent"
+          }
+        }
+      }
+    },
+    "%lld reminders created." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Erinnerungen angelegt."
+          }
+        }
+      }
+    },
+    "%lld seconds" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Sekunden"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "%lld seconds back" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Sekunden zurück"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "%lld seconds forward" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld Sekunden vor"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "%lld shared files taken in." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld geteilte Dateien übernommen."
+          }
+        }
+      }
+    },
+    "%lld waiting for the iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld warten aufs iPhone"
+          }
+        }
+      }
+    },
+    "%lld with a time far in the future" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld mit Uhrzeit weit in der Zukunft"
+          }
+        }
+      }
+    },
+    "%u conflicts" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%u konflikte"
+          }
+        }
+      }
+    },
+    "%u in the queue" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%u in der schlange"
+          }
+        }
+      }
+    },
+    "(empty)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "(leer)"
+          }
+        }
+      }
+    },
+    "1 conflict" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 konflikt"
+          }
+        }
+      }
+    },
+    "1 hour" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Stunde"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "1 marker" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Marke"
+          }
+        }
+      }
+    },
+    "1 minute" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Minute"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "1 reminder created." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Erinnerung angelegt."
+          }
+        }
+      }
+    },
+    "1 second" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 Sekunde"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "1 shared file taken in." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 geteilte Datei übernommen."
+          }
+        }
+      }
+    },
+    "1 waiting for the iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 wartet aufs iPhone"
+          }
+        }
+      }
+    },
+    "1 year" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 jahr"
+          }
+        }
+      }
+    },
+    "30 days" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "30 tage"
+          }
+        }
+      }
+    },
+    "7 days" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "7 tage"
+          }
+        }
+      }
+    },
+    "90 days" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "90 tage"
+          }
+        }
+      }
+    },
+    "= latch" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "= rast"
+          }
+        }
+      }
+    },
+    "= scrub in the player" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "= spulen im player"
+          }
+        }
+      }
+    },
+    "= snippet" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "= schnipsel"
+          }
+        }
+      }
+    },
+    "= stop" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "= stopp"
+          }
+        }
+      }
+    },
+    "= your switches" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "= deine schalter"
+          }
+        }
+      }
+    },
+    "A note was changed on two devices. Both versions are kept." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Notiz wurde auf zwei Geräten geändert. Beide Fassungen sind erhalten."
+          }
+        }
+      }
+    },
+    "A recording is running. Stop it first." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es läuft gerade eine Aufnahme. Beende sie zuerst."
+          }
+        }
+      }
+    },
+    "Add microphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mikrofon hinzufügen"
+          }
+        }
+      }
+    },
+    "All" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle"
+          }
+        }
+      }
+    },
+    "All synced." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alles abgeglichen."
+          }
+        }
+      }
+    },
+    "Another PC answers" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anderer PC antwortet"
+          }
+        }
+      }
+    },
+    "Archive not open; the recording stays saved and is taken in on the next start." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archiv nicht geöffnet; die Aufnahme bleibt gesichert und wird beim nächsten Start übernommen."
+          }
+        }
+      }
+    },
+    "Audio could not be joined (%@ %d)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio konnte nicht zusammengefügt werden (%@ %d)."
+          }
+        }
+      }
+    },
+    "Audio could not be joined." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio konnte nicht zusammengefügt werden."
+          }
+        }
+      }
+    },
+    "Audio on the iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio auf dem iPhone"
+          }
+        }
+      }
+    },
+    "Audio that has not reached a PC yet. It is never freed before it is safe on the PC." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio, das noch keinen PC erreicht hat. Es wird nie freigegeben, bevor es sicher am PC liegt."
+          }
+        }
+      }
+    },
+    "Audio that is safe on the PC and transcribed. The recording and its text stay, only the sound file goes; playback then comes from the PC." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio, das sicher am PC liegt und abgeschrieben ist. Die Aufnahme und ihr Text bleiben, nur die Tondatei geht; abspielen geht dann vom PC aus."
+          }
+        }
+      }
+    },
+    "Audio to the PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio an den PC"
+          }
+        }
+      }
+    },
+    "Back to %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zurück zu %@"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Back to the inbox" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zurück in den Eingang"
+          }
+        }
+      }
+    },
+    "Bridge" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brücke"
+          }
+        }
+      }
+    },
+    "Camera for the QR code" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kamera für den QR-Code"
+          }
+        }
+      }
+    },
+    "Camera not available. Enter the code by hand." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kamera nicht verfügbar. Gib den Code von Hand ein."
+          }
+        }
+      }
+    },
+    "Cancel" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abbrechen"
+          }
+        }
+      }
+    },
+    "Cancel sending" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Senden abbrechen"
+          }
+        }
+      }
+    },
+    "Cancel transcription" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkription abbrechen"
+          }
+        }
+      }
+    },
+    "Cancelled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgebrochen"
+          }
+        }
+      }
+    },
+    "Cellular limit" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Grenze für Mobilfunk"
+          }
+        }
+      }
+    },
+    "Change title" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Titel ändern"
+          }
+        }
+      }
+    },
+    "Changes not taken in: %@." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht übernommene Änderungen: %@."
+          }
+        }
+      }
+    },
+    "Check the relay in Settings › advanced." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Relay in Einstellungen › erweitert prüfen."
+          }
+        }
+      }
+    },
+    "Close" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schließen"
+          }
+        }
+      }
+    },
+    "Collection" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sammlung"
+          }
+        }
+      }
+    },
+    "Connecting to the PC …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbinde mit dem PC …"
+          }
+        }
+      }
+    },
+    "Continues as soon as the PC is free." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht weiter, sobald der PC frei ist."
+          }
+        }
+      }
+    },
+    "Continues on Wi-Fi." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht im WLAN weiter."
+          }
+        }
+      }
+    },
+    "Continues with a network." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht mit Netz weiter."
+          }
+        }
+      }
+    },
+    "Continues without Low Power Mode." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht ohne Stromsparmodus weiter."
+          }
+        }
+      }
+    },
+    "Conversation" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespräch"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Copied" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopiert"
+          }
+        }
+      }
+    },
+    "Copies of the recordings that still have to go to the PC. They disappear as soon as the PC has them." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopien der Aufnahmen, die noch zum PC müssen. Sie verschwinden, sobald der PC sie hat."
+          }
+        }
+      }
+    },
+    "Copy" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopieren"
+          }
+        }
+      }
+    },
+    "Copy everything" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alles kopieren"
+          }
+        }
+      }
+    },
+    "Copy here too" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auch hier kopieren"
+          }
+        }
+      }
+    },
+    "Copy transcript" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkript kopieren"
+          }
+        }
+      }
+    },
+    "Could not start – see iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Konnte nicht starten – siehe iPhone"
+          }
+        }
+      }
+    },
+    "Couldn’t open the archive" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archiv konnte nicht geöffnet werden"
+          }
+        }
+      }
+    },
+    "Delete forever" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endgültig löschen"
+          }
+        }
+      }
+    },
+    "Details in the queue." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details in der Warteschlange."
+          }
+        }
+      }
+    },
+    "Disc picture" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bild der Scheibe"
+          }
+        }
+      }
+    },
+    "Done" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fertig"
+          }
+        }
+      }
+    },
+    "Double-tap records a long note. For a snippet, choose the action Snippet." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doppeltippen nimmt eine lange Notiz auf. Für einen Schnipsel die Aktion Schnipsel wählen."
+          }
+        }
+      }
+    },
+    "Double-tap starts the conversation." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doppeltippen startet das Gespräch."
+          }
+        }
+      }
+    },
+    "Encrypted direct connection to the PC, also on the go. If no direct way works, a relay helps to connect; it cannot read anything." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verschlüsselte Direktverbindung zum PC, auch von unterwegs. Klappt kein direkter Weg, hilft ein Relay beim Verbinden; lesen kann es nichts."
+          }
+        }
+      }
+    },
+    "Encryption error: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verschlüsselungsfehler: %@"
+          }
+        }
+      }
+    },
+    "Everything copied." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alles kopiert."
+          }
+        }
+      }
+    },
+    "Explanation: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erklärung: %@"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Export …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exportieren …"
+          }
+        }
+      }
+    },
+    "Failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "File %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Datei %@"
+          }
+        }
+      }
+    },
+    "File away" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ablegen"
+          }
+        }
+      }
+    },
+    "Filter and projects" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Filter und Projekte"
+          }
+        }
+      }
+    },
+    "From NurVoice: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus NurVoice: %@"
+          }
+        }
+      }
+    },
+    "GPL 3.0 or later" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPL 3.0 oder neuer"
+          }
+        }
+      }
+    },
+    "Go to recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zur Aufnahme"
+          }
+        }
+      }
+    },
+    "Handing over to NurVoice …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird an NurVoice übergeben …"
+          }
+        }
+      }
+    },
+    "Haptics" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Haptik"
+          }
+        }
+      }
+    },
+    "Helps to set up the encrypted iroh connection when iPhone and PC can’t reach each other directly. It only forwards encrypted packets." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hilft beim Aufbau der verschlüsselten iroh-Verbindung, wenn iPhone und PC sich nicht direkt erreichen. Es leitet nur verschlüsselte Pakete weiter."
+          }
+        }
+      }
+    },
+    "Home network: iPhone and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Heimnetz: iPhone und PC im selben Netz. Adresse: über eine eingetragene URL. Direkt: verschlüsselte iroh-Verbindung von Gerät zu Gerät. Relay: dieselbe Verbindung, über ein Relay vermittelt. Brücke: abgelegt bei Connect, der PC holt ab. Verschlüsselt sind alle Wege."
+          }
+        }
+      }
+    },
+    "If no direct way to the PC works, the iPhone leaves the recording at Connect, and the PC picks it up there. It is end-to-end encrypted as on every way; Connect only sees encrypted data." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht kein direkter Weg zum PC, legt das iPhone die Aufnahme über Connect ab, und der PC holt sie dort. Sie ist Ende-zu-Ende-verschlüsselt wie auf jedem Weg; Connect sieht nur verschlüsselte Daten."
+          }
+        }
+      }
+    },
+    "If the same note was changed on two devices at once, both versions are kept. Here you choose which one counts." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wurde dieselbe Notiz auf zwei Geräten gleichzeitig geändert, bleiben beide Fassungen erhalten. Hier wählst du, welche gilt."
+          }
+        }
+      }
+    },
+    "In the PC's clipboard" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In der Zwischenablage des PCs"
+          }
+        }
+      }
+    },
+    "In the clipboard of %@." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In der Zwischenablage von %@."
+          }
+        }
+      }
+    },
+    "Inbox" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eingang"
+          }
+        }
+      }
+    },
+    "Interrupted" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterbrochen"
+          }
+        }
+      }
+    },
+    "Invalid input: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ungültige Eingabe: %@"
+          }
+        }
+      }
+    },
+    "Jog wheel" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jog-Rad"
+          }
+        }
+      }
+    },
+    "Joining failed: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zusammenfügen fehlgeschlagen: %@"
+          }
+        }
+      }
+    },
+    "Journal could not be saved: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Journal konnte nicht gespeichert werden: %@"
+          }
+        }
+      }
+    },
+    "Keep audio on the iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio auf dem iPhone behalten"
+          }
+        }
+      }
+    },
+    "Keychain: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schlüsselbund: %@"
+          }
+        }
+      }
+    },
+    "Kind" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Art"
+          }
+        }
+      }
+    },
+    "Kind of recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Art der Aufnahme"
+          }
+        }
+      }
+    },
+    "Language" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprache"
+          }
+        }
+      }
+    },
+    "Larger recordings wait for Wi-Fi. You can still send urgent ones right away from the collection." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Größere Aufnahmen warten aufs WLAN. Eilige kannst du in der Sammlung trotzdem sofort senden."
+          }
+        }
+      }
+    },
+    "List" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Liste"
+          }
+        }
+      }
+    },
+    "Load audio" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio laden"
+          }
+        }
+      }
+    },
+    "Lock with %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit %@ sperren"
+          }
+        }
+      }
+    },
+    "Long note" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lange Notiz"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Low Power Mode" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stromsparmodus"
+          }
+        }
+      }
+    },
+    "Marker" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marke"
+          }
+        }
+      }
+    },
+    "Marker important" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marke wichtig"
+          }
+        }
+      }
+    },
+    "Marker task" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marke Aufgabe"
+          }
+        }
+      }
+    },
+    "Microphone format not supported (%lld Hz, %u channels)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mikrofonformat nicht unterstützt (%lld Hz, %u Kanäle)."
+          }
+        }
+      }
+    },
+    "Mode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modus"
+          }
+        }
+      }
+    },
+    "More" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mehr"
+          }
+        }
+      }
+    },
+    "Move to trash" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In den Papierkorb"
+          }
+        }
+      }
+    },
+    "NV1…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NV1…"
+          }
+        }
+      }
+    },
     "NV_JOB_FAILED" : {
       "comment" : "Push from NurVoice Connect (loc-key) and local notice: a transcription failed.",
       "extractionState" : "manual",
       "localizations" : {
-        "de" : { "stringUnit" : { "state" : "translated", "value" : "Transkription fehlgeschlagen" } },
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Transcription failed" } }
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkription fehlgeschlagen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription failed"
+          }
+        }
       }
     },
     "NV_SYNC_CONFLICT" : {
       "comment" : "Push from NurVoice Connect (loc-key): notes were edited on two devices.",
       "extractionState" : "manual",
       "localizations" : {
-        "de" : { "stringUnit" : { "state" : "translated", "value" : "Notizen auf zwei Geräten geändert – bitte ansehen" } },
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Notes changed on two devices – please review" } }
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notizen auf zwei Geräten geändert – bitte ansehen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notes changed on two devices – please review"
+          }
+        }
       }
     },
     "NV_TRANSCRIPT_READY" : {
       "comment" : "Push from NurVoice Connect (loc-key) and local notice: the PC finished a transcript.",
       "extractionState" : "manual",
       "localizations" : {
-        "de" : { "stringUnit" : { "state" : "translated", "value" : "Transkript fertig" } },
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Transcript ready" } }
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkript fertig"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcript ready"
+          }
+        }
+      }
+    },
+    "Name" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Name"
+          }
+        }
+      }
+    },
+    "Name speaker" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprecher benennen"
+          }
+        }
+      }
+    },
+    "Network error: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Netzwerkfehler: %@"
+          }
+        }
+      }
+    },
+    "New notice." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neue Mitteilung."
+          }
+        }
+      }
+    },
+    "New version from the PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neue Fassung vom PC"
+          }
+        }
+      }
+    },
+    "Newest" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neueste"
+          }
+        }
+      }
+    },
+    "No PC paired" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein PC gekoppelt"
+          }
+        }
+      }
+    },
+    "No answer" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "keine Antwort"
+          }
+        }
+      }
+    },
+    "No audio or video file found." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Audio- oder Videodatei gefunden."
+          }
+        }
+      }
+    },
+    "No longer urgent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht mehr eilig"
+          }
+        }
+      }
+    },
+    "No microphone available." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Mikrofon verfügbar."
+          }
+        }
+      }
+    },
+    "No network" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein Netz"
+          }
+        }
+      }
+    },
+    "No readable audio section." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein lesbarer Audioabschnitt."
+          }
+        }
+      }
+    },
+    "No recording is running." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es läuft gerade keine Aufnahme."
+          }
+        }
+      }
+    },
+    "No text yet." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch kein Text."
+          }
+        }
+      }
+    },
+    "None (home network and URL only)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keins (nur Heimnetz und URL)"
+          }
+        }
+      }
+    },
+    "Not found." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht gefunden."
+          }
+        }
+      }
+    },
+    "Not paired: the code doesn’t match. Scan the QR code directly at the PC again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht gekoppelt: der Code stimmt nicht. QR-Code direkt am PC neu scannen."
+          }
+        }
+      }
+    },
+    "Not urgent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht eilig"
+          }
+        }
+      }
+    },
+    "Note" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notiz"
+          }
+        }
+      }
+    },
+    "Nothing on the way" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nichts unterwegs"
+          }
+        }
+      }
+    },
+    "Nothing plays during a recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Während einer Aufnahme spielt nichts ab."
+          }
+        }
+      }
+    },
+    "Nothing sent. Pair again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nichts gesendet. Neu koppeln."
+          }
+        }
+      }
+    },
+    "Nothing understood." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nichts verstanden."
+          }
+        }
+      }
+    },
+    "Notices via Connect" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Meldungen über Connect"
+          }
+        }
+      }
+    },
+    "NurVoice Connect steps in when iPhone and PC don’t find each other directly: wake-ups, relay and the bridge. Without an entry, the server the PC handed over when pairing applies. If you host it yourself, enter your address here." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice Connect vermittelt, wenn iPhone und PC sich nicht direkt finden: Weckrufe, Relay und die Brücke. Ohne Eintrag gilt der Server, den der PC beim Koppeln mitgegeben hat. Wer selbst hostet, trägt hier seine Adresse ein."
+          }
+        }
+      }
+    },
+    "NurVoice could not reach the recording. Please open the app." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice konnte die Aufnahme nicht erreichen. Bitte die App öffnen."
+          }
+        }
+      }
+    },
+    "NurVoice is locked. Please unlock it first." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice ist gesperrt. Bitte zuerst entsperren."
+          }
+        }
+      }
+    },
+    "NurVoice kind" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice Art"
+          }
+        }
+      }
+    },
+    "NurVoice may not create reminders. Allow it in Settings → Privacy & Security → Reminders." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice darf keine Erinnerungen anlegen. Erlaube es in Einstellungen → Datenschutz → Erinnerungen."
+          }
+        }
+      }
+    },
+    "NurVoice may not use the microphone. Allow it in Settings → Privacy & Security → Microphone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice darf das Mikrofon nicht nutzen. Erlaube es in Einstellungen → Datenschutz → Mikrofon."
+          }
+        }
+      }
+    },
+    "NurVoice may not use the watch's microphone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice darf das Mikrofon der Uhr nicht nutzen."
+          }
+        }
+      }
+    },
+    "NurVoice recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice Aufnahme"
+          }
+        }
+      }
+    },
+    "NurVoice status" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice Stand"
+          }
+        }
+      }
+    },
+    "OK" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        }
+      }
+    },
+    "On the way" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterwegs"
+          }
+        }
+      }
+    },
+    "On the way (%lld)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterwegs (%lld)"
+          }
+        }
+      }
+    },
+    "On the way to the PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unterwegs zum PC"
+          }
+        }
+      }
+    },
+    "One file handed over. Open NurVoice to send it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eine Datei übergeben. Öffne NurVoice, um sie zu senden."
+          }
+        }
+      }
+    },
+    "Only on Wi-Fi" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur im WLAN"
+          }
+        }
+      }
+    },
+    "Only with the app open" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur bei offener App"
+          }
+        }
+      }
+    },
+    "Open" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffnen"
+          }
+        }
+      }
+    },
+    "Open NurVoice on the iPhone, then it works from here." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffne NurVoice auf dem iPhone, dann geht es von hier."
+          }
+        }
+      }
+    },
+    "Open questions" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Offene Fragen"
+          }
+        }
+      }
+    },
+    "Open recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme öffnen"
+          }
+        }
+      }
+    },
+    "Opens the recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffnet die Aufnahme."
+          }
+        }
+      }
+    },
+    "Opens the running recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffnet die laufende Aufnahme."
+          }
+        }
+      }
+    },
+    "Opens the wheel." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffnet das Rad."
+          }
+        }
+      }
+    },
+    "Own relay" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eigenes Relay"
+          }
+        }
+      }
+    },
+    "PC busy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PC beschäftigt"
+          }
+        }
+      }
+    },
+    "PC not reachable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PC nicht erreichbar"
+          }
+        }
+      }
+    },
+    "Pair a PC with the QR code." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PC per QR-Code koppeln."
+          }
+        }
+      }
+    },
+    "Pair again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neu koppeln."
+          }
+        }
+      }
+    },
+    "Pairing invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopplung ungültig"
+          }
+        }
+      }
+    },
+    "Pause in Low Power Mode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Im Stromsparmodus pausieren"
+          }
+        }
+      }
+    },
+    "Please pair again" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bitte neu koppeln"
+          }
+        }
+      }
+    },
+    "Position %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Position %@"
+          }
+        }
+      }
+    },
+    "Preview transcript" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vorab-Transkript"
+          }
+        }
+      }
+    },
+    "Preview transcript: language %@ is not supported on this device." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vorab-Transkript: Sprache %@ wird auf diesem Gerät nicht unterstützt."
+          }
+        }
+      }
+    },
+    "Project" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Projekt"
+          }
+        }
+      }
+    },
+    "Project …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Projekt …"
+          }
+        }
+      }
+    },
+    "Public n0 relays" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffentliche n0-Relays"
+          }
+        }
+      }
+    },
+    "Radio mic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Funkmikrofon"
+          }
+        }
+      }
+    },
+    "Radio mic for the PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Funkmikrofon für den PC"
+          }
+        }
+      }
+    },
+    "Record" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnehmen"
+          }
+        }
+      }
+    },
+    "Record a long note" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lange Notiz aufnehmen"
+          }
+        }
+      }
+    },
+    "Record a long note with NurVoice" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice lange Notiz aufnehmen"
+          }
+        }
+      }
+    },
+    "Record conversation" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gespräch aufnehmen"
+          }
+        }
+      }
+    },
+    "Record key" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahmetaste"
+          }
+        }
+      }
+    },
+    "Record on the iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf dem iPhone aufnehmen"
+          }
+        }
+      }
+    },
+    "Record snippet" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schnipsel aufnehmen"
+          }
+        }
+      }
+    },
+    "Record with NurVoice" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice aufnehmen"
+          }
+        }
+      }
+    },
+    "Recorded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufgenommen"
+          }
+        }
+      }
+    },
+    "Recorded. The track joins the PC's conversation once it is synced." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufgenommen. Die Spur kommt zum Gespräch des PCs, sobald es abgeglichen ist."
+          }
+        }
+      }
+    },
+    "Recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme"
+          }
+        }
+      }
+    },
+    "Recording (started on the iPhone)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nimmt auf (vom iPhone gestartet)"
+          }
+        }
+      }
+    },
+    "Recording did not work: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme ging nicht: %@"
+          }
+        }
+      }
+    },
+    "Recording in progress" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme läuft"
+          }
+        }
+      }
+    },
+    "Recording kind" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme-Art"
+          }
+        }
+      }
+    },
+    "Recording of one kind" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme einer Art"
+          }
+        }
+      }
+    },
+    "Recording on/off" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme an/aus"
+          }
+        }
+      }
+    },
+    "Recording paused: %@. Tap the record key to go on." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme pausiert: %@. Tippe auf die Aufnahmetaste, um weiterzumachen."
+          }
+        }
+      }
+    },
+    "Recording right now, %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nimmt gerade auf, %@"
+          }
+        }
+      }
+    },
+    "Recording stopped, the file could not be written (%@). Free up storage, then tap the record key." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme angehalten, die Datei ließ sich nicht schreiben (%@). Speicher freigeben, dann auf die Aufnahmetaste tippen."
+          }
+        }
+      }
+    },
+    "Recording – tap Stop when you are done" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nimmt auf – tippe Stopp, wenn du fertig bist"
+          }
+        }
+      }
+    },
+    "Recording, on the way, PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme, unterwegs, PC"
+          }
+        }
+      }
+    },
+    "Recordings only go to the PC on Wi-Fi. If this is off, they may also go over cellular, up to the limit in 03 transfer (default 50 MB per recording)." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahmen gehen nur im WLAN zum PC. Ist es aus, dürfen sie auch über Mobilfunk, bis zur Grenze in 03 übertragung (Standard 50 MB pro Aufnahme)."
+          }
+        }
+      }
+    },
+    "Records alongside the PC; the track joins the PC's recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nimmt parallel zum PC auf; die Spur kommt zur Aufnahme des PCs."
+          }
+        }
+      }
+    },
+    "Relay not reachable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Relay nicht erreichbar"
+          }
+        }
+      }
+    },
+    "Remove" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen"
+          }
+        }
+      }
+    },
+    "Rename" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Umbenennen"
+          }
+        }
+      }
+    },
+    "Restore" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wiederherstellen"
+          }
+        }
+      }
+    },
+    "Retry" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut"
+          }
+        }
+      }
+    },
+    "Right after recording, the iPhone writes a quick draft itself. The more accurate version from the PC replaces it as soon as it arrives. Nothing leaves the iPhone for this." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gleich nach der Aufnahme schreibt das iPhone selbst einen schnellen Entwurf. Die genauere Fassung vom PC ersetzt ihn, sobald sie da ist. Nichts verlässt dafür das iPhone."
+          }
+        }
+      }
+    },
+    "Running" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Läuft"
+          }
+        }
+      }
+    },
+    "Save" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speichern"
+          }
+        }
+      }
+    },
+    "Saving …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird gesichert …"
+          }
+        }
+      }
+    },
+    "Search" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suchen"
+          }
+        }
+      }
+    },
+    "Second microphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zweites Mikrofon"
+          }
+        }
+      }
+    },
+    "Second microphone added to the PC's conversation." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zweites Mikrofon zum Gespräch des PCs gelegt."
+          }
+        }
+      }
+    },
+    "Second microphone for the conversation" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zweites Mikrofon fürs Gespräch"
+          }
+        }
+      }
+    },
+    "Send" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Senden"
+          }
+        }
+      }
+    },
+    "Sent to the PC's clipboard" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An die Zwischenablage des PCs gesendet"
+          }
+        }
+      }
+    },
+    "Set" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sichern"
+          }
+        }
+      }
+    },
+    "Set marker" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Marke setzen"
+          }
+        }
+      }
+    },
+    "Settings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einstellungen"
+          }
+        }
+      }
+    },
+    "Settings could not be saved." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Einstellungen konnten nicht gespeichert werden."
+          }
+        }
+      }
+    },
+    "Share" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teilen"
+          }
+        }
+      }
+    },
+    "Shows what is on its way to the PC right now." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeigt, was gerade zum PC unterwegs ist."
+          }
+        }
+      }
+    },
+    "Shows what is on its way to the PC." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeigt, was zum PC unterwegs ist."
+          }
+        }
+      }
+    },
+    "Snippet" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schnipsel"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "Solo: hold for a snippet, tap for a long note. Conversation: tap starts and stops, a PC can join as a second microphone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo: halten für einen Schnipsel, tippen für eine lange Notiz. Gespräch: tippen startet und stoppt, ein PC kann als zweites Mikrofon dazukommen."
+          }
+        }
+      }
+    },
+    "Speak" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprechen"
+          }
+        }
+      }
+    },
+    "Speak into the phone; the text lands in the PC's clipboard." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprich ins Telefon; der Text landet in der Zwischenablage des PCs."
+          }
+        }
+      }
+    },
+    "Speaker %lld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprecher %lld"
+          }
+        }
+      }
+    },
+    "Start or stop recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme starten oder beenden"
+          }
+        }
+      }
+    },
+    "Start recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme starten"
+          }
+        }
+      }
+    },
+    "Started from" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gestartet über"
+          }
+        }
+      }
+    },
+    "Starts a new recording in NurVoice." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Startet eine neue Aufnahme in NurVoice."
+          }
+        }
+      }
+    },
+    "Step %lld of %lld" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schritt %lld von %lld"
+          }
+        }
+      }
+    },
+    "Step %lld of 3" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schritt %lld von 3"
+          }
+        }
+      }
+    },
+    "Stop" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stopp"
+          }
+        }
+      }
+    },
+    "Stop radio mic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Funkmikrofon beenden"
+          }
+        }
+      }
+    },
+    "Stop recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme beenden"
+          }
+        }
+      }
+    },
+    "Stop waiting" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht mehr warten"
+          }
+        }
+      }
+    },
+    "Storage error: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speicherfehler: %@"
+          }
+        }
+      }
+    },
+    "Summarized" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zusammengefasst"
+          }
+        }
+      }
+    },
+    "Switch recording on/off" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufnahme ein/aus"
+          }
+        }
+      }
+    },
+    "Sync conflict" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgleich-Konflikt"
+          }
+        }
+      }
+    },
+    "Synced: %llu received, %llu sent." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgeglichen: %llu empfangen, %llu gesendet."
+          }
+        }
+      }
+    },
+    "Syncs titles, notes, tags and transcripts with the PC. This also happens by itself when the app opens." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gleicht Titel, Notizen, Tags und Transkripte mit dem PC ab. Das passiert auch von selbst, wenn die App öffnet."
+          }
+        }
+      }
+    },
+    "Taking it into the archive failed: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Übernahme ins Archiv fehlgeschlagen: %@"
+          }
+        }
+      }
+    },
+    "Tangible feedback for keys, wheel and recording, like the sounds on the PC." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spürbare Rückmeldung für Tasten, Rad und Aufnahme, wie die Klänge am PC."
+          }
+        }
+      }
+    },
+    "Tap to read it." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tippe, um es zu lesen."
+          }
+        }
+      }
+    },
+    "Tap to read." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tippe zum Lesen."
+          }
+        }
+      }
+    },
+    "Tasks" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufgaben"
+          }
+        }
+      }
+    },
+    "The PC answered %lld: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC antwortete mit %lld: %@"
+          }
+        }
+      }
+    },
+    "The PC cannot be reached directly right now (home network or entered address). The radio mic does not work over iroh." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC ist gerade nicht direkt erreichbar (Heimnetz oder eingetragene Adresse). Über iroh geht das Funkmikrofon nicht."
+          }
+        }
+      }
+    },
+    "The PC ended the connection." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC hat die Verbindung beendet."
+          }
+        }
+      }
+    },
+    "The PC is writing …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC schreibt …"
+          }
+        }
+      }
+    },
+    "The PC no longer knows this phone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC kennt dieses Telefon nicht mehr."
+          }
+        }
+      }
+    },
+    "The PC refused: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC lehnte ab: %@"
+          }
+        }
+      }
+    },
+    "The PC's address is invalid." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Adresse des PCs ist ungültig."
+          }
+        }
+      }
+    },
+    "The PC’s fingerprint from pairing. The iPhone only talks to the PC that shows it." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Fingerabdruck des PCs aus dem Koppeln. Das iPhone spricht nur mit dem PC, der ihn vorzeigt."
+          }
+        }
+      }
+    },
+    "The audio could not be loaded from the PC: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Audio konnte nicht vom PC geladen werden: %@"
+          }
+        }
+      }
+    },
+    "The audio could not be loaded. %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Audio konnte nicht geladen werden. %@"
+          }
+        }
+      }
+    },
+    "The audio is now on the iPhone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio ist jetzt auf dem iPhone."
+          }
+        }
+      }
+    },
+    "The audio is only on the PC, and the PC cannot be reached right now." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Audio liegt nur auf dem PC, und der PC ist gerade nicht erreichbar."
+          }
+        }
+      }
+    },
+    "The iPhone becomes a microphone at the PC: what you say, the PC transcribes right away, directly into its clipboard if you like." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das iPhone wird zum Mikrofon am PC: Was du sprichst, schreibt der PC sofort ab, auf Wunsch direkt in seine Zwischenablage."
+          }
+        }
+      }
+    },
+    "The iPhone records a second track for a conversation the PC records. Both tracks are transcribed together." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das iPhone nimmt als zweite Spur zu einem Gespräch auf, das der PC aufnimmt. Beide Spuren werden zusammen abgeschrieben."
+          }
+        }
+      }
+    },
+    "The keychain cannot be read (%@). Unlock the iPhone and try again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Schlüsselbund ist nicht lesbar (%@). Entsperre das iPhone und versuche es erneut."
+          }
+        }
+      }
+    },
+    "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPhone sends nothing to outside services for this." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Überblick, Aufgaben und offene Fragen schreibt das Sprachmodell auf deinem PC. Ob und mit welchem Modell, stellst du am PC ein. Das iPhone schickt dafür nichts an fremde Dienste."
+          }
+        }
+      }
+    },
+    "The microphone delivers a format that cannot be converted." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Mikrofon liefert ein Format, das sich nicht umwandeln lässt."
+          }
+        }
+      }
+    },
+    "The queue says why." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In der Warteschlange steht, warum."
+          }
+        }
+      }
+    },
+    "The recorder does not start." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Rekorder startet nicht."
+          }
+        }
+      }
+    },
+    "There is no audio for this recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zu dieser Aufnahme gibt es kein Audio."
+          }
+        }
+      }
+    },
+    "There is no reminders list for new entries." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es gibt keine Erinnerungsliste für neue Einträge."
+          }
+        }
+      }
+    },
+    "This code came through a link from outside. Only pair if the PC shows the same code." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Code kam über einen Link von außen. Nur koppeln, wenn der PC denselben Code zeigt."
+          }
+        }
+      }
+    },
+    "This is not a NurVoice pairing code." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das ist kein NurVoice-Kopplungscode."
+          }
+        }
+      }
+    },
+    "This link pairs without the PC. Scan the QR code directly at the PC." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Link koppelt ohne den PC. QR-Code direkt am PC scannen."
+          }
+        }
+      }
+    },
+    "Through Connect, the PC reports when a transcript is ready and wakes the app for the upload. Connect only learns a random identifier, no content." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der PC meldet über Connect, wenn ein Transkript fertig ist, und weckt die App für den Upload. Connect erfährt dabei nur eine zufällige Kennung, keinen Inhalt."
+          }
+        }
+      }
+    },
+    "Time format" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uhrzeitformat"
+          }
+        }
+      }
+    },
+    "Timeline" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeitleiste"
+          }
+        }
+      }
+    },
+    "Title" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Titel"
+          }
+        }
+      }
+    },
+    "Titles, notes, transcript" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Titel, Notizen, Transkript"
+          }
+        }
+      }
+    },
+    "To %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An %@"
+          }
+        }
+      }
+    },
+    "To PC clipboard" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "An PC-Zwischenablage"
+          }
+        }
+      }
+    },
+    "To the PC's clipboard" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In die Zwischenablage des PCs"
+          }
+        }
+      }
+    },
+    "To the clipboard of %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In die Zwischenablage von %@"
+          }
+        }
+      }
+    },
+    "Too large for cellular" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zu groß für Mobilfunk"
+          }
+        }
+      }
+    },
+    "Track %lld, %@%@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spur %lld, %@%@"
+          }
+        }
+      }
+    },
+    "Track name" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Name der Spur"
+          }
+        }
+      }
+    },
+    "Transcribe urgently" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eilig transkribieren"
+          }
+        }
+      }
+    },
+    "Transcribing …" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkribiert …"
+          }
+        }
+      }
+    },
+    "Transcript copied." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkript kopiert."
+          }
+        }
+      }
+    },
+    "Transcript ready" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkript fertig"
+          }
+        }
+      }
+    },
+    "Transcript ready: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkript fertig: %@"
+          }
+        }
+      }
+    },
+    "Transcription failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkription fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "Transcription failed: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkription fehlgeschlagen: %@"
+          }
+        }
+      }
+    },
+    "Trash" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Papierkorb"
+          }
+        }
+      }
+    },
+    "Try again" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneut versuchen"
+          }
+        }
+      }
+    },
+    "Turn on the PC or connect the VPN." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PC einschalten oder VPN verbinden."
+          }
+        }
+      }
+    },
+    "Turn on the bridge or keep the app open." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Brücke einschalten oder App offen lassen."
+          }
+        }
+      }
+    },
+    "Unlock NurVoice" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice entsperren"
+          }
+        }
+      }
+    },
+    "Unpair" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entkoppeln"
+          }
+        }
+      }
+    },
+    "Unpair %@?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ entkoppeln?"
+          }
+        }
+      }
+    },
+    "Uploading" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wird hochgeladen"
+          }
+        }
+      }
+    },
+    "Urgent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eilig"
+          }
+        }
+      }
+    },
+    "Verification code %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergleichscode %@"
+          }
+        }
+      }
+    },
+    "Version" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fassung"
+          }
+        }
+      }
+    },
+    "View" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ansicht"
+          }
+        }
+      }
+    },
+    "Waiting at the PC" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wartet am PC"
+          }
+        }
+      }
+    },
+    "Waiting for Wi-Fi" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wartet auf WLAN"
+          }
+        }
+      }
+    },
+    "Wheel for practice" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rad zum Üben"
+          }
+        }
+      }
+    },
+    "With timestamps" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit Zeitstempeln"
+          }
+        }
+      }
+    },
+    "Wrong certificate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Falsches Zertifikat"
+          }
+        }
+      }
+    },
+    "a PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "einem PC"
+          }
+        }
+      }
+    },
+    "actions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aktionen"
+          }
+        }
+      }
+    },
+    "active" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aktiv"
+          }
+        }
+      }
+    },
+    "active pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aktiver pc"
+          }
+        }
+      }
+    },
+    "add" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "hinzufügen"
+          }
+        }
+      }
+    },
+    "address" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "adresse"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "advanced" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erweitert"
+          }
+        }
+      }
+    },
+    "ai summary" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ki-zusammenfassung"
+          }
+        }
+      }
+    },
+    "all" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "alle"
+          }
+        }
+      }
+    },
+    "all set" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "alles da"
+          }
+        }
+      }
+    },
+    "allow" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erlauben"
+          }
+        }
+      }
+    },
+    "allow camera" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kamera erlauben"
+          }
+        }
+      }
+    },
+    "allow notifications" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mitteilungen erlauben"
+          }
+        }
+      }
+    },
+    "allowed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erlaubt"
+          }
+        }
+      }
+    },
+    "alone · with others" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "allein · mit anderen"
+          }
+        }
+      }
+    },
+    "always on" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "läuft immer"
+          }
+        }
+      }
+    },
+    "another pc" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "anderer pc"
+          }
+        }
+      }
+    },
+    "appearance" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "darstellung"
+          }
+        }
+      }
+    },
+    "apr" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "apr"
+          }
+        }
+      }
+    },
+    "at the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "am pc"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "at the pc · place %lld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "am pc · platz %lld"
+          }
+        }
+      }
+    },
+    "audio on the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "audio am pc"
+          }
+        }
+      }
+    },
+    "audio to the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "audio an den pc"
+          }
+        }
+      }
+    },
+    "aug" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aug"
+          }
+        }
+      }
+    },
+    "automatic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "automatisch"
+          }
+        }
+      }
+    },
+    "blocked" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gesperrt"
+          }
+        }
+      }
+    },
+    "bridge" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "brücke"
+          }
+        }
+      }
+    },
+    "busy" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "beschäftigt"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "camera" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kamera"
+          }
+        }
+      }
+    },
+    "camera off" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kamera aus"
+          }
+        }
+      }
+    },
+    "can be freed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "freigebbar"
+          }
+        }
+      }
+    },
+    "cancelled" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "abgebrochen"
+          }
+        }
+      }
+    },
+    "cellular limit" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "grenze für mobilfunk"
+          }
+        }
+      }
+    },
+    "cellular too" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "auch mobil"
+          }
+        }
+      }
+    },
+    "certificate" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zertifikat"
+          }
+        }
+      }
+    },
+    "change" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ändern"
+          }
+        }
+      }
+    },
+    "changed at the same time" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gleichzeitig geändert"
+          }
+        }
+      }
+    },
+    "check" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "prüfen"
+          }
+        }
+      }
+    },
+    "checked" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "geprüft"
+          }
+        }
+      }
+    },
+    "checking" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "prüft"
+          }
+        }
+      }
+    },
+    "closed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zu"
+          }
+        }
+      }
+    },
+    "code doesn’t match" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "code stimmt nicht"
+          }
+        }
+      }
+    },
+    "collection" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sammlung"
+          }
+        }
+      }
+    },
+    "collection." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sammlung."
+          }
+        }
+      }
+    },
+    "compact" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kompakt"
+          }
+        }
+      }
+    },
+    "completed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "geschafft"
+          }
+        }
+      }
+    },
+    "computer" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rechner"
+          }
+        }
+      }
+    },
+    "conflicts" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "konflikte"
+          }
+        }
+      }
+    },
+    "connect" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "verbinden"
+          }
+        }
+      }
+    },
+    "connect answers %lld" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "connect antwortet %lld"
+          }
+        }
+      }
+    },
+    "conversation" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gespräch"
+          }
+        }
+      }
+    },
+    "copied" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kopiert"
+          }
+        }
+      }
+    },
+    "copy" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kopieren"
+          }
+        }
+      }
+    },
+    "copy info" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "infos kopieren"
+          }
+        }
+      }
+    },
+    "current" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aktuell"
+          }
+        }
+      }
+    },
+    "database" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "datenbank"
+          }
+        }
+      }
+    },
+    "dec" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "dez"
+          }
+        }
+      }
+    },
+    "device id" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "geräte-id"
+          }
+        }
+      }
+    },
+    "devices" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "geräte"
+          }
+        }
+      }
+    },
+    "direct" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "direkt"
+          }
+        }
+      }
+    },
+    "disc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "scheibe"
+          }
+        }
+      }
+    },
+    "done" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fertig"
+          }
+        }
+      }
+    },
+    "done today" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "heute fertig"
+          }
+        }
+      }
+    },
+    "done · %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fertig · %@"
+          }
+        }
+      }
+    },
+    "dots" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "punkte"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "english" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "englisch"
+          }
+        }
+      }
+    },
+    "enter code" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "code eingeben"
+          }
+        }
+      }
+    },
+    "error" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fehler"
+          }
+        }
+      }
+    },
+    "expanded" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ausgeklappt"
+          }
+        }
+      }
+    },
+    "export." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "exportieren."
+          }
+        }
+      }
+    },
+    "failed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "feb" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "feb"
+          }
+        }
+      }
+    },
+    "feedback" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rückmeldung"
+          }
+        }
+      }
+    },
+    "fonts" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "schriften"
+          }
+        }
+      }
+    },
+    "free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "frei"
+          }
+        }
+      }
+    },
+    "free up space" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "platz freigeben"
+          }
+        }
+      }
+    },
+    "freed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "freigegeben"
+          }
+        }
+      }
+    },
+    "from the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "vom pc"
+          }
+        }
+      }
+    },
+    "german" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "deutsch"
+          }
+        }
+      }
+    },
+    "haptics" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "haptik"
+          }
+        }
+      }
+    },
+    "hold" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "halten"
+          }
+        }
+      }
+    },
+    "hold · snippet" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "halten · schnipsel"
+          }
+        }
+      }
+    },
+    "home" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "home"
+          }
+        }
+      }
+    },
+    "home network" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "heimnetz"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "iPhone is recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iPhone nimmt auf"
+          }
+        }
+      }
+    },
+    "important" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wichtig"
+          }
+        }
+      }
+    },
+    "in the trash" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "im papierkorb"
+          }
+        }
+      }
+    },
+    "inbox" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "eingang"
+          }
+        }
+      }
+    },
+    "inbox empty." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "eingang leer."
+          }
+        }
+      }
+    },
+    "interrupted" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "unterbrochen"
+          }
+        }
+      }
+    },
+    "introduction" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "einführung"
+          }
+        }
+      }
+    },
+    "invite people" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "leute einladen"
+          }
+        }
+      }
+    },
+    "iphone only" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur iphone"
+          }
+        }
+      }
+    },
+    "jan" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "jan"
+          }
+        }
+      }
+    },
+    "jul" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "jul"
+          }
+        }
+      }
+    },
+    "jun" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "jun"
+          }
+        }
+      }
+    },
+    "just record" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur aufnehmen"
+          }
+        }
+      }
+    },
+    "just record for now" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erst mal nur aufnehmen"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "keep audio on the iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "audio auf dem iphone behalten"
+          }
+        }
+      }
+    },
+    "keep my version" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "meine fassung behalten"
+          }
+        }
+      }
+    },
+    "keep this one" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "diese behalten"
+          }
+        }
+      }
+    },
+    "keep this version" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "diese fassung behalten"
+          }
+        }
+      }
+    },
+    "language" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sprache"
+          }
+        }
+      }
+    },
+    "last seen %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zuletzt %@"
+          }
+        }
+      }
+    },
+    "last: %llu received · %llu sent · %u audio" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zuletzt: %llu empfangen · %llu gesendet · %u audio"
+          }
+        }
+      }
+    },
+    "latch" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rast"
+          }
+        }
+      }
+    },
+    "latch · note" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rast · notiz"
+          }
+        }
+      }
+    },
+    "later" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "später"
+          }
+        }
+      }
+    },
+    "libraries" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bibliotheken"
+          }
+        }
+      }
+    },
+    "licenses" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "lizenzen"
+          }
+        }
+      }
+    },
+    "link from outside · check the code at the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "link von außen · code am pc prüfen"
+          }
+        }
+      }
+    },
+    "live activities" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "live-aktivitäten"
+          }
+        }
+      }
+    },
+    "live at the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "live am pc"
+          }
+        }
+      }
+    },
+    "loading audio from the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "lädt audio vom pc"
+          }
+        }
+      }
+    },
+    "lock" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sperre"
+          }
+        }
+      }
+    },
+    "lock screen" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sperrbildschirm"
+          }
+        }
+      }
+    },
+    "lock with %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mit %@ sperren"
+          }
+        }
+      }
+    },
+    "locked" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gesperrt"
+          }
+        }
+      }
+    },
+    "long note" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "lange notiz"
+          }
+        }
+      }
+    },
+    "mar" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mär"
+          }
+        }
+      }
+    },
+    "marker" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "marke"
+          }
+        }
+      }
+    },
+    "marker · %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "marke · %@"
+          }
+        }
+      }
+    },
+    "may" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mai"
+          }
+        }
+      }
+    },
+    "mic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mikro"
+          }
+        }
+      }
+    },
+    "mic." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mikro."
+          }
+        }
+      }
+    },
+    "microphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mikrofon"
+          }
+        }
+      }
+    },
+    "minimal" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "minimal"
+          }
+        }
+      }
+    },
+    "missing" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fehlt"
+          }
+        }
+      }
+    },
+    "mode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "modus"
+          }
+        }
+      }
+    },
+    "new project" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "neues projekt"
+          }
+        }
+      }
+    },
+    "new tag" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "neuer tag"
+          }
+        }
+      }
+    },
+    "new version from the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "neue fassung vom pc"
+          }
+        }
+      }
+    },
+    "next in line" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "als nächstes dran"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "no" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nein"
+          }
+        }
+      }
+    },
+    "no answer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "keine antwort"
+          }
+        }
+      }
+    },
+    "no certificate · iroh" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein zertifikat · iroh"
+          }
+        }
+      }
+    },
+    "no conflicts." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "keine konflikte."
+          }
+        }
+      }
+    },
+    "no connection" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "keine verbindung"
+          }
+        }
+      }
+    },
+    "no link" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein link"
+          }
+        }
+      }
+    },
+    "no overview yet." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch kein überblick."
+          }
+        }
+      }
+    },
+    "no pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein pc"
+          }
+        }
+      }
+    },
+    "no pc paired" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein pc gekoppelt"
+          }
+        }
+      }
+    },
+    "no text yet." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch kein text."
+          }
+        }
+      }
+    },
+    "no way there" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein weg dorthin"
+          }
+        }
+      }
+    },
+    "none" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "keine"
+          }
+        }
+      }
+    },
+    "not asked" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht gefragt"
+          }
+        }
+      }
+    },
+    "not checked" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht geprüft"
+          }
+        }
+      }
+    },
+    "not connected" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht verbunden"
+          }
+        }
+      }
+    },
+    "not nurvoice" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein nurvoice"
+          }
+        }
+      }
+    },
+    "not registered" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht angemeldet"
+          }
+        }
+      }
+    },
+    "not saved" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht gesichert"
+          }
+        }
+      }
+    },
+    "not usable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht nutzbar"
+          }
+        }
+      }
+    },
+    "note" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "notiz"
+          }
+        }
+      }
+    },
+    "nothing here." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nichts hier."
+          }
+        }
+      }
+    },
+    "nothing on the way." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nichts unterwegs."
+          }
+        }
+      }
+    },
+    "notices via connect" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "meldungen über connect"
+          }
+        }
+      }
+    },
+    "notifications" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mitteilungen"
+          }
+        }
+      }
+    },
+    "nov" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nov"
+          }
+        }
+      }
+    },
+    "oct" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "okt"
+          }
+        }
+      }
+    },
+    "off" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aus"
+          }
+        }
+      }
+    },
+    "on" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "an"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "on the iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "auf dem iphone"
+          }
+        }
+      }
+    },
+    "on the phone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "am iphone"
+          }
+        }
+      }
+    },
+    "on the way" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "unterwegs"
+          }
+        }
+      }
+    },
+    "on your pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "auf deinem pc"
+          }
+        }
+      }
+    },
+    "only on the iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur auf dem iphone"
+          }
+        }
+      }
+    },
+    "only on this iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur auf diesem iphone"
+          }
+        }
+      }
+    },
+    "only on wi-fi" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur im wlan"
+          }
+        }
+      }
+    },
+    "open" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "offen"
+          }
+        }
+      }
+    },
+    "open questions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "offene fragen"
+          }
+        }
+      }
+    },
+    "open recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufnahme öffnen"
+          }
+        }
+      }
+    },
+    "other iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "anderes iphone"
+          }
+        }
+      }
+    },
+    "other version · %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "andere fassung · %@"
+          }
+        }
+      }
+    },
+    "overview" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "überblick"
+          }
+        }
+      }
+    },
+    "pair" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "koppeln"
+          }
+        }
+      }
+    },
+    "pair a pc first." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erst einen pc koppeln."
+          }
+        }
+      }
+    },
+    "pair again" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "neu koppeln"
+          }
+        }
+      }
+    },
+    "pair pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pc koppeln"
+          }
+        }
+      }
+    },
+    "paired" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gekoppelt"
+          }
+        }
+      }
+    },
+    "paired, not active" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gekoppelt, nicht aktiv"
+          }
+        }
+      }
+    },
+    "pairing invalid" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kopplung ungültig"
+          }
+        }
+      }
+    },
+    "pairing …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kopple …"
+          }
+        }
+      }
+    },
+    "passcode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "code"
+          }
+        }
+      }
+    },
+    "pause in low power mode" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "im stromsparmodus pausieren"
+          }
+        }
+      }
+    },
+    "pc busy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pc beschäftigt"
+          }
+        }
+      }
+    },
+    "pc not reachable" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pc nicht erreichbar"
+          }
+        }
+      }
+    },
+    "pc not reached" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pc nicht erreicht"
+          }
+        }
+      }
+    },
+    "pc reachable" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pc erreichbar"
+          }
+        }
+      }
+    },
+    "pending uploads" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wartende uploads"
+          }
+        }
+      }
+    },
+    "permissions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erlaubnisse"
+          }
+        }
+      }
+    },
+    "picture" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bild"
+          }
+        }
+      }
+    },
+    "place %lld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "platz %lld"
+          }
+        }
+      }
+    },
+    "power" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "strom"
+          }
+        }
+      }
+    },
+    "preview" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "vorab"
+          }
+        }
+      }
+    },
+    "preview from the iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "vorab vom iphone"
+          }
+        }
+      }
+    },
+    "preview transcript on the iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "vorab-transkript auf dem iphone"
+          }
+        }
+      }
+    },
+    "privacy" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "datenschutz"
+          }
+        }
+      }
+    },
+    "privacy." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "datenschutz."
+          }
+        }
+      }
+    },
+    "projects" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "projekte"
+          }
+        }
+      }
+    },
+    "protection" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "schutz"
+          }
+        }
+      }
+    },
+    "qr code at the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "qr-code am pc"
+          }
+        }
+      }
+    },
+    "question" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "frage"
+          }
+        }
+      }
+    },
+    "radio mic" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "funkmikrofon"
+          }
+        }
+      }
+    },
+    "radio mic." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "funkmikrofon."
+          }
+        }
+      }
+    },
+    "ready" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bereit"
+          }
+        }
+      }
+    },
+    "ready to send" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bereit zum senden"
+          }
+        }
+      }
+    },
+    "ready, %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bereit, %@"
+          }
+        }
+      }
+    },
+    "recognition" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erkennung"
+          }
+        }
+      }
+    },
+    "record" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufnehmen"
+          }
+        }
+      }
+    },
+    "recorder" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rekorder"
+          }
+        }
+      }
+    },
+    "recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufnahme"
+          }
+        }
+      }
+    },
+    "recording now" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nimmt auf"
+          }
+        }
+      }
+    },
+    "recording right now …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nimmt gerade auf …"
+          }
+        }
+      }
+    },
+    "recording, %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufnahme, %@"
+          }
+        }
+      }
+    },
+    "recordings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufnahmen"
+          }
+        }
+      }
+    },
+    "refresh" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aktualisieren"
+          }
+        }
+      }
+    },
+    "refused by the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "vom pc abgelehnt"
+          }
+        }
+      }
+    },
+    "registered" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "angemeldet"
+          }
+        }
+      }
+    },
+    "relay address" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "relay-adresse"
+          }
+        }
+      }
+    },
+    "reminders" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erinnerungen"
+          }
+        }
+      }
+    },
+    "remove" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "entfernen"
+          }
+        }
+      }
+    },
+    "required" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nötig"
+          }
+        }
+      }
+    },
+    "rings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ringe"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "route" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "weg"
+          }
+        }
+      }
+    },
+    "router" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "verteiler"
+          }
+        }
+      }
+    },
+    "rust libraries" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rust-bibliotheken"
+          }
+        }
+      }
+    },
+    "same code at the pc?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gleicher code am pc?"
+          }
+        }
+      }
+    },
+    "saved" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gesichert"
+          }
+        }
+      }
+    },
+    "saved on the iPhone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "auf dem iPhone gesichert"
+          }
+        }
+      }
+    },
+    "saved · %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gesichert · %@"
+          }
+        }
+      }
+    },
+    "saving" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sichert"
+          }
+        }
+      }
+    },
+    "scan qr code" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "qr-code scannen"
+          }
+        }
+      }
+    },
+    "scanning" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "scannt"
+          }
+        }
+      }
+    },
+    "search" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "suchen"
+          }
+        }
+      }
+    },
+    "search." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "suchen."
+          }
+        }
+      }
+    },
+    "second microphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zweites mikrofon"
+          }
+        }
+      }
+    },
+    "send" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "senden"
+          }
+        }
+      }
+    },
+    "send anyway" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "trotzdem senden"
+          }
+        }
+      }
+    },
+    "send now" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "jetzt senden"
+          }
+        }
+      }
+    },
+    "sep" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sep"
+          }
+        }
+      }
+    },
+    "set up relay" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "relay einstellen"
+          }
+        }
+      }
+    },
+    "settings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "einstellungen"
+          }
+        }
+      }
+    },
+    "settings › devices › pair iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "einstellungen › geräte › iphone koppeln"
+          }
+        }
+      }
+    },
+    "settings." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "einstellungen."
+          }
+        }
+      }
+    },
+    "share or save" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "teilen oder sichern"
+          }
+        }
+      }
+    },
+    "shown" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "angezeigt"
+          }
+        }
+      }
+    },
+    "skip" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "überspringen"
+          }
+        }
+      }
+    },
+    "snippet" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "schnipsel"
+          }
+        }
+      }
+    },
+    "solo | conversation" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "solo | gespräch"
+          }
+        }
+      }
+    },
+    "soon" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bald"
+          }
+        }
+      }
+    },
+    "space" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "platz"
+          }
+        }
+      }
+    },
+    "speaker separation" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sprechertrennung"
+          }
+        }
+      }
+    },
+    "speaker separation missing on %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sprechertrennung fehlt auf %@"
+          }
+        }
+      }
+    },
+    "spiral" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "spirale"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "stale" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "veraltet"
+          }
+        }
+      }
+    },
+    "start" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "starten"
+          }
+        }
+      }
+    },
+    "status" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "stand"
+          }
+        }
+      }
+    },
+    "status." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "stand."
+          }
+        }
+      }
+    },
+    "stop" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "stopp"
+          }
+        }
+      }
+    },
+    "storage" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "speicher"
+          }
+        }
+      }
+    },
+    "sync" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "abgleich"
+          }
+        }
+      }
+    },
+    "sync now" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "jetzt abgleichen"
+          }
+        }
+      }
+    },
+    "synchronize" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "abgleichen"
+          }
+        }
+      }
+    },
+    "system settings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "system-einstellungen"
+          }
+        }
+      }
+    },
+    "tags" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tags"
+          }
+        }
+      }
+    },
+    "tap" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tippen"
+          }
+        }
+      }
+    },
+    "tap = latch" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tippen = rast"
+          }
+        }
+      }
+    },
+    "tap = resume" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tippen = weiter"
+          }
+        }
+      }
+    },
+    "tap = stop" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tippen = stopp"
+          }
+        }
+      }
+    },
+    "task" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufgabe"
+          }
+        }
+      }
+    },
+    "tasks" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aufgaben"
+          }
+        }
+      }
+    },
+    "the audio is no longer on this device." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "das audio ist nicht mehr auf diesem gerät."
+          }
+        }
+      }
+    },
+    "the pc no longer knows this recording." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "der pc kennt diese aufnahme nicht mehr."
+          }
+        }
+      }
+    },
+    "the result could not be read." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "das ergebnis ließ sich nicht lesen."
+          }
+        }
+      }
+    },
+    "this iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "dieses iphone"
+          }
+        }
+      }
+    },
+    "time" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "uhrzeit"
+          }
+        }
+      }
+    },
+    "to reminders" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "in erinnerungen"
+          }
+        }
+      }
+    },
+    "today" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "heute"
+          }
+        }
+      }
+    },
+    "transcribing …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transkribiert …"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "transcript" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transkript"
+          }
+        }
+      }
+    },
+    "transfer" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "übertragung"
+          }
+        }
+      }
+    },
+    "trash" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "papierkorb"
+          }
+        }
+      }
+    },
+    "trash empty." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "papierkorb leer."
+          }
+        }
+      }
+    },
+    "tried" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "versucht"
+          }
+        }
+      }
+    },
+    "tried routes" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "versuchte wege"
+          }
+        }
+      }
+    },
+    "try %lld · %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "versuch %lld · %@"
+          }
+        }
+      }
+    },
+    "try %lld · due" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "versuch %lld · fällig"
+          }
+        }
+      }
+    },
+    "try again" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erneut versuchen"
+          }
+        }
+      }
+    },
+    "try now" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "jetzt versuchen"
+          }
+        }
+      }
+    },
+    "turn" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "drehen"
+          }
+        }
+      }
+    },
+    "turn on bridge" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "brücke einschalten"
+          }
+        }
+      }
+    },
+    "undo" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rückgängig"
+          }
+        }
+      }
+    },
+    "unlock" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "entsperren"
+          }
+        }
+      }
+    },
+    "unpair" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "entkoppeln"
+          }
+        }
+      }
+    },
+    "uploading" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "lädt hoch"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "urgent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "eilig"
+          }
+        }
+      }
+    },
+    "use" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "verwenden"
+          }
+        }
+      }
+    },
+    "use as active pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "als aktiven pc verwenden"
+          }
+        }
+      }
+    },
+    "used" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "belegt"
+          }
+        }
+      }
+    },
+    "verified" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "geprüft"
+          }
+        }
+      }
+    },
+    "version %lld" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "version %lld"
+          }
+        }
+      }
+    },
+    "versions" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "versionen"
+          }
+        }
+      }
+    },
+    "via %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "über %@"
+          }
+        }
+      }
+    },
+    "waiting" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wartet"
+          }
+        }
+      },
+      "extractionState" : "manual"
+    },
+    "waiting at the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wartet am pc"
+          }
+        }
+      }
+    },
+    "waiting · place %lld" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wartet · platz %lld"
+          }
+        }
+      }
+    },
+    "what leaves the iphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "was das iphone verlässt"
+          }
+        }
+      }
+    },
+    "when" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wann"
+          }
+        }
+      }
+    },
+    "when needed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bei bedarf"
+          }
+        }
+      }
+    },
+    "wi-fi only" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur wlan"
+          }
+        }
+      }
+    },
+    "with the pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mit dem pc"
+          }
+        }
+      }
+    },
+    "with timestamps" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mit zeitstempeln"
+          }
+        }
+      }
+    },
+    "wrong certificate" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "falsches zertifikat"
+          }
+        }
+      }
+    },
+    "yes" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ja"
+          }
+        }
+      }
+    },
+    "yesterday" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gestern"
+          }
+        }
       }
     }
   },

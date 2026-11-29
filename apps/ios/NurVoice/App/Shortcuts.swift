@@ -7,47 +7,47 @@ struct NurVoiceShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: StartRecordingIntent(kind: .memo, origin: "siri"),
             phrases: [
-                "Nimm mit \(.applicationName) auf",
-                "\(.applicationName) Aufnahme",
-                "Starte eine Aufnahme in \(.applicationName)",
+                "Record with \(.applicationName)",
+                "\(.applicationName) recording",
+                "Start a recording in \(.applicationName)",
             ],
-            shortTitle: "Schnipsel aufnehmen",
+            shortTitle: "Record snippet",
             systemImageName: "mic.fill"
         )
         AppShortcut(
             intent: StartRecordingIntent(kind: .note, origin: "siri"),
-            phrases: ["Lange Notiz mit \(.applicationName)", "Diktiere eine Notiz in \(.applicationName)"],
-            shortTitle: "Lange Notiz",
+            phrases: ["Long note with \(.applicationName)", "Dictate a note in \(.applicationName)"],
+            shortTitle: "Long note",
             systemImageName: "note.text"
         )
         AppShortcut(
             intent: StartRecordingIntent(kind: .meeting, origin: "siri"),
-            phrases: ["Nimm ein Gespräch mit \(.applicationName) auf"],
-            shortTitle: "Gespräch aufnehmen",
+            phrases: ["Record a conversation with \(.applicationName)"],
+            shortTitle: "Record conversation",
             systemImageName: "person.2.wave.2"
         )
         AppShortcut(
             intent: StopRecordingIntent(),
-            phrases: ["Stopp \(.applicationName)", "Beende die Aufnahme in \(.applicationName)"],
-            shortTitle: "Aufnahme beenden",
+            phrases: ["Stop \(.applicationName)", "Stop the recording in \(.applicationName)"],
+            shortTitle: "Stop recording",
             systemImageName: "stop.fill"
         )
         AppShortcut(
             intent: StartRadioMicIntent(),
-            phrases: ["Diktiere mit \(.applicationName) an den PC", "\(.applicationName) Funkmikrofon"],
-            shortTitle: "Funkmikrofon",
+            phrases: ["Dictate to the PC with \(.applicationName)", "\(.applicationName) radio mic"],
+            shortTitle: "Radio mic",
             systemImageName: "antenna.radiowaves.left.and.right"
         )
         AppShortcut(
             intent: StartSecondMicIntent(),
-            phrases: ["\(.applicationName) als zweites Mikrofon"],
-            shortTitle: "Zweites Mikrofon",
+            phrases: ["\(.applicationName) as second microphone"],
+            shortTitle: "Second microphone",
             systemImageName: "mic.and.signal.meter"
         )
         AppShortcut(
             intent: ToggleRecordingIntent(),
-            phrases: ["\(.applicationName) umschalten"],
-            shortTitle: "Aufnahme an/aus",
+            phrases: ["Toggle \(.applicationName)"],
+            shortTitle: "Recording on/off",
             systemImageName: "record.circle"
         )
     }

@@ -20,15 +20,15 @@ struct Aktivitaet {
     }
 
     var wort: String {
-        veraltet ? "veraltet" : state.wort
+        veraltet ? String(localized: "stale") : state.wort
     }
 
     /// Shown only where the kind changes what happens: a conversation, and
     /// the radio microphone (whose words go live to the PC).
     var art: String {
         switch kind {
-        case "meeting": "gespräch"
-        case RecordingActivityAttributes.radioKind: "funkmikrofon"
+        case "meeting": String(localized: "conversation")
+        case RecordingActivityAttributes.radioKind: String(localized: "radio mic")
         default: ""
         }
     }
@@ -48,15 +48,17 @@ extension RecordingActivityAttributes.ContentState {
     /// The state as the desktop's words (shown in capitals).
     var wort: String {
         switch state {
-        case "recording": "nimmt auf"
-        case "streaming": "live am pc"
-        case "interrupted": "unterbrochen"
-        case "uploading": "lädt hoch"
-        case "queued": position.map { $0 == 0 ? "als nächstes dran" : "wartet · platz \($0 + 1)" } ?? "wartet am pc"
-        case "running": "transkribiert …"
-        case "done": "fertig"
-        case "failed": "fehlgeschlagen"
-        case "cancelled": "abgebrochen"
+        case "recording": String(localized: "recording now")
+        case "streaming": String(localized: "live at the pc")
+        case "interrupted": String(localized: "interrupted")
+        case "uploading": String(localized: "uploading")
+        case "queued":
+            position.map { $0 == 0 ? String(localized: "next in line") : String(localized: "waiting · place \($0 + 1)") }
+                ?? String(localized: "waiting at the pc")
+        case "running": String(localized: "transcribing …")
+        case "done": String(localized: "done")
+        case "failed": String(localized: "failed")
+        case "cancelled": String(localized: "cancelled")
         default: "nurvoice"
         }
     }
@@ -86,7 +88,7 @@ struct AktivitaetUhr: View {
             } else if let ms = state.recordedMs {
                 Text(Duration.milliseconds(Int64(ms)), format: .time(pattern: .minuteSecond))
             } else {
-                Text("")
+                Text(verbatim: "")
             }
         }
         .font(Stil.anzeige(groesse).font)
@@ -120,7 +122,7 @@ struct AktivitaetPegel: View {
     }
 }
 
-/// MARKE and STOPP (or the radio microphone's SENDEN) as key caps that
+/// MARKER and STOP (or the radio microphone's SEND) as key caps that
 /// run the app intents.
 struct AktivitaetTasten: View {
     let kind: String
@@ -129,16 +131,16 @@ struct AktivitaetTasten: View {
         HStack(spacing: 14) {
             if kind == RecordingActivityAttributes.radioKind {
                 Button(intent: StopRadioMicIntent()) {
-                    TastenInhalt("senden", symbol: "paperplane.fill", breit: true)
+                    TastenInhalt(String(localized: "send"), symbol: "paperplane.fill", breit: true)
                 }
                 .buttonStyle(.taste(.primary))
             } else {
                 Button(intent: AddMarkerIntent()) {
-                    TastenInhalt("marke", breit: true)
+                    TastenInhalt(String(localized: "marker"), breit: true)
                 }
                 .buttonStyle(.taste)
                 Button(intent: StopRecordingIntent()) {
-                    TastenInhalt("stopp", symbol: "stop.fill", breit: true)
+                    TastenInhalt(String(localized: "stop"), symbol: "stop.fill", breit: true)
                 }
                 .buttonStyle(.taste(.primary))
             }
@@ -157,7 +159,7 @@ struct AktivitaetSperre: View {
                 Zustand(a.led, [a.wort, a.art].filter { !$0.isEmpty }.joined(separator: " · "),
                         verhalten: a.verhalten, tinte: true)
                 Spacer(minLength: 8)
-                Text("nurvoice.")
+                Text(verbatim: "nurvoice.")
                     .font(.custom(Schrift.archivo200, size: 20, relativeTo: .title3))
                     .foregroundStyle(T.ink)
                     .accessibilityHidden(true)

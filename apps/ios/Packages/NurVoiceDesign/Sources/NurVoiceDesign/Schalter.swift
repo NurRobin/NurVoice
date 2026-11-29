@@ -115,9 +115,9 @@ private struct SchalterVorschau: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle(isOn: $an) { Text("nur im wlan").nvStil(.textName) }
-            Toggle(isOn: $aus) { Text("im stromsparmodus pausieren").nvStil(.textName) }
-            Optionen("Liste", auswahl: $filter, optionen: [(0, "eingang"), (1, "alle"), (2, "papierkorb")])
+            Toggle(isOn: $an) { Text("only on wi-fi").nvStil(.textName) }
+            Toggle(isOn: $aus) { Text("pause in low power mode").nvStil(.textName) }
+            Optionen("List", auswahl: $filter, optionen: [(0, "inbox"), (1, "all"), (2, "trash")])
         }
         .toggleStyle(.schalter)
         .foregroundStyle(T.ink)

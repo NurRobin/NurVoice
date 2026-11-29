@@ -15,9 +15,9 @@ public enum ScheibenBild: String, CaseIterable, Sendable {
 
     public var titel: String {
         switch self {
-        case .spirale: "spirale"
-        case .punkte: "punkte"
-        case .ringe: "ringe"
+        case .spirale: String(localized: "spiral")
+        case .punkte: String(localized: "dots")
+        case .ringe: String(localized: "rings")
         }
     }
 }

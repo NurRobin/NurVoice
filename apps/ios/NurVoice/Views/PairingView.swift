@@ -16,7 +16,7 @@ struct PairingSheet: View {
 
 /// Pairing with a node as the modem: the display says what it sees (the
 /// camera, then the PC's name and the code big, then LINK OK) and the lamp
-/// row STROM · KAMERA · CODE · LINK · GEPRÜFT lights up step by step; a
+/// row POWER · CAMERA · CODE · LINK · VERIFIED lights up step by step; a
 /// failure turns the lamp where it hung orange. Three steps: scan the QR
 /// code the PC shows (or type the code), compare the code with the PC's,
 /// then the notification permission. The ticket carries the addresses,
@@ -80,7 +80,7 @@ struct PairingView: View {
                 HStack(spacing: 10) {
                     Band(fertig: n, jetzt: schritt == .fertig ? nil : n, gesamt: 3)
                     Anzeige("\(min(schritt.rawValue + 1, 3))/3", .s, farbe: T.muted,
-                            gesprochen: "Schritt \(min(schritt.rawValue + 1, 3)) von 3")
+                            gesprochen: String(localized: "Step \(min(schritt.rawValue + 1, 3)) of 3"))
                 }
                 .padding(.horizontal, 6)
             }
@@ -135,11 +135,12 @@ struct PairingView: View {
             switch schritt {
             case .scannen:
                 if let error {
-                    PagerZeile("kein link", groesse: 34, farbe: T.signal)
+                    PagerZeile(String(localized: "no link"), groesse: 34, farbe: T.signal)
                     fehlerText(error)
                 } else {
-                    PagerZeile(kameraVerweigert ? "code?" : "scannt", groesse: 40, cursor: true)
-                    Beschriftung(kameraVerweigert ? "kamera aus" : "qr-code am pc", farbe: T.ink)
+                    PagerZeile(kameraVerweigert ? "code?" : String(localized: "scanning"), groesse: 40, cursor: true)
+                    Beschriftung(kameraVerweigert ? String(localized: "camera off") : String(localized: "qr code at the pc"),
+                                 farbe: T.ink)
                         .padding(.top, 8)
                 }
             case .vergleichen:
@@ -147,8 +148,8 @@ struct PairingView: View {
                     PagerZeile(node.name, groesse: 22)
                     if let fp = node.tlsSha256, let g = Self.gruppen(fp) {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text("\(g[0]) \(g[1])")
-                            Text("\(g[2]) \(g[3])")
+                            Text(verbatim: "\(g[0]) \(g[1])")
+                            Text(verbatim: "\(g[2]) \(g[3])")
                         }
                         .font(.custom(Schrift.doto, size: 34, relativeTo: .title))
                         .foregroundStyle(T.gelb)
@@ -157,21 +158,21 @@ struct PairingView: View {
                         .padding(.top, 4)
                         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Vergleichscode " + g.joined().map { String($0) }.joined(separator: " "))
+                        .accessibilityLabel(String(localized: "Verification code \(g.joined().map { String($0) }.joined(separator: " "))"))
                     } else {
-                        Beschriftung("kein zertifikat · iroh", farbe: T.ink).padding(.top, 8)
+                        Beschriftung(String(localized: "no certificate · iroh"), farbe: T.ink).padding(.top, 8)
                     }
                     if let error {
                         fehlerText(error)
                     } else {
-                        Beschriftung("gleicher code am pc?", farbe: T.ink)
+                        Beschriftung(String(localized: "same code at the pc?"), farbe: T.ink)
                             .padding(.top, 8)
                             .accessibilityAddTraits(.isHeader)
                     }
                 }
             case .mitteilungen, .fertig:
                 PagerZeile("link ok", groesse: 46, farbe: T.gruen)
-                Beschriftung("\(paired?.name ?? "pc") · \(model.route?.wort ?? "gekoppelt")", farbe: T.ink)
+                Beschriftung("\(paired?.name ?? "pc") · \(model.route?.wort ?? String(localized: "paired"))", farbe: T.ink)
                     .padding(.top, 10)
             }
             Spacer(minLength: 6)
@@ -192,7 +193,7 @@ struct PairingView: View {
     private var scannen: some View {
         VStack(alignment: .leading, spacing: 10) {
             if kameraVerweigert {
-                Taste("kamera erlauben", breit: true) {
+                Taste(String(localized: "allow camera"), breit: true) {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
@@ -205,7 +206,7 @@ struct PairingView: View {
                 .frame(height: 220)
                 .clipShape(RoundedRectangle(cornerRadius: T.Radius.karte))
                 .overlay(RoundedRectangle(cornerRadius: T.Radius.karte).strokeBorder(T.ink, lineWidth: 1))
-                .accessibilityLabel("Kamera für den QR-Code")
+                .accessibilityLabel("Camera for the QR code")
             }
             if eingeben || kameraVerweigert {
                 TextField("NV1…", text: $code, axis: .vertical)
@@ -216,10 +217,10 @@ struct PairingView: View {
                     .padding(.vertical, 12)
                     .overlay(alignment: .bottom) { Linie() }
                     .onSubmit { check() }
-                Taste("prüfen") { check() }
+                Taste(String(localized: "check")) { check() }
                     .disabled(!PairingCode.looksLikeTicket(code))
             } else {
-                Button("code eingeben") { withAnimation(T.kurve(T.dauer)) { eingeben = true } }
+                Button("enter code") { withAnimation(T.kurve(T.dauer)) { eingeben = true } }
                     .buttonStyle(.textknopf)
             }
         }
@@ -232,9 +233,9 @@ struct PairingView: View {
         if let node = preview {
             VStack(alignment: .leading, spacing: 0) {
                 if vonLink {
-                    Beschriftung("link von außen · code am pc prüfen", farbe: T.signal)
+                    Beschriftung(String(localized: "link from outside · check the code at the pc"), farbe: T.signal)
                         .frame(minHeight: T.treffer, alignment: .leading)
-                        .accessibilityLabel("Dieser Code kam über einen Link von außen. Nur koppeln, wenn der PC denselben Code zeigt.")
+                        .accessibilityLabel("This code came through a link from outside. Only pair if the PC shows the same code.")
                 }
                 Button {
                     withAnimation(T.kurve(T.dauer)) { details.toggle() }
@@ -251,13 +252,13 @@ struct PairingView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityValue(details ? "offen" : "zu")
+                .accessibilityValue(details ? "open" : "closed")
                 if details {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(node.addrs, id: \.self) { detailZeile("adresse", $0) }
-                        if let fp = node.tlsSha256 { detailZeile("zertifikat", Fingerprint.normalize(fp) ?? fp) }
+                        ForEach(node.addrs, id: \.self) { detailZeile(String(localized: "address"), $0) }
+                        if let fp = node.tlsSha256 { detailZeile(String(localized: "certificate"), Fingerprint.normalize(fp) ?? fp) }
                         if let id = node.irohId { detailZeile("iroh", id) }
-                        detailZeile("brücke", node.bridge ? "ja" : "nein")
+                        detailZeile(String(localized: "bridge"), node.bridge ? String(localized: "yes") : String(localized: "no"))
                     }
                     .transition(.opacity)
                 }
@@ -268,7 +269,7 @@ struct PairingView: View {
     private func detailZeile(_ label: String, _ wert: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Beschriftung(label)
-            Text(wert)
+            Text(verbatim: wert)
                 .font(.footnote.monospaced())
                 .foregroundStyle(T.muted)
                 .textSelection(.enabled)
@@ -285,22 +286,23 @@ struct PairingView: View {
             case .scannen:
                 EmptyView()
             case .vergleichen:
-                Taste(pairing ? "kopple …" : "koppeln", art: .primary, breit: true, hoehe: 47) { pair() }
+                Taste(pairing ? String(localized: "pairing …") : String(localized: "pair"), art: .primary, breit: true,
+                      hoehe: 47) { pair() }
                     .disabled(pairing)
-                Button("code stimmt nicht") { verwerfen() }
+                Button("code doesn’t match") { verwerfen() }
                     .buttonStyle(.textknopf(.warnung))
                     .disabled(pairing)
             case .mitteilungen:
-                Taste("mitteilungen erlauben", art: .primary, breit: true, hoehe: 47) {
+                Taste(String(localized: "allow notifications"), art: .primary, breit: true, hoehe: 47) {
                     Task {
                         await model.requestNotifications()
                         weiter(.fertig)
                     }
                 }
-                Button("später") { weiter(.fertig) }
+                Button("later") { weiter(.fertig) }
                     .buttonStyle(.textknopf(.leise))
             case .fertig:
-                Taste("aufnehmen", art: .primary, led: Led(.aus), breit: true, hoehe: 47) {
+                Taste(String(localized: "record"), art: .primary, led: Led(.aus), breit: true, hoehe: 47) {
                     model.tab = .record
                     dismiss()
                 }
@@ -325,7 +327,7 @@ struct PairingView: View {
         error = nil
         fehlerBei = nil
         guard PairingCode.looksLikeTicket(code) else {
-            error = "Das ist kein NurVoice-Kopplungscode."
+            error = String(localized: "This is not a NurVoice pairing code.")
             fehlerBei = .kamera
             melde(.fehler)
             return
@@ -334,7 +336,7 @@ struct PairingView: View {
         // take; a ready token would pair with a node nobody is sitting at
         if vonLink, PairingCode.carriesToken(code) {
             code = ""
-            error = "Dieser Link koppelt ohne den PC. QR-Code direkt am PC scannen."
+            error = String(localized: "This link pairs without the PC. Scan the QR code directly at the PC.")
             fehlerBei = .code
             melde(.fehler)
             return
@@ -355,7 +357,7 @@ struct PairingView: View {
     private func verwerfen() {
         preview = nil
         code = ""
-        error = "Nicht gekoppelt: der Code stimmt nicht. QR-Code direkt am PC neu scannen."
+        error = String(localized: "Not paired: the code doesn’t match. Scan the QR code directly at the PC again.")
         fehlerBei = .code
         melde(.fehler)
         weiter(.scannen)
@@ -383,13 +385,13 @@ struct PairingView: View {
     private func rollen(_ node: PairedNode) -> String {
         var teile = node.roles.map { r -> String in
             switch r {
-            case .collection: "sammlung"
-            case .compute: "rechner"
-            case .router: "verteiler"
+            case .collection: String(localized: "collection")
+            case .compute: String(localized: "computer")
+            case .router: String(localized: "router")
             }
         }
         if node.irohId != nil { teile.append("iroh") }
-        if node.bridge { teile.append("brücke") }
+        if node.bridge { teile.append(String(localized: "bridge")) }
         return teile.joined(separator: " · ")
     }
 
@@ -435,7 +437,7 @@ struct QRScannerView: UIViewControllerRepresentable {
                   let camera = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: camera),
                   session.canAddInput(input) else {
-                showMessage("Kamera nicht verfügbar. Gib den Code von Hand ein.")
+                showMessage(String(localized: "Camera not available. Enter the code by hand."))
                 return
             }
             session.addInput(input)

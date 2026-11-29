@@ -12,9 +12,9 @@ public enum RecordingKindKey: String, Codable, Sendable, CaseIterable, Identifia
     /// What the button says.
     public var title: String {
         switch self {
-        case .memo: "Schnipsel"
-        case .note: "Lange Notiz"
-        case .meeting: "Gespräch"
+        case .memo: tr("Snippet")
+        case .note: tr("Long note")
+        case .meeting: tr("Conversation")
         }
     }
 
@@ -101,7 +101,7 @@ public struct RecordingJournal: Codable, Sendable, Equatable, Identifiable {
     public var markers: [Marker]
     /// The recording id in the core, once created.
     public var recording: String?
-    /// Transcription asked for as "eilig".
+    /// Transcription asked for as "urgent".
     public var urgent: Bool
     /// Where the recording was started from (`app`, `action-button`, `widget`, `siri`, `control`).
     public var origin: String

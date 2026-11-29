@@ -191,14 +191,14 @@ private struct BeschriftungVorschau: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                Text("sammlung.").nvStil(.titel).foregroundStyle(T.ink)
-                Statuskarte(led: .gruen, links: "werkstatt-pc", rechts: "2 unterwegs")
-                Abschnitt("art")
-                Abschnitt("unterwegs", rechts: "2")
-                Beschriftung("heute")
-                Button("jetzt senden") {}.buttonStyle(.textknopf)
-                Button("code stimmt nicht") {}.buttonStyle(.textknopf(.warnung))
-                Button("erst mal nur aufnehmen") {}.buttonStyle(.textknopf(.leise))
+                Text("collection.").nvStil(.titel).foregroundStyle(T.ink)
+                Statuskarte(led: .gruen, links: "werkstatt-pc", rechts: "2 on the way")
+                Abschnitt("kind")
+                Abschnitt("on the way", rechts: "2")
+                Beschriftung("today")
+                Button("send now") {}.buttonStyle(.textknopf)
+                Button("code doesn’t match") {}.buttonStyle(.textknopf(.warnung))
+                Button("just record for now") {}.buttonStyle(.textknopf(.leise))
                 Linie()
             }
             .padding(T.Raum.rand)

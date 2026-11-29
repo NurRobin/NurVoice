@@ -283,7 +283,7 @@ public struct JogRad: View {
     /// `rasterGrad`), so the disc stands where the recording is and its
     /// mark notches reach the pointer at their time; `nil` draws the
     /// finger's angle.
-    public init(laeuft: Bool, rasterGrad: Double = 24, beschriftung: String = "Jog-Rad", wert: String = "",
+    public init(laeuft: Bool, rasterGrad: Double = 24, beschriftung: String = String(localized: "Jog wheel"), wert: String = "",
                 anzeige: Double? = nil, marken: [Double] = [], spur: Tonspur? = nil,
                 schritte: @escaping (Int, Double) -> Haptik?, tippen: @escaping () -> Void) {
         self.spur = spur

@@ -2,7 +2,7 @@ import NurVoiceDesign
 import NurVoiceKit
 import SwiftUI
 
-/// "stand.": what is on its way to the PC. Pushed from the collection's
+/// "status.": what is on its way to the PC. Pushed from the collection's
 /// status card (and opened by the status widget); it replaced the queue
 /// tab. Devices with their way, every item on its way with band, progress,
 /// reason and its one fix, and what finished today.
@@ -15,8 +15,8 @@ struct StandView: View {
         let fertig = model.queue.filter { [.transcribed, .summarized].contains($0.stage) && Self.heute($0.updatedMs) }
         List {
             VStack(alignment: .leading, spacing: 8) {
-                Brotkrumen(krumen + [Krume("stand")])
-                Text("stand.")
+                Brotkrumen(krumen + [Krume(String(localized: "status"))])
+                Text("status.")
                     .nvStil(.titel)
                     .foregroundStyle(T.ink)
                     .accessibilityAddTraits(.isHeader)
@@ -24,15 +24,15 @@ struct StandView: View {
             .padding(.bottom, 10)
             .standZeile()
             Lampenreihe(model.verbindungsLampen, klein: true).standZeile()
-            Abschnitt("geräte").padding(.top, 8).standZeile()
+            Abschnitt(String(localized: "devices")).padding(.top, 8).standZeile()
             Geraete().standZeile()
 
-            Abschnitt("mit dem pc").padding(.top, T.Raum.abschnitt).standZeile()
+            Abschnitt(String(localized: "with the pc")).padding(.top, T.Raum.abschnitt).standZeile()
             MitDemPC().standZeile()
 
-            Abschnitt("unterwegs", rechts: "\(unterwegs.count)").padding(.top, T.Raum.abschnitt).standZeile()
+            Abschnitt(String(localized: "on the way"), rechts: "\(unterwegs.count)").padding(.top, T.Raum.abschnitt).standZeile()
             if unterwegs.isEmpty {
-                EZeile("nichts unterwegs.") {
+                EZeile(String(localized: "nothing on the way.")) {
                     EmptyView()
                 }
                 .standZeile()
@@ -42,7 +42,7 @@ struct StandView: View {
             }
 
             if !fertig.isEmpty {
-                Abschnitt("heute fertig", rechts: "\(fertig.count)").padding(.top, T.Raum.abschnitt).standZeile()
+                Abschnitt(String(localized: "done today"), rechts: "\(fertig.count)").padding(.top, T.Raum.abschnitt).standZeile()
                 ForEach(fertig, id: \.id) { item in
                     FertigZeile(item: item).standZeile()
                 }
@@ -51,7 +51,7 @@ struct StandView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(T.canvas)
-        .navigationTitle("stand")
+        .navigationTitle("status")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             // the title stands large on the page, under its breadcrumbs
@@ -78,14 +78,15 @@ private extension View {
 }
 
 extension AppModel {
-    /// The modem's lamps for the way to the active PC, small on "stand.":
+    /// The modem's lamps for the way to the active PC, small on "status.":
     /// where a connection hangs shows as the orange lamp.
     var verbindungsLampen: [Lampe] {
         let code: Lampe.Zustand = nodes.isEmpty ? .aus : routeProblem?.key.needsPairing == true ? .fehler : .an
         let link: Lampe.Zustand = route != nil ? .an : nodes.isEmpty ? .aus
             : routeProblem.map { $0.key.needsPairing ? .aus : .fehler } ?? .wartet
         let geprueft: Lampe.Zustand = route != nil && lastSync != nil ? .an : route != nil ? .wartet : .aus
-        return [Lampe("strom", .an), Lampe("code", code), Lampe("link", link), Lampe("geprüft", geprueft)]
+        return [Lampe(String(localized: "power"), .an), Lampe("code", code), Lampe("link", link),
+                Lampe(String(localized: "verified"), geprueft)]
     }
 
     /// The LED of the way to the active PC.
@@ -105,35 +106,35 @@ extension AppModel {
 
     /// The active PC's name, or what is missing.
     var routeName: String {
-        if nodes.isEmpty { return "kein pc gekoppelt" }
+        if nodes.isEmpty { return String(localized: "no pc paired") }
         return route?.nodeName ?? (nodes.first(where: \.active) ?? nodes[0]).name
     }
 
-    /// "2 unterwegs", or "alles da" when nothing is on its way.
+    /// "2 on the way", or "all set" when nothing is on its way.
     var unterwegsText: String {
         let n = queue.filter { $0.stage.key.isOpen }.count
-        return n == 0 ? "alles da" : "\(n) unterwegs"
+        return n == 0 ? String(localized: "all set") : String(localized: "\(n) on the way")
     }
 
-    /// The way the active PC answered last, as a word: heimnetz (HTTPS in
-    /// the home network), adresse (HTTPS to the ticket's address, a VPN),
-    /// direkt or relay (iroh), brücke (only the bridge carries uploads).
+    /// The way the active PC answered last, as a word: home network (HTTPS
+    /// in the home network), address (HTTPS to the ticket's address, a VPN),
+    /// direct or relay (iroh), bridge (only the bridge carries uploads).
     var routeWort: String {
         if let r = route { return r.wort }
-        if ueberBruecke { return "brücke" }
+        if ueberBruecke { return String(localized: "bridge") }
         if let p = routeProblem { return p.key.title.lowercased() }
-        if routeFehler != nil { return "fehler" }
-        return "nicht geprüft"
+        if routeFehler != nil { return String(localized: "error") }
+        return String(localized: "not checked")
     }
 
-    /// The title of a queue item's recording; "schnipsel, 13:05" without one.
+    /// The title of a queue item's recording; "snippet, 13:05" without one.
     func titel(of item: QueueItem) -> String {
         if let s = recordings.first(where: { $0.id == item.recording }) ?? detail(item.recording)?.summary {
             if let t = s.title, !t.isEmpty { return t }
             if let e = s.excerpt, !e.isEmpty { return e }
-            return "\((s.kind?.key ?? .memo).title.lowercased()), \(s.startedAt.formatted(date: .omitted, time: .shortened))"
+            return "\((s.kind?.key ?? .memo).title.lowercased()), \(Clock.time(s.startedAt))"
         }
-        return "aufnahme, \(Date(timeIntervalSince1970: Double(item.createdMs) / 1000).formatted(date: .omitted, time: .shortened))"
+        return String(localized: "recording, \(Clock.time(Date(timeIntervalSince1970: Double(item.createdMs) / 1000)))")
     }
 }
 
@@ -142,9 +143,9 @@ extension RouteInfo {
     /// hole punching worked; before iroh said, it counts as relay.
     var wort: String {
         switch path {
-        case .homeNetwork: "heimnetz"
-        case .url: "adresse"
-        case .iroh: irohDirect == true ? "direkt" : "relay"
+        case .homeNetwork: String(localized: "home network")
+        case .url: String(localized: "address")
+        case .iroh: irohDirect == true ? String(localized: "direct") : "relay"
         }
     }
 }
@@ -157,8 +158,8 @@ private struct Geraete: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.nodes.isEmpty {
-                EZeile("kein pc gekoppelt") {
-                    Taste("koppeln", art: .primary) { model.showPairing = true }
+                EZeile(String(localized: "no pc paired")) {
+                    Taste(String(localized: "pair"), art: .primary) { model.showPairing = true }
                 }
             }
             ForEach(model.nodes, id: \.device) { node in
@@ -175,9 +176,9 @@ private struct Geraete: View {
                     ForEach(hosts, id: \.name) { h in
                         EZeile(h.name, hinweis: hinweis(h)) {
                             if !h.reachable {
-                                Zustand(.aus, "aus")
+                                Zustand(.aus, String(localized: "off"))
                             } else {
-                                Zustand(h.busy ? .gelb : .gruen, h.busy ? "beschäftigt" : "frei")
+                                Zustand(h.busy ? .gelb : .gruen, h.busy ? String(localized: "busy") : String(localized: "free"))
                             }
                         }
                         .padding(.leading, 16)
@@ -185,10 +186,10 @@ private struct Geraete: View {
                 }
             }
             if !model.nodes.isEmpty, model.heimnetz == .gesperrt {
-                EZeile("heimnetz") {
+                EZeile(String(localized: "home network")) {
                     HStack(spacing: 14) {
-                        Zustand(.signal, "gesperrt", tinte: true)
-                        Button("erlauben") { Erlaubnisse.systemEinstellungen() }
+                        Zustand(.signal, String(localized: "blocked"), tinte: true)
+                        Button("allow") { Erlaubnisse.systemEinstellungen() }
                             .buttonStyle(.textknopf)
                     }
                 }
@@ -197,7 +198,7 @@ private struct Geraete: View {
                 WegPruefung()
             }
             if let p = model.routeProblem, !model.nodes.isEmpty, model.route == nil, p.key.needsPairing {
-                Taste("neu koppeln") { model.showPairing = true }
+                Taste(String(localized: "pair again")) { model.showPairing = true }
                     .padding(.vertical, 12)
             }
         }
@@ -207,27 +208,28 @@ private struct Geraete: View {
         if node.active, let r = model.route {
             var teile: [String] = []
             if let m = r.model { teile.append(m) }
-            if r.speakers { teile.append("sprechertrennung") }
-            teile.append(r.busy ? "beschäftigt" : "frei")
-            if r.queueLen > 0 { teile.append("\(r.queueLen) in der schlange") }
+            if r.speakers { teile.append(String(localized: "speaker separation")) }
+            teile.append(r.busy ? String(localized: "busy") : String(localized: "free"))
+            if r.queueLen > 0 { teile.append(String(localized: "\(r.queueLen) in the queue")) }
             return teile.joined(separator: " · ")
         }
-        if node.roles.contains(.router) && !node.roles.contains(.compute) { return "läuft immer" }
-        return node.active ? "aktiver pc" : "gekoppelt, nicht aktiv"
+        if node.roles.contains(.router) && !node.roles.contains(.compute) { return String(localized: "always on") }
+        return node.active ? String(localized: "active pc") : String(localized: "paired, not active")
     }
 
     private func hinweis(_ h: HostInfo) -> String? {
         guard h.reachable else {
             return h.seenMs.map { ms in
                 let d = Date(timeIntervalSince1970: Double(ms) / 1000)
-                return "zuletzt " + (StandView.heute(ms) ? d.formatted(date: .omitted, time: .shortened)
-                                                         : d.formatted(.dateTime.day().month()))
+                let wann = StandView.heute(ms) ? Clock.time(d)
+                    : d.formatted(.dateTime.day().month())
+                return String(localized: "last seen \(wann)")
             }
         }
         var teile: [String] = []
         if let m = h.model { teile.append(m) }
-        if h.speakers { teile.append("sprechertrennung") }
-        if h.queueLen > 0 { teile.append("\(h.queueLen) in der schlange") }
+        if h.speakers { teile.append(String(localized: "speaker separation")) }
+        if h.queueLen > 0 { teile.append(String(localized: "\(h.queueLen) in the queue")) }
         return teile.isEmpty ? nil : teile.joined(separator: " · ")
     }
 
@@ -236,12 +238,12 @@ private struct Geraete: View {
         if node.active {
             HStack(spacing: 10) {
                 Zustand(model.routeLed, model.routeWort, tinte: true)
-                InfoKnopf("weg", Erklaerung.weg)
+                InfoKnopf(String(localized: "route"), Erklaerung.weg)
             }
         } else if node.bridge {
-            Zustand(.aus, "brücke", tinte: true)
+            Zustand(.aus, String(localized: "bridge"), tinte: true)
         } else {
-            Zustand(.aus, "bereit")
+            Zustand(.aus, String(localized: "ready"))
         }
     }
 }
@@ -263,11 +265,11 @@ private struct WegPruefung: View {
     var body: some View {
         let wege = (model.route.map(\.tried) ?? model.versuchteWege).map(TriedWay.init)
         VStack(alignment: .leading, spacing: 0) {
-            EZeile("geprüft", hinweis: model.routeFehler) {
+            EZeile(String(localized: "checked"), hinweis: model.routeFehler) {
                 if model.prueft {
                     HStack(spacing: 10) {
                         Lauflicht()
-                        Beschriftung("prüft", farbe: T.ink)
+                        Beschriftung(String(localized: "checking"), farbe: T.ink)
                     }
                     .accessibilityElement(children: .combine)
                 } else {
@@ -275,7 +277,7 @@ private struct WegPruefung: View {
                         if let ms = model.geprueftMs ?? model.route?.checkedMs {
                             Beschriftung(Self.zeit(ms))
                         }
-                        Button("prüfen") { Task { await model.connect() } }
+                        Button("check") { Task { await model.connect() } }
                             .buttonStyle(.textknopf)
                     }
                 }
@@ -284,7 +286,7 @@ private struct WegPruefung: View {
                 Button {
                     withAnimation(T.kurve(T.dauer)) { offen.toggle() }
                 } label: {
-                    EZeile("versuchte wege", linie: !offen) {
+                    EZeile(String(localized: "tried routes"), linie: !offen) {
                         HStack(spacing: 10) {
                             Beschriftung("\(wege.count)")
                             Image(systemName: "chevron.down")
@@ -295,7 +297,7 @@ private struct WegPruefung: View {
                     }
                 }
                 .buttonStyle(.zeile)
-                .accessibilityValue(offen ? "offen" : "zu")
+                .accessibilityValue(offen ? "open" : "closed")
                 if offen {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(wege.enumerated()), id: \.offset) { _, w in
@@ -310,11 +312,10 @@ private struct WegPruefung: View {
         }
     }
 
-    /// "14:30" today, else "26.11. 14:30".
+    /// "14:30" today, else "26.11. 14:30" (in the user's locale).
     static func zeit(_ ms: UInt64) -> String {
         let d = Date(timeIntervalSince1970: Double(ms) / 1000)
-        return StandView.heute(ms) ? d.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-            : d.formatted(.dateTime.day().month(.defaultDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        return StandView.heute(ms) ? Clock.time(d) : Clock.format(d, date: "dM")
     }
 }
 
@@ -325,11 +326,11 @@ private struct VersuchterWeg: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 10) {
-                Text(weg.way.isEmpty ? "weg" : weg.way)
+                Text(weg.way.isEmpty ? String(localized: "route") : weg.way)
                     .nvStil(.textName)
                     .foregroundStyle(T.ink)
                 Spacer(minLength: 8)
-                Zustand(.signal, weg.reason.isEmpty ? "fehlgeschlagen" : weg.reason, tinte: true)
+                Zustand(.signal, weg.reason.isEmpty ? String(localized: "failed") : weg.reason, tinte: true)
             }
             Text(weg.route + (weg.detail.map { " · \($0)" } ?? ""))
                 .font(.caption.monospaced())
@@ -361,10 +362,10 @@ private struct UnterwegsZeile: View {
                 if let p = w.prozent {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
                         Anzeige("\(p)", .m)
-                        Text("%").nvStil(.klein).foregroundStyle(T.muted)
+                        Text(verbatim: "%").nvStil(.klein).foregroundStyle(T.muted)
                     }
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("\(p) Prozent")
+                    .accessibilityLabel("\(p) percent")
                 }
             }
             HStack(spacing: 10) {
@@ -376,7 +377,7 @@ private struct UnterwegsZeile: View {
                     if let f = w.fertig { Band(fertig: f, jetzt: w.jetzt) }
                     Zustand(w.led, w.wort, verhalten: w.verhalten, tinte: true)
                 }
-                if item.urgent { Zustand(.signal, "eilig") }
+                if item.urgent { Zustand(.signal, String(localized: "urgent")) }
             }
             .padding(.top, 10)
             if let p = w.prozent {
@@ -392,7 +393,9 @@ private struct UnterwegsZeile: View {
                 .accessibilityHidden(true)
             }
             if item.stage == .uploading, item.size > 0 {
-                Text("\(Format.bytes(item.sent)) von \(Format.bytes(item.size))" + (item.via == .bridge ? " · über brücke" : model.route.map { " · über \($0.wort)" } ?? ""))
+                Text(String(localized: "\(Format.bytes(item.sent)) of \(Format.bytes(item.size))")
+                     + ((item.via == .bridge ? String(localized: "bridge") : model.route?.wort)
+                        .map { " · " + String(localized: "via \($0)") } ?? ""))
                     .nvStil(.fein)
                     .foregroundStyle(T.faint)
                     .padding(.top, 8)
@@ -418,33 +421,33 @@ private struct UnterwegsZeile: View {
         .accessibilityAddTraits(.isButton)
         .swipeActions(edge: .leading) {
             if item.stage.key.isOpen {
-                Button(item.urgent ? "Nicht eilig" : "Eilig", systemImage: "bolt") { model.setUrgent(item, !item.urgent) }
+                Button(item.urgent ? "Not urgent" : "Urgent", systemImage: "bolt") { model.setUrgent(item, !item.urgent) }
                     .tint(T.gelb)
             }
         }
         .swipeActions(edge: .trailing) {
             if item.stage.key.isOpen {
-                Button("Abbrechen", systemImage: "xmark", role: .destructive) { model.cancel(item) }
+                Button("Cancel", systemImage: "xmark", role: .destructive) { model.cancel(item) }
                     .tint(T.signal)
             }
             if Weg.erneutMoeglich(item) {
-                Button("Erneut", systemImage: "arrow.clockwise") { model.retry(item) }
+                Button("Retry", systemImage: "arrow.clockwise") { model.retry(item) }
                     .tint(T.aktion)
             }
         }
         .contextMenu {
-            Button("Aufnahme öffnen", systemImage: "doc.text") {
+            Button("Open recording", systemImage: "doc.text") {
                 model.collectionPath.append(.recording(item.recording))
             }
             if let l = Weg.eigeneLoesung(w.loesung) {
                 Button(l.menueTitel, systemImage: "arrow.right.circle") { model.loese(l, item) }
             }
             if item.stage.key.isOpen {
-                Button(item.urgent ? "Nicht mehr eilig" : "Eilig", systemImage: "bolt") { model.setUrgent(item, !item.urgent) }
+                Button(item.urgent ? "No longer urgent" : "Urgent", systemImage: "bolt") { model.setUrgent(item, !item.urgent) }
                 Button(Weg.abbrechenTitel(item), systemImage: "xmark.circle", role: .destructive) { model.cancel(item) }
             }
             if Weg.erneutMoeglich(item) {
-                Button("Erneut versuchen", systemImage: "arrow.clockwise") { model.retry(item) }
+                Button("Try again", systemImage: "arrow.clockwise") { model.retry(item) }
             }
         }
     }
@@ -471,14 +474,14 @@ private struct FertigZeile: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Led(.gruen, wort: "fertig")
+            Led(.gruen, wort: String(localized: "done"))
+
             Text(model.titel(of: item))
                 .nvStil(.klein)
                 .foregroundStyle(T.ink)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            Beschriftung(Date(timeIntervalSince1970: Double(item.updatedMs) / 1000)
-                .formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
+            Beschriftung(Clock.time(Date(timeIntervalSince1970: Double(item.updatedMs) / 1000)))
         }
         .frame(minHeight: 46)
         .overlay(alignment: .bottom) { Linie() }

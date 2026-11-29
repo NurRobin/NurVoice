@@ -32,10 +32,10 @@ enum RadioMicCommands {
 
 /// The toggle's action: on starts a hands-free long note, off stops it.
 struct SetRecordingIntent: SetValueIntent {
-    static var title: LocalizedStringResource { "Aufnahme ein/aus" }
+    static var title: LocalizedStringResource { "Switch recording on/off" }
     static var openAppWhenRun: Bool { true }
 
-    @Parameter(title: "Aufnahme läuft")
+    @Parameter(title: "Recording in progress")
     var value: Bool
 
     init() {}
@@ -54,9 +54,9 @@ struct SetRecordingIntent: SetValueIntent {
 
 /// Configuration of the second control: which kind of recording it starts.
 struct RecordKindControlConfiguration: ControlConfigurationIntent {
-    static var title: LocalizedStringResource { "Aufnahme-Art" }
+    static var title: LocalizedStringResource { "Recording kind" }
 
-    @Parameter(title: "Art", default: .note)
+    @Parameter(title: "Kind", default: .note)
     var kind: RecordingKindIntentValue
 
     init() {}
@@ -67,9 +67,9 @@ struct RecordKindControlConfiguration: ControlConfigurationIntent {
 /// The phone as a radio microphone for the PC: what you say goes to the
 /// PC's clipboard. Opens the app (the microphone needs the foreground).
 struct StartRadioMicIntent: AppIntent {
-    static var title: LocalizedStringResource { "Funkmikrofon für den PC" }
+    static var title: LocalizedStringResource { "Radio mic for the PC" }
     static var description: IntentDescription {
-        IntentDescription("Sprich ins Telefon; der Text landet in der Zwischenablage des PCs.")
+        IntentDescription("Speak into the phone; the text lands in the PC's clipboard.")
     }
     static var openAppWhenRun: Bool { true }
 
@@ -89,7 +89,7 @@ struct StartRadioMicIntent: AppIntent {
 
 /// Ends the radio microphone; the stop button of its Live Activity.
 struct StopRadioMicIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource { "Funkmikrofon beenden" }
+    static var title: LocalizedStringResource { "Stop radio mic" }
 
     init() {}
 
@@ -105,9 +105,9 @@ struct StopRadioMicIntent: LiveActivityIntent {
 /// Records the phone's side of a conversation the PC records too. The
 /// take is laid over the PC's recording once sync has brought it here.
 struct StartSecondMicIntent: AppIntent {
-    static var title: LocalizedStringResource { "Zweites Mikrofon fürs Gespräch" }
+    static var title: LocalizedStringResource { "Second microphone for the conversation" }
     static var description: IntentDescription {
-        IntentDescription("Nimmt parallel zum PC auf; die Spur kommt zur Aufnahme des PCs.")
+        IntentDescription("Records alongside the PC; the track joins the PC's recording.")
     }
     static var openAppWhenRun: Bool { true }
 

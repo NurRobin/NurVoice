@@ -2,7 +2,7 @@ import NurVoiceDesign
 import NurVoiceKit
 import SwiftUI
 
-/// The introduction's last step, "datenschutz.": the few switches that
+/// The introduction's last step, "privacy.": the few switches that
 /// decide what leaves the phone and how, with their defaults, each with
 /// its (i). They are the same settings as on pages 02, 03 and 08 (the
 /// app settings and the core's upload rules), not copies. Skipping or
@@ -18,49 +18,49 @@ struct EinfuehrungDatenschutz: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    Beschriftung("einführung", farbe: T.ink)
+                    Beschriftung(String(localized: "introduction"), farbe: T.ink)
                     Spacer(minLength: 8)
-                    Button("überspringen") { e.beenden() }
+                    Button("skip") { e.beenden() }
                         .buttonStyle(.textknopf(.leise))
                 }
                 HStack(spacing: 10) {
                     Band(fertig: e.anzahl - 1, jetzt: e.anzahl - 1, gesamt: e.anzahl)
                     Anzeige("\(e.anzahl)/\(e.anzahl)", .s, farbe: T.muted,
-                            gesprochen: "Schritt \(e.anzahl) von \(e.anzahl)")
+                            gesprochen: String(localized: "Step \(e.anzahl) of \(e.anzahl)"))
                 }
-                Text("datenschutz.")
+                Text("privacy.")
                     .nvStil(.titel)
                     .foregroundStyle(T.ink)
                     .padding(.top, 14)
                     .accessibilityAddTraits(.isHeader)
 
-                Abschnitt("was das iphone verlässt").padding(.top, 18)
-                EZeile("nur im wlan", info: Erklaerung.nurWlan) {
-                    schalter("Nur im WLAN", Binding(get: { r.wifiOnly }, set: { v in
+                Abschnitt(String(localized: "what leaves the iphone")).padding(.top, 18)
+                EZeile(String(localized: "only on wi-fi"), info: Erklaerung.nurWlan) {
+                    schalter(String(localized: "Only on Wi-Fi"), Binding(get: { r.wifiOnly }, set: { v in
                         var neu = r
                         neu.wifiOnly = v
                         setze(neu)
                     }))
                 }
                 // as on pages 03 and 08: "on" only with a Connect server that carries it
-                EZeile("brücke", info: Erklaerung.bruecke) {
-                    schalter("Brücke", Binding(get: { model.settings.bridgeActive },
+                EZeile(String(localized: "bridge"), info: Erklaerung.bruecke) {
+                    schalter(String(localized: "Bridge"), Binding(get: { model.settings.bridgeActive },
                                                set: { model.settings.bridgeEnabled = $0 }))
                         .disabled(ohneConnect)
                 }
-                EZeile("meldungen über connect", info: Erklaerung.meldungen) {
-                    schalter("Meldungen über Connect", Binding(get: { model.settings.pushActive },
+                EZeile(String(localized: "notices via connect"), info: Erklaerung.meldungen) {
+                    schalter(String(localized: "Notices via Connect"), Binding(get: { model.settings.pushActive },
                                                                set: { model.settings.pushViaConnect = $0 }))
                         .disabled(ohneConnect)
                 }
-                EZeile("ki-zusammenfassung", info: Erklaerung.kiZusammenfassung) {
-                    Text("auf deinem pc").nvStil(.klein).foregroundStyle(T.muted)
+                EZeile(String(localized: "ai summary"), info: Erklaerung.kiZusammenfassung) {
+                    Text("on your pc").nvStil(.klein).foregroundStyle(T.muted)
                 }
-                Abschnitt("am iphone").padding(.top, T.Raum.abschnitt)
-                EZeile("haptik", info: Erklaerung.haptik) {
-                    schalter("Haptik", Binding(get: { model.settings.haptics }, set: { model.settings.haptics = $0 }))
+                Abschnitt(String(localized: "on the phone")).padding(.top, T.Raum.abschnitt)
+                EZeile(String(localized: "haptics"), info: Erklaerung.haptik) {
+                    schalter(String(localized: "Haptics"), Binding(get: { model.settings.haptics }, set: { model.settings.haptics = $0 }))
                 }
-                Taste("fertig", art: .primary, breit: true) { e.beenden() }
+                Taste(String(localized: "done"), art: .primary, breit: true) { e.beenden() }
                     .padding(.top, 22)
             }
             .padding(.horizontal, T.Raum.rand)

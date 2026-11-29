@@ -64,7 +64,7 @@ final class KeychainSecretStore: SecretStore, @unchecked Sendable {
         let status: OSStatus
         var errorDescription: String? {
             let text = SecCopyErrorMessageString(status, nil) as String? ?? "OSStatus \(status)"
-            return "Schlüsselbund: \(text)"
+            return String(localized: "Keychain: \(text)")
         }
         /// The error type the core's protocol carries.
         var forCore: SecretError { .Unavailable(message: errorDescription ?? "OSStatus \(status)") }

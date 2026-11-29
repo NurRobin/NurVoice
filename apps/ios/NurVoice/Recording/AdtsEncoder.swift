@@ -21,7 +21,7 @@ final class AdtsEncoder {
 
         var errorDescription: String? {
             switch self {
-            case .unsupportedFormat(let r, let c): "Mikrofonformat nicht unterstützt (\(Int(r)) Hz, \(c) Kanäle)."
+            case .unsupportedFormat(let r, let c): String(localized: "Microphone format not supported (\(Int(r)) Hz, \(c) channels).")
             }
         }
     }

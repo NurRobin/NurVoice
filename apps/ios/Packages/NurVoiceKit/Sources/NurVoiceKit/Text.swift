@@ -40,7 +40,7 @@ public struct Snippet: Sendable, Equatable {
     public var plain: String { runs.map(\.text).joined() }
 }
 
-/// German display formats that do not depend on the device locale.
+/// Display formats: durations as digits, sizes in the user's locale.
 public enum Format {
     /// `m:ss` below an hour, `h:mm:ss` above.
     public static func duration(ms: UInt64) -> String {
@@ -52,8 +52,9 @@ public enum Format {
         return h > 0 ? "\(h):\(two(m)):\(two(s))" : "\(m):\(two(s))"
     }
 
-    /// Bytes as "0 B", "12 KB", "3,4 MB", "1,2 GB" (decimal units, comma).
-    public static func bytes(_ b: UInt64) -> String {
+    /// Bytes as "0 B", "12 KB", "3.4 MB", "1.2 GB" (decimal units; the
+    /// locale's decimal separator: "3,4 MB" in German).
+    public static func bytes(_ b: UInt64, locale: Locale = .current) -> String {
         let units = ["B", "KB", "MB", "GB", "TB"]
         var v = Double(b)
         var i = 0
@@ -64,7 +65,7 @@ public enum Format {
         if i == 0 { return "\(b) B" }
         let rounded = v >= 100 ? String(Int(v.rounded())) : String((v * 10).rounded() / 10)
         let text = rounded.hasSuffix(".0") ? String(rounded.dropLast(2)) : rounded
-        return text.replacingOccurrences(of: ".", with: ",") + " " + units[i]
+        return text.replacingOccurrences(of: ".", with: locale.decimalSeparator ?? ".") + " " + units[i]
     }
 }
 
@@ -94,9 +95,9 @@ public enum ActionItems {
         if let t = title, !t.isEmpty { parts.append("# \(t)") }
         if let s = summary, !s.isEmpty { parts.append(s) }
         let ts = clean(tasks)
-        if !ts.isEmpty { parts.append("## Aufgaben\n" + ts.map { "- [ ] \($0)" }.joined(separator: "\n")) }
+        if !ts.isEmpty { parts.append("## " + tr("Tasks") + "\n" + ts.map { "- [ ] \($0)" }.joined(separator: "\n")) }
         let qs = clean(questions)
-        if !qs.isEmpty { parts.append("## Offene Fragen\n" + qs.map { "- \($0)" }.joined(separator: "\n")) }
+        if !qs.isEmpty { parts.append("## " + tr("Open questions") + "\n" + qs.map { "- \($0)" }.joined(separator: "\n")) }
         return parts.joined(separator: "\n\n")
     }
 }

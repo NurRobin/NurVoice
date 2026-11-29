@@ -3,7 +3,7 @@ import NurVoiceKit
 import UIKit
 import UniformTypeIdentifiers
 
-/// "Teilen → NurVoice" for voice messages (WhatsApp `.opus`), voice memos,
+/// "Share → NurVoice" for voice messages (WhatsApp `.opus`), voice memos,
 /// audio and video files. The extension copies the file into the App
 /// Group's inbox with a small JSON beside it and finishes; the app takes it
 /// into the archive and the queue the next time it runs.
@@ -16,7 +16,7 @@ final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        label.text = "Wird an NurVoice übergeben …"
+        label.text = String(localized: "Handing over to NurVoice …")
         label.textAlignment = .center
         label.numberOfLines = 0
         label.frame = view.bounds.insetBy(dx: 24, dy: 24)
@@ -37,8 +37,10 @@ final class ShareViewController: UIViewController {
             if await copy(p) { count += 1 }
         }
         label.text = count == 0
-            ? "Keine Audio- oder Videodatei gefunden."
-            : "\(count == 1 ? "Eine Datei" : "\(count) Dateien") übergeben. Öffne NurVoice, um sie zu senden."
+            ? String(localized: "No audio or video file found.")
+            : count == 1
+            ? String(localized: "One file handed over. Open NurVoice to send it.")
+            : String(localized: "\(count) files handed over. Open NurVoice to send them.")
         try? await Task.sleep(for: .seconds(count == 0 ? 2 : 1))
         extensionContext?.completeRequest(returningItems: nil)
     }

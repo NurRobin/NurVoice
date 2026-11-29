@@ -3,12 +3,12 @@ import NurVoiceKit
 import Observation
 import SwiftUI
 
-/// The introduction ("einführung"): four steps on the device itself, each
+/// The introduction ("introduction"): four steps on the device itself, each
 /// a gesture to do once (hold, tap twice, switch the mode, turn the
-/// wheel), then "datenschutz." with the few switches that matter. Nothing
+/// wheel), then "privacy." with the few switches that matter. Nothing
 /// is recorded; the disc, ring and haptics answer as in a real recording.
-/// It runs once after the first pairing (or after "erst mal nur
-/// aufnehmen"), `einweisungFertig`, and again from Einstellungen › 02.
+/// It runs once after the first pairing (or after "just record"),
+/// `einweisungFertig`, and again from Settings › 02.
 @MainActor
 @Observable
 final class Einweisung {
@@ -43,11 +43,12 @@ final class Einweisung {
     /// Big word in the display, and what it does.
     var text: (wort: String, heisst: String) {
         switch schritt {
-        case .halten: ("halten", "= schnipsel")
-        case .tippen: rast ? ("tippen", "= stopp") : ("tippen", "= rast")
-        case .modus: ("solo | gespräch", "allein · mit anderen")
-        case .rad: ("drehen", "= spulen im player")
-        case .datenschutz: ("datenschutz", "= deine schalter")
+        case .halten: (String(localized: "hold"), String(localized: "= snippet"))
+        case .tippen: rast ? (String(localized: "tap"), String(localized: "= stop"))
+            : (String(localized: "tap"), String(localized: "= latch"))
+        case .modus: (String(localized: "solo | conversation"), String(localized: "alone · with others"))
+        case .rad: (String(localized: "turn"), String(localized: "= scrub in the player"))
+        case .datenschutz: (String(localized: "privacy"), String(localized: "= your switches"))
         }
     }
 
@@ -111,7 +112,7 @@ final class Einweisung {
     }
 }
 
-/// The introduction in the recorder's display: EINFÜHRUNG and skip, the
+/// The introduction in the recorder's display: INTRODUCTION and skip, the
 /// step band and "1/5", the gesture as a big word and what it does, a
 /// check mark once done.
 struct EinweisungAnzeige: View {
@@ -120,17 +121,17 @@ struct EinweisungAnzeige: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Beschriftung("einführung", farbe: T.ink)
+                Beschriftung(String(localized: "introduction"), farbe: T.ink)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
-                Button("überspringen") { e.beenden() }
+                Button("skip") { e.beenden() }
                     .buttonStyle(.textknopf(.leise))
             }
             HStack(spacing: 10) {
                 Band(fertig: e.schritt.rawValue + (e.geschafft ? 1 : 0), jetzt: e.schritt.rawValue,
                      gesamt: e.anzahl)
                 Anzeige("\(e.nummer)/\(e.anzahl)", .s, farbe: T.muted,
-                        gesprochen: "Schritt \(e.nummer) von \(e.anzahl)")
+                        gesprochen: String(localized: "Step \(e.nummer) of \(e.anzahl)"))
             }
             Spacer(minLength: 6)
             HStack(alignment: .lastTextBaseline, spacing: 10) {
@@ -140,7 +141,7 @@ struct EinweisungAnzeige: View {
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(T.gruen)
                         .transition(.scale.combined(with: .opacity))
-                        .accessibilityLabel("geschafft")
+                        .accessibilityLabel("completed")
                 }
             }
             Beschriftung(e.text.heisst, farbe: T.ink, gruppe: true)

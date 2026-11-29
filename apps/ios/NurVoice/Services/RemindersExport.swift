@@ -10,8 +10,8 @@ enum RemindersExport {
 
         var errorDescription: String? {
             switch self {
-            case .denied: "NurVoice darf keine Erinnerungen anlegen. Erlaube es in Einstellungen → Datenschutz → Erinnerungen."
-            case .noList: "Es gibt keine Erinnerungsliste für neue Einträge."
+            case .denied: String(localized: "NurVoice may not create reminders. Allow it in Settings → Privacy & Security → Reminders.")
+            case .noList: String(localized: "There is no reminders list for new entries.")
             }
         }
     }
@@ -28,7 +28,7 @@ enum RemindersExport {
             r.title = t
             r.calendar = list
             if let title = recordingTitle, !title.isEmpty {
-                r.notes = "Aus NurVoice: \(title)"
+                r.notes = String(localized: "From NurVoice: \(title)")
             }
             try store.save(r, commit: false)
         }

@@ -1,0 +1,23 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSMicrophoneUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice nimmt auf der Uhr auf und schickt es ans iPhone."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "NurVoice records on the watch and sends it to the iPhone."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

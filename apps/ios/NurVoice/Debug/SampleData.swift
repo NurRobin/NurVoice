@@ -35,13 +35,14 @@ import NurVoiceKit
 ///   erweitert   settings page 08 erweitert, the PC refused the push handle
 ///   detail      the long note "Einkaufsliste nach Gängen" opened
 ///   einstellungen  the settings list (one permission missing)
+///   aufnahmeseite  settings page 02 aufnahme (mode, disc, appearance, haptics)
 ///   uebertragung   settings page 03 übertragung
 ///   aktivitaet     Live Activity and Dynamic Island faces
 ///   widgets        lock and home screen widget faces
 enum SampleData: String {
     case erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
-         detail, einstellungen, geraete, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert
+         detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 

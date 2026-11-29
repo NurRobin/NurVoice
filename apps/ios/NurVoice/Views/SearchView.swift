@@ -39,13 +39,13 @@ struct SearchView: View {
             .overlay {
                 if query.trimmingCharacters(in: .whitespaces).isEmpty {
                     ContentUnavailableView {
-                        Text("suchen.").nvStil(.titelBlatt).foregroundStyle(T.ink)
+                        Text("search.").nvStil(.titelBlatt).foregroundStyle(T.ink)
                     }
                 } else if hits.isEmpty {
                     ContentUnavailableView.search(text: query)
                 }
             }
-            .navigationTitle("suchen.")
+            .navigationTitle("search.")
             .navigationDestination(for: String.self) { id in
                 RecordingDetailScreen(recordingID: id)
                     .environment(\.krumen, model.krumenSuche)

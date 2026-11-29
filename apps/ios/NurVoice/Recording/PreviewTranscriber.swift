@@ -12,7 +12,7 @@ enum PreviewTranscriber {
 
         var errorDescription: String? {
             switch self {
-            case .languageUnsupported(let l): "Vorab-Transkript: Sprache \(l) wird auf diesem Gerät nicht unterstützt."
+            case .languageUnsupported(let l): String(localized: "Preview transcript: language \(l) is not supported on this device.")
             }
         }
     }

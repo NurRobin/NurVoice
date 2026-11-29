@@ -64,7 +64,7 @@ final class PushService {
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                onStand(.nichtAngemeldet("connect antwortet \(code)"))
+                onStand(.nichtAngemeldet(String(localized: "connect answers \(code)")))
                 return
             }
             let reg = try JSONDecoder().decode(Connect.Registered.self, from: data)

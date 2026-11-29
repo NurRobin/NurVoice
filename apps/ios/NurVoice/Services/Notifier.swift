@@ -25,14 +25,14 @@ enum Notifier {
         switch notice.kind {
         case .transcriptReady:
             content.title = String(localized: "NV_TRANSCRIPT_READY")
-            content.body = notice.title ?? "Tippe zum Lesen."
+            content.body = notice.title ?? String(localized: "Tap to read.")
             content.sound = .default
         case .jobFailed:
             content.title = String(localized: "NV_JOB_FAILED")
-            content.body = notice.title ?? "Details in der Warteschlange."
+            content.body = notice.title ?? String(localized: "Details in the queue.")
         case .pairAgain:
-            content.title = "Bitte neu koppeln"
-            content.body = "Der PC kennt dieses Telefon nicht mehr."
+            content.title = String(localized: "Please pair again")
+            content.body = String(localized: "The PC no longer knows this phone.")
         }
         content.userInfo = [NoticeKeys.recording: notice.recording]
         content.threadIdentifier = notice.recording

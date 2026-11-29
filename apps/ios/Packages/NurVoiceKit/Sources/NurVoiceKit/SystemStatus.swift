@@ -12,7 +12,7 @@ public struct RecorderStatus: Codable, Sendable, Equatable {
     public var clockStartMs: UInt64?
     /// Queue items that are not finished yet.
     public var openItems: Int
-    /// Short line about the newest item ("Wartet am PC", "Transkript fertig").
+    /// Short line about the newest item ("Waiting at the PC", "Transcript ready").
     public var latest: String?
     /// The active PC's name and whether it answered last time; nil without a PC.
     public var pcName: String?
@@ -98,17 +98,17 @@ public enum PushAlert: String, Sendable, CaseIterable {
     /// Text of the notification; with the recording's local title when known.
     public func title(recording: String?) -> String {
         switch self {
-        case .transcriptReady: recording.map { "Transkript fertig: \($0)" } ?? "Transkript fertig"
-        case .jobFailed: recording.map { "Transkription fehlgeschlagen: \($0)" } ?? "Transkription fehlgeschlagen"
-        case .syncConflict: "Abgleich-Konflikt"
+        case .transcriptReady: recording.map { tr("Transcript ready: %@", $0) } ?? tr("Transcript ready")
+        case .jobFailed: recording.map { tr("Transcription failed: %@", $0) } ?? tr("Transcription failed")
+        case .syncConflict: tr("Sync conflict")
         }
     }
 
     public var body: String {
         switch self {
-        case .transcriptReady: "Tippe, um es zu lesen."
-        case .jobFailed: "In der Warteschlange steht, warum."
-        case .syncConflict: "Eine Notiz wurde auf zwei Geräten geändert. Beide Fassungen sind erhalten."
+        case .transcriptReady: tr("Tap to read it.")
+        case .jobFailed: tr("The queue says why.")
+        case .syncConflict: tr("A note was changed on two devices. Both versions are kept.")
         }
     }
 }

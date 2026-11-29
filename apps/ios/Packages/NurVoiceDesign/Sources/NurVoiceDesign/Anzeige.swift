@@ -27,13 +27,13 @@ public struct Anzeige: View {
             .accessibilityLabel(gesprochen ?? text)
     }
 
-    /// "4 Minuten 31" for 271 s, as VoiceOver should say a time.
+    /// "4 minutes 31 seconds" for 271 s, as VoiceOver should say a time.
     public static func gesprochen(sekunden: Int) -> String {
         let h = sekunden / 3600, m = (sekunden % 3600) / 60, s = sekunden % 60
         var teile: [String] = []
-        if h > 0 { teile.append(h == 1 ? "1 Stunde" : "\(h) Stunden") }
-        if m > 0 { teile.append(m == 1 ? "1 Minute" : "\(m) Minuten") }
-        if s > 0 || teile.isEmpty { teile.append(s == 1 ? "1 Sekunde" : "\(s) Sekunden") }
+        if h > 0 { teile.append(h == 1 ? String(localized: "1 hour") : String(localized: "\(h) hours")) }
+        if m > 0 { teile.append(m == 1 ? String(localized: "1 minute") : String(localized: "\(m) minutes")) }
+        if s > 0 || teile.isEmpty { teile.append(s == 1 ? String(localized: "1 second") : String(localized: "\(s) seconds")) }
         return teile.joined(separator: " ")
     }
 }
@@ -160,10 +160,10 @@ private struct AnzeigeVorschau: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Anzeige("04:31", .xl, gesprochen: Anzeige.gesprochen(sekunden: 271))
-            HStack { Anzeige("62", .m); Text("%").nvStil(.klein).foregroundStyle(T.muted) }
+            HStack { Anzeige("62", .m); Text(verbatim: "%").nvStil(.klein).foregroundStyle(T.muted) }
             Anzeige("A3F9 2C71", .m)
-            HStack(spacing: 10) { Band(fertig: 1, jetzt: 1); Beschriftung("lädt hoch", farbe: T.ink) }
-            HStack(spacing: 10) { Band(fertig: 3, jetzt: 3); Lauflicht(); Beschriftung("transkribiert …") }
+            HStack(spacing: 10) { Band(fertig: 1, jetzt: 1); Beschriftung("uploading", farbe: T.ink) }
+            HStack(spacing: 10) { Band(fertig: 3, jetzt: 3); Lauflicht(); Beschriftung("transcribing …") }
             Pegelspur(werte: (0..<80).map { i in
                 i == 70 ? 0.95 : (18...21).contains(i) ? 0 : Float(0.05 + 0.35 * abs(sin(Double(i) * 0.31)))
             })

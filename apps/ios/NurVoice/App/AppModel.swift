@@ -140,6 +140,7 @@ final class AppModel {
             let (mine, fromFile) = Self.withPushSecrets(s)
             settings = mine.mitStandardServer()
             pushSecretsFromFile = fromFile
+            Clock.style = settings.clock
         } else {
             settingsReadable = false
         }
@@ -626,14 +627,14 @@ final class AppModel {
         do {
             lastSync = try await core.syncNow()
             if secondMic.link() > 0 {
-                toast = "Zweites Mikrofon zum Gespräch des PCs gelegt."
+                toast = String(localized: "Second microphone added to the PC's conversation.")
                 // the new tracks go to the PC with the next round
                 _ = try? await core.syncNow()
             }
             reloadAll()
             if !quiet, let s = lastSync {
-                toast = s.receivedOps + s.sentOps == 0 ? "Alles abgeglichen." :
-                    "Abgeglichen: \(s.receivedOps) empfangen, \(s.sentOps) gesendet."
+                toast = s.receivedOps + s.sentOps == 0 ? String(localized: "All synced.") :
+                    String(localized: "Synced: \(s.receivedOps) received, \(s.sentOps) sent.")
             }
         } catch {
             if !quiet { toast = userMessage(error) }
@@ -794,7 +795,7 @@ final class AppModel {
     private func secondMicTake(_ recording: String, _ startedMs: UInt64, _ durationMs: UInt64) {
         secondMic.remember(recording: recording, startedMs: startedMs, durationMs: durationMs)
         reloadAll()
-        toast = "Aufgenommen. Die Spur kommt zum Gespräch des PCs, sobald es abgeglichen ist."
+        toast = String(localized: "Recorded. The track joins the PC's conversation once it is synced.")
         Task { await syncNow(quiet: true) }
     }
 
@@ -823,7 +824,7 @@ final class AppModel {
         guard let core else { return }
         let ids = ShareInbox.drain(into: core, directory: AppGroup.inboxDirectory)
         if !ids.isEmpty {
-            toast = ids.count == 1 ? "1 geteilte Datei übernommen." : "\(ids.count) geteilte Dateien übernommen."
+            toast = ids.count == 1 ? String(localized: "1 shared file taken in.") : String(localized: "\(ids.count) shared files taken in.")
             reloadAll()
             Task { await pump() }
         }
@@ -857,6 +858,7 @@ final class AppModel {
     // MARK: - Settings
 
     private func settingsChanged(from old: AppSettings) {
+        Clock.style = settings.clock
         if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken {
             PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken)
         }
@@ -864,7 +866,7 @@ final class AppModel {
             do {
                 try settingsStore.save(settings)
             } catch {
-                toast = "Einstellungen konnten nicht gespeichert werden."
+                toast = String(localized: "Settings could not be saved.")
             }
         }
         guard started, let core else { return }
@@ -947,6 +949,9 @@ extension AppModel {
         case .geraete:
             tab = .settings
             settingsPath = [.seite(.geraete)]
+        case .aufnahmeseite:
+            tab = .settings
+            settingsPath = [.seite(.aufnahme)]
         case .uebertragung:
             tab = .settings
             settingsPath = [.seite(.uebertragung)]
@@ -998,11 +1003,11 @@ enum CollectionFilter: Hashable {
 
     var title: String {
         switch self {
-        case .inbox: "Eingang"
-        case .all: "Alle"
+        case .inbox: String(localized: "Inbox")
+        case .all: String(localized: "All")
         case .project(let p): p
         case .tag(let t): "#\(t)"
-        case .trash: "Papierkorb"
+        case .trash: String(localized: "Trash")
         }
     }
 }

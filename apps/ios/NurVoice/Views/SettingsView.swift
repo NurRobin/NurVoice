@@ -4,7 +4,7 @@ import NurVoiceKit
 import SwiftUI
 import UIKit
 
-/// "einstellungen.": the desktop's numbered rail as a list. Each entry
+/// "settings.": the desktop's numbered rail as a list. Each entry
 /// pushes one page ("03 / 10", title, sections with setting rows).
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
@@ -31,7 +31,7 @@ struct SettingsView: View {
                 .padding(.bottom, 24)
             }
             .background(T.canvas)
-            .navigationTitle("einstellungen.")
+            .navigationTitle("settings.")
             .navigationDestination(for: EinstellungsZiel.self) { ziel in
                 Group {
                     switch ziel {
@@ -54,21 +54,21 @@ struct SettingsView: View {
     @ViewBuilder
     private func wert(_ seite: Seite) -> some View {
         switch seite {
-        case .geraete: RailWert(model.nodes.first(where: \.active)?.name ?? model.nodes.first?.name ?? "kein pc")
+        case .geraete: RailWert(model.nodes.first(where: \.active)?.name ?? model.nodes.first?.name ?? String(localized: "no pc"))
         case .aufnahme: RailWert(modus.titel)
-        case .uebertragung: RailWert((model.core?.uploadRules().wifiOnly ?? false) ? "nur wlan" : "auch mobil")
+        case .uebertragung: RailWert((model.core?.uploadRules().wifiOnly ?? false) ? String(localized: "wi-fi only") : String(localized: "cellular too"))
         case .erkennung: RailWert(Sprache.name(model.settings.language))
-        case .speicher: RailWert(audioBytes.map(Format.bytes) ?? "")
-        case .schutz: RailWert(model.settings.appLock ? Schutz.wort : "aus")
+        case .speicher: RailWert(audioBytes.map { Format.bytes($0) } ?? "")
+        case .schutz: RailWert(model.settings.appLock ? Schutz.wort : String(localized: "off"))
         case .erlaubnisse:
             let n = model.erlaubnisse.fehlend
             if n > 0 {
                 HStack(spacing: 7) {
                     Led(.signal)
-                    Beschriftung("\(n) fehlt", farbe: T.signal)
+                    Beschriftung(String(localized: "\(n) missing"), farbe: T.signal)
                 }
             } else {
-                RailWert("alles da")
+                RailWert(String(localized: "all set"))
             }
         case .erweitert: RailWert(model.settings.effectiveConnectURL != nil ? "connect" : "")
         case .lizenzen, .rueckmeldung: EmptyView()
@@ -85,16 +85,16 @@ enum Seite: Int, CaseIterable, Hashable, Identifiable {
 
     var titel: String {
         switch self {
-        case .geraete: "geräte"
-        case .aufnahme: "aufnahme"
-        case .uebertragung: "übertragung"
-        case .erkennung: "erkennung"
-        case .speicher: "speicher"
-        case .schutz: "schutz"
-        case .erlaubnisse: "erlaubnisse"
-        case .erweitert: "erweitert"
-        case .lizenzen: "lizenzen"
-        case .rueckmeldung: "rückmeldung"
+        case .geraete: String(localized: "devices")
+        case .aufnahme: String(localized: "recording")
+        case .uebertragung: String(localized: "transfer")
+        case .erkennung: String(localized: "recognition")
+        case .speicher: String(localized: "storage")
+        case .schutz: String(localized: "protection")
+        case .erlaubnisse: String(localized: "permissions")
+        case .erweitert: String(localized: "advanced")
+        case .lizenzen: String(localized: "licenses")
+        case .rueckmeldung: String(localized: "feedback")
         }
     }
 
@@ -205,7 +205,7 @@ private struct RailWert: View {
     }
 }
 
-/// A settings page: the breadcrumbs ("EINSTELLUNGEN / 03 ÜBERTRAGUNG",
+/// A settings page: the breadcrumbs ("SETTINGS / 03 TRANSFER",
 /// the levels above tappable), the title with a period, then the
 /// sections, on paper.
 struct EinstellungsSeite<Inhalt: View>: View {
@@ -220,7 +220,7 @@ struct EinstellungsSeite<Inhalt: View>: View {
         self.inhalt = inhalt()
     }
 
-    /// `kopf`: the page's own last crumb (a PC's name, "konflikte").
+    /// `kopf`: the page's own last crumb (a PC's name, "conflicts").
     init(kopf: String, titel: String, @ViewBuilder inhalt: () -> Inhalt) {
         self.kopf = kopf
         self.titel = titel
@@ -231,7 +231,7 @@ struct EinstellungsSeite<Inhalt: View>: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Brotkrumen(krumen + [Krume(kopf)])
-                Text("\(titel).")
+                Text(verbatim: "\(titel).")
                     .nvStil(.titel)
                     .foregroundStyle(T.ink)
                     .padding(.top, 8)
@@ -287,7 +287,7 @@ private struct Schalter: View {
     }
 }
 
-/// "● gesichert" next to the setting that changed last, for a moment.
+/// "● saved" next to the setting that changed last, for a moment.
 @MainActor
 @Observable
 final class Gesichert {
@@ -296,7 +296,7 @@ final class Gesichert {
 
     func melden(_ k: String) {
         schluessel = k
-        AccessibilityNotification.Announcement("gesichert").post()
+        AccessibilityNotification.Announcement(String(localized: "saved")).post()
         task?.cancel()
         task = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.5))
@@ -309,7 +309,7 @@ final class Gesichert {
 }
 
 extension AppModel {
-    /// A binding to one app setting that reports "gesichert" after a change.
+    /// A binding to one app setting that reports "saved" after a change.
     func einstellung<V>(_ kp: WritableKeyPath<AppSettings, V>, _ g: Gesichert, _ key: String) -> Binding<V> {
         Binding(get: { self.settings[keyPath: kp] }, set: { v in
             self.settings[keyPath: kp] = v
@@ -319,7 +319,9 @@ extension AppModel {
 }
 
 enum Sprache {
-    static let alle: [(wert: String, text: String)] = [("de", "deutsch"), ("en", "englisch")]
+    static var alle: [(wert: String, text: String)] {
+        [("de", String(localized: "german")), ("en", String(localized: "english"))]
+    }
 
     static func name(_ code: String) -> String {
         alle.first { $0.wert == code }?.text ?? code
@@ -327,7 +329,7 @@ enum Sprache {
 }
 
 enum Schutz {
-    /// "face id", "touch id" or "code", whatever unlocks this phone.
+    /// "face id", "touch id" or "passcode", whatever unlocks this phone.
     static var wort: String {
         let c = LAContext()
         _ = c.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
@@ -335,12 +337,12 @@ enum Schutz {
         case .faceID: return "face id"
         case .touchID: return "touch id"
         case .opticID: return "optic id"
-        default: return "code"
+        default: return String(localized: "passcode")
         }
     }
 }
 
-// MARK: - 01 geräte
+// MARK: - 01 devices
 
 private struct GeraeteSeite: View {
     @Environment(AppModel.self) private var model
@@ -350,7 +352,7 @@ private struct GeraeteSeite: View {
             SeitenAbschnitt("pcs", rechts: model.nodes.isEmpty ? nil : "\(model.nodes.count)")
             ForEach(model.nodes, id: \.device) { node in
                 NavigationLink(value: EinstellungsZiel.geraet(node.device)) {
-                    EZeile(node.name, hinweis: node.active ? "aktiv" : nil) {
+                    EZeile(node.name, hinweis: node.active ? String(localized: "active") : nil) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13))
                             .foregroundStyle(T.faint)
@@ -359,20 +361,20 @@ private struct GeraeteSeite: View {
                 }
                 .buttonStyle(.zeile)
             }
-            Taste("pc koppeln", art: model.nodes.isEmpty ? .primary : .normal, symbol: "qrcode") {
+            Taste(String(localized: "pair pc"), art: model.nodes.isEmpty ? .primary : .normal, symbol: "qrcode") {
                 model.showPairing = true
             }
             .padding(.top, 14)
 
-            SeitenAbschnitt("mit dem pc")
+            SeitenAbschnitt(String(localized: "with the pc"))
             MitDemPC()
 
-            SeitenAbschnitt("abgleich")
-            EZeile("jetzt abgleichen", hinweis: letzterAbgleich, info: Erklaerung.abgleich) {
+            SeitenAbschnitt(String(localized: "sync"))
+            EZeile(String(localized: "sync now"), hinweis: letzterAbgleich, info: Erklaerung.abgleich) {
                 if model.syncing {
                     Lauflicht()
                 } else {
-                    Button("abgleichen") { Task { await model.syncNow() } }
+                    Button("synchronize") { Task { await model.syncNow() } }
                         .buttonStyle(.textknopf)
                         .disabled(model.nodes.isEmpty)
                 }
@@ -384,10 +386,10 @@ private struct GeraeteSeite: View {
                     .padding(.vertical, 8)
             }
             NavigationLink(value: EinstellungsZiel.konflikte) {
-                EZeile("konflikte", info: Erklaerung.konflikte) {
+                EZeile(String(localized: "conflicts"), info: Erklaerung.konflikte) {
                     HStack(spacing: 8) {
                         if model.conflicts.isEmpty {
-                            Beschriftung("keine")
+                            Beschriftung(String(localized: "none"))
                         } else {
                             Zustand(.signal, "\(model.conflicts.count)", tinte: true)
                         }
@@ -404,7 +406,7 @@ private struct GeraeteSeite: View {
 
     private var letzterAbgleich: String? {
         guard let s = model.lastSync else { return nil }
-        return "zuletzt: \(s.receivedOps) empfangen · \(s.sentOps) gesendet · \(s.blobsUploaded) audio"
+        return String(localized: "last: \(s.receivedOps) received · \(s.sentOps) sent · \(s.blobsUploaded) audio")
     }
 }
 
@@ -417,54 +419,54 @@ struct NodeDetail: View {
     @State private var confirmUnpair = false
 
     var body: some View {
-        EinstellungsSeite(kopf: node.active ? "\(node.name) · aktiv" : node.name, titel: node.name) {
+        EinstellungsSeite(kopf: node.active ? String(localized: "\(node.name) · active") : node.name, titel: node.name) {
             SeitenAbschnitt("pc")
-            EZeile("gekoppelt") {
+            EZeile(String(localized: "paired")) {
                 Wert(Date(timeIntervalSince1970: Double(node.pairedMs) / 1000)
                     .formatted(.dateTime.day().month().year()))
             }
             ForEach(node.addrs, id: \.self) { a in
-                EZeile("adresse") { Wert(a, mono: true) }
+                EZeile(String(localized: "address")) { Wert(a, mono: true) }
             }
             if let fp = node.tlsSha256 {
-                EZeile("zertifikat", info: Erklaerung.zertifikat) { Wert(Fingerprint.short(fp), mono: true) }
+                EZeile(String(localized: "certificate"), info: Erklaerung.zertifikat) { Wert(Fingerprint.short(fp), mono: true) }
             }
             if let id = node.irohId {
                 EZeile("iroh", info: Erklaerung.iroh) { Wert(String(id.prefix(12)) + "…", mono: true) }
             }
             if node.bridge {
-                EZeile("brücke", info: Erklaerung.bruecke) { Wert("ja") }
+                EZeile(String(localized: "bridge"), info: Erklaerung.bruecke) { Wert(String(localized: "yes")) }
             }
             if let c = node.connectUrl {
                 EZeile("connect") { Wert(c, mono: true) }
             }
             if node.active, let r = model.route {
-                EZeile("weg") { Wert(r.wort) }
+                EZeile(String(localized: "route")) { Wert(r.wort) }
                 ForEach(r.tried, id: \.self) { t in
                     let w = TriedWay(t)
-                    EZeile(w.way.isEmpty ? "versucht" : w.way, hinweis: w.route) {
-                        Zustand(.signal, w.reason.isEmpty ? "fehlgeschlagen" : w.reason)
+                    EZeile(w.way.isEmpty ? String(localized: "tried") : w.way, hinweis: w.route) {
+                        Zustand(.signal, w.reason.isEmpty ? String(localized: "failed") : w.reason)
                     }
                 }
             }
 
-            SeitenAbschnitt("aktionen")
+            SeitenAbschnitt(String(localized: "actions"))
             if !node.active {
-                EZeile("als aktiven pc verwenden") {
-                    Button("verwenden") {
+                EZeile(String(localized: "use as active pc")) {
+                    Button("use") {
                         model.perform { try $0.setActiveNode(device: node.device) }
                         Task { await model.connect() }
                     }
                     .buttonStyle(.textknopf)
                 }
             }
-            EZeile("entkoppeln") {
-                Button("entkoppeln") { confirmUnpair = true }
+            EZeile(String(localized: "unpair")) {
+                Button("unpair") { confirmUnpair = true }
                     .buttonStyle(.textknopf(.warnung))
             }
         }
-        .confirmationDialog("\(node.name) entkoppeln?", isPresented: $confirmUnpair, titleVisibility: .visible) {
-            Button("Entkoppeln", role: .destructive) {
+        .confirmationDialog("Unpair \(node.name)?", isPresented: $confirmUnpair, titleVisibility: .visible) {
+            Button("Unpair", role: .destructive) {
                 model.perform { try $0.unpair(device: node.device) }
                 dismiss()
             }
@@ -491,7 +493,7 @@ private struct Wert: View {
     }
 }
 
-// MARK: - 02 aufnahme
+// MARK: - 02 recording
 
 private struct AufnahmeSeite: View {
     @Environment(AppModel.self) private var model
@@ -501,35 +503,42 @@ private struct AufnahmeSeite: View {
 
     var body: some View {
         EinstellungsSeite(.aufnahme) {
-            SeitenAbschnitt("rekorder")
-            EZeile("modus", info: Erklaerung.modus, gesichert: g.ist("modus"), linie: false) { EmptyView() }
-            Optionen("Modus", auswahl: Binding(get: { modus }, set: { modus = $0; g.melden("modus") }),
+            SeitenAbschnitt(String(localized: "recorder"))
+            EZeile(String(localized: "mode"), info: Erklaerung.modus, gesichert: g.ist("modus"), linie: false) { EmptyView() }
+            Optionen(String(localized: "Mode"), auswahl: Binding(get: { modus }, set: { modus = $0; g.melden("modus") }),
                      optionen: RekorderModus.allCases.map { ($0, $0.titel) })
                 .padding(.bottom, 10)
                 .overlay(alignment: .bottom) { Linie() }
-            EZeile("einführung") {
-                Taste("starten") {
+            EZeile(String(localized: "introduction")) {
+                Taste(String(localized: "start")) {
                     model.einweisung = Einweisung()
                     model.tab = .record
                 }
             }
 
-            SeitenAbschnitt("scheibe")
-            EZeile("bild", gesichert: g.ist("scheibe"), linie: false) { EmptyView() }
-            Optionen("Bild der Scheibe", auswahl: Binding(get: { bild }, set: { bild = $0; g.melden("scheibe") }),
+            SeitenAbschnitt(String(localized: "disc"))
+            EZeile(String(localized: "picture"), gesichert: g.ist("scheibe"), linie: false) { EmptyView() }
+            Optionen(String(localized: "Disc picture"), auswahl: Binding(get: { bild }, set: { bild = $0; g.melden("scheibe") }),
                      optionen: ScheibenBild.allCases.map { ($0, $0.titel) })
                 .padding(.bottom, 10)
                 .overlay(alignment: .bottom) { Linie() }
 
-            SeitenAbschnitt("rückmeldung")
-            EZeile("haptik", gesichert: g.ist("haptik")) {
-                Schalter("Haptik", an: model.einstellung(\.haptics, g, "haptik"))
+            SeitenAbschnitt(String(localized: "appearance"))
+            EZeile(String(localized: "time"), gesichert: g.ist("uhr"), linie: false) { EmptyView() }
+            Optionen(String(localized: "Time format"), auswahl: model.einstellung(\.clock, g, "uhr"),
+                     optionen: [(ClockStyle.automatic, String(localized: "automatic")), (.h24, "24 h"), (.h12, "12 h")])
+                .padding(.bottom, 10)
+                .overlay(alignment: .bottom) { Linie() }
+
+            SeitenAbschnitt(String(localized: "feedback"))
+            EZeile(String(localized: "haptics"), gesichert: g.ist("haptik")) {
+                Schalter(String(localized: "Haptics"), an: model.einstellung(\.haptics, g, "haptik"))
             }
         }
     }
 }
 
-// MARK: - 03 übertragung
+// MARK: - 03 transfer
 
 private struct UebertragungSeite: View {
     @Environment(AppModel.self) private var model
@@ -540,23 +549,25 @@ private struct UebertragungSeite: View {
     private static let grenzen: [(wert: UInt64, text: String)] =
         [(5, "5"), (10, "10"), (20, "20"), (50, "50"), (100, "100")].map { ($0.0 * 1_000_000, $0.1) } + [(0, "∞")]
 
-    private static let tage: [(wert: UInt32, text: String)] =
-        [(7, "7 tage"), (30, "30 tage"), (90, "90 tage"), (365, "1 jahr")]
+    private static var tage: [(wert: UInt32, text: String)] {
+        [(7, String(localized: "7 days")), (30, String(localized: "30 days")), (90, String(localized: "90 days")),
+         (365, String(localized: "1 year"))]
+    }
 
     var body: some View {
         let r = rules ?? UploadRules(wifiOnly: false, cellularMaxBytes: 50_000_000, pauseInLowPower: true, syncAudio: true)
         EinstellungsSeite(.uebertragung) {
-            SeitenAbschnitt("wann")
-            EZeile("nur im wlan", info: Erklaerung.nurWlan, gesichert: g.ist("wlan")) {
-                Schalter("Nur im WLAN", an: bind(r, \.wifiOnly, "wlan"))
+            SeitenAbschnitt(String(localized: "when"))
+            EZeile(String(localized: "only on wi-fi"), info: Erklaerung.nurWlan, gesichert: g.ist("wlan")) {
+                Schalter(String(localized: "Only on Wi-Fi"), an: bind(r, \.wifiOnly, "wlan"))
             }
             VStack(alignment: .leading, spacing: 14) {
-                EZeile("grenze für mobilfunk", info: Erklaerung.mobilfunkGrenze, gesichert: g.ist("grenze"),
+                EZeile(String(localized: "cellular limit"), info: Erklaerung.mobilfunkGrenze, gesichert: g.ist("grenze"),
                        linie: false) {
                     Anzeige(Self.grenzeText(Self.naechste(r.cellularMaxBytes)), .m,
                             farbe: r.wifiOnly ? T.faint : T.ink)
                 }
-                Regler("Grenze für Mobilfunk", auswahl: Binding(
+                Regler(String(localized: "Cellular limit"), auswahl: Binding(
                     get: { Self.naechste(r.cellularMaxBytes) },
                     set: { v in setze(r, \.cellularMaxBytes, v, "grenze") }
                 ), stufen: Self.grenzen)
@@ -564,25 +575,25 @@ private struct UebertragungSeite: View {
                 .padding(.bottom, 14)
             }
             .overlay(alignment: .bottom) { Linie() }
-            EZeile("im stromsparmodus pausieren", gesichert: g.ist("strom")) {
-                Schalter("Im Stromsparmodus pausieren", an: bind(r, \.pauseInLowPower, "strom"))
+            EZeile(String(localized: "pause in low power mode"), gesichert: g.ist("strom")) {
+                Schalter(String(localized: "Pause in Low Power Mode"), an: bind(r, \.pauseInLowPower, "strom"))
             }
 
-            SeitenAbschnitt("weg")
-            EZeile("brücke", info: Erklaerung.bruecke, gesichert: g.ist("bruecke")) {
+            SeitenAbschnitt(String(localized: "route"))
+            EZeile(String(localized: "bridge"), info: Erklaerung.bruecke, gesichert: g.ist("bruecke")) {
                 BrueckenSchalter(g: g)
             }
 
             SeitenAbschnitt("audio")
-            EZeile("audio an den pc", gesichert: g.ist("audio")) {
-                Schalter("Audio an den PC", an: bind(r, \.syncAudio, "audio"))
+            EZeile(String(localized: "audio to the pc"), gesichert: g.ist("audio")) {
+                Schalter(String(localized: "Audio to the PC"), an: bind(r, \.syncAudio, "audio"))
             }
             VStack(alignment: .leading, spacing: 4) {
-                EZeile("audio auf dem iphone behalten", gesichert: g.ist("tage"),
+                EZeile(String(localized: "keep audio on the iphone"), gesichert: g.ist("tage"),
                        linie: false) {
                     EmptyView()
                 }
-                Optionen("Audio auf dem iPhone", auswahl: Binding(
+                Optionen(String(localized: "Audio on the iPhone"), auswahl: Binding(
                     get: { Self.naechsterTag(model.settings.keepAudioDays) },
                     set: { model.settings.keepAudioDays = $0; g.melden("tage") }
                 ), optionen: Self.tage)
@@ -620,7 +631,7 @@ private struct UebertragungSeite: View {
     }
 }
 
-// MARK: - 04 erkennung
+// MARK: - 04 recognition
 
 private struct ErkennungSeite: View {
     @Environment(AppModel.self) private var model
@@ -628,21 +639,21 @@ private struct ErkennungSeite: View {
 
     var body: some View {
         EinstellungsSeite(.erkennung) {
-            SeitenAbschnitt("sprache")
-            EZeile("sprache", gesichert: g.ist("sprache"), linie: false) { EmptyView() }
-            Optionen("Sprache", auswahl: model.einstellung(\.language, g, "sprache"), optionen: Sprache.alle)
+            SeitenAbschnitt(String(localized: "language"))
+            EZeile(String(localized: "language"), gesichert: g.ist("sprache"), linie: false) { EmptyView() }
+            Optionen(String(localized: "Language"), auswahl: model.einstellung(\.language, g, "sprache"), optionen: Sprache.alle)
                 .padding(.bottom, 8)
                 .overlay(alignment: .bottom) { Linie() }
 
-            SeitenAbschnitt("auf dem iphone")
-            EZeile("vorab-transkript auf dem iphone", info: Erklaerung.vorab, gesichert: g.ist("vorab")) {
-                Schalter("Vorab-Transkript", an: model.einstellung(\.previewTranscript, g, "vorab"))
+            SeitenAbschnitt(String(localized: "on the iphone"))
+            EZeile(String(localized: "preview transcript on the iphone"), info: Erklaerung.vorab, gesichert: g.ist("vorab")) {
+                Schalter(String(localized: "Preview transcript"), an: model.einstellung(\.previewTranscript, g, "vorab"))
             }
         }
     }
 }
 
-// MARK: - 06 schutz
+// MARK: - 06 protection
 
 private struct SchutzSeite: View {
     @Environment(AppModel.self) private var model
@@ -650,15 +661,15 @@ private struct SchutzSeite: View {
 
     var body: some View {
         EinstellungsSeite(.schutz) {
-            SeitenAbschnitt("sperre")
-            EZeile("mit \(Schutz.wort) sperren", gesichert: g.ist("sperre")) {
-                Schalter("Mit \(Schutz.wort) sperren", an: model.einstellung(\.appLock, g, "sperre"))
+            SeitenAbschnitt(String(localized: "lock"))
+            EZeile(String(localized: "lock with \(Schutz.wort)"), gesichert: g.ist("sperre")) {
+                Schalter(String(localized: "Lock with \(Schutz.wort)"), an: model.einstellung(\.appLock, g, "sperre"))
             }
         }
     }
 }
 
-// MARK: - 07 erlaubnisse
+// MARK: - 07 permissions
 
 private struct ErlaubnisseSeite: View {
     @Environment(AppModel.self) private var model
@@ -666,11 +677,11 @@ private struct ErlaubnisseSeite: View {
     var body: some View {
         let e = model.erlaubnisse
         EinstellungsSeite(.erlaubnisse) {
-            SeitenAbschnitt("nötig")
+            SeitenAbschnitt(String(localized: "required"))
             ForEach(Erlaubnisse.Art.allCases.filter(\.noetig)) { zeile($0, e) }
-            SeitenAbschnitt("bei bedarf")
+            SeitenAbschnitt(String(localized: "when needed"))
             ForEach(Erlaubnisse.Art.allCases.filter { !$0.noetig }) { zeile($0, e) }
-            Taste("system-einstellungen", symbol: "arrow.up.forward.app") { Erlaubnisse.systemEinstellungen() }
+            Taste(String(localized: "system settings"), symbol: "arrow.up.forward.app") { Erlaubnisse.systemEinstellungen() }
                 .padding(.top, 18)
         }
         .task { await e.pruefen() }
@@ -683,7 +694,7 @@ private struct ErlaubnisseSeite: View {
                 Zustand(stand == .erlaubt ? .gruen : stand == .fehlt ? (art.noetig ? .signal : .gelb) : .ring,
                         stand.wort, tinte: stand == .fehlt)
                 if stand != .erlaubt {
-                    Button(stand == .offen && art != .liveActivities ? "erlauben" : "ändern") {
+                    Button(stand == .offen && art != .liveActivities ? "allow" : "change") {
                         Task { await e.anfragen(art) }
                     }
                     .buttonStyle(.textknopf)
@@ -693,7 +704,7 @@ private struct ErlaubnisseSeite: View {
     }
 }
 
-// MARK: - 08 erweitert
+// MARK: - 08 advanced
 
 private struct ErweitertSeite: View {
     @Environment(AppModel.self) private var model
@@ -704,12 +715,12 @@ private struct ErweitertSeite: View {
     var body: some View {
         EinstellungsSeite(.erweitert) {
             SeitenAbschnitt("connect")
-            Feld("adresse", platzhalter: "https://…", text: $connectURL, gesichert: g.ist("connect"),
+            Feld(String(localized: "address"), platzhalter: "https://…", text: $connectURL, gesichert: g.ist("connect"),
                  info: Erklaerung.connect)
-            EZeile("meldungen über connect", info: Erklaerung.meldungen, gesichert: g.ist("push")) {
+            EZeile(String(localized: "notices via connect"), info: Erklaerung.meldungen, gesichert: g.ist("push")) {
                 // on only with a server to send them: a switch that shows
                 // "on" without one would promise what does not happen
-                Schalter("Meldungen über Connect", an: Binding(
+                Schalter(String(localized: "Notices via Connect"), an: Binding(
                     get: { model.pushAn },
                     set: { model.settings.pushViaConnect = $0; g.melden("push") }
                 ))
@@ -718,7 +729,7 @@ private struct ErweitertSeite: View {
             if model.pushAn {
                 PushZeile()
             }
-            EZeile("brücke", info: Erklaerung.bruecke, gesichert: g.ist("bruecke")) {
+            EZeile(String(localized: "bridge"), info: Erklaerung.bruecke, gesichert: g.ist("bruecke")) {
                 BrueckenSchalter(g: g)
             }
 
@@ -749,11 +760,11 @@ private struct ErweitertSeite: View {
             .padding(.bottom, 6)
             .overlay(alignment: .bottom) { Linie() }
             if model.settings.relay == .custom {
-                Feld("relay-adresse", platzhalter: "https://…", text: $relayURL, gesichert: g.ist("relayurl"))
+                Feld(String(localized: "relay address"), platzhalter: "https://…", text: $relayURL, gesichert: g.ist("relayurl"))
             }
 
-            SeitenAbschnitt("dieses iphone")
-            EZeile("geräte-id") {
+            SeitenAbschnitt(String(localized: "this iphone"))
+            EZeile(String(localized: "device id")) {
                 Wert(String(model.core?.deviceId().prefix(8) ?? "–"), mono: true)
             }
         }
@@ -800,24 +811,25 @@ private struct PushZeile: View {
 
     private var stand: (Led.Farbe, String, String?) {
         switch model.pushStand {
-        case .angemeldet: (.gruen, "angemeldet", nil)
-        case .pcOffen: (.gelb, "pc nicht erreicht", nil)
-        case .nichtAngemeldet(let grund): (.gelb, "nicht angemeldet", grund)
-        case .abgelehnt(let grund): (.signal, "vom pc abgelehnt", grund)
+        case .angemeldet: (.gruen, String(localized: "registered"), nil)
+        case .pcOffen: (.gelb, String(localized: "pc not reached"), nil)
+        case .nichtAngemeldet(let grund): (.gelb, String(localized: "not registered"), grund)
+        case .abgelehnt(let grund): (.signal, String(localized: "refused by the pc"), grund)
         case .unbekannt:
-            model.settings.pushHandle == nil ? (.aus, "nicht angemeldet", nil) : (.gelb, "pc nicht erreicht", nil)
+            model.settings.pushHandle == nil ? (.aus, String(localized: "not registered"), nil)
+                : (.gelb, String(localized: "pc not reached"), nil)
         }
     }
 }
 
-/// The bridge switch (03 übertragung and 08 erweitert): on only while it
+/// The bridge switch (03 transfer and 08 advanced): on only while it
 /// can carry anything, that is with a Connect server known.
 private struct BrueckenSchalter: View {
     @Environment(AppModel.self) private var model
     let g: Gesichert
 
     var body: some View {
-        Schalter("Brücke", an: Binding(
+        Schalter(String(localized: "Bridge"), an: Binding(
             get: { model.settings.bridgeActive },
             set: { model.settings.bridgeEnabled = $0; g.melden("bruecke") }
         ))
@@ -846,7 +858,7 @@ private struct Feld: View {
             HStack(spacing: 10) {
                 Text(name).nvStil(.textName).foregroundStyle(T.ink)
                 if let info { InfoKnopf(name, info) }
-                if gesichert { Zustand(.gruen, "gesichert") }
+                if gesichert { Zustand(.gruen, String(localized: "saved")) }
             }
             TextField(platzhalter, text: $text)
                 .keyboardType(.URL)
@@ -862,7 +874,7 @@ private struct Feld: View {
     }
 }
 
-// MARK: - 09 lizenzen
+// MARK: - 09 licenses
 
 /// The licences of what is bundled besides NurVoice's own code: the fonts
 /// (OFL, with the full text from the bundle) and where the Rust libraries'
@@ -876,14 +888,14 @@ struct LizenzenView: View {
     var body: some View {
         EinstellungsSeite(.lizenzen) {
             SeitenAbschnitt("app")
-            EZeile("nurvoice") { Wert("GPL 3.0 oder neuer") }
-            SeitenAbschnitt("bibliotheken")
-            EZeile("rust-bibliotheken") { Wert("THIRD-PARTY-LICENSES.md", mono: true) }
-            SeitenAbschnitt("schriften")
+            EZeile("nurvoice") { Wert(String(localized: "GPL 3.0 or later")) }
+            SeitenAbschnitt(String(localized: "libraries"))
+            EZeile(String(localized: "rust libraries")) { Wert("THIRD-PARTY-LICENSES.md", mono: true) }
+            SeitenAbschnitt(String(localized: "fonts"))
             ForEach(["Archivo (200, 250, 300, 350, 450)", "Archivo Wide (560)", "Doto (700)"], id: \.self) { f in
                 EZeile(f) { Wert("OFL 1.1") }
             }
-            Text(ofl)
+            Text(verbatim: ofl)
                 .font(.footnote.monospaced())
                 .foregroundStyle(T.muted)
                 .textSelection(.enabled)
@@ -892,7 +904,7 @@ struct LizenzenView: View {
     }
 }
 
-// MARK: - 10 rückmeldung
+// MARK: - 10 feedback
 
 private struct RueckmeldungSeite: View {
     @Environment(AppModel.self) private var model
@@ -912,8 +924,8 @@ private struct RueckmeldungSeite: View {
             SeitenAbschnitt("version")
             EZeile("nurvoice") { Wert("\(SettingsView.version) (\(build))") }
             EZeile("ios") { Wert(UIDevice.current.systemVersion) }
-            EZeile("geräte-id") { Wert(String(model.core?.deviceId().prefix(8) ?? "–"), mono: true) }
-            Taste(kopiert ? "kopiert" : "infos kopieren", led: kopiert ? Led(.gruen) : nil, breit: true,
+            EZeile(String(localized: "device id")) { Wert(String(model.core?.deviceId().prefix(8) ?? "–"), mono: true) }
+            Taste(kopiert ? String(localized: "copied") : String(localized: "copy info"), led: kopiert ? Led(.gruen) : nil, breit: true,
                   quittiert: kopiert) {
                 UIPasteboard.general.string = infos
                 kopiert = true

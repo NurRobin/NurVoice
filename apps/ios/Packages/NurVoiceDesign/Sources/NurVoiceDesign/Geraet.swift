@@ -154,15 +154,15 @@ public struct Lampe: Sendable, Equatable, Identifiable {
 
     var wort: String {
         switch zustand {
-        case .aus: "aus"
-        case .an: "an"
-        case .wartet: "wartet"
-        case .fehler: "fehler"
+        case .aus: String(localized: "off")
+        case .an: String(localized: "on")
+        case .wartet: String(localized: "waiting")
+        case .fehler: String(localized: "error")
         }
     }
 }
 
-/// The modem's lamp row (STROM · KAMERA · CODE · LINK · GEPRÜFT): the lamps
+/// The modem's lamp row (power, camera, code, link, checked): the lamps
 /// light up one after the other and tell how far a connection got, without
 /// a sentence. `klein`: the row on "stand.", lamps 8 pt.
 public struct Lampenreihe: View {

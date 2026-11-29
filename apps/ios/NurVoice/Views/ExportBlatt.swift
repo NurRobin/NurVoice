@@ -2,7 +2,7 @@ import NurVoiceDesign
 import NurVoiceKit
 import SwiftUI
 
-/// "exportieren.": one recording as a file in the desktop's formats (text,
+/// "export.": one recording as a file in the desktop's formats (text,
 /// the note file as Markdown, SRT, WebVTT, JSON), with or without times
 /// where the format allows the choice, then the system's share sheet,
 /// which also saves to Files.
@@ -22,28 +22,28 @@ struct ExportBlatt: View {
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .overlay(alignment: .bottom) { Linie() }
-                    EZeile("mit zeitstempeln") {
+                    EZeile(String(localized: "with timestamps")) {
                         Toggle(isOn: format.zeitenWaehlbar ? $zeiten : .constant(true)) { EmptyView() }
                             .toggleStyle(.schalter)
                             .fixedSize()
                             .disabled(!format.zeitenWaehlbar)
-                            .accessibilityLabel("Mit Zeitstempeln")
+                            .accessibilityLabel("With timestamps")
                     }
                     Group {
                         if let datei {
                             ShareLink(item: datei) {
-                                TastenInhalt("teilen oder sichern", symbol: "square.and.arrow.up", breit: true)
+                                TastenInhalt(String(localized: "share or save"), symbol: "square.and.arrow.up", breit: true)
                             }
                             .buttonStyle(TasteStyle(.primary))
                         } else {
-                            Taste("teilen oder sichern", art: .primary, symbol: "square.and.arrow.up", breit: true) {}
+                            Taste(String(localized: "share or save"), art: .primary, symbol: "square.and.arrow.up", breit: true) {}
                                 .disabled(true)
                         }
                     }
                     .padding(.top, 18)
                     Beschriftung(Export.dateiname(note, format))
                         .padding(.top, 10)
-                        .accessibilityLabel("Datei \(Export.dateiname(note, format))")
+                        .accessibilityLabel("File \(Export.dateiname(note, format))")
                 }
                 .padding(.horizontal, T.Raum.rand)
                 .padding(.top, 8)
@@ -51,7 +51,7 @@ struct ExportBlatt: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .background(T.paper)
-            .navigationTitle("exportieren.")
+            .navigationTitle("export.")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

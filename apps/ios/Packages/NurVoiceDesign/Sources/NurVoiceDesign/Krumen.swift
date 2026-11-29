@@ -53,7 +53,7 @@ public struct Brotkrumen: View {
                     .padding(.vertical, -14)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Zurück zu \(k.text)")
+            .accessibilityLabel("Back to \(k.text)")
         } else {
             Beschriftung(k.text)
         }
@@ -99,9 +99,9 @@ struct KrumenFluss: Layout {
 
 #Preview("Krumen") {
     VStack(alignment: .leading, spacing: 20) {
-        Brotkrumen([Krume("sammlung") {}, Krume("stand") {}, Krume("werkstatt-pc")])
-        Brotkrumen([Krume("einstellungen") {}, Krume("08 erweitert")])
-        Brotkrumen([Krume("sammlung") {}, Krume("schnipsel"), Krume("18. nov, 23:29"), Krume("0:21")])
+        Brotkrumen([Krume("collection") {}, Krume("status") {}, Krume("werkstatt-pc")])
+        Brotkrumen([Krume("settings") {}, Krume("08 advanced")])
+        Brotkrumen([Krume("collection") {}, Krume("snippet"), Krume("18. nov, 23:29"), Krume("0:21")])
     }
     .padding()
     .frame(width: 320)

@@ -79,8 +79,8 @@ private func waitTime(_ d: ActivationPacer.Decision) -> Double? {
         let p = PushPayload(userInfo: ["aps": ["content-available": 1], "nv": ["kind": "background"]])
         #expect(p.kind == "background")
         #expect(p.alert == nil)
-        #expect(PushAlert.transcriptReady.title(recording: "Einkauf") == "Transkript fertig: Einkauf")
-        #expect(PushAlert.syncConflict.title(recording: "x") == "Abgleich-Konflikt")
+        #expect(PushAlert.transcriptReady.title(recording: "Einkauf") == "Transcript ready: Einkauf")
+        #expect(PushAlert.syncConflict.title(recording: "x") == "Sync conflict")
     }
 
     @Test func noticeIndexIsCapped() throws {
@@ -108,7 +108,7 @@ private func waitTime(_ d: ActivationPacer.Decision) -> Double? {
             .appendingPathComponent(UUID().uuidString).appendingPathComponent(RecorderStatus.fileName)
         #expect(RecorderStatus.read(from: url) == .idle)
         var s = RecorderStatus(recording: true, kind: .meeting, clockStartMs: 1_000, openItems: 2,
-                               latest: "Wartet am PC", updatedMs: 5)
+                               latest: "Waiting at the PC", updatedMs: 5)
         #expect(try s.write(to: url))
         #expect(RecorderStatus.read(from: url) == s)
         s.updatedMs = 9
