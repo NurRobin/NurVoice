@@ -41,5 +41,15 @@ import Testing
         #expect(Spulereignis.ziel(3_000, um: -5, dauer: dauer) == 0)
         #expect(Spulereignis.ziel(58_000, um: 10, dauer: dauer) == 60_000)
         #expect(Spulereignis.ziel(10_000, um: 1, dauer: dauer) == 11_000)
+        #expect(Spulereignis.ziel(500, um: 3, schrittMs: 100, dauer: 2_000) == 800)
+        #expect(Spulereignis.ziel(1_900, um: 5, schrittMs: 100, dauer: 2_000) == 2_000)
+    }
+
+    @Test func shortRecordingsGetFinerDetents() {
+        #expect(Spulereignis.schritt(dauer: 2_000) == 100)
+        #expect(Spulereignis.schritt(dauer: 9_000) == 300)
+        #expect(Spulereignis.schritt(dauer: 30_000) == 1_000)
+        #expect(Spulereignis.schritt(dauer: 3_600_000) == 1_000)
+        #expect(Spulereignis.schritt(dauer: 0) == 100)
     }
 }

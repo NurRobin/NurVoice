@@ -874,7 +874,7 @@ private struct PlayerBar: View {
     static let klein: CGFloat = 30
     static let zeile: CGFloat = 44
     static let luft: CGFloat = 10
-    /// Degrees per second of the recording: one detent is one second.
+    /// Degrees per detent.
     static let grad: Double = 24
 
     var body: some View {
@@ -964,12 +964,18 @@ private struct PlayerBar: View {
         reduceMotion ? (scheibe > 0.5 ? 1 : 0) : scheibe
     }
 
-    private var winkel: Double { Double(player.positionMs) / 1000 * Self.grad }
-    private var markenWinkel: [Double] { markers.map { -Double($0.atMs) / 1000 * Self.grad } }
+    /// Milliseconds per detent: one second, finer for short recordings.
+    private var schrittMs: UInt64 { Spulereignis.schritt(dauer: player.durationMs) }
+    private var winkel: Double { Double(player.positionMs) / Double(schrittMs) * Self.grad }
+    private var markenWinkel: [Double] { markers.map { -Double($0.atMs) / Double(schrittMs) * Self.grad } }
 
+    /// The audio in detents instead of seconds, so the picture on the
+    /// platter turns with the wheel also when a detent is shorter.
     private var spur: Tonspur {
-        Tonspur(art: .player, jetzt: Double(player.positionMs) / 1000, dauer: Double(player.durationMs) / 1000,
-                werte: player.wellen, rate: player.wellenRate, marken: markers.map { Double($0.atMs) / 1000 })
+        let k = 1000 / Double(schrittMs)
+        return Tonspur(art: .player, jetzt: Double(player.positionMs) / 1000 * k,
+                       dauer: Double(player.durationMs) / 1000 * k, werte: player.wellen,
+                       rate: player.wellenRate / k, marken: markers.map { Double($0.atMs) / 1000 * k })
     }
 
     @ViewBuilder
@@ -978,13 +984,13 @@ private struct PlayerBar: View {
         let d = Self.klein + (Self.gross - Self.klein) * p
         Group {
             if p >= 1 {
-                // one second per detent: the disc stands at the playhead, a
-                // mark's notch reaches the pointer at its time
+                // one detent per `schrittMs`: the disc stands at the playhead,
+                // a mark's notch reaches the pointer at its time
                 JogRad(laeuft: player.isPlaying, beschriftung: String(localized: "Jog wheel"),
                        wert: Anzeige.gesprochen(sekunden: Int(player.positionMs / 1000)),
                        anzeige: winkel, marken: markenWinkel, spur: spur) { n, _ in
                     let von = player.positionMs
-                    let bis = Spulereignis.ziel(von, um: n, dauer: player.durationMs)
+                    let bis = Spulereignis.ziel(von, um: n, schrittMs: schrittMs, dauer: player.durationMs)
                     player.seek(toMs: bis)
                     return PlayerBar.haptik(von, bis, player: player, markers: markers) ?? .tick
                 } tippen: {
