@@ -177,7 +177,8 @@ enum ScheibenZeichnung {
         while dt < bis {
             let t = rec ? spur.jetzt - dt : spur.jetzt + dt
             if let p = spur.pegel(t, st) {
-                let rr = radius(dt), h = max(0.5, p * rr * CGFloat(1 - q) * 0.44)
+                // the outer turns are wide: keep a loud bar inside the rim
+                let rr = radius(dt), h = max(0.5, p * min(rr * CGFloat(1 - q) * 0.44, r * 0.95 - rr))
                 let g = winkel(dt)
                 balken.dazu(sicht(dt)) { pfad in strahl(&pfad, c, g, rr - h, rr + h) }
             }

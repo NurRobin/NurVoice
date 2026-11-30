@@ -28,7 +28,21 @@ public enum Spulereignis: Equatable, Sendable {
 
     /// Moves `position` by `sekunden`, clamped to `0...dauer`.
     public static func ziel(_ position: UInt64, um sekunden: Int, dauer: UInt64) -> UInt64 {
-        let t = Int64(position) + Int64(sekunden) * 1000
+        ziel(position, um: sekunden, schrittMs: 1000, dauer: dauer)
+    }
+
+    /// Moves `position` by `schritte` detents of `schrittMs`, clamped to `0...dauer`.
+    public static func ziel(_ position: UInt64, um schritte: Int, schrittMs: UInt64, dauer: UInt64) -> UInt64 {
+        let t = Int64(position) + Int64(schritte) * Int64(schrittMs)
         return UInt64(max(0, min(Int64(dauer), t)))
+    }
+
+    /// Milliseconds per detent of the jog wheel: one second for recordings
+    /// of 30 s and more; shorter ones spread over about two turns
+    /// (30 detents), in steps of 50 ms and at least 100 ms, so a short
+    /// snippet does not end after two detents.
+    public static func schritt(dauer: UInt64) -> UInt64 {
+        let roh = (dauer / 30 + 49) / 50 * 50
+        return min(1000, max(100, roh))
     }
 }
