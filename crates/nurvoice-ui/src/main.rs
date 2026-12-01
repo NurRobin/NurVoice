@@ -3124,9 +3124,17 @@ fn main() {
             ui.set_d_notiz(notiz.into());
         }
     }
-    ui.run().unwrap();
+    // The loop also ends with an error when the display goes away under the
+    // window (logout, shutdown, a compositor restart: "Broken pipe" on the
+    // Wayland socket). That ends the session, it is no fault of the app, so
+    // it leaves a line in the log instead of a crash report.
+    let lief = ui.run();
     let mut st = s.borrow_mut();
     stop(&ui, &mut st);
+    if let Err(e) = lief {
+        eprintln!("window system gone, quitting: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
