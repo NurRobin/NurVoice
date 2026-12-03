@@ -2,6 +2,14 @@
 
 All notable changes to NurVoice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Desktop**: a long dictation is transcribed once; the queue no longer picked it up a second time in the moment between pasting the text and storing it, which cost a whole second transcription and left a second version.
+- **Desktop**: the speech model stays loaded while a dictation is held longer than the idle time (two minutes), instead of being unloaded and loaded again on release.
+- **Windows and Linux**: the log names the graphics card Whisper uses through Vulkan, and the ones it leaves out.
+
 ## [0.1.0] - 2026-11-28
 
 The first public version. Linux is the supported platform, Windows is experimental, and the iPhone app is built from source for now.
@@ -71,4 +79,5 @@ The first public version. Linux is the supported platform, Windows is experiment
 - macOS and Android are not supported.
 - The Linux packages need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, current Arch and Fedora).
 
+[Unreleased]: https://github.com/NurRobin/NurVoice/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/NurRobin/NurVoice/releases/tag/v0.1.0

@@ -17,10 +17,32 @@ impl Whisper {
     pub fn load(model: &Path, use_gpu: bool) -> Result<Self> {
         let mut cp = WhisperContextParameters::default();
         cp.use_gpu(use_gpu).flash_attn(use_gpu);
+        #[cfg(feature = "vulkan")]
+        let device = cp.gpu_device;
         let ctx = WhisperContext::new_with_params(model, cp)
             .with_context(|| format!("loading whisper model {}", model.display()))?;
         let on_gpu = use_gpu && cfg!(any(feature = "cuda", feature = "vulkan"));
+        #[cfg(feature = "vulkan")]
+        if on_gpu {
+            log_vulkan_devices(device);
+        }
         Ok(Self { ctx, on_gpu })
+    }
+}
+
+/// One line naming the Vulkan device Whisper runs on, and the others it saw
+/// (ggml lists discrete cards before integrated ones). whisper.cpp says the
+/// same only at a level the log filter drops.
+#[cfg(feature = "vulkan")]
+fn log_vulkan_devices(used: i32) {
+    let devices = whisper_rs::vulkan::list_devices();
+    let mb = |b: usize| b / (1024 * 1024);
+    match devices.iter().find(|d| d.id == used) {
+        Some(d) => log::info!("whisper on vulkan device {}: {} ({} MB, {} MB free)", d.id, d.name, mb(d.vram.total), mb(d.vram.free)),
+        None => log::warn!("whisper: no vulkan device {used}, ggml found {}", devices.len()),
+    }
+    for d in devices.iter().filter(|d| d.id != used) {
+        log::info!("vulkan device {} not used: {} ({} MB)", d.id, d.name, mb(d.vram.total));
     }
 }
 

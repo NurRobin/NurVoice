@@ -56,6 +56,7 @@ cargo clippy --workspace --exclude nurvoice-asr -- -D warnings
 | `tests/ui-pages.sh` | screenshots of every page, settings page and assistant step in English and German, at the app's own and its smallest size |
 | `tests/first-start.sh` | first start without a model, without keyboard access and without NVIDIA: daemon status, choice of the transcription build, screenshots |
 | `tests/e2e-onnx.sh`, `tests/e2e-gpu-idle.sh`, `tests/e2e-spool.sh` | ONNX models, a long note waiting for an idle GPU, recordings surviving a kill |
+| `tests/e2e-dictation-once.sh` | a dictation is transcribed once and keeps its model while held |
 | `tests/e2e-tray.sh`, `tests/pill-check.sh`, `tests/ui-start.sh`, `tests/ui-playback.sh` | tray icon, recording pill, app start and playback |
 | `tests/update-check.sh`, `tests/appimage-update.sh` | update lookup and the self-replacing AppImage |
 | `tests/windows-setup.sh`, `tests/windows-update.sh` | the Windows setup and its update under Wine |
