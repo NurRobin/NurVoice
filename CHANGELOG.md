@@ -9,6 +9,7 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 - **Desktop**: a long dictation is transcribed once; the queue no longer picked it up a second time in the moment between pasting the text and storing it, which cost a whole second transcription and left a second version.
 - **Desktop**: the speech model stays loaded while a dictation is held longer than the idle time (two minutes), instead of being unloaded and loaded again on release.
 - **Windows and Linux**: the log names the graphics card Whisper uses through Vulkan, and the ones it leaves out.
+- **Desktop**: logging out, shutting down or restarting the compositor no longer leaves a crash report of the app behind; it quits quietly when the window system goes away under it.
 
 ## [0.1.0] - 2026-11-28
 

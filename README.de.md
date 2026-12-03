@@ -15,7 +15,7 @@
   <img src="docs/media/hero-light.webp" width="880" alt="Strg+Meta+Leertaste wird gehalten: eine kleine Pille zeigt den Mikrofonpegel, dann drei Punkte, dann PASTED, und der Satz erscheint im Textfeld. Danach nimmt ein iPhone eine Notiz auf, sie wandert zum PC und öffnet sich dort als Transkript mit KI-Zusammenfassung." />
 </picture>
 
-[Herunterladen](https://github.com/NurRobin/NurVoice/releases/latest) · [Installieren](#installieren) · [iPhone](#iphone) · [Selbst hosten](#selbst-hosten) · [Datenschutz](#was-deinen-rechner-verlässt) · [Sicherheit](docs/security.md) · [Datenschutzerklärung](docs/privacy.de.md) · [Changelog](CHANGELOG.md)
+[Herunterladen](https://github.com/NurRobin/NurVoice/releases/latest) · [Installieren](#installieren) · [iPhone](#iphone) · [Selbst hosten](#selbst-hosten) · [Datenschutz](#was-deinen-rechner-verlässt) · [Sicherheit](docs/security.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
