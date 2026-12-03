@@ -15,7 +15,7 @@
   <img src="docs/media/hero-light.webp" width="880" alt="Holding Ctrl+Meta+Space: a small pill shows the microphone level, then three dots, then PASTED, and the sentence appears in the text field. Then an iPhone records a note, it travels to the PC and opens there as a transcript with an AI summary." />
 </picture>
 
-[Download](https://github.com/NurRobin/NurVoice/releases/latest) · [Install](#install) · [iPhone](#iphone) · [Self-hosting](#self-hosting) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Privacy policy](docs/privacy.md) · [Changelog](CHANGELOG.md)
+[Download](https://github.com/NurRobin/NurVoice/releases/latest) · [Install](#install) · [iPhone](#iphone) · [Self-hosting](#self-hosting) · [Privacy](#what-leaves-your-computer) · [Security](docs/security.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
