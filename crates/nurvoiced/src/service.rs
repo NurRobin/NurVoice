@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -52,6 +52,9 @@ pub enum Ev {
     /// A new version with these parameters, by another model if given.
     Retranscribe(i64, AsrParams, Option<ChildSpec>),
     JobDone { id: i64, short: bool, result: Result<String, String> },
+    /// The transcript of dictation `id`, whose text went out before it was
+    /// stored, is in the archive now (or failed to get there).
+    DictationFiled(i64),
     /// AI notes again for the newest transcript (the user asked for it).
     Resummarize(i64),
     /// The AI worker finished a recording; the error is already in the archive.
@@ -532,6 +535,9 @@ struct Worker {
     /// The dictation's text went to the control loop already; what follows
     /// (storing the transcript) no longer decides its JobDone.
     delivered: bool,
+    /// A dictation is being recorded: the model it was loaded for stays
+    /// loaded however long the user speaks (the control loop sets it).
+    dictating: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -594,7 +600,9 @@ impl Worker {
                 match jobs.recv_timeout(unload_after) {
                     Ok(j) => j,
                     Err(RecvTimeoutError::Timeout) => {
-                        self.unload(&format!("after {unload_after:?} idle"));
+                        if !self.dictating.load(Ordering::Relaxed) {
+                            self.unload(&format!("after {unload_after:?} idle"));
+                        }
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -632,6 +640,7 @@ impl Worker {
                             log::error!("transcript of schnipsel {id} not stored: {e:#}");
                             let _ = self.archive.set_status(id, Status::Failed);
                         }
+                        let _ = self.events.send(Ev::DictationFiled(id));
                         continue;
                     }
                     let result = match result {
@@ -771,6 +780,10 @@ impl Worker {
             // the dictation waits for the text; the archive can have it a moment later
             let _ = self.events.send(Ev::JobDone { id, short, result: Ok(text.clone()) });
             self.delivered = true;
+            // tests/e2e-dictation-once.sh widens the gap before the row is filed
+            if let Some(ms) = std::env::var("NURVOICE_TEST_FILING_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
+                thread::sleep(Duration::from_millis(ms));
+            }
         }
         self.archive.add_transcript(id, &model, params, &raw, &text)?;
         log::info!("transcribed {id} ({:.1} s audio) in {:.2?}", samples.len() as f32 / RATE as f32, raw.elapsed);
@@ -1114,6 +1127,12 @@ pub struct Service {
     tapped: Option<(Recording, Instant)>,
     /// Dictations sent to the worker whose result has not come back yet.
     short_pending: usize,
+    /// Dictations whose text went out while their transcript is still on
+    /// its way into the archive, where the row waits as queued meanwhile:
+    /// the queue passes them over, or it would transcribe them again.
+    filing: HashSet<i64>,
+    /// Tells the worker a dictation is being recorded (see `Worker::dictating`).
+    dictating: Arc<AtomicBool>,
     overlay: Box<dyn OverlaySink>,
     /// virtual keyboard for `snippet_paste`; None when pasting is off
     paster: Option<Arc<Mutex<Box<dyn Paster>>>>,
@@ -1181,6 +1200,7 @@ impl Service {
         let status = hub.status_handle();
         let (jobs_tx, jobs_rx) = channel();
         let long_job = AbortSignal::default();
+        let dictating = Arc::new(AtomicBool::new(false));
         let events_for_notes = events.clone();
         let events_for_paste = events.clone();
         // before anything records: what an earlier run left in the spool
@@ -1207,6 +1227,7 @@ impl Service {
             hub: hub.clone(),
             long_job: long_job.clone(),
             delivered: false,
+            dictating: dictating.clone(),
         };
         thread::Builder::new().name("asr".into()).spawn(move || worker.run(jobs_rx))?;
         let notes_events = events_for_notes;
@@ -1247,6 +1268,8 @@ impl Service {
             mic_test: None,
             tapped: None,
             short_pending: 0,
+            filing: HashSet::new(),
+            dictating,
             overlay: platform.overlay,
             paster: platform.paster.map(|p| Arc::new(Mutex::new(p))),
             events: events_for_paste,
@@ -1502,6 +1525,7 @@ impl Service {
     pub fn run(mut self, events: Receiver<Ev>) -> Result<()> {
         self.prune_if_due();
         loop {
+            self.dictating.store(self.short.is_some(), Ordering::Relaxed);
             self.schedule();
             self.publish_status();
             let wake = match (self.next_sample, self.tapped.as_ref().map(|(_, until)| *until)) {
@@ -1604,6 +1628,9 @@ impl Service {
                 // counts as a running queued job so the scheduler does not start a second one
                 self.queued_running.get_or_insert(id);
             }
+            Ev::DictationFiled(id) => {
+                self.filing.remove(&id);
+            }
             Ev::Resummarize(id) => {
                 if self.notes.is_none() {
                     log::warn!("resummarize {id}: AI notes are off");
@@ -1638,6 +1665,9 @@ impl Service {
                 // the pasted sound tells the text is ready to paste
                 self.cue(if copy { Some(Sound::Pasted) } else { result_sound(short, &result, waited_for) });
                 if short {
+                    if result.is_ok() && id != 0 {
+                        self.filing.insert(id);
+                    }
                     self.short_pending = self.short_pending.saturating_sub(1);
                     let remote = match self.dictation_replies.pop_front() {
                         Some(Some(phone)) => {
@@ -2252,6 +2282,10 @@ impl Service {
             self.idle_since = None;
             return;
         };
+        // a dictation still being filed: it was transcribed, DictationFiled comes next
+        if self.filing.contains(&id) {
+            return;
+        }
         let forced = self.force_all || self.forced.contains(&id);
         if forced || self.batch || self.gpu_idle_long_enough() {
             if !forced {
