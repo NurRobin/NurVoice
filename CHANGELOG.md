@@ -2,6 +2,12 @@
 
 All notable changes to NurVoice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Desktop**: logging out, shutting down or restarting the compositor no longer leaves a crash report of the app behind; it quits quietly when the window system goes away under it.
+
 ## [0.1.0] - 2026-11-28
 
 The first public version. Linux is the supported platform, Windows is experimental, and the iPhone app is built from source for now.
@@ -71,4 +77,5 @@ The first public version. Linux is the supported platform, Windows is experiment
 - macOS and Android are not supported.
 - The Linux packages need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, current Arch and Fedora).
 
+[Unreleased]: https://github.com/NurRobin/NurVoice/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/NurRobin/NurVoice/releases/tag/v0.1.0
