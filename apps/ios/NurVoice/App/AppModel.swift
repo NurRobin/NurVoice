@@ -1,4 +1,5 @@
 import Foundation
+import NurVoiceDesign
 import NurVoiceKit
 import Observation
 import UIKit
@@ -39,6 +40,9 @@ final class AppModel {
     /// Bytes of running uploads as the session reports them, by item
     /// (sent, expected); the core hears of an upload only when it ends.
     private(set) var hochgeladen: [Int64: (UInt64, UInt64)] = [:]
+    /// Uploads this app runs itself (`uploadNow`, the only way over iroh):
+    /// no byte count there, so the cloud pulses from the real start.
+    private(set) var vordergrundUploads = ForegroundUploads()
     /// Audio downloads of the background session, by hash (0…1).
     private(set) var audioGeladen: [String: Double] = [:]
     /// The registration for pushes via Connect, as far as known.
@@ -95,6 +99,12 @@ final class AppModel {
     /// Microphone, notifications and the rest; the settings badge counts
     /// only these.
     let erlaubnisse = Erlaubnisse()
+    /// The level track of the running or last recording for the disc. Here,
+    /// not in a view, so it goes on while the app is in the background and
+    /// stands on the disc again after a restart.
+    let pegel = PegelSammler(kapazitaet: LevelTrace.capacity)
+    @ObservationIgnored let spurSchreiber = SpurSchreiber(
+        url: AppGroup.stateDirectory.appendingPathComponent(LevelTrace.fileName))
     @ObservationIgnored private(set) var push: PushService!
     @ObservationIgnored private var started = false
     /// The pump that is running, and whether another call came meanwhile.
@@ -130,7 +140,8 @@ final class AppModel {
         settings = AppSettings().mitStandardServer()
         let box = CoreBox()
         self.box = box
-        recorder = RecordingController(store: JournalStore(root: AppGroup.recordingsDirectory), box: box)
+        recorder = RecordingController(store: JournalStore(root: AppGroup.recordingsDirectory), box: box,
+                                       ergebnisDatei: AppGroup.stateDirectory.appendingPathComponent(LastResult.fileName))
         radioMic = RadioMicController(box: box)
         secondMic = SecondMicLinker(box: box,
                                     url: AppGroup.stateDirectory.appendingPathComponent(SecondMic.Pending.fileName))
@@ -175,6 +186,61 @@ final class AppModel {
         status.onChange = { s in AppModel.shared.watch.send(s) }
         watch.onFile = { Task { @MainActor in AppModel.shared.importShared() } }
         watch.onCommand = { cmd in await AppModel.shared.watchCommand(cmd) }
+        // the track of the last recording stands on the disc from the first frame
+        recorder.onStopped = { j, ms in await AppModel.shared.spurAbschliessen(j, recordedMs: ms) }
+        if let t = LevelTrace.load(from: spurSchreiber.url) {
+            pegel.stelleHer(werte: t.levels, herkunft: t.journal, laengeMs: t.lengthMs, marken: t.marks)
+        }
+    }
+
+    // MARK: level track of the disc
+
+    /// The recording stopped: its track is completed from the segments if the
+    /// collection missed time (the stop came from the background, from a
+    /// Live Activity, the watch or a shortcut), stands on the disc and is kept
+    /// on disk. Runs before the handover, which removes the segment folder.
+    /// A stop without a result card (second microphone) keeps nothing.
+    func spurAbschliessen(_ j: RecordingJournal, recordedMs ms: UInt64) async {
+        guard recorder.zuletzt?.journal == j.id else { return spurVerwerfen() }
+        if pegel.herkunft != j.id {
+            // the recording began without the app on screen (CarPlay, a shortcut): nothing was collected
+            pegel.beginne(herkunft: j.id)
+            pegel.fuelleLeereBis(laengeMs: ms, binMs: LevelTrace.binMs)
+        }
+        if pegel.luecke || LevelTrace.hasGap(collectedMs: pegel.laengeMs, recordedMs: ms) {
+            await spurNachrechnen(j, recordedMs: ms, nurLaufend: false)
+        }
+        guard pegel.herkunft == j.id else { return }
+        pegel.schliesse(laengeMs: ms)
+        spurSichern()
+    }
+
+    /// Rebuilds the track of a recording from its segment files, off the main
+    /// thread, and completes it with what was collected live (per bin the
+    /// louder; what cannot be read changes nothing). `nurLaufend`: a rebuild
+    /// that comes in after the recording was closed is dropped.
+    func spurNachrechnen(_ j: RecordingJournal, recordedMs ms: UInt64, nurLaufend: Bool = true) async {
+        let marke = pegel.gesamt
+        let vorher = pegel.werte
+        let ordner = recorder.segmentFolder(for: j.id)
+        let alt = await Task.detached(priority: .utility) {
+            PegelRechner.spur(journal: j, folder: ordner, recordedMs: ms)
+        }.value
+        // gone, closed or another recording meanwhile
+        guard pegel.herkunft == j.id, !nurLaufend || pegel.laeuft, let alt else { return }
+        pegel.ersetze(durch: LevelTrace.merged(recomputed: alt, live: vorher,
+                                               newer: pegel.neueste(pegel.gesamt - marke)))
+    }
+
+    /// Writes the track so far (about 1.2 KB), in the order it was asked for.
+    func spurSichern() {
+        guard let id = pegel.herkunft, !pegel.werte.isEmpty else { return }
+        spurSchreiber.sichere(LevelTrace(journal: id, lengthMs: pegel.laengeMs, levels: pegel.werte, marks: pegel.marken))
+    }
+
+    func spurVerwerfen() {
+        pegel.leeren()
+        spurSchreiber.loesche()
     }
 
     /// Opens the core and connects everything. Called once at launch,
@@ -210,6 +276,8 @@ final class AppModel {
         network.start()
         watch.activate()
         lock.lockIfEnabled()
+        // the result card of the last run, if its recording is still there
+        if let core { recorder.stelleErgebnisWiederHer { Self.recordingIsValid($0, in: core) } }
         reloadAll()
         observeRecorder()
         Task {
@@ -261,6 +329,8 @@ final class AppModel {
         reloadRecordings()
         reloadQueue()
         guard let core else { return }
+        // trash, deletion or a tombstone from the sync took the shown recording
+        recorder.pruefeErgebnis { Self.recordingIsValid($0, in: core) }
         nodes = (try? core.pairedNodes()) ?? []
         adoptConnectServer()
         conflicts = (try? core.conflicts()) ?? []
@@ -276,6 +346,19 @@ final class AppModel {
     private func adoptConnectServer() {
         let c = AppSettings.normalizedURL(nodes.first(where: \.active)?.connectUrl) ?? BuildConfig.connectURL
         if c != settings.fallbackConnectURL { settings.fallbackConnectURL = c }
+    }
+
+    /// Whether a recording is in the archive and not in the trash. A read
+    /// that fails for another reason does not count as gone.
+    private static func recordingIsValid(_ id: String, in core: NurVoiceCore) -> Bool {
+        do {
+            guard let d = try core.recording(id: id) else { return false }
+            return !d.summary.deleted
+        } catch MobileError.NotFound {
+            return false
+        } catch {
+            return true
+        }
     }
 
     func reloadRecordings() {
@@ -488,16 +571,37 @@ final class AppModel {
         hochgeladen = hochgeladen.filter { id, _ in
             items.contains { $0.id == id && $0.stage.key.isOpen && $0.stage.key <= .uploading }
         }
-        guard !hochgeladen.isEmpty else { return items }
+        vordergrundUploads.keepOnly(waiting: items.map { ($0.id, $0.stage.key) })
+        guard !hochgeladen.isEmpty || !vordergrundUploads.ids.isEmpty else { return items }
         return items.map { item in
-            guard let (sent, expected) = hochgeladen[item.id], expected > 0, sent > 0 else { return item }
             var i = item
-            i.stage = .uploading
-            i.retryAtMs = nil
-            i.sent = UInt64(Double(i.size) * min(1, Double(sent) / Double(expected)))
+            if vordergrundUploads.shownStage(of: item.id, item.stage.key) != item.stage.key {
+                // the core has it as uploading only once its call runs; the
+                // app knows the run from the start, and has no bytes
+                i.stage = .uploading
+                i.retryAtMs = nil
+            }
+            if let (sent, expected) = hochgeladen[item.id], expected > 0, sent > 0 {
+                i.stage = .uploading
+                i.retryAtMs = nil
+                i.sent = UInt64(Double(i.size) * min(1, Double(sent) / Double(expected)))
+            }
             return i
         }
     }
+
+    /// `core.uploadNow` with the run visible from its real start and gone
+    /// on end, error and cancel alike.
+    private func uploadImVordergrund(_ item: Int64, core: NurVoiceCore) async throws {
+        vordergrundUploads.begin(item)
+        reloadQueue()
+        defer {
+            vordergrundUploads.end(item)
+            reloadQueue()
+        }
+        _ = try await core.uploadNow(item: item)
+    }
+
     private func updateActivity(for item: QueueItem) {
         guard recorder.activity.isActive, !recorder.isRecording, recorder.handedOver.first == item.recording else { return }
         switch item.stage {
@@ -527,7 +631,7 @@ final class AppModel {
             defer { UIApplication.shared.endBackgroundTask(task) }
             for item in items {
                 // a failure leaves the item for the background session below
-                _ = try? await core.uploadNow(item: item.id)
+                try? await uploadImVordergrund(item.id, core: core)
             }
             // uploads that failed, and the result long polls of those that worked
             await pump()
@@ -555,6 +659,7 @@ final class AppModel {
         perform { _ = try $0.cancel(item: item.id) }
         Task { await transfers.cancel(item: item.id) }
         hochgeladen[item.id] = nil
+        vordergrundUploads.end(item.id)
         abgebrochen = item.id
         abgebrochenTask?.cancel()
         abgebrochenTask = Task {
@@ -610,8 +715,7 @@ final class AppModel {
     func uploadNow(_ item: QueueItem) async {
         guard let core else { return }
         do {
-            _ = try await core.uploadNow(item: item.id)
-            reloadQueue()
+            try await uploadImVordergrund(item.id, core: core)
             let outcome = try await core.pollResult(item: item.id, waitS: 55)
             handle(outcome)
         } catch {
@@ -924,6 +1028,23 @@ extension AppModel {
         if let z = sample.zuletzt, recorder.zuletzt == nil { recorder.showSample(zuletzt: z) }
     }
 
+    /// The scene `stadiumAblauf`: steps through `SampleData.film` after a
+    /// short wait, so a video that starts with the launch catches every step.
+    private func spieleFilm() {
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            for (i, stufe) in SampleData.film.enumerated() {
+                SampleData.filmSchritt = i
+                if i == 1 {
+                    recorder.stopSample()
+                    pegel.schliesse(laengeMs: recorder.zuletzt?.recordedMs ?? 0)
+                }
+                reloadAll()
+                try? await Task.sleep(for: .seconds(stufe.sekunden))
+            }
+        }
+    }
+
     /// Selects the tab, path and sheet of a scene once at launch.
     func openSample(_ sample: SampleData) {
         showSample(sample)
@@ -960,6 +1081,7 @@ extension AppModel {
             settingsPath = [.seite(.erweitert)]
         default: tab = .record
         }
+        if sample == .stadiumAblauf { spieleFilm() }
         if sample == .pcfertig || sample == .detailvorab {
             // the PC's transcript "arrives" while the screen is open
             Task {

@@ -331,6 +331,15 @@ async fn background_transfers_bring_the_transcript() {
     assert_eq!(shown.segments[1].start_ms, 1000);
     assert_eq!(d.markers[0].at_ms, 500);
     assert_eq!(d.summary.transcript_model.as_deref(), Some("fake-large"));
+    // Das PC-Ergebnis hat die Sperre vor der Vorschau erreicht.
+    assert!(
+        core.add_preview_transcript(rec.clone(), "zu spät".into(), vec![], None)
+            .unwrap()
+            .is_none()
+    );
+    let after_late_preview = core.recording(rec.clone()).unwrap().unwrap();
+    assert_eq!(after_late_preview.transcripts.len(), 2);
+    assert_eq!(after_late_preview.transcript.unwrap().model, "fake-large");
     // the transcript's uid comes from the job, as on the node
     let job = Uid::parse(&items[0].job).unwrap();
     assert_eq!(
@@ -1053,7 +1062,10 @@ async fn unreachable_node_and_bridge_fallback() {
             },
         )
         .unwrap();
-    assert_eq!(out.item.unwrap().stage, QueueStage::Waiting);
+    let mailbox_item = out.item.unwrap();
+    assert_eq!(mailbox_item.stage, QueueStage::Waiting);
+    assert!(!mailbox_item.node_confirmed);
+    assert_eq!(mailbox_item.failure_origin, None);
     let wait = &out.follow_up[0];
     assert_eq!(wait.purpose, TransferPurpose::BridgeResult);
 
@@ -1109,6 +1121,26 @@ async fn unreachable_node_and_bridge_fallback() {
         assert_eq!(stage(), QueueStage::Waiting);
         assert_eq!(out.follow_up.len(), 1, "{out:?}");
     }
+
+    let failed_json = serde_json::json!({
+        "id": it.job, "state": "failed", "class": "own", "created_ms": 1,
+        "started_ms": 2, "finished_ms": 3
+    })
+    .to_string();
+    let failed =
+        bridge::seal_result(&node_key, &reply_key, &it.job, failed_json.as_bytes()).unwrap();
+    let failed_item = deliver(failed).unwrap().item.unwrap();
+    assert!(failed_item.node_confirmed);
+    assert_eq!(failed_item.failure_origin, Some(FailureOrigin::NodeJob));
+    let retried = core.retry(it.id).unwrap();
+    assert!(!retried.node_confirmed);
+    assert_eq!(retried.failure_origin, None);
+    let uploaded = core
+        .transfer_finished(t.transfer_id.clone(), answer(201, ""))
+        .unwrap()
+        .item
+        .unwrap();
+    assert!(!uploaded.node_confirmed);
 
     // the node's side seals the finished job; it goes where the app waits
     let job: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&it.job)).unwrap();
@@ -1678,7 +1710,9 @@ fn one_take(core: &Arc<NurVoiceCore>, inbox: &std::path::Path, text: &str) -> Qu
         0,
     )
     .unwrap();
-    core.enqueue_transcription(rec, false, None).unwrap().remove(0)
+    core.enqueue_transcription(rec, false, None)
+        .unwrap()
+        .remove(0)
 }
 
 fn answer(status: u16, body: &str) -> TransferResponse {
@@ -1688,6 +1722,85 @@ fn answer(status: u16, body: &str) -> TransferResponse {
         body: Some(body.as_bytes().to_vec()),
         body_file: None,
     }
+}
+
+#[test]
+fn job_confirmation_failure_origin_cancel_and_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let make_job = |id: &str, state: &str| {
+        serde_json::json!({
+            "id": id, "state": state, "class": "own", "created_ms": 1,
+            "started_ms": 2, "finished_ms": 3,
+            "result": {"language": "de", "duration": 1.0, "text": "hello", "model": "m"}
+        })
+        .to_string()
+    };
+    let item = one_take(&core, inbox.path(), "direct-success");
+    let done = core
+        .transfer_finished(
+            format!("up:{}", item.id),
+            answer(200, &make_job(&item.job, "done")),
+        )
+        .unwrap()
+        .item
+        .unwrap();
+    assert!(done.node_confirmed);
+    assert_eq!(done.failure_origin, None);
+
+    let item = one_take(&core, inbox.path(), "direct-failure");
+    let failed = core
+        .transfer_finished(
+            format!("up:{}", item.id),
+            answer(200, &make_job(&item.job, "failed")),
+        )
+        .unwrap()
+        .item
+        .unwrap();
+    assert!(failed.node_confirmed);
+    assert_eq!(failed.failure_origin, Some(FailureOrigin::NodeJob));
+    let cancelled = core.cancel(item.id).unwrap();
+    assert!(cancelled.node_confirmed);
+    assert_eq!(cancelled.failure_origin, None);
+    let retried = core.retry(item.id).unwrap();
+    assert!(!retried.node_confirmed);
+    assert_eq!(retried.failure_origin, None);
+
+    let item = one_take(&core, inbox.path(), "fetch-failure");
+    let confirmed = core
+        .transfer_finished(
+            format!("up:{}", item.id),
+            answer(200, &make_job(&item.job, "running")),
+        )
+        .unwrap()
+        .item
+        .unwrap();
+    assert!(confirmed.node_confirmed);
+    let failed = core
+        .transfer_finished(format!("res:{}", item.id), answer(400, "bad request"))
+        .unwrap()
+        .item
+        .unwrap();
+    assert!(failed.node_confirmed);
+    assert_eq!(failed.failure_origin, Some(FailureOrigin::Transport));
+    let saved = core
+        .queue(true)
+        .unwrap()
+        .into_iter()
+        .find(|it| it.id == item.id)
+        .unwrap();
+    assert_eq!(saved.failure_origin, Some(FailureOrigin::Transport));
+
+    let item = one_take(&core, inbox.path(), "forgotten-job");
+    let wrong = nurvoice_proto::api::JobId::new().to_string();
+    assert!(core.transfer_finished(format!("up:{}", item.id), answer(200, &make_job(&wrong, "running"))).is_err());
+    assert!(!core.queue(true).unwrap().into_iter().find(|it| it.id == item.id).unwrap().node_confirmed);
+    core.transfer_finished(format!("up:{}", item.id), answer(200, &make_job(&item.job, "running"))).unwrap();
+    let forgotten = core.transfer_finished(format!("res:{}", item.id), answer(404, "gone")).unwrap().item.unwrap();
+    assert_eq!(forgotten.stage, QueueStage::Recorded);
+    assert!(!forgotten.node_confirmed);
+    assert_eq!(forgotten.failure_origin, None);
 }
 
 /// A node that no longer takes the token answered the upload with 401.
@@ -1711,7 +1824,10 @@ async fn a_refused_token_stops_the_uploads_until_a_route_works_again() {
     let out = core
         .transfer_finished(
             up.transfer_id.clone(),
-            answer(401, r#"{"error":{"code":"invalid_token","message":"unknown token"}}"#),
+            answer(
+                401,
+                r#"{"error":{"code":"invalid_token","message":"unknown token"}}"#,
+            ),
         )
         .unwrap();
     assert_eq!(out.notice.unwrap().kind, NoticeKind::PairAgain);
@@ -1799,7 +1915,10 @@ async fn the_result_poll_follows_an_upload_answered_after_suspend() {
     ));
     let poll = out.follow_up.first().expect("the long poll for the result");
     assert_eq!(poll.transfer_id, format!("res:{}", item.id));
-    assert!(poll.url.starts_with(&format!("http://127.0.0.1:{}/", srv.port)));
+    assert!(
+        poll.url
+            .starts_with(&format!("http://127.0.0.1:{}/", srv.port))
+    );
     // and the poll that failed meanwhile is planned again, still without a route
     core.transfer_failed(poll.transfer_id.clone(), "offline".into(), false)
         .unwrap();

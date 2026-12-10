@@ -28,6 +28,7 @@ public struct Led: View {
     let verhalten: Verhalten
     let wort: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.imDisplay) private var imDisplay
     @State private var seit = Date()
 
     /// `wort` is what VoiceOver says; `nil` hides the LED from VoiceOver
@@ -55,7 +56,7 @@ public struct Led: View {
         }
         .frame(width: 8, height: 8)
         .background {
-            if verhalten == .atmet && farbe == .signal {
+            if verhalten == .atmet && farbe == .signal && !imDisplay {
                 Circle().fill(T.signal.opacity(0.22)).frame(width: 14, height: 14)
             }
         }
@@ -79,9 +80,18 @@ public struct Led: View {
         switch farbe {
         case .ring:
             Circle().strokeBorder(T.led, lineWidth: 1)
+        case .signal where imDisplay, .gelb where imDisplay, .gruen where imDisplay, .aus where imDisplay:
+            // behind the glass: a lens with a hotspot and a little halo on the plate
+            Oeffnung(form: Circle(), farbe: farbe == .aus ? nil : Self.licht(farbe), staerke: hell,
+                     glatt: verhalten != .blinkt, groesse: 8, hof: 3.5, fase: 0.5)
         default:
             Circle().fill(Self.farbe(farbe).opacity(hell))
         }
+    }
+
+    /// The colour of the LED's light (green is the brighter LED green).
+    static func licht(_ f: Farbe) -> Color {
+        f == .gruen ? T.ledGruen : farbe(f)
     }
 
     public static func farbe(_ f: Farbe) -> Color {
@@ -99,6 +109,7 @@ public struct Led: View {
 public struct Lauflicht: View {
     let farbe: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.imDisplay) private var imDisplay
 
     public init(farbe: Color = T.gelb) {
         self.farbe = farbe
@@ -120,9 +131,14 @@ public struct Lauflicht: View {
     private func punkte(lit: Int?) -> some View {
         HStack(spacing: 4) {
             ForEach(0..<3, id: \.self) { i in
-                Circle()
-                    .fill(lit == nil || lit == i ? farbe : T.led)
-                    .frame(width: 6, height: 6)
+                if imDisplay {
+                    Oeffnung(form: Circle(), farbe: lit == nil || lit == i ? farbe : nil, huschend: true, groesse: 6, hof: 2.5,
+                             fase: 0.4)
+                } else {
+                    Circle()
+                        .fill(lit == nil || lit == i ? farbe : T.led)
+                        .frame(width: 6, height: 6)
+                }
             }
         }
     }

@@ -79,7 +79,8 @@ enum RekorderGeste {
 // MARK: - the field recorder
 
 /// The field recorder: the dark display at the top (time, PC and its way,
-/// level; in conversation mode the lanes), the function keys SOLO |
+/// in conversation mode the lanes; at its foot always the four stages of the
+/// recording as lit cut-outs), the function keys SOLO |
 /// GESPRÄCH, and the disc with the record key in the lower half.
 ///
 /// Solo: hold the key = snippet (the disc spins while held, the recording
@@ -108,13 +109,16 @@ struct Rekorder: View {
     @State private var fehler: String?
     @State private var mikroWahl = false
     @State private var umdrehungen = 0
+    @State private var stadien = RecordingStages(journal: nil, hasRecording: false, previewRunning: false,
+                                                 previewFinished: false, tracks: [])
     /// The platter's angle when the running recording started.
     @State private var startWinkel: Double = 0
 
     enum Aktion { case nichts, halten, stoppen, gespraech, uebung }
 
-    /// The display keeps one height in every state, so nothing jumps.
-    private static let displayHoehe: CGFloat = 218
+    /// The display keeps one height in every state, so nothing jumps: its
+    /// face above and the row of stages at its foot, which stays in place.
+    private static let displayHoehe = T.displayHoehe
 
     var body: some View {
         Group {
@@ -129,9 +133,24 @@ struct Rekorder: View {
                 }
             }
         }
-        .onAppear(perform: erscheint)
+        #if DEBUG
+        .overlay(alignment: .topTrailing) {
+            if SampleData.active == .stadiumAblauf { FilmFlimmern() }
+        }
+        #endif
+        .onAppear { erscheint(); aktualisiereStadien() }
+        .onChange(of: model.queue) { _, _ in aktualisiereStadien() }
+        .onChange(of: model.revision) { _, _ in aktualisiereStadien() }
+        .onChange(of: recorder.journal?.state) { _, _ in aktualisiereStadien() }
+        .onChange(of: recorder.zuletzt) { _, _ in aktualisiereStadien() }
+        .onChange(of: recorder.laufendeVorschauen) { _, _ in aktualisiereStadien() }
+        .onChange(of: recorder.fehlgeschlageneVorschauen) { _, _ in aktualisiereStadien() }
+        .onChange(of: recorder.vorschauStand) { _, _ in aktualisiereStadien() }
+        .onChange(of: recorder.writeError) { _, _ in aktualisiereStadien() }
+        .onChange(of: model.einweisung != nil) { _, _ in aktualisiereStadien() }
         .onChange(of: recorder.isRecording) { _, laeuft in
             if laeuft { startWinkel = schwung.winkel(.now) }
+            aktualisiereStadien()
             drehe(laeuft && !recorder.isInterrupted)
         }
         .onChange(of: recorder.isInterrupted) { _, unterbrochen in drehe(recorder.isRecording && !unterbrochen) }
@@ -147,14 +166,24 @@ struct Rekorder: View {
     private func inhalt(scheibe d: CGFloat) -> some View {
         VStack(spacing: 12) {
             Display {
-                anzeige
-                    .id(anzeigeArt)
-                    .transition(reduceMotion ? .opacity
-                        : .asymmetric(insertion: .opacity.combined(with: .offset(y: 10)), removal: .opacity))
+                VStack(spacing: T.Stadien.abstand) {
+                    // a device display: its type grows to the largest standard size,
+                    // beyond that VoiceOver and the collection carry the text
+                    ZStack(alignment: .topLeading) {
+                        anzeige
+                            .id(anzeigeArt)
+                            .transition(reduceMotion ? .opacity
+                                : .asymmetric(insertion: .opacity.combined(with: .offset(y: 10)), removal: .opacity))
+                    }
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    // whatever the face holds, it never reaches into the stages
+                    // (sideways the mask is wider, so an LED's halo stays whole)
+                    .mask { Rectangle().padding(.horizontal, -T.Raum.x2) }
+                    StadienLeiste(mikro: stadium(stadien.microphone), handy: stadium(stadien.phone),
+                                  wolke: stadium(stadien.cloud), pc: stadium(stadien.pc))
+                }
             }
-            // a device display: its type grows to the largest standard size,
-            // beyond that VoiceOver and the collection carry the text
-            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .frame(minHeight: Self.displayHoehe, maxHeight: typeSize.isAccessibilitySize ? nil : Self.displayHoehe)
             .animation(reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.42, dampingFraction: 0.86),
                        value: anzeigeArt)
@@ -166,6 +195,47 @@ struct Rekorder: View {
         .padding(.horizontal, T.Raum.rand)
         .padding(.top, 8)
         .padding(.bottom, 12)
+    }
+
+    private func aktualisiereStadien() {
+        stadien = berechneStadien()
+    }
+
+    private func berechneStadien() -> RecordingStages {
+        #if DEBUG
+        if let stufe = SampleData.active?.stufe {
+            return RecordingStages(journal: stufe.journal, hasRecording: true,
+                                   previewRunning: stufe.previewRunning, previewFinished: stufe.previewFinished,
+                                   tracks: stufe.track.map { [$0] } ?? [])
+        }
+        #endif
+        let id = ergebnis?.recording
+        let items = model.queue.filter { $0.recording == id }
+        let tracks = items.map { item in
+            RecordingStageTrack(trackID: item.track, attemptID: item.id, stage: item.stage.key, size: item.size,
+                                sent: model.hochgeladen[item.id].map { _ in item.sent },
+                                pcConfirmed: item.nodeConfirmed,
+                                mailboxDelivered: item.via == .bridge && item.stage == .waiting,
+                                failureOrigin: item.failureOrigin.map { $0 == .nodeJob ? .nodeJob : .transport })
+        }
+        let detail = id.flatMap { model.detail($0) }
+        let preview = detail?.transcript
+        return RecordingStages(journal: recorder.journal?.state, hasRecording: recorder.isRecording || ergebnis != nil,
+                               previewRunning: id.map { recorder.laufendeVorschauen.contains($0) } ?? false,
+                               previewFinished: preview?.preview == true, tracks: tracks,
+                               expectedTracks: detail.map { Set($0.tracks.map(\.id)) } ?? (id == nil ? nil : []),
+                               recordingError: recorder.writeError != nil,
+                               previewError: id.map { recorder.fehlgeschlageneVorschauen.contains($0) } ?? false)
+    }
+
+    private func stadium(_ licht: RecordingStageLight) -> Stadium {
+        switch licht {
+        case .off: .aus
+        case .active: .aktiv
+        case .progress(let p): .fortschritt(p)
+        case .done: .fertig
+        case .error: .fehler
+        }
     }
 
     // MARK: display
@@ -232,7 +302,11 @@ struct Rekorder: View {
                 TimelineView(.animation(paused: reduceMotion || schwung.ruht(.now))) { ctx in
                     Drehscheibe(winkel: reduceMotion ? 0 : schwung.winkel(ctx.date), gedrueckt: gedrueckt,
                                 rast: rast, mitte: mitte, aktiv: !recorder.isFinishing || recorder.isRecording,
-                                marken: reduceMotion ? [] : markenWinkel, spur: spur)
+                                marken: reduceMotion ? [] : markenWinkel, spur: spur,
+                                // a failed upload leaves the wreath dark: only the red cloud speaks
+                                uploadFortschritt: stadien.cloud == .error ? nil : stadien.uploadProgress,
+                                uploadLaeuft: stadien.uploadIndeterminate && stadien.cloud != .error,
+                                kranz: true)
                         .onChange(of: Int(schwung.winkel(ctx.date) / 360)) { _, n in umdrehung(n) }
                 }
                 .frame(width: d, height: d)
@@ -277,16 +351,26 @@ struct Rekorder: View {
         (recorder.journal?.markers ?? []).map { -(startWinkel + Double($0.atMs) / 1000 * RekorderGeste.drehzahl) }
     }
 
-    /// What the platter draws: the level sampled since the recording came
-    /// on screen (ten values a second, the newest ending now) and its marks.
+    /// What the platter draws. Recording: the level collected so far (ten
+    /// values a second, the newest ending now) and its marks. After the stop:
+    /// the track of that recording, standing, for as long as its result is
+    /// shown; a new recording, closing the result or its recording going away
+    /// empties it.
     private var spur: Tonspur {
-        guard recorder.isRecording, model.einweisung == nil else {
+        if recorder.isRecording, model.einweisung == nil {
+            let jetzt = Double(recorder.recordedMs()) / 1000
+            // the values of the recording before are not this one's, until the collection begins
+            let werte = pegel.herkunft == recorder.journal?.id ? pegel.werte : []
+            return Tonspur(art: .recorder, jetzt: jetzt, dauer: jetzt, werte: werte, rate: 10,
+                           start: jetzt - Double(werte.count) / 10,
+                           marken: (recorder.journal?.markers ?? []).map { Double($0.atMs) / 1000 })
+        }
+        guard let z = ergebnis, pegel.herkunft == z.journal, !pegel.laeuft, !pegel.werte.isEmpty else {
             return Tonspur(art: .recorder, jetzt: 0, dauer: 0, werte: [], rate: 10)
         }
-        let jetzt = Double(recorder.recordedMs()) / 1000
-        return Tonspur(art: .recorder, jetzt: jetzt, dauer: jetzt, werte: pegel.werte, rate: 10,
-                       start: jetzt - Double(pegel.werte.count) / 10,
-                       marken: (recorder.journal?.markers ?? []).map { Double($0.atMs) / 1000 })
+        let ende = Double(pegel.laengeMs) / 1000
+        return Tonspur(art: .recorder, jetzt: ende, dauer: ende, werte: pegel.werte, rate: 10,
+                       start: ende - Double(pegel.werte.count) / 10, marken: pegel.marken)
     }
 
     /// The printed labels under the disc, like on the casing.
@@ -446,8 +530,15 @@ struct Rekorder: View {
         #if DEBUG
         if let s = SampleData.active {
             if s.gespraech { modus = .gespraech; pcSpur = SampleData.node.device }
-            if [.start, .gehalten, .aufnahme, .ergebnis, .vorab, .pcfertig, .datenschutz].contains(s) { modus = .solo }
+            if [.start, .tasteGedrueckt, .gehalten, .aufnahme, .ergebnis, .vorab, .pcfertig, .datenschutz, .soloFehler,
+                .stadiumVorschau, .stadiumUpload, .stadiumPC, .stadiumFertig, .stadiumFehler, .stadiumAblauf].contains(s) {
+                modus = .solo
+            }
             if s == .gehalten { gedrueckt = true; aktion = .halten }
+            if s == .tasteGedrueckt { gedrueckt = true }
+            if s == .soloFehler || s == .gespraechFehler {
+                fehler = "Das Mikrofon ist gerade nicht verfügbar. Ein anderes Programm nutzt es, beende es und versuche es noch einmal."
+            }
         }
         #endif
         if recorder.isRecording && !recorder.isInterrupted {
@@ -498,14 +589,12 @@ private struct PCKopf: View {
     }
 }
 
-/// Solo: the time in Doto, the state with its LED, marks, and the level.
+/// Solo: the time in Doto, the state with its LED, marks and a failure's
+/// text. The level is not drawn here: the disc has it.
 private struct SoloAnzeige: View {
     @Environment(RecordingController.self) private var recorder
-    @Environment(PegelSammler.self) private var pegel
     let gehalten: Bool
     let fehler: String?
-
-    private static let ruhe = [Float](repeating: 0, count: 120)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -524,7 +613,7 @@ private struct SoloAnzeige: View {
                         wort: recorder.writeError == nil ? String(localized: "saved on the iPhone") : String(localized: "not saved"))
                 }
             }
-            .frame(height: 82)
+            .frame(height: meldung == nil ? 82 : 48)
             HStack(spacing: 12) {
                 zustand
                 Spacer(minLength: 8)
@@ -539,31 +628,25 @@ private struct SoloAnzeige: View {
             }
             .frame(minHeight: 22)
             Spacer(minLength: 6)
-            if let f = fehler ?? recorder.writeError ?? recorder.lastError {
+            if let f = meldung {
+                // takes what is left and is cut off there; VoiceOver reads all of it
                 Text(f)
                     .nvStil(.fein)
                     .foregroundStyle(T.signal)
                     .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Pegelspur(werte: recorder.isRecording ? pegel.werte : Self.ruhe, hoehe: 40, mitRahmen: false,
-                          breite: 3, abstand: 2)
-                    .overlay {
-                        if let j = recorder.journal, !j.markers.isEmpty {
-                            TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-                                MarkenTicks(marken: j.markers.map(\.atMs), jetztMs: nowMs() - j.startedMs, schritt: 5)
-                            }
-                        }
-                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
     }
 
+    /// A failure's text; the time shrinks to make room for it.
+    private var meldung: String? { fehler ?? recorder.writeError ?? recorder.lastError }
+
     private func zeit(_ ms: UInt64, an: Bool) -> some View {
-        Text(uhr(ms: ms))
-            .font(.custom(Schrift.doto, size: 72, relativeTo: .largeTitle))
-            .monospacedDigit()
-            .foregroundStyle(an ? T.ink : T.faint)
+        let groesse: CGFloat = meldung == nil ? 72 : 40
+        return DotoText(uhr(ms: ms), font: .custom(Schrift.doto, size: groesse, relativeTo: .largeTitle),
+                        farbe: an ? T.ink : T.faint, schein: groesse * 0.07,
+                        geistStaerke: an ? 1 : 0.4)
             .lineLimit(1)
             .minimumScaleFactor(0.5)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -598,9 +681,13 @@ private struct GespraechAnzeige: View {
     @Environment(RecordingController.self) private var recorder
     @Environment(PegelSammler.self) private var pegel
     @Environment(\.haptikAn) private var haptikAn
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var pcSpur: String
     @Binding var mikroWahl: Bool
     let fehler: String?
+    /// A lane's height: lower from the larger text sizes on, so both lanes
+    /// and the line above them keep fitting in the display.
+    private var spurHoehe: CGFloat { typeSize >= .xLarge ? 32 : 40 }
     @State private var umbenennen: String?
     @State private var name = ""
     @State private var namen = Spuren.namen()
@@ -650,11 +737,12 @@ private struct GespraechAnzeige: View {
             }
             .frame(height: 44)
             if let fehler {
-                Text(fehler).nvStil(.fein).foregroundStyle(T.signal).lineLimit(2)
+                Text(fehler).nvStil(.fein).foregroundStyle(T.signal).lineLimit(1)
             } else if let pc = ohneSprechertrennung {
                 // the transcript would be one block: the voices need the model on the PC
                 Zustand(.gelb, String(localized: "speaker separation missing on \(pc.lowercased())"))
-                    .padding(.bottom, 8)
+                    .lineLimit(1)
+                    .padding(.bottom, 4)
             }
             VStack(spacing: 0) {
             spur(1, Spuren.iphone, "iphone", led: recorder.isRecording ? .signal : .gruen) {
@@ -683,7 +771,7 @@ private struct GespraechAnzeige: View {
                         .frame(width: Self.spalte + 16, alignment: .leading)
                         strichel
                     }
-                    .frame(height: 40)
+                    .frame(height: spurHoehe)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -728,10 +816,8 @@ private struct GespraechAnzeige: View {
     }
 
     private func zeit(_ ms: UInt64, an: Bool) -> some View {
-        Text(uhr(ms: ms))
-            .font(.custom(Schrift.doto, size: 34, relativeTo: .title))
-            .monospacedDigit()
-            .foregroundStyle(an ? T.ink : T.faint)
+        DotoText(uhr(ms: ms), font: .custom(Schrift.doto, size: 34, relativeTo: .title),
+                 farbe: an ? T.ink : T.faint, schein: 2.5, geistStaerke: an ? 1 : 0.4)
             .lineLimit(1)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             .accessibilityLabel(Anzeige.gesprochen(sekunden: Int(ms / 1000)))
@@ -751,13 +837,13 @@ private struct GespraechAnzeige: View {
                     if let eigen { Beschriftung("· \(eigen)") }
                 }
                 .lineLimit(1)
-                .frame(width: Self.spalte, height: 40, alignment: .leading)
+                .frame(width: Self.spalte, height: spurHoehe, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             bild()
         }
-        .frame(height: 40)
+        .frame(height: spurHoehe)
         .overlay(alignment: .bottom) { Rectangle().fill(T.rule).frame(height: 1) }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Track \(nummer), \(geraet)\(eigen.map { ", \($0)" } ?? "")")
@@ -831,13 +917,17 @@ private struct ErgebnisAnzeige: View {
                             .font(.custom(Schrift.archivo300, size: 17, relativeTo: .body))
                             .foregroundStyle(T.ink)
                             .lineSpacing(2)
-                            .lineLimit(5)
+                            .lineLimit(4)
                             .multilineTextAlignment(.leading)
-                    } else {
+                    } else if recorder.isFinishing {
+                        // only during the short handover into the archive;
+                        // waiting for the PC, an error or offline is not "sichert"
                         HStack(spacing: 10) {
                             Lauflicht()
-                            Beschriftung(wort, farbe: T.ink)
+                            Beschriftung(String(localized: "saving"), farbe: T.ink)
                         }
+                    } else {
+                        Color.clear
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -849,23 +939,11 @@ private struct ErgebnisAnzeige: View {
         }
     }
 
-    private var wort: String {
-        guard let id = z.recording, let item = model.wegItem(for: id) else { return String(localized: "saving") }
-        return Weg(item).wort
-    }
-
-    /// The card's state word: which text it shows and where the PC is.
     private func stand(text: Bool, vorab: Bool) -> (led: Led.Farbe, wort: String, arbeitet: Bool) {
         let art = z.kind == .memo ? String(localized: "snippet") : z.kind.title.lowercased()
-        if text, !vorab { return (.gruen, String(localized: "done · \(art)"), false) }
-        let item = z.recording.flatMap { model.wegItem(for: $0) }
-        let ort: String? = switch item?.stage {
-        case .transcribing?: String(localized: "transcribing …")
-        case .waiting?: String(localized: "at the pc")
-        default: nil
-        }
-        if text { return (.gelb, [String(localized: "preview"), ort ?? art].joined(separator: " · "), ort != nil) }
-        return (.gelb, String(localized: "saved · \(art)"), ort != nil)
+        if text, !vorab { return (.gruen, art, false) }
+        if text { return (.gelb, [String(localized: "preview"), art].joined(separator: " · "), false) }
+        return (.gelb, art, false)
     }
 }
 

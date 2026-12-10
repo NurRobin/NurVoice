@@ -182,8 +182,8 @@ fn resume_from(file: &mut std::fs::File, total: u64) -> std::io::Result<Option<R
 }
 
 const ITEM_SELECT: &str = "SELECT id, job, recording, track, stage, blocked, detail, urgent,
-    size, sent, position, progress, attempts, via, created_ms, updated_ms, retry_at_ms
-    FROM m_queue";
+    size, sent, position, progress, attempts, via, created_ms, updated_ms, retry_at_ms,
+    node_confirmed, failure_origin FROM m_queue";
 
 fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
     let stage: String = row.get(4)?;
@@ -207,6 +207,12 @@ fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
         created_ms: row.get::<_, i64>(14)? as u64,
         updated_ms: row.get::<_, i64>(15)? as u64,
         retry_at_ms: row.get::<_, Option<i64>>(16)?.map(|t| t as u64),
+        node_confirmed: row.get(17)?,
+        failure_origin: match row.get::<_, Option<String>>(18)?.as_deref() {
+            Some("transport") => Some(FailureOrigin::Transport),
+            Some("node_job") => Some(FailureOrigin::NodeJob),
+            _ => None,
+        },
     })
 }
 
@@ -300,7 +306,7 @@ impl NurVoiceCore {
             .execute(
                 "UPDATE m_queue SET stage = ?2, blocked = ?3, detail = ?4, urgent = ?5,
                     sent = ?6, position = ?7, progress = ?8, attempts = ?9, via = ?10,
-                    updated_ms = ?11, retry_at_ms = ?12
+                    updated_ms = ?11, retry_at_ms = ?12, node_confirmed = ?13, failure_origin = ?14
                  WHERE id = ?1",
                 params![
                     it.id,
@@ -315,6 +321,11 @@ impl NurVoiceCore {
                     it.via.map(queue::via_str),
                     now_ms() as i64,
                     it.retry_at_ms.map(|t| t as i64),
+                    it.node_confirmed,
+                    it.failure_origin.map(|origin| match origin {
+                        FailureOrigin::Transport => "transport",
+                        FailureOrigin::NodeJob => "node_job",
+                    }),
                 ],
             )
             .map_err(storage)?;
@@ -681,6 +692,9 @@ impl NurVoiceCore {
         job: Job,
         out: &mut TransferOutcome,
     ) -> Result<(), MobileError> {
+        if job.id.to_string() != it.job {
+            return Err(invalid("job report does not match the queue item"));
+        }
         if it.stage == QueueStage::Transcribed {
             // a second report of the end (two polls crossed, or an upload
             // answer after the poll's): the transcript is filed already
@@ -827,6 +841,7 @@ impl NurVoiceCore {
             }
             413 | 415 | 400 => {
                 it.stage = QueueStage::Failed;
+                it.failure_origin = Some(FailureOrigin::Transport);
                 out.notice = Some(Notice {
                     kind: NoticeKind::JobFailed,
                     recording: it.recording.clone(),
@@ -941,6 +956,8 @@ impl NurVoiceCore {
         if matches!(it.stage, QueueStage::Failed | QueueStage::Cancelled) {
             it.stage = QueueStage::Recorded;
             it.sent = 0;
+            it.node_confirmed = false;
+            it.failure_origin = None;
         }
         it.retry_at_ms = None;
         it.blocked = None;
@@ -960,6 +977,7 @@ impl NurVoiceCore {
             QueueStage::Uploading | QueueStage::Waiting | QueueStage::Transcribing
         ) && it.via != Some(Via::Bridge);
         it.stage = QueueStage::Cancelled;
+        it.failure_origin = None;
         it.blocked = None;
         Self::save_item(&r, &it)?;
         let device = r.device();
@@ -1621,6 +1639,8 @@ impl NurVoiceCore {
                         // with the same job id, so nothing runs twice
                         it.stage = QueueStage::Recorded;
                         it.sent = 0;
+                        it.node_confirmed = false;
+                        it.failure_origin = None;
                         it.detail = Some("the node no longer knows the job".into());
                     }
                     ("bup", true, _) => {
@@ -1669,6 +1689,8 @@ impl NurVoiceCore {
                             .map_err(storage)?;
                         it.stage = QueueStage::Recorded;
                         it.sent = 0;
+                        it.node_confirmed = false;
+                        it.failure_origin = None;
                         it.detail = Some(api_message(&body));
                         it.attempts += 1;
                         it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));

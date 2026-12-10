@@ -21,12 +21,34 @@ public enum T {
     public static let rule = Color(uiColor: UIT.rule)
     /// An LED that is off, the ring of an LED radio.
     public static let led = Color(uiColor: UIT.led)
+    /// A cut-out of the display's front plate that is not lit (stage bar):
+    /// 2.0:1 against the light mode's plate and 2.2:1 against the dark
+    /// mode's, readable but plainly off; 2.8:1 and 3.0:1 with "Increase
+    /// Contrast", where the stroke gets heavier too and the grey stays far
+    /// enough from the lit green (2.0:1) to tell "done" from "off". Meant for the inside of `Display`, which is dark in both modes.
+    public static let aussparung = Color(uiColor: UIT.aussparung)
+    /// The red LED of an error behind a cut-out. Orange (`signal`) and yellow
+    /// stay "working"; this one only ever means "went wrong".
+    public static let fehlerlicht = Color(uiColor: UIT.fehlerlicht)
     /// The one important thing: record/stop key, selection, switch on, errors.
     public static let signal = Color(uiColor: UIT.signal)
     /// Waiting, working.
     public static let gelb = Color(uiColor: UIT.gelb)
     /// Ready, saved, paired.
     public static let gruen = Color(uiColor: UIT.gruen)
+    /// The light of a green LED (stage bar, lamps in the display): fuller and
+    /// brighter than `gruen`, which stays the text and status colour.
+    public static let ledGruen = Color(uiColor: UIT.ledGruen)
+    /// The unlit dots of a display's matrix (the "88:88" behind the time):
+    /// barely above the glass, decoration only.
+    public static let geisterziffer = Color(white: 1, opacity: 0.075)
+    /// The turntable's matt surface: centre and rim (light: a pale matt
+    /// plate; dark: black vinyl).
+    public static let tellerMitte = Color(uiColor: UIT.tellerMitte)
+    public static let tellerRand = Color(uiColor: UIT.tellerRand)
+    /// The turntable's base in dark mode: dark above, with a lit edge at its lower rim.
+    public static let tellerSockel = Color(uiColor: UIT.tellerSockel)
+    public static let tellerSockelKante = Color(uiColor: UIT.tellerSockelKante)
     /// Text and glyphs on orange, in both modes.
     public static let onSignal = Color(uiColor: UIT.onSignal)
     /// A swipe action or filled button that is not the signal: ink in light
@@ -37,6 +59,10 @@ public enum T {
     public static let display = Color(uiColor: UIT.display)
     /// The display's frame: ink in light mode, a rule in dark mode.
     public static let displayRand = Color(uiColor: UIT.displayRand)
+
+    /// The device display's height at the default text size: the recorder and
+    /// the modem share it, so the display does not jump when one becomes the other.
+    public static let displayHoehe: CGFloat = 250
 
     // MARK: spacing, radii
 
@@ -67,6 +93,27 @@ public enum T {
     /// Minimum hit area of anything tappable.
     public static let treffer: CGFloat = 44
 
+    /// Base sizes of the stage bar in points at the default text size. A view
+    /// scales them with `@ScaledMetric(relativeTo: .body)`, so they follow
+    /// Dynamic Type like the text beside them.
+    public enum Stadien {
+        /// The symbol of a stage.
+        public static let symbol: CGFloat = 27
+        /// The square one stage occupies.
+        public static let feld: CGFloat = 36
+        /// The pilot lamp of an error beside a symbol.
+        public static let lampe: CGFloat = 11
+        /// The largest size the bar follows, so four stages stay in one row.
+        public static let hoechste: DynamicTypeSize = .accessibility2
+        /// Space between the display's text and the row of stages.
+        public static let abstand: CGFloat = 8
+        /// How far the light of a lit opening reaches onto the plate.
+        public static let hof: CGFloat = 8
+        /// Depth of an opening's edge: the shadow of its upper wall and the
+        /// lit lip below.
+        public static let fase: CGFloat = 1.0
+    }
+
     // MARK: motion
 
     /// Key goes down (3 pt).
@@ -79,6 +126,42 @@ public enum T {
     public static let knauf: Double = 0.14
     /// One step of a moving LED.
     public static let ledSchritt: Double = 0.3
+
+    /// How a lamp behind the front plate lights and goes out, like a
+    /// filament: the core warms up slowly (sluggish first, then quickly), the
+    /// halo on the plate follows a little later, and a lamp that goes out
+    /// glows on for a moment. With Reduce Motion everything switches at once.
+    public enum Glueh {
+        /// The core warms up.
+        public static let kernAn: Double = 0.42
+        /// The halo warms up, after `hofVerzug`.
+        public static let hofAn: Double = 0.4
+        public static let hofVerzug: Double = 0.14
+        /// The afterglow of the core and of the halo.
+        public static let kernAus: Double = 0.22
+        public static let hofAus: Double = 0.3
+        /// A running light's lamps: a quick start, the afterglow forms its tail.
+        public static let huschAn: Double = 0.07
+        public static let huschAus: Double = 0.2
+        /// Between two steps of a lamp that breathes in steps.
+        public static let glaettung: Double = T.ledSchritt
+        /// A breathing opening: one breath, and how dim it gets (of full light).
+        public static let atem: Double = T.ledSchritt * 4
+        public static let atemTiefe: Double = 0.45
+        public static let blinkTiefe: Double = 0.3
+        /// A blinking opening changes in this time, not at once.
+        public static let blink: Double = 0.12
+
+        /// Warming up: sluggish at first, then quicker, like a filament.
+        public static func an(_ dauer: Double) -> Animation {
+            .timingCurve(0.55, 0.06, 0.68, 0.19, duration: dauer)
+        }
+
+        /// Cooling down: fast at first, then slowly.
+        public static func aus(_ dauer: Double) -> Animation {
+            .easeOut(duration: dauer)
+        }
+    }
 
     /// The one curve of every transition, `cubic-bezier(0.2, 0, 0, 1)`.
     public static func kurve(_ dauer: Double) -> Animation {
@@ -102,9 +185,18 @@ public enum UIT {
     }
     public static let rule = dynamic(0xD4D4D0, 0x2E2E2C)
     public static let led = dynamic(0xB3B3AE, 0x4A4A47)
+    public static let aussparung = UIColor { tc in
+        UIColor(rgb: tc.accessibilityContrast == .high ? 0x5E5E5A : 0x4A4A47)
+    }
+    public static let fehlerlicht = UIColor(rgb: 0xFF2D55)
     public static let signal = UIColor(rgb: 0xFF5500)
     public static let gelb = UIColor(rgb: 0xFFC300)
     public static let gruen = UIColor(rgb: 0x00A35C)
+    public static let ledGruen = UIColor(rgb: 0x12D65C)
+    public static let tellerMitte = dynamic(0xFBFBF9, 0x1D1D1C)
+    public static let tellerRand = dynamic(0xE7E7E3, 0x0E0E0E)
+    public static let tellerSockel = dynamic(0x121212, 0x121212)
+    public static let tellerSockelKante = dynamic(0x6B6B69, 0x6B6B69)
     public static let onSignal = UIColor(rgb: 0x121212)
     public static let aktion = dynamic(0x121212, 0x6F6F6B)
     public static let display = dynamic(0x161615, 0x0A0A0A)

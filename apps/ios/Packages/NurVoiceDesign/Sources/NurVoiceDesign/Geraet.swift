@@ -1,10 +1,23 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    /// Inside a `Display`: Doto readouts get their unlit dots and a little
+    /// phosphor, LEDs become lit lenses, small labels glow faintly. Text that
+    /// is meant to be read (transcripts) ignores this.
+    @Entry var imDisplay: Bool = false
+}
+
 /// The device's dark display (recorder, modem, pairing): dark in light and
-/// dark mode, so everything inside is drawn with the dark tokens. A frame
-/// of ink in light mode, a rule in dark mode, 4 pt corners.
+/// dark mode, so everything inside is drawn with the dark tokens. It sits
+/// recessed in the housing behind smoked glass: a bevelled wall (shadow at
+/// the top, a lit lip at the bottom, like the openings of the stage bar),
+/// a very flat reflection on the glass and a little depth in the glass.
+/// Everything behind the content stays darker than a text needs, the
+/// effects never lie over it.
 public struct Display<Inhalt: View>: View {
     @Environment(\.colorScheme) private var schema
+    @Environment(\.accessibilityReduceTransparency) private var ohneTransparenz
+    @Environment(\.colorSchemeContrast) private var kontrast
     let inhalt: Inhalt
 
     public init(@ViewBuilder inhalt: () -> Inhalt) {
@@ -13,22 +26,80 @@ public struct Display<Inhalt: View>: View {
 
     public var body: some View {
         // resolved here, before the dark scheme is set for the content
-        let grund = T.display.resolve(in: environmentFuer(schema))
-        let rand = T.displayRand.resolve(in: environmentFuer(schema))
+        let grund = Color(T.display.resolve(in: environmentFuer(schema)))
+        let rand = Color(T.displayRand.resolve(in: environmentFuer(schema)))
         let form = RoundedRectangle(cornerRadius: 4)
+        let kraeftig = kontrast == .increased
         inhalt
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .environment(\.colorScheme, .dark)
-            .background(Color(grund), in: form)
-            .overlay(form.strokeBorder(Color(rand), lineWidth: 1))
+            .environment(\.imDisplay, true)
+            .background { Glas(form: form, grund: grund, reflex: !ohneTransparenz, kraeftig: kraeftig) }
+            .overlay {
+                ZStack {
+                    Wand(form: form, grund: grund, kraeftig: kraeftig)
+                    form.strokeBorder(rand, lineWidth: 1)
+                }
+                .allowsHitTesting(false)
+            }
     }
 
     private func environmentFuer(_ s: ColorScheme) -> EnvironmentValues {
         var e = EnvironmentValues()
         e.colorScheme = s
         return e
+    }
+}
+
+/// The smoked glass: dark, a touch of depth (lighter in the upper middle,
+/// darker at the edges), the shadow of the wall at the top, and a flat
+/// reflection of the room across the upper part, at 3 %.
+private struct Glas<F: Shape>: View {
+    let form: F
+    let grund: Color
+    let reflex: Bool
+    let kraeftig: Bool
+
+    var body: some View {
+        ZStack {
+            form.fill(grund)
+            form.fill(RadialGradient(colors: [.white.opacity(0.02), .clear, .black.opacity(0.25)],
+                                     center: UnitPoint(x: 0.5, y: 0.3), startRadius: 0, endRadius: 260))
+            form.fill(LinearGradient(colors: [.black.opacity(kraeftig ? 0.6 : 0.45), .clear],
+                                     startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.07)))
+            if reflex {
+                // no edge: the reflection fades out on its own, from the upper left
+                form.fill(LinearGradient(colors: [.white.opacity(0.04), .white.opacity(0.012), .clear],
+                                         startPoint: .topLeading, endPoint: UnitPoint(x: 0.7, y: 0.55)))
+            }
+        }
+    }
+}
+
+/// The wall between the housing and the glass: a chamfer that is in shadow
+/// at the top and catches light at the bottom.
+private struct Wand<F: InsettableShape>: View {
+    let form: F
+    let grund: Color
+    let kraeftig: Bool
+
+    var body: some View {
+        let b: CGFloat = 2
+        let innen = form.inset(by: 1)
+        ZStack {
+            innen.strokeBorder(grund.mix(with: .white, by: 0.09), lineWidth: b)
+            innen.strokeBorder(
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(kraeftig ? 0.85 : 0.65), location: 0),
+                    .init(color: .clear, location: 0.38),
+                    .init(color: .clear, location: 0.62),
+                    .init(color: .white.opacity(kraeftig ? 0.45 : 0.2), location: 1),
+                ], startPoint: .top, endPoint: .bottom),
+                lineWidth: b)
+        }
+        .drawingGroup()
     }
 }
 
@@ -74,9 +145,8 @@ public struct PagerZeile: View {
 
     public var body: some View {
         HStack(alignment: .lastTextBaseline, spacing: 2) {
-            Text(text)
-                .font(.custom(Schrift.doto, size: groesse, relativeTo: .title))
-                .foregroundStyle(farbe)
+            DotoText(text, font: .custom(Schrift.doto, size: groesse, relativeTo: .title), farbe: farbe,
+                     schein: groesse * 0.06, geist: false)
                 .lineLimit(1)
                 .minimumScaleFactor(0.4)
             if cursor {

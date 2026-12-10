@@ -189,6 +189,13 @@ pub enum Via {
     Bridge,
 }
 
+/// Where a terminal failure occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FailureOrigin {
+    Transport,
+    NodeJob,
+}
+
 /// One transcription job of the phone.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct QueueItem {
@@ -209,6 +216,8 @@ pub struct QueueItem {
     pub progress: Option<f32>,
     pub attempts: u32,
     pub via: Option<Via>,
+    pub node_confirmed: bool,
+    pub failure_origin: Option<FailureOrigin>,
     pub created_ms: u64,
     pub updated_ms: u64,
     /// Earliest time for the next attempt.

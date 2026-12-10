@@ -65,7 +65,7 @@ struct ModemFront: View {
                     Spacer(minLength: 8)
                 }
             }
-            .frame(height: 218)
+            .frame(height: T.displayHoehe)
             .matchedGeometryEffect(id: "display", in: geraet)
 
             Lampenreihe(linkOK ? ModemLampen.reihe(an: .geprueft) : ModemLampen.reihe(an: .strom))

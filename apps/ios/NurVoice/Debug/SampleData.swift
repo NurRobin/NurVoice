@@ -1,6 +1,21 @@
 #if DEBUG
 import Foundation
 import NurVoiceKit
+import SwiftUI
+
+/// An invisible flicker in a corner (3 × 3 pt, white at 1 %, three grey
+/// levels at 30 Hz): `simctl recordVideo` writes a frame only when the
+/// display changes, and a calm stage would otherwise show up seconds late.
+struct FilmFlimmern: View {
+    var body: some View {
+        TimelineView(.animation) { ctx in
+            let stufe = Int(ctx.date.timeIntervalSinceReferenceDate * 30) % 3
+            Color.white.opacity(0.01 * Double(stufe + 1)).frame(width: 3, height: 3)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
 
 /// Debug builds only: fixed content for screenshots of the screens,
 /// chosen with the launch argument `-nvSample <scene>`. While a scene is
@@ -10,6 +25,7 @@ import NurVoiceKit
 ///   koppeln     pairing sheet at "compare the code"
 ///   gekoppelt   pairing sheet after the link: "LINK OK", all lamps lit
 ///   start       paired, idle recorder (solo)
+///   tasteGedrueckt  idle recorder with the record key pressed down (stands there, for a close-up)
 ///   gehalten    solo, the key held: a snippet recording for 0:07
 ///   aufnahme    solo, latched: a long note recording for 4:31
 ///   ergebnis    solo, after a snippet: the PC's text, KOPIEREN and → PC (two PCs)
@@ -37,29 +53,118 @@ import NurVoiceKit
 ///   einstellungen  the settings list (one permission missing)
 ///   aufnahmeseite  settings page 02 aufnahme (mode, disc, appearance, haptics)
 ///   uebertragung   settings page 03 übertragung
+///   stadiumVorschau  just stopped: the phone's preview runs, the upload has begun, no text yet
+///   stadiumUpload    the preview is in (VORAB text), the upload at 40 %
+///   stadiumPC        uploaded, the PC works on it, still the VORAB text
+///   stadiumFertig    the PC's transcript is in, every stage lit calmly
+///   stadiumFehler    the preview is in, the upload failed
+///   soloFehler   solo, idle, a long failure text under the time
+///   gespraechFehler  a conversation recording with a failure text
+///   stadiumAblauf    all of it one after the other, for the video (steps in `film`)
 ///   aktivitaet     Live Activity and Dynamic Island faces
 ///   widgets        lock and home screen widget faces
 enum SampleData: String {
-    case erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
+    case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
-         detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert
+         detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
+         stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 
     /// The PC's transcript has "arrived" (scenes `pcfertig`, `detailvorab`).
     nonisolated(unsafe) static var pcDa = false
 
+    /// The one recording of every scene: the running journal and the result
+    /// card (and so the track on the disc) are about the same one.
+    static let probeId = UUID()
+
+    /// The step of the `stadiumAblauf` scene (index into `film`).
+    nonisolated(unsafe) static var filmSchritt = 0
+
+    /// What the stage bar is fed in one step of a recording's way: the
+    /// journal, the preview and the one track the upload carries.
+    struct Stufe {
+        var journal: RecordingJournal.State
+        var previewRunning = false
+        var previewFinished = false
+        var track: RecordingStageTrack?
+        /// How long the video stays on this step.
+        var sekunden: Double = 1
+        /// The card has no text yet (the preview is still being made).
+        var ohneText = false
+        /// Only the phone's preview text is there, not the PC's.
+        var vorab = true
+    }
+
+    /// The whole way for the video, as it really goes: the recording, then at
+    /// the stop the upload is started and the phone's preview begins right
+    /// after it, so both run side by side (the upload first without a
+    /// percentage, then filling), the preview is in while the upload goes on,
+    /// the PC works, done.
+    static let film: [Stufe] = {
+        func upload(_ sent: UInt64?, _ stage: StageKey = .uploading) -> RecordingStageTrack {
+            .init(stage: stage, size: 100, sent: sent)
+        }
+        var f: [Stufe] = [
+            Stufe(journal: .recording, sekunden: 4),
+            // the stop: the upload is queued, the preview not begun yet
+            Stufe(journal: .stopped, track: upload(nil), sekunden: 0.7, ohneText: true),
+            // the preview runs, the upload is on its way, no bytes counted yet
+            Stufe(journal: .stopped, previewRunning: true, track: upload(nil), sekunden: 1.2, ohneText: true),
+        ]
+        // the upload fills while the preview still runs
+        for i in 1...12 {
+            f.append(Stufe(journal: .stopped, previewRunning: true, track: upload(UInt64(i * 5)),
+                           sekunden: 0.22, ohneText: true))
+        }
+        // the preview is in (its text appears), the upload goes on
+        for i in 0...8 {
+            f.append(Stufe(journal: .stopped, previewFinished: true, track: upload(UInt64(60 + i * 5)),
+                           sekunden: i == 0 ? 1.4 : 0.25))
+        }
+        f.append(Stufe(journal: .stopped, previewFinished: true, track: upload(100), sekunden: 0.8))
+        f.append(Stufe(journal: .stopped, previewFinished: true,
+                       track: .init(stage: .transcribing, size: 100, pcConfirmed: true), sekunden: 2.5))
+        f.append(Stufe(journal: .stopped, previewFinished: true,
+                       track: .init(stage: .transcribed, size: 100, pcConfirmed: true), sekunden: 4, vorab: false))
+        return f
+    }()
+
+    /// The stage bar's input of a `stadium…` scene; each state is one the
+    /// app really reaches, and the card shows the text that belongs to it.
+    var stufe: Stufe? {
+        switch self {
+        case .stadiumVorschau: Stufe(journal: .stopped, previewRunning: true,
+                                     track: .init(stage: .uploading, size: 100), ohneText: true)
+        case .stadiumUpload: Stufe(journal: .stopped, previewFinished: true, track: .init(stage: .uploading, size: 100, sent: 40))
+        case .stadiumPC: Stufe(journal: .stopped, previewFinished: true,
+                               track: .init(stage: .transcribing, size: 100, pcConfirmed: true))
+        case .stadiumFertig: Stufe(journal: .stopped, previewFinished: true,
+                                   track: .init(stage: .transcribed, size: 100, pcConfirmed: true), vorab: false)
+        case .stadiumFehler: Stufe(journal: .stopped, previewFinished: true, track: .init(stage: .failed, size: 100))
+        case .stadiumAblauf: Self.film[min(Self.filmSchritt, Self.film.count - 1)]
+        default: nil
+        }
+    }
+
     /// The snippet card of the record screen.
-    var mitErgebnis: Bool { [.ergebnis, .vorab, .pcfertig].contains(self) }
-    /// Only the phone's preview is there (until `pcDa`).
+    var mitErgebnis: Bool { [.ergebnis, .vorab, .pcfertig, .stadiumVorschau, .stadiumUpload,
+                              .stadiumPC, .stadiumFertig, .stadiumFehler, .stadiumAblauf].contains(self) }
+    /// No text yet: the preview is still being made.
+    var ohneText: Bool { stufe?.ohneText ?? false }
+    /// Only the phone's rougher preview is there (until `pcDa`).
     var nurVorab: Bool {
-        (self == .vorab || self == .pcfertig || self == .detailvorab || self == .detailwartet) && !Self.pcDa
+        if let s = stufe { return s.vorab }
+        return ([.vorab, .pcfertig, .detailvorab, .detailwartet].contains(self)) && !Self.pcDa
     }
 
     var paired: Bool { self != .erststart && self != .koppeln && self != .gekoppelt }
-    var recording: Bool { [.aufnahme, .sammlung, .gehalten, .gespraechlaeuft].contains(self) }
+    var recording: Bool {
+        [.aufnahme, .sammlung, .gehalten, .gespraechlaeuft, .gespraechFehler].contains(self)
+            || (self == .stadiumAblauf && Self.filmSchritt == 0)
+    }
     /// The recorder's mode key of the scene.
-    var gespraech: Bool { self == .gespraech || self == .gespraechlaeuft }
+    var gespraech: Bool { self == .gespraech || self == .gespraechlaeuft || self == .gespraechFehler }
 
     static let node = PairedNode(
         device: "dev-werkstatt", name: "werkstatt-pc", roles: [.collection, .compute],
@@ -147,7 +252,7 @@ enum SampleData: String {
     /// The opened recording of the `detail` scene, with two transcript
     /// versions, one mark and a summary.
     func detail(_ id: String) -> RecordingDetail? {
-        if mitErgebnis, id == "r-vermieter" { return Self.vermieter(vorab: nurVorab) }
+        if mitErgebnis, id == "r-vermieter" { return Self.vermieter(vorab: nurVorab, ohneText: ohneText) }
         guard [.detail, .sammlung, .stand, .jog, .scheibezu, .detailvorab, .detailwartet, .export].contains(self),
               var s = recordings.first(where: { $0.id == id }) else { return nil }
         guard id == "r-einkauf" else { return nil }
@@ -179,9 +284,16 @@ enum SampleData: String {
 
     /// The snippet of the record screen's card: the PC's transcript, or
     /// only the phone's rougher preview.
-    static func vermieter(vorab: Bool) -> RecordingDetail {
+    static func vermieter(vorab: Bool, ohneText: Bool = false) -> RecordingDetail {
         let text = "ruf morgen den vermieter wegen der heizung an und frag nach dem termin für den schornsteinfeger."
         let roh = "ruf morgen den vermieter wegen der heizung an und frag nach dem termin für den schornstein feger"
+        if ohneText {
+            let leer = summary("r-vermieter", .memo, ms(daysAgo: 0, 14, 28), 18_000, title: nil, excerpt: nil,
+                               model: nil, stage: .recorded)
+            return RecordingDetail(summary: leer, source: "ios", language: "de", notes: nil, noteConflicts: [],
+                                   transcript: nil, transcripts: [], latestSummary: nil, markers: [], tracks: [],
+                                   speakerNames: [:], keepAudio: false)
+        }
         let s = summary("r-vermieter", .memo, ms(daysAgo: 0, 14, 28), 18_000, title: nil, excerpt: vorab ? roh : text,
                         model: vorab ? "ios-speech" : "whisper turbo q8", stage: vorab ? .transcribing : .transcribed)
         let pc = TranscriptView(id: "t-v", model: "whisper turbo q8", preview: false, language: "de", text: text,
@@ -197,7 +309,11 @@ enum SampleData: String {
 
     /// The finished recording of the `ergebnis` scene.
     var zuletzt: RecordingController.Abgeschlossen? {
-        mitErgebnis ? .init(journal: UUID(), kind: .memo, recordedMs: 18_000, recording: "r-vermieter") : nil
+        guard mitErgebnis else { return nil }
+        // the film's recording is the long note it was recorded as
+        let lang = self == .stadiumAblauf
+        return .init(journal: Self.probeId, kind: lang ? .note : .memo, recordedMs: lang ? 271_000 : 18_000,
+                     recording: "r-vermieter")
     }
 
     /// A speech-like level curve at the player's resolution: syllables,
@@ -215,24 +331,29 @@ enum SampleData: String {
         return Float(min(1, 0.15 + 0.85 * pow(silbe, 0.7) * (0.45 + 0.55 * b) * (0.6 + 0.4 * hash(wort * 7.7))))
     }
 
+    /// The track of the 18 s snippet the result scenes show on the disc.
+    static var probeSpur: [Float] {
+        (0..<180).map { sprache(Double($0) / 10) * 0.5 }
+    }
+
     /// The running recording: a long note started 4:31 ago with two marks.
     var journal: RecordingJournal? {
         guard recording else { return nil }
         let now = nowMs()
         if self == .gehalten {
-            var j = RecordingJournal(kind: .memo, startedMs: now - 7_000)
+            var j = RecordingJournal(id: Self.probeId, kind: .memo, startedMs: now - 7_000)
             _ = j.beginPiece(at: now - 7_000, fileExtension: "aac")
             return j
         }
-        if self == .gespraechlaeuft {
-            var j = RecordingJournal(kind: .meeting, startedMs: now - 728_000, origin: SecondMic.origin)
+        if self == .gespraechlaeuft || self == .gespraechFehler {
+            var j = RecordingJournal(id: Self.probeId, kind: .meeting, startedMs: now - 728_000, origin: SecondMic.origin)
             _ = j.beginPiece(at: now - 728_000, fileExtension: "aac")
             j.addMarker(at: now - 300_000)
             j.addMarker(at: now - 5_000)
             return j
         }
         let start = now - 271_000
-        var j = RecordingJournal(kind: .note, startedMs: start)
+        var j = RecordingJournal(id: Self.probeId, kind: .note, startedMs: start)
         _ = j.beginPiece(at: start, fileExtension: "aac")
         _ = j.rotateSegment(at: start + 90_000, fileExtension: "aac")
         _ = j.rotateSegment(at: start + 180_000, fileExtension: "aac")
@@ -282,7 +403,8 @@ enum SampleData: String {
         let created = ms(daysAgo: 0, 11, 20)
         return QueueItem(id: id, job: "job-\(id)", recording: recording, track: nil, stage: stage, blocked: blocked,
                          detail: nil, urgent: false, size: size, sent: sent, position: position, progress: progress,
-                         attempts: 0, via: .direct, createdMs: created, updatedMs: updated ?? created, retryAtMs: nil)
+                         attempts: 0, via: .direct, nodeConfirmed: stage == .transcribing || stage == .transcribed || stage == .summarized,
+                         failureOrigin: nil, createdMs: created, updatedMs: updated ?? created, retryAtMs: nil)
     }
 }
 #endif

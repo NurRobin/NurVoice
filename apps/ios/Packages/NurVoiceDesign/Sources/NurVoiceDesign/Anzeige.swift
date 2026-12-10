@@ -17,10 +17,7 @@ public struct Anzeige: View {
     }
 
     public var body: some View {
-        Text(text)
-            .font(Stil.anzeige(groesse).font)
-            .monospacedDigit()
-            .foregroundStyle(farbe)
+        DotoText(text, font: Stil.anzeige(groesse).font, farbe: farbe, schein: groesse.schein, geist: groesse != .s)
             .lineLimit(1)
             .minimumScaleFactor(0.5)
             .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -65,17 +62,43 @@ public struct Band: View {
     }
 }
 
-/// Keeps the last levels of a running recording for the level track.
+/// Keeps the last levels of a recording for the level track and the disc:
+/// while it runs, and after its stop, until the next recording begins.
+///
+/// It belongs to the app, not to a screen, so it goes on collecting while
+/// the app is in the background; what it still missed (the app was
+/// suspended) is put in from the audio by whoever owns the recording.
 @MainActor
 @Observable
 public final class PegelSammler {
     public private(set) var werte: [Float] = []
     /// Highest level since the start, 0…1 (linear amplitude).
     public private(set) var spitze: Float = 0
+    /// The recording the values belong to (its journal's id), if any.
+    public private(set) var herkunft: UUID?
+    /// Recorded time at the newest value, in milliseconds.
+    public private(set) var laengeMs: UInt64 = 0
+    /// Marks of the recording in seconds of recorded time.
+    public private(set) var marken: [Double] = []
+    /// The recording still runs; false once it was closed, the values stand.
+    public private(set) var laeuft = false
+    /// How many values came in since `beginne`, so a caller can tell how many
+    /// arrived while it was busy (`seit`).
+    public private(set) var gesamt = 0
+    /// Time passed that no value covers (the app was suspended): to be
+    /// rebuilt from the audio. Cleared by `ersetze`.
+    public private(set) var luecke = false
     let kapazitaet: Int
 
     public init(kapazitaet: Int = 90) {
         self.kapazitaet = kapazitaet
+    }
+
+    /// A new recording: forgets the last one.
+    public func beginne(herkunft: UUID?) {
+        leeren()
+        self.herkunft = herkunft
+        laeuft = true
     }
 
     public func neu(_ wert: Float) {
@@ -83,11 +106,74 @@ public final class PegelSammler {
         werte.append(v)
         if werte.count > kapazitaet { werte.removeFirst(werte.count - kapazitaet) }
         spitze = max(spitze, v)
+        gesamt += 1
+    }
+
+    public func markiereLuecke() {
+        luecke = true
+    }
+
+    /// The collection starts in the middle of a recording (the app came to the
+    /// foreground while it ran): the time before is silence for now, to be
+    /// rebuilt from the audio. Only fills what is missing before the values.
+    public func fuelleLeereBis(laengeMs ms: UInt64, binMs: Double) {
+        let soll = min(kapazitaet, Int(Double(ms) / binMs))
+        if werte.count < soll { werte.insert(contentsOf: [Float](repeating: 0, count: soll - werte.count), at: 0) }
+        laengeMs = ms
+        luecke = true
+    }
+
+    /// A value of the running recording with its length so far and its marks.
+    public func neu(_ wert: Float, laengeMs: UInt64, marken: [Double]) {
+        // time that passed without a value (a late tick) keeps the values on the time line
+        if self.laengeMs > 0, laengeMs > self.laengeMs {
+            let fehlt = Int(Double(laengeMs - self.laengeMs) / 100) - 1
+            if fehlt > 0 { werte.append(contentsOf: [Float](repeating: 0, count: min(fehlt, kapazitaet))) }
+        }
+        neu(wert)
+        self.laengeMs = laengeMs
+        if self.marken != marken { self.marken = marken }
+    }
+
+    /// The recording ended: the values stand as they are.
+    public func schliesse(laengeMs: UInt64) {
+        self.laengeMs = laengeMs
+        laeuft = false
+    }
+
+    /// A trace from the disk: stands, belongs to a finished recording.
+    public func stelleHer(werte: [Float], herkunft: UUID, laengeMs: UInt64, marken: [Double]) {
+        leeren()
+        self.werte = Array(werte.suffix(kapazitaet))
+        spitze = self.werte.max() ?? 0
+        self.herkunft = herkunft
+        self.laengeMs = laengeMs
+        self.marken = marken
+        laeuft = false
+    }
+
+    /// The values of a recording that keeps running, recomputed from its
+    /// audio (the caller adds what came in meanwhile, see `neueste`).
+    public func ersetze(durch werte: [Float]) {
+        self.werte = Array(werte.suffix(kapazitaet))
+        spitze = max(spitze, self.werte.max() ?? 0)
+        luecke = false
+    }
+
+    /// The newest `anzahl` values.
+    public func neueste(_ anzahl: Int) -> [Float] {
+        Array(werte.suffix(max(0, anzahl)))
     }
 
     public func leeren() {
         werte = []
         spitze = 0
+        herkunft = nil
+        laengeMs = 0
+        marken = []
+        laeuft = false
+        gesamt = 0
+        luecke = false
     }
 
     /// The peak in dBFS, e.g. "-9 dB"; "–" before anything was heard.
@@ -174,5 +260,17 @@ private struct AnzeigeVorschau: View {
         .padding(T.Raum.rand)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(T.canvas)
+    }
+}
+
+extension AnzeigeGroesse {
+    /// Radius of the phosphor glow in a display.
+    var schein: CGFloat {
+        switch self {
+        case .xl: 6
+        case .l: 4
+        case .m: 3
+        case .s: 2
+        }
     }
 }

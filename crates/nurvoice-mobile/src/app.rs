@@ -1522,18 +1522,29 @@ impl NurVoiceCore {
 
     /// Stores Apple's on-device transcript as its own version with model
     /// `ios-speech`. The node's transcript, added later, is newer and is
-    /// shown instead.
+    /// shown instead. The check and the write happen under one lock: with
+    /// a transcript of the node already there (or the recording in the
+    /// trash) nothing is stored and the answer is `None`.
     pub fn add_preview_transcript(
         &self,
         recording: String,
         text: String,
         segments: Vec<TimedSegment>,
         language: Option<String>,
-    ) -> Result<String, MobileError> {
+    ) -> Result<Option<String>, MobileError> {
         let rec = uid(&recording)?;
-        let s = self.known(rec)?;
+        let mut r = self.lock();
+        let s = r
+            .recording(rec)
+            .map_err(storage)?
+            .ok_or_else(|| MobileError::NotFound {
+                message: format!("recording {rec}"),
+            })?;
+        if s.is_deleted() || s.transcripts.values().any(|t| t.model != PREVIEW_MODEL) {
+            return Ok(None);
+        }
         let transcript = Uid::new();
-        self.record(
+        r.record(
             rec,
             OpBody::TranscriptAdded {
                 transcript,
@@ -1553,8 +1564,11 @@ impl NurVoiceCore {
                 tracks: s.tracks.keys().copied().collect(),
                 elapsed_ms: None,
             },
-        )?;
-        Ok(transcript.to_string())
+            now_ms(),
+        )
+        .map_err(storage)?;
+        Self::refresh(&r, [rec])?;
+        Ok(Some(transcript.to_string()))
     }
 
     /// A marker set by a tap while recording.
