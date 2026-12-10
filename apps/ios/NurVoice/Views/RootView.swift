@@ -7,7 +7,7 @@ struct RootView: View {
     @Environment(RecordingController.self) private var recorder
     @Environment(\.scenePhase) private var phase
     /// Two minutes at ten values a second: the disc draws up to that much.
-    @State private var pegel = PegelSammler(kapazitaet: 1200)
+    private var pegel: PegelSammler { model.pegel }
     @AppStorage("scheibenBild") private var scheibenBild = ScheibenBild.spirale
     @State private var suche = ""
 
@@ -51,20 +51,7 @@ struct RootView: View {
         .environment(\.zeitMuster, Clock.compact(Self.mittag, style: model.settings.clock))
         .modifier(RecordingAccessory(show: recorder.isRecording && model.tab != .record))
         .environment(pegel)
-        .task(id: recorder.isRecording && phase == .active) {
-            // the level track samples only while a recording is on screen
-            guard recorder.isRecording, phase == .active else { return }
-            pegel.leeren()
-            #if DEBUG
-            if SampleData.active?.recording == true {
-                for v in SampleData.pegelVerlauf { pegel.neu(v) }
-            }
-            #endif
-            while !Task.isCancelled {
-                pegel.neu(recorder.isInterrupted ? 0 : recorder.level)
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-        }
+        .modifier(SpurHalter())
         .task(id: phase) {
             if phase == .active { await model.erlaubnisse.pruefen() }
         }
@@ -127,6 +114,77 @@ struct RootView: View {
             Button("OK") {}
         } message: {
             Text(verbatim: model.openError ?? "")
+        }
+    }
+}
+
+/// Keeps the level track of the recording for the disc. The values are
+/// collected while the recording runs and the app is on screen; what passed
+/// while it was not (in the background, locked) is rebuilt from the segment
+/// files on the way back and at the stop (`AppModel.spurAbschliessen`). The
+/// track is kept on disk when the app leaves the foreground and at the stop.
+private struct SpurHalter: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(RecordingController.self) private var recorder
+    @Environment(\.scenePhase) private var phase
+
+    private var pegel: PegelSammler { model.pegel }
+
+    /// What the collection does: nothing, or one tick every 100 ms.
+    private enum Sammeln: Hashable { case ruht, laeuft }
+
+    private var sammeln: Sammeln {
+        recorder.isRecording && phase == .active ? .laeuft : .ruht
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: sammeln) { await sammle() }
+            .onChange(of: recorder.zuletzt == nil) { _, weg in
+                // the result card is closed or its recording gone: so is its track
+                if weg && !recorder.isRecording { model.spurVerwerfen() }
+            }
+            .onChange(of: phase) { _, neu in
+                if neu != .active, recorder.isRecording { model.spurSichern() }
+            }
+            #if DEBUG
+            .task {
+                // result scenes: the snippet's track stands on the disc
+                if let s = SampleData.active, s.mitErgebnis, !s.recording, let z = s.zuletzt {
+                    pegel.stelleHer(werte: SampleData.probeSpur, herkunft: z.journal, laengeMs: z.recordedMs, marken: [])
+                }
+            }
+            #endif
+    }
+
+    private func sammle() async {
+        guard sammeln == .laeuft, let j = recorder.journal else { return }
+        if pegel.herkunft != j.id || !pegel.laeuft {
+            model.spurVerwerfen()
+            pegel.beginne(herkunft: j.id)
+            // the app came to the foreground while the recording ran: what passed before is rebuilt
+            let ms = recorder.recordedMs()
+            if LevelTrace.hasGap(collectedMs: 0, recordedMs: ms) {
+                pegel.fuelleLeereBis(laengeMs: ms, binMs: LevelTrace.binMs)
+                Task { await model.spurNachrechnen(j, recordedMs: ms) }
+            }
+            #if DEBUG
+            if SampleData.active?.recording == true {
+                for v in SampleData.pegelVerlauf { pegel.neu(v) }
+            }
+            #endif
+        }
+        while !Task.isCancelled {
+            let ms = recorder.recordedMs()
+            // back from the background (the loop was paused) or a tick came late
+            if !pegel.luecke, pegel.laengeMs > 0, LevelTrace.hasGap(collectedMs: pegel.laengeMs, recordedMs: ms),
+               let j = recorder.journal {
+                pegel.markiereLuecke()
+                Task { await model.spurNachrechnen(j, recordedMs: ms) }
+            }
+            pegel.neu(recorder.isInterrupted ? 0 : recorder.level, laengeMs: ms,
+                      marken: (recorder.journal?.markers ?? []).map { Double($0.atMs) / 1000 })
+            try? await Task.sleep(for: .milliseconds(100))
         }
     }
 }

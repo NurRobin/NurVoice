@@ -19,21 +19,23 @@ enum PreviewTranscriber {
 
     /// Transcribes the pieces of a recording, each shifted by its offset,
     /// and joins the words into sentence lines.
-    static func transcribe(pieces: [(url: URL, offsetMs: Int64)], language: String) async throws -> [TimedLine] {
+    static func transcribe(pieces: [(url: URL, offsetMs: Int64)], language: String,
+                           analysisChanged: @escaping @MainActor @Sendable (Bool) -> Void) async throws -> [TimedLine] {
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language)) else {
             throw Failure.languageUnsupported(language)
         }
         var all: [TimedWord] = []
         for piece in pieces {
             let shift = UInt64(max(0, piece.offsetMs))
-            for w in try await words(in: piece.url, locale: locale) {
+            for w in try await words(in: piece.url, locale: locale, analysisChanged: analysisChanged) {
                 all.append(TimedWord(startMs: w.startMs + shift, endMs: w.endMs + shift, text: w.text))
             }
         }
         return SentenceBuilder.lines(from: all)
     }
 
-    private static func words(in url: URL, locale: Locale) async throws -> [TimedWord] {
+    private static func words(in url: URL, locale: Locale,
+                              analysisChanged: @escaping @MainActor @Sendable (Bool) -> Void) async throws -> [TimedWord] {
         let transcriber = SpeechTranscriber(
             locale: locale,
             transcriptionOptions: [],
@@ -65,12 +67,32 @@ enum PreviewTranscriber {
             return out
         }
 
-        if let last = try await analyzer.analyzeSequence(from: file) {
-            try await analyzer.finalizeAndFinish(through: last)
-        } else {
+        // From here on the analyzer really computes: the phone icon is lit
+        // only between the two `analysisChanged` calls, never while the
+        // asset above was prepared or downloaded. Cancelling stops the
+        // analyzer and the collector together.
+        do {
+            try Task.checkCancellation()
+            await analysisChanged(true)
+            let result = try await withTaskCancellationHandler {
+                if let last = try await analyzer.analyzeSequence(from: file) {
+                    try await analyzer.finalizeAndFinish(through: last)
+                } else {
+                    await analyzer.cancelAndFinishNow()
+                }
+                return try await collector.value
+            } onCancel: {
+                collector.cancel()
+                Task { await analyzer.cancelAndFinishNow() }
+            }
+            await analysisChanged(false)
+            return result
+        } catch {
+            await analysisChanged(false)
+            collector.cancel()
             await analyzer.cancelAndFinishNow()
+            throw error
         }
-        return try await collector.value
     }
 
     private static func ms(_ t: CMTime) -> UInt64 {

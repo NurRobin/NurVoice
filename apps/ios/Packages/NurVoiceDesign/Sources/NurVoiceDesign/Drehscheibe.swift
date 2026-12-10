@@ -89,7 +89,14 @@ public struct Drehscheibe: View {
     let marken: [Double]
     let nadel: Bool
     let spur: Tonspur?
+    let uploadFortschritt: Double?
+    let uploadLaeuft: Bool
+    let kranz: Bool
     @Environment(\.scheibenBild) private var bild
+    @Environment(\.colorSchemeContrast) private var kontrast
+    @Environment(\.accessibilityReduceTransparency) private var ohneTransparenz
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var schema
 
     /// `marken`: angles on the platter (degrees, 0 = the index mark) where
     /// a mark sits, drawn as orange notches on the rim that turn with it.
@@ -98,7 +105,11 @@ public struct Drehscheibe: View {
     /// chosen picture (`\.scheibenBild`) instead of the plain grooves; its
     /// marks replace the notches.
     public init(winkel: Double, gedrueckt: Bool = false, rast: Bool = false, mitte: Mitte = .aufnahme,
-                aktiv: Bool = true, marken: [Double] = [], nadel: Bool = false, spur: Tonspur? = nil) {
+                aktiv: Bool = true, marken: [Double] = [], nadel: Bool = false, spur: Tonspur? = nil,
+                uploadFortschritt: Double? = nil, uploadLaeuft: Bool = false, kranz: Bool = false) {
+        self.uploadFortschritt = uploadFortschritt
+        self.uploadLaeuft = uploadLaeuft
+        self.kranz = kranz
         self.spur = spur
         self.winkel = winkel
         self.gedrueckt = gedrueckt
@@ -114,14 +125,10 @@ public struct Drehscheibe: View {
             let d = min(g.size.width, g.size.height)
             let hub = max(3, d * 0.018)
             ZStack {
-                // the base the platter stands on
-                Circle().fill(T.ink)
-                    .frame(width: d - hub, height: d - hub)
-                    .offset(y: hub / 2)
+                // the base the platter stands on, with the platter's shadow on the device
+                TellerBasis(d: d - hub, hub: hub, gedrueckt: gedrueckt)
                 teller(d: d - hub)
                     .offset(y: gedrueckt ? hub / 2 - 0.5 : -hub / 2)
-                    .shadow(color: .black.opacity(gedrueckt ? 0.05 : 0.14), radius: gedrueckt ? 1 : 5,
-                            y: gedrueckt ? 0 : 3)
             }
             .frame(width: d, height: d)
             .overlay(alignment: .top) {
@@ -137,47 +144,51 @@ public struct Drehscheibe: View {
         .accessibilityHidden(true)
     }
 
+    /// Bottom to top: the matt surface, the grooves and the standing glints
+    /// (rastered once, they never move), then what turns or is redrawn
+    /// (spiral, marks, index), the wreath of upload lights, the bevel, the key.
     private func teller(d: CGFloat) -> some View {
         let r = d / 2
+        let kraeftig = kontrast == .increased
+        // with the wreath of lights on the rim the picture keeps inside it
+        let ri = kranz && d >= 80 ? r * 0.915 : r
         return ZStack {
-            Circle().fill(T.paper)
+            TellerFlaeche(d: d)
+            TellerRillen(d: d, kraeftig: kraeftig, glanz: !ohneTransparenz)
             if let spur {
                 Canvas { ctx, size in
-                    ScheibenZeichnung.zeichne(bild, ctx, c: CGPoint(x: size.width / 2, y: size.height / 2), r: r,
+                    ScheibenZeichnung.zeichne(bild, ctx, c: CGPoint(x: size.width / 2, y: size.height / 2), r: ri,
                                               spur: spur)
                 }
                 Canvas { ctx, size in
-                    strich(ctx, CGPoint(x: size.width / 2, y: size.height / 2), r, grad: 0, von: 0.88, bis: 0.98,
-                           farbe: T.signal, breite: max(2, r * 0.022))
+                    strich(ctx, CGPoint(x: size.width / 2, y: size.height / 2), ri, grad: 0, von: 0.88, bis: 0.98,
+                           farbe: T.signal, breite: max(2, ri * 0.022))
                 }
                 .rotationEffect(.degrees(winkel))
             } else {
-                rillen(r: r)
+                markierungen(r: ri)
             }
-            Circle().strokeBorder(T.ink, lineWidth: 1.5)
-            // the ring around the key: dark when free, orange when latched
-            Circle()
-                .stroke(rast ? T.signal : T.rule, lineWidth: rast ? max(3, r * 0.035) : 1)
-                .frame(width: r * 0.74, height: r * 0.74)
-                .shadow(color: rast ? T.signal.opacity(0.55) : .clear, radius: rast ? 6 : 0)
-            taste(r: r)
+            if kranz && d >= 80 {
+                UploadKranz(d: d, anteil: uploadFortschritt.flatMap { $0.isFinite ? max(0, min(1, $0)) : nil },
+                            laeuft: uploadLaeuft)
+            }
+            TellerFase(d: d, kraeftig: kraeftig)
+            Circle().strokeBorder(schema == .dark ? Color.white.opacity(kraeftig ? 0.4 : 0.2) : T.ink,
+                                  lineWidth: schema == .dark ? 1 : 1.5)
+            // the slit around the key: a backlit opening, unlit when free, orange (breathing) when latched
+            Schlitz(durchmesser: r * 0.74, breite: max(1.6, r * 0.016), an: rast,
+                    bewegung: rast && !reduceMotion ? .puls : .ruhig)
+            TellerTaste(k: r * 0.56, aktiv: aktiv, gedrueckt: gedrueckt, mitte: mitte)
         }
         .frame(width: d, height: d)
     }
 
-    /// The plain platter: grooves, the index mark and the marks as notches,
-    /// all turning with it.
-    private func rillen(r: CGFloat) -> some View {
+    /// The plain platter's marks: the tone arm's landmarks, the index mark and
+    /// the marks as notches, all turning with it.
+    private func markierungen(r: CGFloat) -> some View {
         Canvas { ctx, size in
             let c = CGPoint(x: size.width / 2, y: size.height / 2)
-            // grooves between the label and the rim
-            let rillen = 15
-            for i in 0..<rillen {
-                let rr = r * (0.42 + 0.53 * CGFloat(i) / CGFloat(rillen - 1))
-                ctx.stroke(Path(ellipseIn: CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)),
-                           with: .color(T.rule), lineWidth: i % 5 == 4 ? 1 : 0.5)
-            }
-            // three short ink strokes (the tone arm's landmarks) and the index mark
+            // three short ink strokes and the index mark
             for (grad, innen, aussen) in [(118.0, 0.5, 0.86), (212.0, 0.6, 0.93), (305.0, 0.55, 0.8)] {
                 strich(ctx, c, r, grad: grad, von: innen, bis: aussen, farbe: T.ink, breite: 1.2)
             }
@@ -201,22 +212,312 @@ public struct Drehscheibe: View {
         p.addLine(to: CGPoint(x: c.x + cos(a) * r * bis, y: c.y + sin(a) * r * bis))
         ctx.stroke(p, with: .color(farbe), style: StrokeStyle(lineWidth: breite, lineCap: .butt))
     }
+}
 
-    private func taste(r: CGFloat) -> some View {
-        let k = r * 0.56
+/// A layer rastered once at a fixed size and scaled to the disc, so a disc
+/// that grows or shrinks (the player's 30 to 210 pt) scales a texture
+/// instead of drawing the layer again on every frame.
+private extension View {
+    func gerastert(referenz: CGFloat, auf d: CGFloat) -> some View {
+        frame(width: referenz, height: referenz)
+            .drawingGroup()
+            .scaleEffect(d / referenz)
+            .frame(width: d, height: d)
+    }
+}
+
+/// The slit round the key. Unlit it is a fine joint in the surface (a thin
+/// shadowed groove with a pale lip below); latched, the light of an opening
+/// of the same width shines through it, breathing in brightness only.
+private struct Schlitz: View {
+    let durchmesser: CGFloat
+    let breite: CGFloat
+    let an: Bool
+    let bewegung: Bewegung
+    @Environment(\.colorScheme) private var schema
+    @Environment(\.colorSchemeContrast) private var kontrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let form = RingForm(breite: breite)
+        let dunkel = schema == .dark
+        let stark: Double = kontrast == .increased ? 1.6 : 1
+        ZStack {
+            // the joint of the unlit slit gives way to the light and comes back with its afterglow
+            ZStack {
+                form.fill(.white.opacity((dunkel ? 0.1 : 0.7) * stark)).offset(y: 0.8)
+                form.fill(.black.opacity((dunkel ? 0.6 : 0.2) * stark))
+            }
+            .opacity(an ? 0 : 1)
+            .animation(reduceMotion ? nil : an ? T.Glueh.an(T.Glueh.kernAn) : T.Glueh.aus(T.Glueh.hofAus), value: an)
+            Oeffnung(form: form, farbe: an ? T.signal : nil, bewegung: bewegung, ohneGrund: true, groesse: durchmesser,
+                     hof: max(3, durchmesser * 0.07), fase: max(0.6, breite * 0.3))
+        }
+        .frame(width: durchmesser, height: durchmesser)
+    }
+}
+
+/// A ring as a filled shape: the circle of the rect minus one `breite` smaller all round.
+private struct RingForm: Shape {
+    let breite: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(ellipseIn: rect).subtracting(Path(ellipseIn: rect.insetBy(dx: breite, dy: breite)))
+    }
+}
+
+/// The base the platter stands on and the shadow the platter throws on the
+/// device. Light mode: an ink base like a key cap's body. Dark mode: a dark
+/// base with a fine lit edge at the bottom. Rastered at a fixed size.
+private struct TellerBasis: View {
+    let d: CGFloat
+    let hub: CGFloat
+    let gedrueckt: Bool
+    @Environment(\.colorScheme) private var schema
+
+    var body: some View {
+        // the texture is drawn at 400 pt whatever the disc's size: shadow in proportion
+        let ref: CGFloat = 400
+        Circle().fill(schema == .dark
+                      ? AnyShapeStyle(LinearGradient(colors: [T.tellerSockel, T.tellerSockel.mix(with: T.tellerSockelKante, by: 0.15), T.tellerSockelKante],
+                                                     startPoint: .top, endPoint: .bottom))
+                      : AnyShapeStyle(T.ink))
+            .frame(width: ref, height: ref)
+            .shadow(color: .black.opacity(gedrueckt ? 0.1 : 0.24), radius: gedrueckt ? 4 : 14, y: gedrueckt ? 2 : 7)
+            .padding(ref * 0.12)
+            .drawingGroup()
+            .padding(-ref * 0.12)
+            .scaleEffect(d / ref)
+            .frame(width: d, height: d)
+            .offset(y: hub / 2)
+    }
+}
+
+/// The matt surface: pale in light mode, black vinyl in dark mode, a little
+/// lighter in the middle.
+private struct TellerFlaeche: View {
+    let d: CGFloat
+
+    var body: some View {
+        Circle().fill(RadialGradient(colors: [T.tellerMitte, T.tellerMitte, T.tellerRand],
+                                     center: UnitPoint(x: 0.5, y: 0.45), startRadius: 0, endRadius: d * 0.62))
+    }
+}
+
+/// Fine concentric grooves and two pairs of soft anisotropic glints: light
+/// wedges across from each other, with dark ones between, as the sheen of
+/// matt vinyl or brushed metal. This layer does not turn: the platter turns
+/// beneath the light. Rastered once at a fixed size; a small disc has
+/// neither grooves nor glints.
+private struct TellerRillen: View {
+    let d: CGFloat
+    let kraeftig: Bool
+    let glanz: Bool
+    @Environment(\.colorScheme) private var schema
+
+    var body: some View {
+        if d >= 80 {
+            inhalt(r: 200).gerastert(referenz: 400, auf: d)
+        }
+    }
+
+    private func inhalt(r: CGFloat) -> some View {
+        ZStack {
+            Canvas { ctx, size in
+                let c = CGPoint(x: size.width / 2, y: size.height / 2)
+                let n = 38
+                for i in 0..<n {
+                    let rr = r * (0.44 + 0.53 * CGFloat(i) / CGFloat(n - 1))
+                    ctx.stroke(Path(ellipseIn: CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)),
+                               with: .color(T.ink.opacity(i % 6 == 5 ? (kraeftig ? 0.14 : 0.075) : (kraeftig ? 0.08 : 0.04))),
+                               lineWidth: 0.5)
+                }
+            }
+            if glanz {
+                AngularGradient(gradient: Gradient(stops: keile), center: .center, angle: .degrees(-90))
+                    .mask {
+                        Circle().fill(RadialGradient(colors: [.clear, .black], center: .center,
+                                                     startRadius: r * 0.38, endRadius: r * 0.8))
+                    }
+                    .clipShape(Circle())
+            }
+        }
+    }
+
+    /// Light wedges at 40° and 220°, dark ones at 130° and 310° (clockwise
+    /// from 12 o'clock), each 50° wide and soft. Dark: a faint sheen; light:
+    /// the plate is a little darker than white so the light wedges show.
+    private var keile: [Gradient.Stop] {
+        func keil(_ mitte: Double, _ farbe: Color) -> [Gradient.Stop] {
+            [.init(color: .clear, location: (mitte - 26) / 360),
+             .init(color: farbe.opacity(0.5), location: (mitte - 9) / 360),
+             .init(color: farbe, location: mitte / 360),
+             .init(color: farbe.opacity(0.5), location: (mitte + 9) / 360),
+             .init(color: .clear, location: (mitte + 26) / 360)]
+        }
+        let dunkelModus = schema == .dark
+        let hell = Color.white.opacity(dunkelModus ? 0.15 : 0.6)
+        let dunkel = Color.black.opacity(dunkelModus ? 0.1 : 0.045)
+        return [.init(color: .clear, location: 0)] + keil(40, hell) + keil(130, dunkel) + keil(220, hell)
+            + keil(310, dunkel) + [.init(color: .clear, location: 1)]
+    }
+}
+
+/// The platter's rim: a chamfer that catches light at the upper left and is
+/// in shadow at the lower right. Rastered at a fixed size.
+private struct TellerFase: View {
+    let d: CGFloat
+    let kraeftig: Bool
+
+    var body: some View {
+        // drawn at 400 pt: a rim of 4.8 pt, 2 pt in from the edge; scaled with the disc
+        let ref: CGFloat = 400
+        Circle().inset(by: 2)
+            .strokeBorder(
+                LinearGradient(colors: [.white.opacity(kraeftig ? 0.7 : 0.45), .white.opacity(0), .black.opacity(kraeftig ? 0.5 : 0.28)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                lineWidth: 4.8)
+            .gerastert(referenz: ref, auf: d)
+    }
+}
+
+/// The wreath of 24 small openings on the platter's rim: the upload's
+/// progress. It does not turn (it belongs to the housing, the picture turns
+/// inside it). Unlit it is plastic; lit the light shows through the
+/// diffuser. Lit from 12 o'clock clockwise as far as the progress goes, the
+/// last light only partly; without a known progress one light runs round
+/// (with Reduce Motion it stands at 12 o'clock).
+private struct UploadKranz: View {
+    let d: CGFloat
+    let anteil: Double?
+    let laeuft: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let n = 24
+
+    var body: some View {
+        if anteil == nil && laeuft && !reduceMotion {
+            TimelineView(.periodic(from: .now, by: 0.09)) { ctx in
+                kranz(kopf: Int(ctx.date.timeIntervalSinceReferenceDate / 0.09) % n)
+            }
+        } else {
+            kranz(kopf: 0)
+        }
+    }
+
+    private func staerke(_ i: Int, kopf: Int) -> Double {
+        if let anteil {
+            let x = anteil * Double(n) - Double(i)
+            // a running upload at 0 % already shows its first light, faintly
+            return x >= 1 ? 1 : x <= 0 ? (i == 0 ? 0.25 : 0) : 0.25 + 0.75 * x
+        }
+        guard laeuft else { return 0 }
+        // the head and a tail of three dimmer lights behind it
+        switch (kopf - i + n) % n {
+        case 0: return 1
+        case 1 where !reduceMotion: return 0.75
+        case 2 where !reduceMotion: return 0.5
+        case 3 where !reduceMotion: return 0.3
+        default: return 0
+        }
+    }
+
+    private func kranz(kopf: Int) -> some View {
+        let r = d / 2
+        let punkt = max(6, d * 0.022)
+        // the running light is a little bigger with more halo, so it shows on the pale plate too
+        let gross = anteil == nil
         return ZStack {
-            Circle().fill(aktiv ? T.signal : T.led)
-            // a darker lip at the bottom: the key has a height
-            Circle()
-                .strokeBorder(
-                    LinearGradient(colors: [.white.opacity(gedrueckt ? 0 : 0.18), .black.opacity(gedrueckt ? 0.25 : 0.12)],
-                                   startPoint: .top, endPoint: .bottom),
-                    lineWidth: max(1.5, k * 0.04))
+            ForEach(0..<n, id: \.self) { i in
+                let w = staerke(i, kopf: kopf)
+                let a = Double(i) / Double(n) * 2 * .pi
+                ZStack {
+                    Praegung(groesse: punkt)
+                    // The light lies over the impression, so a dim one stays yellow; a dimmer one is
+                    // smaller. Always there (unlit it draws nothing), so it warms up and glows out like a
+                    // lamp. Drawn at its full size and only scaled, so the rastered layers stay the same.
+                    let g = (gross ? punkt * 1.25 : punkt)
+                    Oeffnung(form: Circle(), farbe: w > 0 ? T.gelb : nil, staerke: max(w, 0), ohneGrund: true,
+                             huschend: gross, glatt: !gross, groesse: g, hof: g * (gross ? 0.65 : 0.45),
+                             fase: max(0.5, g * 0.07))
+                        .scaleEffect(0.7 + 0.3 * max(w, 0))
+                }
+                .offset(x: CGFloat(sin(a)) * r * 0.94, y: -CGFloat(cos(a)) * r * 0.94)
+            }
+        }
+        .frame(width: d, height: d)
+    }
+}
+
+/// An unlit light of the wreath: hardly more than a fine impression in the
+/// surface, a faint dimple with a pale lip below, nothing like a dot.
+private struct Praegung: View {
+    let groesse: CGFloat
+    @Environment(\.colorScheme) private var schema
+    @Environment(\.colorSchemeContrast) private var kontrast
+
+    var body: some View {
+        let dunkel = schema == .dark
+        let stark: Double = kontrast == .increased ? 2.2 : 1
+        Circle().fill(.white.opacity((dunkel ? 0.09 : 0.6) * stark)).offset(y: 0.7)
+            .overlay { Circle().fill(.black.opacity((dunkel ? 0.3 : 0.07) * stark)) }
+            .frame(width: groesse * 0.8, height: groesse * 0.8)
+    }
+}
+
+/// The round record key: soft-touch rubber, matt and orange, its top
+/// slightly dished (a thumb rest: darker inside at the top, a fine lit lip
+/// at the bottom of the dish, like the openings' edges), a narrow rim
+/// round it and a solid shadow on the platter. Pressed it sits lower, the
+/// shadow smaller and the dish deeper. No highlight: nothing glossy.
+private struct TellerTaste: View {
+    let k: CGFloat
+    let aktiv: Bool
+    let gedrueckt: Bool
+    let mitte: Drehscheibe.Mitte
+
+    var body: some View {
+        // drawn once at 112 pt (with room for the shadow) and scaled to the key
+        let ref: CGFloat = 112
+        TasteBild(k: ref, aktiv: aktiv, gedrueckt: gedrueckt, mitte: mitte)
+            .frame(width: ref * 1.4, height: ref * 1.4)
+            .drawingGroup()
+            .scaleEffect(k / ref)
+            .frame(width: k, height: k)
+            .scaleEffect(gedrueckt ? 0.95 : 1)
+    }
+}
+
+private struct TasteBild: View {
+    let k: CGFloat
+    let aktiv: Bool
+    let gedrueckt: Bool
+    let mitte: Drehscheibe.Mitte
+
+    var body: some View {
+        let grund = (aktiv ? T.signal : T.led).mix(with: .black, by: 0.03)
+        let rand = max(1.5, k * 0.035)
+        let tiefe: Double = gedrueckt ? 1.35 : 1
+        ZStack {
+            // the body: opaque, it casts the shadow and shows as the rim
+            Circle().fill(grund.mix(with: .black, by: 0.28))
+                .shadow(color: .black.opacity(gedrueckt ? 0.4 : 0.6), radius: gedrueckt ? 1.2 : max(2.5, k * 0.045),
+                        y: gedrueckt ? 0.8 : max(2, k * 0.04))
+            Circle().fill(grund).padding(rand)
+            // the dish: shadow of the upper wall, a touch of light below
+            Circle().fill(LinearGradient(colors: [.black.opacity(0.17 * tiefe), .black.opacity(0.03 * tiefe), .white.opacity(0.05 * tiefe)],
+                                         startPoint: .top, endPoint: .bottom))
+                .padding(rand)
+            Circle().inset(by: k * 0.11)
+                .strokeBorder(LinearGradient(stops: [
+                    .init(color: .black.opacity(0.2 * tiefe), location: 0),
+                    .init(color: .clear, location: 0.4),
+                    .init(color: .clear, location: 0.6),
+                    .init(color: .white.opacity(0.22 * tiefe), location: 1),
+                ], startPoint: .top, endPoint: .bottom), lineWidth: max(1, k * 0.022))
             glyph(k: k)
                 .foregroundStyle(T.onSignal)
         }
         .frame(width: k, height: k)
-        .scaleEffect(gedrueckt ? 0.93 : 1)
     }
 
     @ViewBuilder

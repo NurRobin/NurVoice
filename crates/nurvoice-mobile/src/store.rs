@@ -91,6 +91,9 @@ const MIGRATIONS: &[&str] = &[
          result TEXT
      );
      CREATE INDEX m_queue_recording ON m_queue(recording);",
+    // 2
+    "ALTER TABLE m_queue ADD COLUMN node_confirmed INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE m_queue ADD COLUMN failure_origin TEXT;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -251,6 +254,25 @@ pub fn split_tags(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_queue_failure_migrates_without_reclassification() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.execute("INSERT INTO m_meta VALUES ('schema', '1')", [])
+            .unwrap();
+        db.execute("INSERT INTO m_queue (job, recording, hash, mime, size, stage, created_ms, updated_ms) VALUES ('j', 'r', 'h', 'audio/mp4', 1, 'failed', 0, 0)", []).unwrap();
+        migrate(&mut db).unwrap();
+        let row: (bool, Option<String>, String) = db
+            .query_row(
+                "SELECT node_confirmed, failure_origin, stage FROM m_queue",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (false, None, "failed".into()));
+    }
 
     #[test]
     fn migrates_twice_and_fts5_is_there() {

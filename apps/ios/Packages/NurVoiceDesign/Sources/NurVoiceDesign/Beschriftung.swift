@@ -13,10 +13,19 @@ public struct Beschriftung: View {
         self.stil = gruppe ? .gruppe : .label
     }
 
+    @Environment(\.imDisplay) private var imDisplay
+    @Environment(\.accessibilityReduceTransparency) private var ohneTransparenz
+    @Environment(\.colorSchemeContrast) private var kontrast
+
+    @ViewBuilder
     public var body: some View {
-        Text(text)
-            .nvStil(stil)
-            .foregroundStyle(farbe)
+        let beschriftet = Text(text).nvStil(stil).foregroundStyle(farbe)
+        if imDisplay && !ohneTransparenz && kontrast != .increased {
+            // in a display a status line glows like an indicator: a halo behind the letters
+            beschriftet.shadow(color: farbe.opacity(0.2), radius: 2.5)
+        } else {
+            beschriftet
+        }
     }
 }
 

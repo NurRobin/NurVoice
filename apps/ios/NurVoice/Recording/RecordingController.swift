@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import NurVoiceKit
 import Observation
+import UIKit
 
 /// Owns the recording in progress: audio session, capture, journal, Live
 /// Activity, interruptions, and the handover into the core when it ends.
@@ -24,9 +25,14 @@ final class RecordingController: RecordingCommandHandler {
     private(set) var isFinishing = false
     /// The recording stopped last in this run, for the record screen's
     /// result card; its core id arrives with the handover.
-    private(set) var zuletzt: Abgeschlossen?
+    private(set) var zuletzt: Abgeschlossen? {
+        didSet { if oldValue != zuletzt { speichereErgebnis() } }
+    }
     /// Bumped when Apple's preview transcript of a recording is in the core.
     private(set) var vorschauStand = 0
+    /// Recordings whose speech analysis really runs (not its preparation).
+    private(set) var laufendeVorschauen: Set<String> = []
+    private(set) var fehlgeschlageneVorschauen: Set<String> = []
 
     struct Abgeschlossen: Equatable {
         let journal: UUID
@@ -38,6 +44,11 @@ final class RecordingController: RecordingCommandHandler {
     @ObservationIgnored private let store: JournalStore
     @ObservationIgnored private let box: CoreBox
     @ObservationIgnored private let capture = AudioCapture()
+    /// The preview's lifecycle by recording; `laufendeVorschauen` and
+    /// `fehlgeschlageneVorschauen` mirror it for the views.
+    @ObservationIgnored private let vorschau = PreviewLifecycle()
+    /// Where the shown result is kept for the next launch.
+    @ObservationIgnored private let ergebnisDatei: URL?
     @ObservationIgnored let activity = LiveActivityController()
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private let policy = SegmentPolicy()
@@ -45,13 +56,23 @@ final class RecordingController: RecordingCommandHandler {
     /// Called with the core recording id and whether it is urgent, after the
     /// recording is queued; the app then starts the upload.
     @ObservationIgnored var onQueued: ((String, Bool) -> Void)?
+    /// Called at the stop with the closed journal and its recorded length,
+    /// before the handover assembles the segments and removes their folder:
+    /// the last moment the level track can still be completed from them.
+    @ObservationIgnored var onStopped: ((RecordingJournal, UInt64) async -> Void)?
     /// Called with the core recording id, start and length of a take
     /// recorded as the second microphone of a PC conversation.
     @ObservationIgnored var onSecondMicTake: ((String, UInt64, UInt64) -> Void)?
 
-    init(store: JournalStore, box: CoreBox) {
+    init(store: JournalStore, box: CoreBox, ergebnisDatei: URL? = nil) {
         self.store = store
         self.box = box
+        self.ergebnisDatei = ergebnisDatei
+        vorschau.changed = { [weak self] in
+            guard let self else { return }
+            laufendeVorschauen = vorschau.running
+            fehlgeschlageneVorschauen = vorschau.failed
+        }
         observeSession()
         capture.onConfigurationChange = { [weak self] in
             Task { @MainActor in self?.inputChanged() }
@@ -84,6 +105,11 @@ final class RecordingController: RecordingCommandHandler {
         journal = j
     }
 
+    /// The scene's recording ends: the result card takes the display.
+    func stopSample() {
+        journal = nil
+    }
+
     /// A screenshot scene's finished recording.
     func showSample(zuletzt z: Abgeschlossen) {
         zuletzt = z
@@ -104,6 +130,32 @@ final class RecordingController: RecordingCommandHandler {
     /// Forgets the result card's recording (the card was closed).
     func vergiss() {
         zuletzt = nil
+    }
+
+    /// Takes the result of the last launch back, if its recording is still
+    /// valid; nothing to show after a restart otherwise. A running or newer
+    /// result is never replaced.
+    func stelleErgebnisWiederHer(isValid: (String) -> Bool) {
+        guard zuletzt == nil, journal == nil, let url = ergebnisDatei,
+              let r = LastResult.restore(from: url, isValid: isValid) else { return }
+        zuletzt = Abgeschlossen(journal: r.journal, kind: r.kind, recordedMs: r.recordedMs, recording: r.recording)
+    }
+
+    /// Drops the shown result and stops its preview once its recording is
+    /// gone (trash, deletion, a tombstone from the sync).
+    func pruefeErgebnis(isValid: (String) -> Bool) {
+        guard let id = zuletzt?.recording, !isValid(id) else { return }
+        vorschau.cancel(id)
+        zuletzt = nil
+    }
+
+    private func speichereErgebnis() {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let url = ergebnisDatei else { return }
+        guard let z = zuletzt, let rec = z.recording else { return LastResult.clear(at: url) }
+        try? LastResult(journal: z.journal, kind: z.kind, recordedMs: z.recordedMs, recording: rec).save(to: url)
     }
 
     // MARK: - RecordingCommandHandler
@@ -164,7 +216,16 @@ final class RecordingController: RecordingCommandHandler {
         } else {
             activity.update(.init(state: "uploading", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count))
         }
-        await handOver(j)
+        // "sichert" from the stop on, not only once the handover starts, and the
+        // app stays awake until the segments are in the archive, also from the background
+        isFinishing = true
+        let aufgabe = HintergrundAufgabe()
+        aufgabe.beginne(name: "stop")
+        await onStopped?(j, j.recordedMs(now: nowMs()))
+        let job = await handOver(j)
+        isFinishing = false
+        aufgabe.beende()
+        if let job { await makePreview(job) }
     }
 
     /// Continues after an interruption the system did not resume by itself.
@@ -204,6 +265,11 @@ final class RecordingController: RecordingCommandHandler {
         j.urgent = urgent
         save(j)
         journal = j
+    }
+
+    /// Where the segment files of a recording in progress are.
+    func segmentFolder(for id: UUID) -> URL {
+        store.folder(for: id)
     }
 
     /// Recorded time without the pauses, for the clock.
@@ -354,7 +420,7 @@ final class RecordingController: RecordingCommandHandler {
             }
             j.recoverAfterCrash()
             save(j)
-            await handOver(j)
+            if let job = await handOver(j) { await makePreview(job) }
         }
     }
 
@@ -368,10 +434,14 @@ final class RecordingController: RecordingCommandHandler {
     /// Assembles the pieces, puts them into the core, queues the
     /// transcription and makes the preview. Each step is saved in the
     /// journal, so an interrupted handover continues where it stopped.
-    private func handOver(_ start: RecordingJournal) async {
+    ///
+    /// `isFinishing` ("sichert") is true only for this short handover into
+    /// the archive. The preview that may follow is returned, not run here:
+    /// it has its own signal and must not keep the screen on "sichert".
+    private func handOver(_ start: RecordingJournal) async -> PreviewJob? {
         guard let core = box.core else {
             lastError = String(localized: "Archive not open; the recording stays saved and is taken in on the next start.")
-            return
+            return nil
         }
         isFinishing = true
         defer { isFinishing = false }
@@ -398,13 +468,13 @@ final class RecordingController: RecordingCommandHandler {
             } catch {
                 lastError = String(localized: "Joining failed: \(error.localizedDescription)")
                 save(j)
-                return
+                return nil
             }
         }
         if j.pieces.isEmpty {
             try? store.remove(j.id)
             if ownsActivity(j) { activity.end(state: nil) }
-            return
+            return nil
         }
 
         // 2. the recording and its tracks in the core
@@ -415,7 +485,7 @@ final class RecordingController: RecordingCommandHandler {
                                                        durationMs: j.durationMs(now: nowMs()), source: "ios")
                 save(j)
             }
-            guard let rec = j.recording else { return }
+            guard let rec = j.recording else { return nil }
             if zuletzt?.journal == j.id { zuletzt?.recording = rec }
             for piece in j.piecesToHandOver {
                 guard let name = piece.assembled else { continue }
@@ -441,37 +511,45 @@ final class RecordingController: RecordingCommandHandler {
                 // transcribed with the PC's recording once it is linked
                 if ownsActivity(j) { activity.end(state: nil) }
                 onSecondMicTake?(rec, j.startedMs, j.durationMs(now: nowMs()))
-                return
+                return nil
             }
             if ownsActivity(j) { activity.update(.init(state: "queued", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count)) }
             onQueued?(rec, j.urgent)
         } catch {
             lastError = String(localized: "Taking it into the archive failed: \(userMessage(error))")
             save(j)
-            return
+            return nil
         }
 
         // 3. Apple's on-device preview, while the PC is still working
-        if settings().previewTranscript, let rec = j.recording, !previewInput.isEmpty {
-            await makePreview(recording: rec, pieces: previewInput)
-        }
+        guard settings().previewTranscript, let rec = j.recording, !previewInput.isEmpty else { return nil }
+        return PreviewJob(recording: rec, pieces: previewInput)
     }
 
-    private func makePreview(recording: String, pieces: [(url: URL, offsetMs: Int64)]) async {
+    struct PreviewJob {
+        let recording: String
+        let pieces: [(url: URL, offsetMs: Int64)]
+    }
+
+    /// The preview: its signal is lit only while the speech analysis runs,
+    /// and it ends the same way on success, error, cancel and when the PC's
+    /// transcript was there first (the core then refuses the preview).
+    private func makePreview(_ job: PreviewJob) async {
         guard let core = box.core else { return }
-        do {
-            let lines = try await PreviewTranscriber.transcribe(pieces: pieces, language: settings().language)
-            guard !lines.isEmpty else { return }
-            // The PC may have been faster; then a preview is no use.
-            if let d = try core.recording(id: recording), d.transcripts.contains(where: { !$0.preview }) { return }
-            _ = try core.addPreviewTranscript(recording: recording,
-                                              text: lines.map(\.text).joined(separator: " "),
-                                              segments: lines.map(\.segment),
-                                              language: settings().language)
-            vorschauStand += 1
-        } catch {
-            // The preview is a convenience; the PC's transcript follows anyway.
-        }
+        let recording = job.recording
+        let pieces = job.pieces
+        let language = settings().language
+        let outcome = await vorschau.run(recording: recording, transcribe: { analysis in
+            try await PreviewTranscriber.transcribe(pieces: pieces, language: language, analysisChanged: analysis)
+        }, save: { lines in
+            guard !lines.isEmpty else { return false }
+            // one atomic call in the core: stored only while no PC text exists
+            return try core.addPreviewTranscript(recording: recording,
+                                                 text: lines.map(\.text).joined(separator: " "),
+                                                 segments: lines.map(\.segment),
+                                                 language: language) != nil
+        })
+        if outcome == .saved { vorschauStand += 1 }
     }
 
     enum RecorderError: LocalizedError {
@@ -480,5 +558,25 @@ final class RecordingController: RecordingCommandHandler {
         var errorDescription: String? {
             String(localized: "NurVoice may not use the microphone. Allow it in Settings → Privacy & Security → Microphone.")
         }
+    }
+}
+
+/// A background task that ends exactly once: by the normal path or, when the
+/// system's time runs out, by its expiration handler (an unended task gets the
+/// app terminated).
+@MainActor
+private final class HintergrundAufgabe {
+    private var kennung = UIBackgroundTaskIdentifier.invalid
+
+    func beginne(name: String) {
+        kennung = UIApplication.shared.beginBackgroundTask(withName: name) { [self] in
+            MainActor.assumeIsolated { beende() }
+        }
+    }
+
+    func beende() {
+        guard kennung != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(kennung)
+        kennung = .invalid
     }
 }

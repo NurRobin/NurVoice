@@ -869,9 +869,11 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     /**
      * Stores Apple's on-device transcript as its own version with model
      * `ios-speech`. The node's transcript, added later, is newer and is
-     * shown instead.
+     * shown instead. The check and the write happen under one lock: with
+     * a transcript of the node already there (or the recording in the
+     * trash) nothing is stored and the answer is `None`.
      */
-    func addPreviewTranscript(recording: String, text: String, segments: [TimedSegment], language: String?) throws  -> String
+    func addPreviewTranscript(recording: String, text: String, segments: [TimedSegment], language: String?) throws  -> String?
     
     func addTag(recording: String, tag: String) throws 
     
@@ -1263,10 +1265,12 @@ open func addMarker(recording: String, atMs: UInt64, label: String?)throws  -> S
     /**
      * Stores Apple's on-device transcript as its own version with model
      * `ios-speech`. The node's transcript, added later, is newer and is
-     * shown instead.
+     * shown instead. The check and the write happen under one lock: with
+     * a transcript of the node already there (or the recording in the
+     * trash) nothing is stored and the answer is `None`.
      */
-open func addPreviewTranscript(recording: String, text: String, segments: [TimedSegment], language: String?)throws  -> String  {
-    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+open func addPreviewTranscript(recording: String, text: String, segments: [TimedSegment], language: String?)throws  -> String?  {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_add_preview_transcript(
             self.uniffiCloneHandle(),
@@ -3496,6 +3500,8 @@ public struct QueueItem: Equatable, Hashable {
     public var progress: Float?
     public var attempts: UInt32
     public var via: Via?
+    public var nodeConfirmed: Bool
+    public var failureOrigin: FailureOrigin?
     public var createdMs: UInt64
     public var updatedMs: UInt64
     /**
@@ -3514,7 +3520,7 @@ public struct QueueItem: Equatable, Hashable {
          */position: UInt32?, 
         /**
          * 0..1 while the node transcribes.
-         */progress: Float?, attempts: UInt32, via: Via?, createdMs: UInt64, updatedMs: UInt64, 
+         */progress: Float?, attempts: UInt32, via: Via?, nodeConfirmed: Bool, failureOrigin: FailureOrigin?, createdMs: UInt64, updatedMs: UInt64, 
         /**
          * Earliest time for the next attempt.
          */retryAtMs: UInt64?) {
@@ -3532,6 +3538,8 @@ public struct QueueItem: Equatable, Hashable {
         self.progress = progress
         self.attempts = attempts
         self.via = via
+        self.nodeConfirmed = nodeConfirmed
+        self.failureOrigin = failureOrigin
         self.createdMs = createdMs
         self.updatedMs = updatedMs
         self.retryAtMs = retryAtMs
@@ -3567,6 +3575,8 @@ public struct FfiConverterTypeQueueItem: FfiConverterRustBuffer {
                 progress: FfiConverterOptionFloat.read(from: &buf), 
                 attempts: FfiConverterUInt32.read(from: &buf), 
                 via: FfiConverterOptionTypeVia.read(from: &buf), 
+                nodeConfirmed: FfiConverterBool.read(from: &buf), 
+                failureOrigin: FfiConverterOptionTypeFailureOrigin.read(from: &buf), 
                 createdMs: FfiConverterUInt64.read(from: &buf), 
                 updatedMs: FfiConverterUInt64.read(from: &buf), 
                 retryAtMs: FfiConverterOptionUInt64.read(from: &buf)
@@ -3588,6 +3598,8 @@ public struct FfiConverterTypeQueueItem: FfiConverterRustBuffer {
         FfiConverterOptionFloat.write(value.progress, into: &buf)
         FfiConverterUInt32.write(value.attempts, into: &buf)
         FfiConverterOptionTypeVia.write(value.via, into: &buf)
+        FfiConverterBool.write(value.nodeConfirmed, into: &buf)
+        FfiConverterOptionTypeFailureOrigin.write(value.failureOrigin, into: &buf)
         FfiConverterUInt64.write(value.createdMs, into: &buf)
         FfiConverterUInt64.write(value.updatedMs, into: &buf)
         FfiConverterOptionUInt64.write(value.retryAtMs, into: &buf)
@@ -5238,6 +5250,75 @@ public func FfiConverterTypeBlockReason_lower(_ value: BlockReason) -> RustBuffe
 
 
 /**
+ * Where a terminal failure occurred.
+ */
+
+public enum FailureOrigin: Equatable, Hashable {
+    
+    case transport
+    case nodeJob
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FailureOrigin: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFailureOrigin: FfiConverterRustBuffer {
+    typealias SwiftType = FailureOrigin
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FailureOrigin {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .transport
+        
+        case 2: return .nodeJob
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FailureOrigin, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .transport:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .nodeJob:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFailureOrigin_lift(_ buf: RustBuffer) throws -> FailureOrigin {
+    return try FfiConverterTypeFailureOrigin.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFailureOrigin_lower(_ value: FailureOrigin) -> RustBuffer {
+    return FfiConverterTypeFailureOrigin.lower(value)
+}
+
+
+
+/**
  * Errors as Swift sees them.
  */
 public 
@@ -6672,6 +6753,30 @@ fileprivate struct FfiConverterOptionTypeBlockReason: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFailureOrigin: FfiConverterRustBuffer {
+    typealias SwiftType = FailureOrigin?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFailureOrigin.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFailureOrigin.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeQueueStage: FfiConverterRustBuffer {
     typealias SwiftType = QueueStage?
 
@@ -7327,7 +7432,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_add_marker() != 56981) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_add_preview_transcript() != 63402) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_add_preview_transcript() != 51691) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_add_tag() != 53797) {

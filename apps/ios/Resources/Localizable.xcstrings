@@ -1462,6 +1462,13 @@
         }
       }
     },
+    "Microphone" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Mikrofon" } } } },
+    "Phone" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Handy" } } } },
+    "Cloud" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Wolke" } } } },
+    "PC" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "PC" } } } },
+    "Not started" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Noch nicht begonnen" } } } },
+    "Active" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Aktiv" } } } },
+    "Error" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Fehler" } } } },
     "NV_JOB_FAILED" : {
       "comment" : "Push from NurVoice Connect (loc-key) and local notice: a transcription failed.",
       "extractionState" : "manual",

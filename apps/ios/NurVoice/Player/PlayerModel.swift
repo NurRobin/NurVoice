@@ -261,24 +261,10 @@ final class PlayerModel {
         var werte = [Float](repeating: 0, count: anzahl)
         let gesamt = Double(max(dauerMs, 1))
         for t in teile {
-            guard let f = try? AVAudioFile(forReading: URL(fileURLWithPath: t.path)),
-                  let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: 4096) else { continue }
-            let rate = f.processingFormat.sampleRate
-            var frame: AVAudioFramePosition = 0
-            while (try? f.read(into: buf, frameCount: 4096)) != nil, buf.frameLength > 0 {
-                guard let ch = buf.floatChannelData?[0] else { break }
-                let n = Int(buf.frameLength)
-                var summe: Float = 0
-                var i = 0
-                while i < n {
-                    summe += ch[i] * ch[i]
-                    i += 4
-                }
-                let rms = (summe / Float(max(1, n / 4))).squareRoot()
-                let ms = Double(t.offsetMs) + Double(frame) / rate * 1000
+            AudioBloecke.lies(pfad: t.path) { blockMs, rms, _ in
+                let ms = Double(t.offsetMs) + blockMs
                 let b = min(anzahl - 1, max(0, Int(ms / gesamt * Double(anzahl))))
                 werte[b] = max(werte[b], rms)
-                frame += AVAudioFramePosition(n)
             }
         }
         let spitze = werte.max() ?? 0

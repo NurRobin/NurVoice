@@ -6,7 +6,8 @@ use nurvoice_net::route::Cause;
 use nurvoice_proto::api::{Job, JobState};
 
 use crate::types::{
-    BlockReason, NetworkConditions, NetworkKind, QueueItem, QueueStage, UploadRules, Via,
+    BlockReason, FailureOrigin, NetworkConditions, NetworkKind, QueueItem, QueueStage, UploadRules,
+    Via,
 };
 
 /// First retry delay after a failed transfer; doubles per attempt.
@@ -133,6 +134,8 @@ pub fn blob_probe(size: u64) -> QueueItem {
         progress: None,
         attempts: 0,
         via: None,
+        node_confirmed: false,
+        failure_origin: None,
         created_ms: 0,
         updated_ms: 0,
         retry_at_ms: None,
@@ -198,6 +201,8 @@ pub fn upload_order(a: &QueueItem, b: &QueueItem) -> std::cmp::Ordering {
 /// Takes a job report from the node into the item: stage, position,
 /// progress. Returns the stage the job maps to.
 pub fn apply_job(item: &mut QueueItem, job: &Job) -> QueueStage {
+    item.node_confirmed = true;
+    item.failure_origin = (job.state == JobState::Failed).then_some(FailureOrigin::NodeJob);
     item.position = job.position;
     item.progress = job.progress;
     item.blocked = None;
@@ -233,6 +238,8 @@ mod tests {
             progress: None,
             attempts: 0,
             via: None,
+            node_confirmed: false,
+            failure_origin: None,
             created_ms: 0,
             updated_ms: 0,
             retry_at_ms: None,
