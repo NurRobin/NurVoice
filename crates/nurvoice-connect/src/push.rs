@@ -101,7 +101,11 @@ impl PushService {
             topic: req.topic,
         };
         let handle = self.store.register(&reg, req.previous.as_ref(), attested)?;
-        tracing::info!(handle = log_tag(&handle_key(&handle)), "registered");
+        tracing::info!(
+            handle = log_tag(&handle_key(&handle)),
+            attested,
+            "registered"
+        );
         Ok(PushRegistered {
             handle,
             limit_per_hour: self.limit_per_hour,
@@ -261,6 +265,51 @@ pub fn valid_topic(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_attestation_modes() {
+        use crate::apns::DisabledSender;
+        use crate::attest::AppAttest;
+        use crate::attest::testkit::{FakeApple, Options};
+
+        let apple = FakeApple::new();
+        let options = Options::default();
+        let verifier =
+            AppAttest::new(apple.root_pem.as_bytes(), &[options.app_id.into()], false).unwrap();
+        let mut push = PushService::new(
+            &PushConfig::default(),
+            Store::open_in_memory().unwrap(),
+            Box::new(DisabledSender),
+            AttestMode::Log,
+            Some(Box::new(verifier)),
+            10,
+        );
+        let ip = IpKey::from(std::net::IpAddr::from([127, 0, 0, 1]));
+        let token = "cd".repeat(32);
+        let topic = "app.example.voice";
+        let proof = apple.attest(&token, topic, &options);
+        let body = |token: &str, proof: Option<&str>| {
+            Bytes::from(
+                serde_json::json!({
+                    "platform": "apns", "channel": "device", "token": token,
+                    "topic": topic, "attestation": proof,
+                })
+                .to_string(),
+            )
+        };
+        let valid = body(&token.to_uppercase(), Some(&proof));
+        let missing = body(&token, None);
+        let wrong = body(&"ab".repeat(32), Some(&proof));
+        push.register(ip, &missing).unwrap();
+        assert!(push.check_attestation(Some(&proof), &token, topic).unwrap());
+        push.register(ip, &valid).unwrap();
+        push.attest_mode = AttestMode::Require;
+        for rejected in [missing, wrong] {
+            let error = push.register(ip, &rejected).unwrap_err();
+            assert_eq!(error.0.code, ErrorCode::Forbidden);
+        }
+        push.register(ip, &valid).unwrap();
+    }
 
     #[test]
     fn tokens() {
