@@ -10,6 +10,14 @@ updates:
     groups:
       rust-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # blocking 1.7 wakes every 500 ms in idle through its thread pool.
+      - dependency-name: "blocking"
+        versions: [">=1.7.0"]
+      # Newer ort release candidates don't build with transcribe-rs 0.3.x.
+      # Lift once transcribe-rs supports them.
+      - dependency-name: "ort"
+        versions: [">=2.0.0-rc.13"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
