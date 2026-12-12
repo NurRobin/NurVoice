@@ -1,5 +1,5 @@
 use anyhow::Result;
-use nurvoice_base::ports::{GpuInfo, GpuProbe, GpuSample, GpuVendor};
+use nurvoice_base::ports::{GpuInfo, GpuProbe, GpuReading, GpuSample, GpuVendor};
 use nvml_wrapper::Nvml;
 
 /// GPU utilisation via NVML. Initialised lazily, so a daemon with an empty
@@ -31,6 +31,24 @@ impl GpuProbe for GpuWatch {
         let util = dev.utilization_rates()?;
         let mem = dev.memory_info()?;
         Ok(Some(GpuSample { util_pct: util.gpu, mem_used_mb: mem.used / (1024 * 1024), mem_free_mb: mem.free / (1024 * 1024) }))
+    }
+
+    fn queue_sample(&mut self) -> Result<GpuReading> {
+        use nvml_wrapper::enum_wrappers::device::Sampling;
+        use nvml_wrapper::enums::device::SampleValue;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let Some(current) = self.sample()? else { return Ok(GpuReading::Unmetered) };
+        let dev = self.nvml()?.device_by_index(0)?;
+        let Ok(samples) = dev.samples(Sampling::GpuUtilization, None) else {
+            return Ok(GpuReading::Current(current));
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let history = samples.into_iter().filter_map(|s| {
+            let SampleValue::U32(pct @ 0..=100) = s.value else { return None };
+            Some((now.checked_sub(Duration::from_micros(s.timestamp))?, pct))
+        }).collect();
+        Ok(GpuReading::History(current, history))
     }
 
     fn info(&mut self) -> Option<GpuInfo> {

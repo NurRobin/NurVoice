@@ -47,6 +47,7 @@ async fn worker_node(
         model: "/nowhere/model.bin".into(),
         engine: None,
         gpu: false,
+        gpu_wait: Default::default(),
         model_name: "stub".into(),
         unload_after,
         ffmpeg: None,

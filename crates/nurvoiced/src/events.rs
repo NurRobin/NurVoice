@@ -346,6 +346,13 @@ mod tests {
         h.status.lock().unwrap().gpu_idle_secs = Some(4);
         h.status_changed();
         assert!(rx.try_recv().is_err());
+        // The reason a job waits, unlike the idle counter, is a status change.
+        h.status.lock().unwrap().gpu_wait_reason = Some("GPU busy".into());
+        h.status_changed();
+        assert!(matches!(rx.try_recv(), Ok(Event::Status(s)) if s.gpu_wait_reason.as_deref() == Some("GPU busy")));
+        h.status.lock().unwrap().gpu_wait_reason = None;
+        h.status_changed();
+        assert!(matches!(rx.try_recv(), Ok(Event::Status(s)) if s.gpu_wait_reason.is_none()));
         // a keyboard plugged in reaches the clients at once
         h.hotkeys.set(HotkeyState::Keyboards { count: 1 });
         assert!(matches!(rx.try_recv(), Ok(Event::Status(s)) if s.hotkeys == HotkeyState::Keyboards { count: 1 } && s.keyboards == 1 && s.gpu_idle_secs == Some(4)));

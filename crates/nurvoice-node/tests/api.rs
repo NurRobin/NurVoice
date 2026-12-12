@@ -483,6 +483,7 @@ async fn long_poll_waits_for_the_result() {
     assert!(t0.elapsed() >= Duration::from_millis(900));
     assert_eq!(job(&r).state, JobState::Running);
     assert_eq!(job(&r).retry_after_s, Some(0));
+    assert_eq!(job(&r).gpu_wait_reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
 
     // the result arrives while the client waits
     let g = gate.clone();
@@ -495,6 +496,7 @@ async fn long_poll_waits_for_the_result() {
     assert!(t0.elapsed() < Duration::from_secs(5));
     let done = job(&r);
     assert_eq!(done.state, JobState::Done);
+    assert!(done.gpu_wait_reason.is_none());
     assert_eq!(done.result.unwrap().text, "lang");
     assert!(done.retry_after_s.is_none());
     assert!(r.headers.get("retry-after").is_none());

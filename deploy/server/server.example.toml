@@ -51,6 +51,11 @@ own = false
 # asr = "/usr/lib/nurvoice/nurvoice-asr-cpu"
 model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
 gpu = false
+# With gpu = true, "idle" checks for < 50% load and 2560 MiB free.
+# Linux/NVIDIA: up to 60 s of driver history. Windows: a 1 s counter reading.
+# "never" skips both checks. The child runs at low CPU and I/O priority
+# on Linux and Windows. Consumer NVIDIA cards have no such GPU priority.
+gpu_wait = "idle"
 # The model leaves memory this long after the last job.
 unload_after_secs = 120
 # For m4a, mp3, webm and video uploads; "" if there is no ffmpeg.

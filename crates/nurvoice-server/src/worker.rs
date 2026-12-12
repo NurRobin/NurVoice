@@ -29,6 +29,7 @@ pub struct WorkerConfig {
     /// Engine name (`whisper`, `parakeet`, ...); `None`: from the model.
     pub engine: Option<String>,
     pub gpu: bool,
+    pub gpu_wait: nurvoice_gpu::GpuWait,
     /// Shown in `/health` and in results.
     pub model_name: String,
     pub unload_after: Duration,
@@ -160,6 +161,31 @@ impl AsrWorker {
         });
     }
 
+    /// Do not hold the model lock while waiting: its unload timer may be
+    /// exactly what frees enough VRAM. Dropping the probe releases NVML.
+    async fn wait_for_gpu(&self, job: &TranscribeJob, cancel: &CancelToken) -> Result<(), ApiError> {
+        use nurvoice_proto::api::JobClass;
+        if !self.cfg.gpu || self.cfg.gpu_wait.bypass(job.class <= JobClass::Urgent, false) {
+            return Ok(());
+        }
+        let Some(mut probe) = nurvoice_gpu::probe() else { return Ok(()) };
+        let mut gate = nurvoice_gpu::Gate::default();
+        loop {
+            (probe, gate) = tokio::task::spawn_blocking(move || {
+                gate.poll(&mut *probe, nurvoice_gpu::Policy::default());
+                (probe, gate)
+            })
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            job.progress.set_gpu_wait(gate.reason.clone());
+            let Some(next) = gate.next else { return Ok(()) };
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled, "cancelled")),
+                _ = tokio::time::sleep_until(next.into()) => {}
+            }
+        }
+    }
+
     async fn run(
         &self,
         job: &TranscribeJob,
@@ -181,6 +207,10 @@ impl AsrWorker {
         let params = self.params(job);
         let language = params.language.clone();
 
+        self.wait_for_gpu(job, &cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Cancelled, "cancelled"));
+        }
         let mut slot = self.proc.lock().await;
         self.generation.fetch_add(1, Ordering::SeqCst);
         let proc = match slot.take() {
@@ -314,8 +344,7 @@ impl Transcriber for AsrWorker {
                 backend: self.backend(),
                 speakers: false,
             }),
-            // the headless build has no GPU probe (that lives in
-            // nurvoice-platform); a router weighs queue and loaded model
+            // Health requests must not wake the GPU or open a driver connection.
             vram: None,
         }
     }

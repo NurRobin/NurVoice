@@ -4,17 +4,17 @@
 //!
 //! Both connect on first use, so an idle daemon never touches the driver.
 //! PDH needs two collections for a rate; the query stays open and every
-//! `sample` measures the time since the previous one (the queue polls every
-//! few seconds). A first or long-stale collection only primes the query and
-//! reports an error, which the queue counts as busy until the next poll.
+//! `sample` measures the time since the previous one. The queue uses its own
+//! short interval so diagnostic requests cannot reset its baseline.
 
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use nurvoice_base::ports::{GpuInfo, GpuProbe, GpuSample, GpuVendor};
+use nurvoice_base::ports::{GpuInfo, GpuProbe, GpuReading, GpuSample, GpuVendor};
 use nvml_wrapper::Nvml;
 use windows_sys::Win32::System::Performance::{
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_VALID_DATA, PDH_NO_DATA,
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
     PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
@@ -38,11 +38,12 @@ enum Backend {
 
 pub struct WinGpu {
     backend: Backend,
+    queue: Option<Pdh>,
 }
 
 impl Default for WinGpu {
     fn default() -> Self {
-        Self { backend: Backend::Unknown }
+        Self { backend: Backend::Unknown, queue: None }
     }
 }
 
@@ -139,22 +140,23 @@ impl Pdh {
 
     /// `(instance, value)` of every instance of a wildcard counter. No
     /// instances (no process uses the GPU) gives an empty list.
-    fn values(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+    fn values(counter: PDH_HCOUNTER) -> Result<Vec<(String, f64)>> {
         let (mut bytes, mut count) = (0u32, 0u32);
         let rc = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, null_mut()) };
+        if matches!(rc, PDH_NO_DATA | PDH_CSTATUS_NO_INSTANCE) || (rc == 0 && bytes == 0) {
+            return Ok(Vec::new());
+        }
         if rc != PDH_MORE_DATA || bytes == 0 {
-            return Vec::new();
+            bail!("counter size: PDH error 0x{rc:08x}");
         }
         // u64 keeps the items aligned
         let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
         let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items) } != 0 {
-            return Vec::new();
-        }
+        pdh(unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items) }, "counter values")?;
         let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
-        items
+        Ok(items
             .iter()
-            .filter(|it| it.FmtValue.CStatus == 0 && !it.szName.is_null())
+            .filter(|it| matches!(it.FmtValue.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) && !it.szName.is_null())
             .map(|it| {
                 let name = unsafe {
                     let mut n = 0;
@@ -165,22 +167,22 @@ impl Pdh {
                 };
                 (name, unsafe { it.FmtValue.Anonymous.doubleValue })
             })
-            .collect()
+            .collect())
     }
 
-    fn sample(&mut self) -> Result<GpuSample> {
+    fn sample(&mut self) -> Result<Option<GpuSample>> {
         let primed = self.last.is_some_and(|t| t.elapsed() < STALE);
         pdh(unsafe { PdhCollectQueryData(self.query) }, "collect")?;
         self.last = Some(Instant::now());
         if !primed {
-            bail!("GPU counters primed, load follows with the next poll");
+            return Ok(None);
         }
-        let used = gpu_select::dedicated_used(&Self::values(self.memory));
-        Ok(GpuSample {
-            util_pct: gpu_select::utilization(&Self::values(self.engine)),
+        let used = gpu_select::dedicated_used(&Self::values(self.memory)?);
+        Ok(Some(GpuSample {
+            util_pct: gpu_select::utilization(&Self::values(self.engine)?),
             mem_used_mb: used >> 20,
             mem_free_mb: gpu_select::free_mb(self.total_bytes, used),
-        })
+        }))
     }
 }
 
@@ -197,10 +199,40 @@ impl GpuProbe for WinGpu {
                 if p.is_none() {
                     *p = Some(Pdh::open()?);
                 }
-                Ok(Some(p.as_mut().expect("opened above").sample()?))
+                match p.as_mut().expect("opened above").sample()? {
+                    Some(s) => Ok(Some(s)),
+                    None => bail!("GPU counters primed, load follows with the next poll"),
+                }
             }
             Backend::Unknown => unreachable!("backend() decides"),
         }
+    }
+
+    fn queue_sample(&mut self) -> Result<GpuReading> {
+        if self.queue.is_none() {
+            self.queue = Pdh::open().ok();
+        }
+        if let Some(p) = &mut self.queue {
+            if p.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return Ok(GpuReading::Priming);
+            }
+            match p.sample() {
+                Ok(None) => return Ok(GpuReading::Priming),
+                Ok(Some(mut s)) => {
+                    // Keep the driver's VRAM check on NVIDIA, including on hybrid systems.
+                    if let Backend::Nvml(n) = self.backend() {
+                        let dev = n.device_by_index(0)?;
+                        let mem = dev.memory_info()?;
+                        s.mem_free_mb = mem.free >> 20;
+                        s.mem_used_mb = mem.used >> 20;
+                        s.util_pct = s.util_pct.max(dev.utilization_rates()?.gpu);
+                    }
+                    return Ok(GpuReading::Counter(s));
+                }
+                Err(e) => log::warn!("GPU counters: {e}"),
+            }
+        }
+        Ok(self.sample()?.map_or(GpuReading::Unmetered, GpuReading::Current))
     }
 
     fn info(&mut self) -> Option<GpuInfo> {
@@ -219,7 +251,8 @@ impl GpuProbe for WinGpu {
     }
 
     fn release(&mut self) {
-        // the performance counter query stays: its next sample needs the previous one
+        self.queue = None;
+        // the diagnostic performance counter query stays: its next sample needs the previous one
         if matches!(self.backend, Backend::Nvml(_)) {
             self.backend = Backend::Unknown;
         }

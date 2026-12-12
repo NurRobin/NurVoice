@@ -33,7 +33,7 @@ use nurvoice_base::keys::Key;
 use nurvoice_base::meeting::{self as mtg, MeetingDefaults, MeetingInfo, MeetingSource, MeetingStatus, NameMemory};
 use nurvoice_base::overlay;
 use nurvoice_base::ports::{
-    AudioBackend, Clipboard, GpuProbe, GpuSample, HotkeySource, InputDevice, Notifier, OverlaySink, PasteBlocked, Paster,
+    AudioBackend, Clipboard, GpuProbe, HotkeySource, InputDevice, Notifier, OverlaySink, PasteBlocked, Paster,
     Platform,
 };
 use nurvoice_base::sound::{Sound, Sounds};
@@ -1152,8 +1152,7 @@ pub struct Service {
     /// an aborted one resumes with them
     retranscribe: HashMap<i64, (AsrParams, Option<ChildSpec>)>,
     gpu: Box<dyn GpuProbe>,
-    idle_since: Option<Instant>,
-    next_sample: Option<Instant>,
+    gate: nurvoice_gpu::Gate,
     /// The AI worker; None when AI notes are off.
     notes: Option<NotesHandle>,
     /// Local AI jobs waiting for the GPU queue, oldest first.
@@ -1283,8 +1282,7 @@ impl Service {
             forced: HashSet::new(),
             retranscribe: HashMap::new(),
             gpu: platform.gpu,
-            idle_since: None,
-            next_sample: None,
+            gate: Default::default(),
             notes: None,
             notes_queue: VecDeque::new(),
             notes_forced: HashSet::new(),
@@ -1528,7 +1526,7 @@ impl Service {
             self.dictating.store(self.short.is_some(), Ordering::Relaxed);
             self.schedule();
             self.publish_status();
-            let wake = match (self.next_sample, self.tapped.as_ref().map(|(_, until)| *until)) {
+            let wake = match (self.gate.next, self.tapped.as_ref().map(|(_, until)| *until)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -1612,7 +1610,7 @@ impl Service {
                     asr_variants: crate::asr_process::installed_variants().iter().map(|v| v.name().to_string()).collect(),
                 });
                 let _ = reply.send(report);
-                if self.next_sample.is_none() {
+                if self.gate.next.is_none() {
                     self.gpu.release();
                 }
             }
@@ -2229,93 +2227,90 @@ impl Service {
     }
 
     fn schedule(&mut self) {
-        self.schedule_queue();
-        // nothing to poll until the queue changes: no reason to keep NVML loaded
-        if self.next_sample.is_none() {
+        if !self.schedule_queue() {
+            // No timer or driver connection while there is nothing to poll.
+            self.gate = Default::default();
             self.gpu.release();
         }
     }
 
-    fn schedule_queue(&mut self) {
-        self.next_sample = None;
+    /// True only when the queue needs another GPU poll.
+    fn schedule_queue(&mut self) -> bool {
         // dictations first: one may still be on its way through the store thread
         if self.queued_running.is_some() || self.notes_running.is_some() || self.node_running.is_some() || self.short_pending > 0 {
-            return;
+            return false;
         }
         // a local AI model runs in the GPU queue like a transcription, under the
         // same rule, and first: it belongs to a recording that was just transcribed
         if let Some(&id) = self.notes_queue.front() {
             let forced = self.force_all || self.notes_forced.contains(&id);
-            if forced || self.batch || self.gpu_idle_long_enough() {
+            if self.can_start(forced) {
                 self.notes_queue.pop_front();
                 self.notes_forced.remove(&id);
                 self.notes_running = Some(id);
-                self.idle_since = None;
                 // the AI job starts only after the worker has dropped Whisper
                 let _ = self.jobs.send(Job::Unload { then: self.notes.clone().map(|n| (n, id)) });
-            } else {
-                self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
+                return false;
             }
-            return;
+            return true;
         }
         // the user's own devices come before the recordings waiting here
         // (they were sent to be transcribed, maybe in a hurry), foreign
         // services after them
         if self.node_jobs.front().is_some_and(|w| w.class <= JobClass::Own) {
-            self.start_node_job();
-            return;
+            return self.start_node_job();
         }
         let next = match self.next_queued() {
             Ok(n) => n,
             Err(e) => {
                 log::error!("queue: {e:#}");
-                return;
+                return false;
             }
         };
         if next.is_none() && !self.node_jobs.is_empty() {
-            self.start_node_job();
-            return;
+            return self.start_node_job();
         }
         let Some(id) = next else {
             self.batch = false;
             self.force_all = false;
-            self.idle_since = None;
-            return;
+            return false;
         };
         // a dictation still being filed: it was transcribed, DictationFiled comes next
         if self.filing.contains(&id) {
-            return;
+            return false;
         }
         let forced = self.force_all || self.forced.contains(&id);
-        if forced || self.batch || self.gpu_idle_long_enough() {
+        if self.can_start(forced) {
             if !forced {
                 self.batch = true;
             }
             self.queued_running = Some(id);
-            self.idle_since = None;
             let (params, child) = self.retranscribe.get(&id).cloned().unwrap_or_else(|| (self.cfg.asr_params(), None));
             let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
-        } else {
-            self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
+            return false;
         }
+        true
     }
 
     /// The first node job to the worker under the GPU rule; an urgent one
     /// (the phone asked for it) does not wait for an idle GPU.
-    fn start_node_job(&mut self) {
-        let Some(class) = self.node_jobs.front().map(|w| w.class) else { return };
+    fn start_node_job(&mut self) -> bool {
+        let Some(class) = self.node_jobs.front().map(|w| w.class) else { return false };
         let forced = class <= JobClass::Urgent || self.force_all;
-        if forced || self.batch || self.gpu_idle_long_enough() {
+        if self.can_start(forced) {
             if !forced {
                 self.batch = true;
             }
-            let Some(w) = self.node_jobs.pop_front() else { return };
+            let Some(w) = self.node_jobs.pop_front() else { return false };
+            w.progress.set_gpu_wait(None);
             self.node_running = Some(w.id);
-            self.idle_since = None;
             let _ = self.jobs.send(Job::External(w));
-        } else {
-            self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
+            return false;
         }
+        if let Some(w) = self.node_jobs.front() {
+            w.progress.set_gpu_wait(self.gate.reason.clone());
+        }
+        true
     }
 
     fn next_queued(&self) -> Result<Option<i64>> {
@@ -2326,30 +2321,27 @@ impl Service {
         }
     }
 
-    fn gpu_idle_long_enough(&mut self) -> bool {
-        match self.gpu.sample() {
-            // nothing to measure on this platform: the GPU counts as free
-            Ok(None) => true,
-            Ok(Some(s)) => {
-                {
-                    let mut st = self.status.lock().unwrap();
-                    st.last_gpu_util = Some(s.util_pct);
-                    st.last_vram_free_mb = Some(s.mem_free_mb);
-                    st.last_vram_total_mb = Some(s.mem_free_mb + s.mem_used_mb);
-                }
-                if gpu_free_enough(&s, &self.cfg) {
-                    let since = *self.idle_since.get_or_insert_with(Instant::now);
-                    since.elapsed().as_secs_f64() >= self.cfg.gpu_idle_minutes * 60.0
-                } else {
-                    self.idle_since = None;
-                    false
-                }
-            }
-            Err(e) => {
-                log::warn!("GPU probe: {e}; treating GPU as busy");
-                false
-            }
+    fn can_start(&mut self, forced: bool) -> bool {
+        if self.cfg.gpu_wait.bypass(forced, self.batch) {
+            return true;
         }
+        // Other events must not restart a PDH interval.
+        if self.gate.next.is_some_and(|next| next > Instant::now()) {
+            return false;
+        }
+        let policy = nurvoice_gpu::Policy {
+            threshold: self.cfg.gpu_idle_threshold_pct,
+            min_free_mb: self.cfg.gpu_min_free_vram_mb,
+            window: Duration::try_from_secs_f64(self.cfg.gpu_idle_minutes.max(0.0) * 60.0).unwrap_or_default(),
+            poll: Duration::from_secs(self.cfg.gpu_poll_secs.max(1)),
+        };
+        if let Some(s) = self.gate.poll(&mut *self.gpu, policy) {
+            let mut st = self.status.lock().unwrap();
+            st.last_gpu_util = Some(s.util_pct);
+            st.last_vram_free_mb = Some(s.mem_free_mb);
+            st.last_vram_total_mb = Some(s.mem_free_mb.saturating_add(s.mem_used_mb));
+        }
+        self.gate.next.is_none()
     }
 
     /// Plays a feedback sound. Silent while a gespräch records: its desktop
@@ -2426,7 +2418,8 @@ impl Service {
         s.mic_test = self.mic_test.is_some();
         s.paused = self.paused;
         s.queued_job_running = self.queued_running;
-        s.gpu_idle_secs = self.idle_since.map(|t| t.elapsed().as_secs());
+        s.gpu_wait_reason.clone_from(&self.gate.reason);
+        s.gpu_idle_secs = self.gate.idle_since.map(|t| t.elapsed().as_secs());
     }
 
     /// Save recordings in progress so a service stop loses nothing.
@@ -2463,11 +2456,6 @@ impl Service {
             }
         }
     }
-}
-
-/// Whisper fits next to what is loaded, and nobody is gaming or rendering.
-fn gpu_free_enough(s: &GpuSample, cfg: &Config) -> bool {
-    s.util_pct < cfg.gpu_idle_threshold_pct && s.mem_free_mb >= cfg.gpu_min_free_vram_mb
 }
 
 #[cfg(test)]
@@ -2700,14 +2688,5 @@ mod tests {
         assert!(!copy_memo(Kind::Memo, true, true, true, &ok("text")), "re-transcribed in the app");
         assert!(!copy_memo(Kind::Memo, true, true, false, &ok(" ")), "nothing recognized");
         assert!(!copy_memo(Kind::Memo, true, true, false, &Err("aborted".into())));
-    }
-
-    #[test]
-    fn gpu_needs_low_load_and_free_vram() {
-        let cfg = Config::default();
-        let s = |util_pct, mem_free_mb| GpuSample { util_pct, mem_used_mb: 0, mem_free_mb };
-        assert!(gpu_free_enough(&s(20, 4500), &cfg), "desktop with browser");
-        assert!(!gpu_free_enough(&s(95, 4500), &cfg), "game running");
-        assert!(!gpu_free_enough(&s(5, 1500), &cfg), "game in its menu holds the VRAM");
     }
 }

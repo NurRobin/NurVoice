@@ -406,6 +406,9 @@ pub struct Job {
     /// 0.0..=1.0 while running, if the engine reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<f32>,
+    /// The worker has the job but is waiting for GPU admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait_reason: Option<String>,
     /// Unix ms.
     pub created_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -917,6 +920,7 @@ mod tests {
             class: JobClass::Own,
             position: Some(1),
             progress: None,
+            gpu_wait_reason: None,
             created_ms: 1,
             started_ms: None,
             finished_ms: None,

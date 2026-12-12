@@ -448,6 +448,7 @@ pub struct NodeWork {
     pub samples: Arc<[f32]>,
     pub params: AsrParams,
     pub class: nurvoice_proto::api::JobClass,
+    pub progress: nurvoice_node::Progress,
     /// A gespräch from a phone: one track with every voice on it, told
     /// apart when the speaker model is here (segments carry `speaker`).
     pub by_voice: bool,
@@ -604,7 +605,7 @@ impl Transcriber for DaemonEngine {
             loop {
                 let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, by_voice, phone, reply: tx });
+                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, progress: job.progress.clone(), by_voice, phone, reply: tx });
                 let result = tokio::select! {
                     r = rx => r,
                     _ = cancel.cancelled() => {

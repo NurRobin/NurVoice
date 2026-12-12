@@ -5569,6 +5569,7 @@ dependencies = [
  "ort",
  "transcribe-rs",
  "whisper-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5646,6 +5647,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sherpa-onnx",
+]
+
+[[package]]
+name = "nurvoice-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "nurvoice-base",
+ "nvml-wrapper",
+ "serde",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5766,8 +5779,8 @@ dependencies = [
  "nix 0.32.0",
  "notify-rust",
  "nurvoice-base",
+ "nurvoice-gpu",
  "nurvoice-ipc",
- "nvml-wrapper",
  "pipewire",
  "serde",
  "serde_json",
@@ -5807,6 +5820,7 @@ dependencies = [
  "hyper",
  "log",
  "nurvoice-base",
+ "nurvoice-gpu",
  "nurvoice-net",
  "nurvoice-node",
  "nurvoice-proto",
@@ -5874,6 +5888,7 @@ dependencies = [
  "nurvoice-ai",
  "nurvoice-base",
  "nurvoice-connect",
+ "nurvoice-gpu",
  "nurvoice-ipc",
  "nurvoice-mobile",
  "nurvoice-models",

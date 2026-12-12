@@ -198,6 +198,8 @@ pub struct WorkerSection {
     pub engine: Option<String>,
     #[serde(default)]
     pub gpu: bool,
+    #[serde(default)]
+    pub gpu_wait: nurvoice_gpu::GpuWait,
     #[serde(default = "default_unload")]
     pub unload_after_secs: u64,
     /// For uploads that are neither WAV nor Ogg/Opus; `""` turns it off.
@@ -378,6 +380,15 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_wait_defaults_to_idle_and_rejects_typos() {
+        use nurvoice_gpu::GpuWait;
+        let parse = |extra: &str| toml::from_str::<WorkerSection>(&format!("model = \"test.bin\"\n{extra}"));
+        assert_eq!(parse("").unwrap().gpu_wait, GpuWait::Idle);
+        assert_eq!(parse("gpu_wait = \"never\"").unwrap().gpu_wait, GpuWait::Never);
+        assert!(parse("gpu_wait = \"sometimes\"").is_err());
+    }
 
     #[test]
     fn example_parses() {

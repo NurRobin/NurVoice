@@ -82,6 +82,7 @@ impl Transcriber for Fake {
             let text = String::from_utf8_lossy(&job.audio.bytes).to_string();
             self.started.lock().unwrap().push(text.clone());
             if let Some(gate) = &self.gate {
+                job.progress.set_gpu_wait(Some("GPU busy: 72 % in the last 60 s".into()));
                 tokio::select! {
                     p = gate.acquire() => p.unwrap().forget(),
                     _ = cancel.cancelled() => {

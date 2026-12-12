@@ -213,10 +213,26 @@ pub trait Notifier: Send {
     fn notify(&self, summary: &str, body: &str);
 }
 
+/// Evidence available only when deciding whether to start a queued job.
+#[derive(Debug)]
+pub enum GpuReading {
+    Unmetered,
+    /// A current reading, but no driver history. Observe from now on.
+    Current(GpuSample),
+    /// Utilization samples from the driver, each with its age.
+    History(GpuSample, Vec<(std::time::Duration, u32)>),
+    /// A rate counter needs two collections, without blocking the control loop.
+    Priming,
+    Counter(GpuSample),
+}
+
 pub trait GpuProbe: Send {
     /// Current load. `Ok(None)` where nothing can be measured: the queue treats
     /// the GPU as free. An error counts as busy.
     fn sample(&mut self) -> Result<Option<GpuSample>>;
+    fn queue_sample(&mut self) -> Result<GpuReading> {
+        Ok(self.sample()?.map_or(GpuReading::Unmetered, GpuReading::Current))
+    }
     /// Name and memory of the GPU. `&mut` because backends connect lazily, so
     /// an idle daemon never touches the driver.
     fn info(&mut self) -> Option<GpuInfo>;

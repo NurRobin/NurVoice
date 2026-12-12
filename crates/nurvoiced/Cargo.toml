@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nurvoice-gpu = { path = "../nurvoice-gpu" }
 nurvoice-base = { path = "../nurvoice-base", features = ["opus"] }
 nurvoice-platform = { path = "../nurvoice-platform" }
 nurvoice-ipc = { path = "../nurvoice-ipc" }

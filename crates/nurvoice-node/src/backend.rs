@@ -107,7 +107,10 @@ impl CancelToken {
 /// Where an engine reports how far it is (0.0..=1.0); shown as
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
-pub struct Progress(Arc<AtomicU32>);
+pub struct Progress {
+    fraction: Arc<AtomicU32>,
+    gpu_wait: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl Default for Progress {
     fn default() -> Self {
@@ -119,14 +122,20 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU32::new(Self::UNSET)))
+        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default() }
+    }
+    pub fn set_gpu_wait(&self, reason: Option<String>) {
+        *self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+    }
+    pub fn gpu_wait_reason(&self) -> Option<String> {
+        self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn set(&self, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
-        self.0.store(f.to_bits(), Ordering::Relaxed);
+        self.fraction.store(f.to_bits(), Ordering::Relaxed);
     }
     pub fn get(&self) -> Option<f32> {
-        match self.0.load(Ordering::Relaxed) {
+        match self.fraction.load(Ordering::Relaxed) {
             Self::UNSET => None,
             bits => Some(f32::from_bits(bits)),
         }
