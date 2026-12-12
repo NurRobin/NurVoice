@@ -42,8 +42,8 @@ use crate::app::{NurVoiceCore, conn, invalid, parse_kind, runtime, storage, uid}
 use crate::bridge::{self, UploadHeader};
 use crate::queue::{self, apply_job, awaiting_result, block_str, needs_upload};
 use crate::store;
-use crate::timeline::update;
-use nurvoice_proto::timeline::{Reason, Station};
+use crate::timeline::{Timing, update};
+use nurvoice_proto::timeline::Reason;
 use crate::types::*;
 use crate::net::Resume;
 use crate::{MobileError, upload};
@@ -697,34 +697,15 @@ impl NurVoiceCore {
         if job.id.to_string() != it.job {
             return Err(invalid("job report does not match the queue item"));
         }
-        if it.stage == QueueStage::Transcribed {
-            // a second report of the end (two polls crossed, or an upload
-            // answer after the poll's): the transcript is filed already
+        let mut timing = Timing::load(conn(r), it.id);
+        update(conn(r), &it.recording, |t| timing.merge_job(t, &job, now_ms()));
+        if job.state.is_final() { timing.via_sync = false; }
+        timing.save(conn(r), it.id);
+        // Sync or another poll may already have filed the transcript. Only
+        // the authenticated station report was still missing in that case.
+        if matches!(it.stage, QueueStage::Transcribed | QueueStage::Summarized) {
             return Ok(());
         }
-        update(conn(r), &it.recording, |t| {
-            if job.timeline.is_empty() {
-                // Older nodes report state and start/end times only.
-                if !it.node_confirmed { t.push(Station::at(Reason::Arrived, job.created_ms)); }
-                if let Some(ms) = job.started_ms && it.stage != QueueStage::Transcribing {
-                    t.push(Station::at(Reason::Transcribing, ms));
-                }
-                if let Some(ms) = job.finished_ms {
-                    let reason = match job.state {
-                        nurvoice_proto::api::JobState::Done => Reason::Done,
-                        nurvoice_proto::api::JobState::Cancelled => Reason::Cancelled,
-                        _ => Reason::Failed,
-                    };
-                    t.push(Station::at(reason, ms));
-                }
-            } else {
-                // The node's delivery is the handoff to the transport. Here
-                // delivery means receipt by this device, not the mailbox.
-                let mut remote = job.timeline.events().to_vec();
-                remote.retain(|s| s.reason != Reason::Delivered);
-                t.merge(&remote.into());
-            }
-        });
         let stage = apply_job(it, &job);
         it.retry_at_ms = None;
         match stage {
@@ -736,7 +717,8 @@ impl NurVoiceCore {
                     )
                     .map_err(storage)?;
                 Self::save_item(r, it)?;
-                update(conn(r), &it.recording, |t| t.mark(Reason::Delivered));
+                update(conn(r), &it.recording, |t| timing.deliver(t, false));
+                timing.save(conn(r), it.id);
                 if Self::settle_results(r, &it.recording)? {
                     let title = r
                         .recording(uid(&it.recording)?)
@@ -779,7 +761,9 @@ impl NurVoiceCore {
         body: &[u8],
     ) -> Result<Job, MobileError> {
         let crypto = |message: String| MobileError::Crypto { message };
-        if !awaiting_result(it.stage) {
+        let settled = matches!(it.stage, QueueStage::Transcribed | QueueStage::Summarized)
+            && Timing::load(conn(r), it.id).via_sync;
+        if !awaiting_result(it.stage) && !settled {
             return Err(crypto(format!(
                 "bridge result for job {} that is not waiting for one",
                 it.job
@@ -1089,6 +1073,18 @@ impl NurVoiceCore {
         Ok(out)
     }
 
+    /// URLSession observed the first bytes of this attempt, possibly after
+    /// a delayed retry or after the process was relaunched.
+    pub fn upload_started(&self, item: i64, conditions: NetworkConditions) {
+        let r = self.lock();
+        let Ok(it) = Self::item_in(&r, item) else { return };
+        if !needs_upload(it.stage) { return; }
+        let mut timing = Timing::load(conn(&r), item);
+        let station = self.upload_station(it.via, Some(&conditions));
+        update(conn(&r), &it.recording, |t| timing.start(t, station));
+        timing.save(conn(&r), item);
+    }
+
     /// What the app should start on its background session now. Pass the
     /// `taskDescription`s of the tasks still running so nothing starts
     /// twice (they survive an app relaunch). Transfers this core planned a
@@ -1155,8 +1151,9 @@ impl NurVoiceCore {
             if it != before {
                 Self::save_item(&r, &it)?;
             }
-            if planned.is_some() && before.stage != QueueStage::Uploading && it.stage == QueueStage::Uploading {
-                update(conn(&r), &it.recording, |t| t.push(self.upload_station(it.via)));
+            if planned.is_some() && needs_upload(before.stage) {
+                // An earliestBeginDate is not evidence that any bytes moved.
+                Timing::planned(self.upload_station(it.via, Some(&conditions))).save(conn(&r), it.id);
             }
             out.extend(planned);
         }
@@ -1205,7 +1202,7 @@ impl NurVoiceCore {
         let id: i64 = rest.parse().map_err(invalid)?;
         let r = self.lock();
         let mut it = Self::item_in(&r, id)?;
-        if it.stage == QueueStage::Cancelled {
+        if matches!(it.stage, QueueStage::Cancelled | QueueStage::Transcribed | QueueStage::Summarized) {
             return Ok(Some(it));
         }
         if needs_upload(it.stage) {
@@ -1375,7 +1372,9 @@ impl NurVoiceCore {
                         params![id, now_ms() as i64],
                     )
                     .map_err(storage)?;
-                update(conn(r), &recording, |t| t.mark(Reason::Delivered));
+                let mut timing = Timing::load(conn(r), id);
+                update(conn(r), &recording, |t| timing.deliver(t, true));
+                timing.save(conn(r), id);
                 closed += 1;
             }
         }
@@ -1443,7 +1442,10 @@ impl NurVoiceCore {
             up.stage = QueueStage::Uploading;
             up.via = Some(Via::Direct);
             Self::save_item(&r, &up)?;
-            update(conn(&r), &up.recording, |t| t.push(self.upload_station(up.via)));
+            let start = self.upload_station(up.via, None);
+            let mut timing = Timing::planned(start);
+            update(conn(&r), &up.recording, |t| timing.start(t, start));
+            timing.save(conn(&r), item);
         }
         let device = self.device_id();
         let mut extra = vec![(IDEMPOTENCY_KEY, it.job.clone()), (DEVICE_HEADER, device)];
@@ -1653,12 +1655,16 @@ impl NurVoiceCore {
                     out.item = Some(it);
                     return Ok(out);
                 }
-                if ok && matches!(kind, "up" | "bup") && !it.node_confirmed {
-                    update(conn(&r), &it.recording, |t| {
-                        let mut ack = Station::now(Reason::Uploaded);
-                        ack.transfer = t.events().iter().rev().find(|s| s.reason == Reason::Upload).and_then(|s| s.transfer);
-                        t.push(ack);
-                    });
+                let settled = matches!(it.stage, QueueStage::Transcribed | QueueStage::Summarized);
+                if settled && !(ok && matches!(kind, "up" | "res" | "bres") && status != 204) {
+                    out.item = Some(it);
+                    return Ok(out);
+                }
+                if ok && matches!(kind, "up" | "bup") && !it.node_confirmed && !settled {
+                    let mut timing = Timing::load(conn(&r), id);
+                    let fallback = self.upload_station(it.via, None);
+                    update(conn(&r), &it.recording, |t| timing.uploaded(t, fallback));
+                    timing.save(conn(&r), id);
                 }
                 match (kind, ok, status) {
                     ("up", true, _) => {
@@ -1762,7 +1768,7 @@ impl NurVoiceCore {
                         }
                     }
                 }
-                Self::save_item(&r, &it)?;
+                if !settled { Self::save_item(&r, &it)?; }
                 out.item = Some(Self::item_in(&r, id)?);
             }
             "blob" => {

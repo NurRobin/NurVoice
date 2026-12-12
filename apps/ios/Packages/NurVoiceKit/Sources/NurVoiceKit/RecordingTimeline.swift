@@ -6,6 +6,7 @@ extension RecordingStages {
         enum Reason: String, Decodable, Sendable {
             case recording, held, latched, conversation, stopped, saved, recovered, preview
             case previewDone = "preview_done", previewFailed = "preview_failed"
+            case previewSkipped = "preview_skipped", previewCancelled = "preview_cancelled"
             case upload, uploaded, arrived, queued, waitingGPU = "waiting_gpu", loading
             case transcribing, done, failed, cancelled, retry, delivered, unknown
         }
@@ -42,6 +43,7 @@ extension RecordingStages {
         let gpu_pct: UInt8?
         let window_s: UInt32?
         let transfer: Transfer?
+        let pc_clock_reliable: Bool?
 
         public var date: Date { Date(timeIntervalSince1970: Double(at_ms) / 1000) }
         public var title: String {
@@ -53,6 +55,8 @@ extension RecordingStages {
             case .preview: tr("On-device preview")
             case .previewDone: tr("Preview ready")
             case .previewFailed: tr("Preview failed")
+            case .previewSkipped: tr("Preview skipped")
+            case .previewCancelled: tr("Preview cancelled")
             case .upload: StageKey.uploading.title
             case .uploaded: tr("Uploaded")
             case .arrived: tr("Received by PC")
@@ -89,13 +93,18 @@ extension RecordingStages {
             let event = events[index]
             let next = events.dropFirst(index + 1).first { later in
                 switch event.reason {
-                case .preview: [.previewDone, .previewFailed, .cancelled].contains(later.reason)
+                case .preview: [.previewDone, .previewFailed, .previewSkipped, .previewCancelled].contains(later.reason)
                 case .upload: [.uploaded, .failed, .cancelled, .retry].contains(later.reason)
-                case .previewDone, .previewFailed, .delivered, .failed, .cancelled: false
-                default: ![.preview, .previewDone, .previewFailed].contains(later.reason)
+                case .previewDone, .previewFailed, .previewCancelled, .previewSkipped, .delivered, .failed, .cancelled: false
+                default:
+                    ![.preview, .previewDone, .previewFailed, .previewSkipped, .previewCancelled].contains(later.reason)
+                        && !(event.pc_clock_reliable != nil && later.reason == .uploaded)
                 }
             }
-            return next.map { $0.at_ms - event.at_ms }
+            guard let next else { return nil }
+            if (event.pc_clock_reliable == nil) != (next.pc_clock_reliable == nil),
+               (event.pc_clock_reliable ?? next.pc_clock_reliable) != true { return nil }
+            return next.at_ms - event.at_ms
         }
 
         /// The exact preview copied at the user's request. Relative times only.

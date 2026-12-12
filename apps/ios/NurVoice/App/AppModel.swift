@@ -38,7 +38,7 @@ final class AppModel {
     /// (storage, keychain, the pairing), in words.
     private(set) var routeFehler: String?
     /// Bytes of running uploads as the session reports them, by item
-    /// (sent, expected); the core hears of an upload only when it ends.
+    /// (sent, expected); the core only needs the first bytes and the result.
     private(set) var hochgeladen: [Int64: (UInt64, UInt64)] = [:]
     /// Uploads this app runs itself (`uploadNow`, the only way over iroh):
     /// no byte count there, so the cloud pulses from the real start.
@@ -155,8 +155,10 @@ final class AppModel {
         } else {
             settingsReadable = false
         }
+        let network = NetworkWatcher { _ in Task { @MainActor in await AppModel.shared.networkChanged() } }
+        self.network = network
         transfers = TransferService(
-            box: box,
+            box: box, network: network,
             pins: PinBook(url: AppGroup.coreDirectory.appendingPathComponent("transfer-pins.json")),
             stagingDir: AppGroup.coreDirectory.appendingPathComponent("staging"),
             onOutcome: { outcome in Task { @MainActor in AppModel.shared.handle(outcome) } },
@@ -165,7 +167,6 @@ final class AppModel {
                 Task { @MainActor in AppModel.shared.fortschritt(id, sent, expected) }
             }
         )
-        network = NetworkWatcher { _ in Task { @MainActor in await AppModel.shared.networkChanged() } }
         push = PushService(settings: { AppModel.shared.settings }, update: { AppModel.shared.settings = $0 })
         push.toNode = { handle, gateway in
             await AppModel.shared.pushZumPC(handle: handle, gateway: gateway)

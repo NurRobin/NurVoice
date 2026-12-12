@@ -17,6 +17,8 @@ pub enum Reason {
     Preview,
     PreviewDone,
     PreviewFailed,
+    PreviewSkipped,
+    PreviewCancelled,
     Upload,
     Uploaded,
     Arrived,
@@ -71,6 +73,10 @@ pub struct Station {
     pub window_s: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<Transfer>,
+    /// Set only by the receiving phone. False marks a PC time whose
+    /// translation to the phone clock is too uncertain for transit times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_clock_reliable: Option<bool>,
 }
 
 impl Station {
@@ -81,6 +87,7 @@ impl Station {
             gpu_pct: None,
             window_s: None,
             transfer: None,
+            pc_clock_reliable: None,
         }
     }
     pub fn now(reason: Reason) -> Self {
@@ -98,7 +105,7 @@ pub struct Timeline(Vec<Station>);
 impl From<Vec<Station>> for Timeline {
     fn from(mut events: Vec<Station>) -> Self {
         events.drain(..events.len().saturating_sub(LIMIT));
-        events.sort_by_key(|s| s.at_ms);
+        events.sort_by_key(|s| (s.at_ms, s.reason == Reason::Delivered));
         Self(events)
     }
 }
@@ -126,7 +133,8 @@ impl Timeline {
             return;
         }
         self.0.push(event);
-        self.0.sort_by_key(|s| s.at_ms);
+        self.0
+            .sort_by_key(|s| (s.at_ms, s.reason == Reason::Delivered));
         if self.0.len() > LIMIT {
             self.0.drain(..self.0.len() - LIMIT);
         }
@@ -134,11 +142,11 @@ impl Timeline {
     /// A poll may repeat part or all of an earlier report.
     pub fn merge(&mut self, report: &Self) {
         for &s in report.events().iter().rev().take(LIMIT).rev() {
-            if let Some(old) = self
-                .0
-                .iter_mut()
-                .find(|old| old.reason == s.reason && old.at_ms == s.at_ms)
-            {
+            if let Some(old) = self.0.iter_mut().find(|old| {
+                old.reason == s.reason
+                    && old.at_ms == s.at_ms
+                    && old.pc_clock_reliable == s.pc_clock_reliable
+            }) {
                 *old = s;
             } else {
                 self.push(s);

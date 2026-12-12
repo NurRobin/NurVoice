@@ -1052,7 +1052,7 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      */
     func versionVector() throws  -> [String: UInt64]
     
-    func previewStation(recording: String, success: Bool?) 
+    func previewStation(recording: String, step: PreviewStep) 
     
     /**
      * A nil key selects the last non-trashed recording, independently of
@@ -1161,6 +1161,12 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * included) and returns it with the node's job state.
      */
     func uploadNow(item: Int64) async throws  -> QueueItem
+    
+    /**
+     * URLSession observed the first bytes of this attempt, possibly after
+     * a delayed retry or after the process was relaunched.
+     */
+    func uploadStarted(item: Int64, conditions: NetworkConditions) 
     
 }
 /**
@@ -1812,12 +1818,12 @@ open func versionVector()throws  -> [String: UInt64]  {
 })
 }
     
-open func previewStation(recording: String, success: Bool?)  {try! rustCall() {
+open func previewStation(recording: String, step: PreviewStep)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_preview_station(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(recording),
-        FfiConverterOptionBool.lower(success),uniffiCallStatus
+        FfiConverterTypePreviewStep_lower(step),uniffiCallStatus
     )
 }
 }
@@ -2087,6 +2093,20 @@ open func uploadNow(item: Int64)async throws  -> QueueItem  {
             liftFunc: FfiConverterTypeQueueItem_lift,
             errorHandler: FfiConverterTypeMobileError_lift
         )
+}
+    
+    /**
+     * URLSession observed the first bytes of this attempt, possibly after
+     * a delayed retry or after the process was relaunched.
+     */
+open func uploadStarted(item: Int64, conditions: NetworkConditions)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_upload_started(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(item),
+        FfiConverterTypeNetworkConditions_lower(conditions),uniffiCallStatus
+    )
+}
 }
     
 
@@ -5766,6 +5786,93 @@ public func FfiConverterTypePathKind_lower(_ value: PathKind) -> RustBuffer {
 
 
 
+
+public enum PreviewStep: Equatable, Hashable {
+    
+    case started
+    case saved
+    case skipped
+    case failed
+    case cancelled
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PreviewStep: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreviewStep: FfiConverterRustBuffer {
+    typealias SwiftType = PreviewStep
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreviewStep {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .started
+        
+        case 2: return .saved
+        
+        case 3: return .skipped
+        
+        case 4: return .failed
+        
+        case 5: return .cancelled
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PreviewStep, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .started:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .saved:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .skipped:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .cancelled:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreviewStep_lift(_ buf: RustBuffer) throws -> PreviewStep {
+    return try FfiConverterTypePreviewStep.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreviewStep_lower(_ value: PreviewStep) -> RustBuffer {
+    return FfiConverterTypePreviewStep.lower(value)
+}
+
+
+
 /**
  * Stage of a queue item, in order.
  */
@@ -7584,7 +7691,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_version_vector() != 22911) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_preview_station() != 45663) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_preview_station() != 42041) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_recording_timeline() != 481) {
@@ -7633,6 +7740,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_upload_now() != 31865) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_upload_started() != 13632) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_secretstore_get() != 6607) {

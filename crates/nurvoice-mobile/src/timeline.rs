@@ -1,9 +1,11 @@
 //! Kept on the local projection, never in the replicated recording.
 use crate::MobileError;
 use crate::app::{NurVoiceCore, conn, storage};
-use crate::types::{NetworkKind, PathKind, Via};
+use crate::types::{NetworkConditions, NetworkKind, PathKind, PreviewStep, Via};
+use nurvoice_proto::api::{Job, JobState};
 use nurvoice_proto::timeline::{Network, Reason, Route, Station, Timeline, Transfer};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 fn read(db: &Connection, key: &str) -> Result<Timeline, MobileError> {
     let json: String = db
@@ -37,8 +39,149 @@ pub(crate) fn update(db: &Connection, key: &str, change: impl FnOnce(&mut Timeli
     }
 }
 
+/// Per queue item, not per recording: pieces can upload concurrently over
+/// different paths. Kept across background suspension and app restarts.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Timing {
+    route: Option<Route>,
+    start: Option<Station>,
+    ack: Option<u64>,
+    delivered: Option<u64>,
+    anchor: Option<Anchor>,
+    pub(crate) via_sync: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Anchor {
+    pc: u64,
+    phone: u64,
+    reliable: bool,
+}
+
+impl Timing {
+    pub(crate) fn load(db: &Connection, item: i64) -> Self {
+        db.query_row("SELECT timing FROM m_queue WHERE id=?1", [item], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self, db: &Connection, item: i64) {
+        if let Ok(json) = serde_json::to_string(self)
+            && let Err(e) = db.execute(
+                "UPDATE m_queue SET timing=?2 WHERE id=?1",
+                params![item, json],
+            )
+        {
+            log::warn!("job timing: {e}");
+        }
+    }
+
+    pub(crate) fn planned(event: Station) -> Self {
+        Self {
+            route: event.transfer.map(|t| t.route),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn start(&mut self, t: &mut Timeline, mut event: Station) {
+        if self.start.is_some() || self.ack.is_some() {
+            return;
+        }
+        if let (Some(route), Some(transfer)) = (self.route, &mut event.transfer) {
+            transfer.route = route;
+        }
+        self.start = Some(event);
+        t.push(event);
+    }
+
+    pub(crate) fn uploaded(&mut self, t: &mut Timeline, fallback: Station) {
+        if self.ack.is_some() {
+            return;
+        }
+        // A background task may finish without a progress callback.
+        self.start(t, fallback);
+        let mut ack = Station::now(Reason::Uploaded);
+        ack.transfer = self.start.and_then(|s| s.transfer);
+        self.ack = Some(ack.at_ms);
+        t.push(ack);
+    }
+
+    pub(crate) fn deliver(&mut self, t: &mut Timeline, via_sync: bool) {
+        if self.delivered.is_none() {
+            let event = Station::now(Reason::Delivered);
+            self.delivered = Some(event.at_ms);
+            self.via_sync = via_sync;
+            t.push(event);
+        }
+    }
+
+    /// Estimate when the PC accepted the job, bounded by the request and its
+    /// answer minus known processing time. Keep that mapping for later polls.
+    /// A mailbox acknowledgement does not bound when the PC saw the job.
+    pub(crate) fn merge_job(&mut self, t: &mut Timeline, job: &Job, received: u64) {
+        let mut events = job.timeline.events().to_vec();
+        if events.is_empty() {
+            events.push(Station::at(Reason::Arrived, job.created_ms));
+            if let Some(ms) = job.started_ms {
+                events.push(Station::at(Reason::Transcribing, ms));
+            }
+            if let Some(ms) = job.finished_ms {
+                let reason = match job.state {
+                    JobState::Done => Reason::Done,
+                    JobState::Cancelled => Reason::Cancelled,
+                    _ => Reason::Failed,
+                };
+                events.push(Station::at(reason, ms));
+            }
+        }
+        events.retain(|s| s.reason != Reason::Delivered);
+        let limit = self.delivered.unwrap_or(received);
+        let end = events
+            .iter()
+            .map(|s| s.at_ms)
+            .max()
+            .unwrap_or(job.created_ms);
+        let latest = limit.saturating_sub(end.saturating_sub(job.created_ms));
+        if self.anchor.is_none_or(|a| a.pc != job.created_ms) {
+            let direct = self.route != Some(Route::Bridge);
+            let earliest = self.start.map(|s| s.at_ms);
+            let upper = self.ack.filter(|_| direct).unwrap_or(latest).min(latest);
+            let reliable = direct
+                && self.ack.is_some()
+                && earliest.is_some_and(|start| {
+                    upper >= start && upper - start <= 2000 && self.ack != Some(start)
+                });
+            let phone = if reliable {
+                earliest.unwrap().midpoint(upper)
+            } else {
+                upper
+            };
+            self.anchor = Some(Anchor {
+                pc: job.created_ms,
+                phone,
+                reliable,
+            });
+        }
+        let anchor = self.anchor.unwrap();
+        for event in &mut events {
+            let adjusted =
+                i128::from(anchor.phone) + i128::from(event.at_ms) - i128::from(anchor.pc);
+            event.at_ms = adjusted.clamp(0, i128::from(limit)) as u64;
+            event.pc_clock_reliable = Some(anchor.reliable && adjusted <= i128::from(limit));
+        }
+        t.merge(&events.into());
+    }
+}
+
 impl NurVoiceCore {
-    pub(crate) fn upload_station(&self, via: Option<Via>) -> Station {
+    pub(crate) fn upload_station(
+        &self,
+        via: Option<Via>,
+        conditions: Option<&NetworkConditions>,
+    ) -> Station {
         let route = if via == Some(Via::Bridge) {
             Route::Bridge
         } else {
@@ -50,7 +193,7 @@ impl NurVoiceCore {
             }
         };
         let guard = self.conditions.lock().unwrap_or_else(|e| e.into_inner());
-        let c = guard.as_ref();
+        let c = conditions.or(guard.as_ref());
         let network = match c.map(|n| n.network) {
             Some(NetworkKind::Wifi) => Network::Wifi,
             Some(NetworkKind::Cellular) => Network::Cellular,
@@ -85,12 +228,54 @@ impl NurVoiceCore {
         serde_json::to_string(&read(db, &key)?).map_err(storage)
     }
 
-    pub fn preview_station(&self, recording: String, success: Option<bool>) {
-        let reason = match success {
-            None => Reason::Preview,
-            Some(true) => Reason::PreviewDone,
-            Some(false) => Reason::PreviewFailed,
+    pub fn preview_station(&self, recording: String, step: PreviewStep) {
+        let reason = match step {
+            PreviewStep::Started => Reason::Preview,
+            PreviewStep::Saved => Reason::PreviewDone,
+            PreviewStep::Skipped => Reason::PreviewSkipped,
+            PreviewStep::Failed => Reason::PreviewFailed,
+            PreviewStep::Cancelled => Reason::PreviewCancelled,
         };
         update(conn(&self.lock()), &recording, |t| t.mark(reason));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nurvoice_proto::api::JobId;
+
+    #[test]
+    fn skew_in_either_direction_does_not_change_peer_durations_or_repeat_reports() {
+        for pc in [1_400_000_u64, 2_600_000] {
+            for old in [false, true] {
+                let mut timing = Timing {
+                    start: Some(Station::at(Reason::Upload, 2_000_000)),
+                    ack: Some(2_000_100),
+                    ..Default::default()
+                };
+                let mut report: Job = serde_json::from_value(serde_json::json!({
+                    "id": JobId::new(), "state": "done", "class": "own", "created_ms": pc,
+                    "started_ms": pc+10, "finished_ms": pc+40
+                }))
+                .unwrap();
+                if !old {
+                    report.timeline = vec![
+                        Station::at(Reason::Arrived, pc),
+                        Station::at(Reason::Transcribing, pc + 10),
+                        Station::at(Reason::Done, pc + 40),
+                    ]
+                    .into();
+                }
+                let mut timeline = Timeline::default();
+                timing.merge_job(&mut timeline, &report, 2_000_100);
+                timing.merge_job(&mut timeline, &report, 2_200_000);
+                let events = timeline.events();
+                assert_eq!(events.len(), 3);
+                assert_eq!(events[0].at_ms, 2_000_030);
+                assert_eq!(events[2].at_ms - events[1].at_ms, 30);
+                assert!(events.iter().all(|e| e.pc_clock_reliable == Some(true)));
+            }
+        }
     }
 }

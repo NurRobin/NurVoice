@@ -622,7 +622,7 @@ async fn only_own_devices_receive_stations_including_on_the_bridge() {
         let submitted = send().await;
         let id = job(&submitted).id;
         assert_eq!(submitted.json().get("timeline").is_some(), visible);
-        // The bridge uses the local wait on behalf of the submitting client.
+        // Even an in-process wait must not expose diagnostics of a foreign job.
         let waited = n.wait(&id).await.unwrap();
         assert_eq!(!waited.timeline.is_empty(), visible);
         let path = format!("/v1/jobs/{id}");

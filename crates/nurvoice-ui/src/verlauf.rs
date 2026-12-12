@@ -18,6 +18,8 @@ fn label(s: &Station) -> String {
         Reason::Preview => tr("on-device preview"),
         Reason::PreviewDone => tr("preview ready"),
         Reason::PreviewFailed => tr("preview failed"),
+        Reason::PreviewSkipped => tr("preview skipped"),
+        Reason::PreviewCancelled => tr("preview cancelled"),
         Reason::Upload => tr("uploading"),
         Reason::Uploaded => tr("uploaded"),
         Reason::Arrived => tr("received by PC"),

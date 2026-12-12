@@ -490,6 +490,34 @@ async fn finished_jobs_close_their_items_without_the_long_poll() {
     assert_eq!(it.stage, QueueStage::Transcribed, "{it:?}");
     assert_eq!((it.blocked, it.position), (None, None));
     assert!(!core.queue(false).unwrap().iter().any(|i| i.id == item2.id));
+    // Sync won, then two crossed polls deliver the same history on a PC
+    // whose clock is ten minutes ahead. Neither may replace the synced text.
+    let pc = nurvoice_sync::now_ms() + 600_000;
+    let report = serde_json::json!({
+        "id": item2.job, "state": "done", "class": "own", "created_ms": pc,
+        "result": {"language":"de", "duration":1.0, "text":"other text"},
+        "timeline": [
+            {"reason":"waiting_gpu", "at_ms":pc, "gpu_pct":72},
+            {"reason":"loading", "at_ms":pc+50},
+            {"reason":"transcribing", "at_ms":pc+70},
+            {"reason":"done", "at_ms":pc+110}
+        ]
+    }).to_string();
+    for _ in 0..2 {
+        let late = core.transfer_finished(format!("res:{}", item2.id), answer(200, &report)).unwrap();
+        assert!(late.notice.is_none() && late.follow_up.is_empty());
+    }
+    let t: nurvoice_proto::timeline::Timeline = serde_json::from_str(&core.recording_timeline(Some(rec2.clone())).unwrap()).unwrap();
+    let remote: Vec<_> = t.events().iter().filter(|s| s.pc_clock_reliable == Some(false)).collect();
+    assert_eq!(remote.len(), 4);
+    assert_eq!(remote[0].gpu_pct, Some(72));
+    assert_eq!(remote[3].at_ms - remote[2].at_ms, 40);
+    let delivered: Vec<_> = t.events().iter().filter(|s| s.reason == nurvoice_proto::timeline::Reason::Delivered).collect();
+    assert_eq!(delivered.len(), 1);
+    assert!(remote[3].at_ms <= delivered[0].at_ms);
+    let d = core.recording(rec2).unwrap().unwrap();
+    assert_eq!(d.transcripts.len(), 1);
+    assert_eq!(d.transcript.unwrap().text, "came by sync");
     srv.task.abort();
 }
 
@@ -1739,8 +1767,8 @@ fn recording_timeline_reopens_retries_and_purges_without_content() {
     let item = one_take(&core, inbox.path(), "private");
     let key = item.recording;
     core.set_title(key.clone(), Some("private".into())).unwrap();
-    core.preview_station(key.clone(), None);
-    core.preview_station(key.clone(), Some(true));
+    core.preview_station(key.clone(), PreviewStep::Started);
+    core.preview_station(key.clone(), PreviewStep::Saved);
     core.cancel(item.id).unwrap();
     drop(core);
     let core = open(dir.path());
@@ -1897,6 +1925,7 @@ async fn a_failed_upload_is_planned_for_its_retry_time() {
     core.clone().connect(vec![]).await.unwrap();
     let item = one_take(&core, inbox.path(), "later");
     let up = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+    core.upload_started(item.id, wifi());
     let failed = core
         .transfer_failed(up.transfer_id.clone(), "timed out".into(), false)
         .unwrap()
@@ -1909,12 +1938,28 @@ async fn a_failed_upload_is_planned_for_its_retry_time() {
     assert_eq!(again.not_before_ms, Some(at));
     let listed = core.queue(false).unwrap();
     assert_eq!(listed[0].stage, QueueStage::Recorded, "not sending yet");
+    use nurvoice_proto::timeline::{Network, Reason, Timeline};
+    let events = || -> Timeline { serde_json::from_str(&core.recording_timeline(Some(item.recording.clone())).unwrap()).unwrap() };
+    assert_eq!(events().events().iter().filter(|s| s.reason == Reason::Upload).count(), 1);
     // running on the session now: not planned twice
     assert!(
         core.next_transfers(wifi(), vec![again.transfer_id.clone()], 4)
             .unwrap()
             .is_empty()
     );
+    let mut cellular = wifi();
+    cellular.network = NetworkKind::Cellular;
+    cellular.expensive = true;
+    core.upload_started(item.id, cellular);
+    core.upload_started(item.id, wifi()); // duplicate progress, not a new task
+    core.transfer_finished(again.transfer_id.clone(), run(again).await).unwrap();
+    let history = events();
+    let transfers: Vec<_> = history.events().iter().filter_map(|s| s.transfer).collect();
+    assert_eq!(transfers.len(), 3);
+    assert_eq!(transfers[0].network, Network::Wifi);
+    assert_eq!(transfers[1].network, Network::Cellular);
+    assert!(transfers[1].expensive);
+    assert_eq!(transfers[1], transfers[2]);
     srv.task.abort();
 }
 

@@ -13,6 +13,7 @@ final class TransferService: NSObject, @unchecked Sendable {
     static let sessionIdentifier = (Bundle.main.bundleIdentifier ?? "nurvoice") + ".transfers"
 
     private let box: CoreBox
+    private let network: NetworkWatcher
     private let pins: PinBook
     private let stagingDir: URL
     private let onOutcome: @Sendable (TransferOutcome) -> Void
@@ -55,11 +56,12 @@ final class TransferService: NSObject, @unchecked Sendable {
         return URLSession(configuration: c, delegate: self, delegateQueue: delegateQueue)
     }()
 
-    init(box: CoreBox, pins: PinBook, stagingDir: URL,
+    init(box: CoreBox, network: NetworkWatcher, pins: PinBook, stagingDir: URL,
          onOutcome: @escaping @Sendable (TransferOutcome) -> Void,
          onFailure: @escaping @Sendable (QueueItem?) -> Void,
          onProgress: @escaping @Sendable (TransferID, UInt64, UInt64) -> Void) {
         self.box = box
+        self.network = network
         self.pins = pins
         self.stagingDir = stagingDir
         self.onOutcome = onOutcome
@@ -138,8 +140,9 @@ final class TransferService: NSObject, @unchecked Sendable {
         let body = bodies.removeValue(forKey: task.taskIdentifier)
         let file = downloads.removeValue(forKey: task.taskIdentifier)
         let pinFailed = pinFailures.remove(task.taskIdentifier) != nil
-        reported[task.taskIdentifier] = nil
+        let started = reported.removeValue(forKey: task.taskIdentifier) != nil
         lock.unlock()
+        if !started, task.countOfBytesSent > 0 { uploadStarted(task) }
 
         if let http = task.response as? HTTPURLResponse, error == nil || file != nil || body != nil {
             let headers = http.allHeaderFields.compactMap { k, v -> HttpHeader? in
@@ -210,6 +213,15 @@ extension TransferService: URLSessionDataDelegate, URLSessionDownloadDelegate {
         report(downloadTask, totalBytesWritten, totalBytesExpectedToWrite)
     }
 
+    private func uploadStarted(_ task: URLSessionTask) {
+        guard let id = task.taskDescription.flatMap(TransferID.init) else { return }
+        switch id {
+        case .upload(let item), .bridgeUpload(let item):
+            box.core?.uploadStarted(item: item, conditions: network.conditions)
+        default: break
+        }
+    }
+
     /// Passes the bytes of uploads and audio downloads on, once per percent.
     private func report(_ task: URLSessionTask, _ done: Int64, _ expected: Int64) {
         guard expected > 0, let id = task.taskDescription.flatMap(TransferID.init) else { return }
@@ -219,9 +231,11 @@ extension TransferService: URLSessionDataDelegate, URLSessionDownloadDelegate {
         }
         let percent = Int(done * 100 / expected)
         lock.lock()
+        let first = reported[task.taskIdentifier] == nil
         let fresh = reported[task.taskIdentifier] != percent
         reported[task.taskIdentifier] = percent
         lock.unlock()
+        if first { uploadStarted(task) }
         if fresh { onProgress(id, UInt64(done), UInt64(expected)) }
     }
 

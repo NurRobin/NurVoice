@@ -1645,3 +1645,9 @@ msgstr "neuer versuch"
 
 msgid "result delivered"
 msgstr "ergebnis übergeben"
+
+msgid "preview skipped"
+msgstr "vorschau übersprungen"
+
+msgid "preview cancelled"
+msgstr "vorschau abgebrochen"

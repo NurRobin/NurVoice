@@ -365,7 +365,11 @@ impl Node {
 
     /// Waits until the job is final (as the local user).
     pub async fn wait(&self, id: &JobId) -> Result<Job, ApiError> {
-        self.shared.queue.wait(id, &Caller::Local, None).await
+        self.wait_for(id, &Caller::Local).await
+    }
+
+    pub(crate) async fn wait_for(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        self.shared.queue.wait(id, caller, None).await
     }
 
     /// Forgets the push targets and the jobs kept under the name of a

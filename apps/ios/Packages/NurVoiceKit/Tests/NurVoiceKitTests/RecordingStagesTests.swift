@@ -2,6 +2,18 @@ import XCTest
 @testable import NurVoiceKit
 
 final class RecordingStagesTests: XCTestCase {
+    func testUncertainClockOmitsOnlyTransitTimes() {
+        let history = RecordingStages.History(#"""
+        [{"at_ms":100,"reason":"uploaded"},
+         {"at_ms":200,"reason":"transcribing","pc_clock_reliable":false},
+         {"at_ms":700,"reason":"done","pc_clock_reliable":false},
+         {"at_ms":800,"reason":"delivered"}]
+        """#)
+        XCTAssertNil(history.durationMs(at: 0))
+        XCTAssertEqual(history.durationMs(at: 1), 500)
+        XCTAssertNil(history.durationMs(at: 2))
+    }
+
     func testTimelineTimesParallelStagesSeparatelyAndStripsContent() {
         let history = RecordingStages.History(#"""
         [{"at_ms":100,"reason":"preview","name":"private"},

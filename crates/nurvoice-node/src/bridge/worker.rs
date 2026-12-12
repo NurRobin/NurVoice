@@ -819,7 +819,7 @@ impl Shared {
         match self.node.submit(sub) {
             Ok((job, _)) => Some(
                 self.node
-                    .wait(&job.id)
+                    .wait_for(&job.id, &caller)
                     .await
                     .unwrap_or_else(|e| failed(upload, class, e)),
             ),

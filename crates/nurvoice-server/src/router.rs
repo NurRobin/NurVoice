@@ -271,6 +271,12 @@ impl RJob {
         job
     }
 
+    fn for_caller(&self, caller: &Caller) -> Job {
+        let mut job = self.view();
+        if !caller.own() { job.timeline = Default::default(); }
+        job
+    }
+
     /// Failed or cancelled: an upload with its id is a retry and replaces it.
     fn retired(&self) -> bool {
         let state = self.job.lock().unwrap_or_else(|p| p.into_inner()).state;
@@ -1139,9 +1145,10 @@ impl Router {
         &self,
         j: Arc<RJob>,
         req: &TranscriptionRequest,
+        caller: &Caller,
     ) -> Result<axum::response::Response, Failure> {
         if req.r#async {
-            let mut job = j.view();
+            let mut job = j.for_caller(caller);
             if !job.state.is_final() {
                 job.retry_after_s = Some(self.0.cfg.poll_hint_s);
             }
@@ -1451,7 +1458,7 @@ async fn post_transcriptions(
             return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
         }
         let req = ingest(&mut mp, None, max, header_key).await?;
-        return r.answer(j, &req).await;
+        return r.answer(j, &req, &caller).await;
     }
     let arriving = r.admit(&caller)?;
     let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
@@ -1478,7 +1485,7 @@ async fn post_transcriptions(
         if !caller.may_access(&job.owner) {
             return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
         }
-        return r.answer(job, &req).await;
+        return r.answer(job, &req, &caller).await;
     }
     for (k, v) in forward_fields(&req, &caller).to_form_fields() {
         upload.push_field(k, &v);
@@ -1486,7 +1493,7 @@ async fn post_transcriptions(
     upload.finish();
     guard.0 = None;
     tokio::spawn(r.clone().drive(job.clone(), first));
-    r.answer(job, &req).await
+    r.answer(job, &req, &caller).await
 }
 
 async fn list_jobs(State(r): State<Router>, Who(caller): Who) -> Json<Vec<Job>> {
@@ -1494,7 +1501,7 @@ async fn list_jobs(State(r): State<Router>, Who(caller): Who) -> Json<Vec<Job>> 
         .jobs()
         .values()
         .filter(|j| caller.may_access(&j.owner))
-        .map(|j| j.view())
+        .map(|j| j.for_caller(&caller))
         .collect();
     v.sort_by_key(|j| j.created_ms);
     Json(v)
@@ -1518,7 +1525,8 @@ async fn get_job(
         .unwrap_or(0)
         .min(MAX_WAIT_SECS);
     let j = r.visible(&id, &caller)?;
-    let job = r.wait(&j, Some(Duration::from_secs(wait.into()))).await;
+    let mut job = r.wait(&j, Some(Duration::from_secs(wait.into()))).await;
+    if !caller.own() { job.timeline = Default::default(); }
     let retry = job.retry_after_s;
     let mut resp = Json(job).into_response();
     if let Some(s) = retry {
@@ -1536,7 +1544,7 @@ async fn cancel_job(
     let j = r.visible(&id, &caller)?;
     j.cancel.cancel();
     j.finish(JobState::Cancelled, None, None);
-    Ok(Json(j.view()))
+    Ok(Json(j.for_caller(&caller)))
 }
 
 #[cfg(test)]
