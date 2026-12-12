@@ -16,6 +16,7 @@ use nurvoice_base::meeting::{MeetingInfo, NameMemory, SpeakerSegment};
 use crate::opusfile;
 use nurvoice_proto::sync::{BlobHash, Field, Uid};
 use nurvoice_sync::Store as _;
+use nurvoice_proto::timeline::{Reason, Station, Timeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -328,6 +329,7 @@ const MIGRATIONS: &[&str] = &[
          expires_at INTEGER NOT NULL,
          created_at INTEGER NOT NULL
      );",
+    "ALTER TABLE recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an
@@ -510,11 +512,16 @@ impl Archive {
              UPDATE recordings SET kind = 'memo' WHERE kind = 'note';",
         )?;
         // a crash mid-transcription leaves rows in 'transcribing'
-        db.execute("UPDATE recordings SET status = 'queued' WHERE status = 'transcribing'", [])?;
+        let interrupted = db.prepare("SELECT id FROM recordings WHERE status = 'transcribing'")?
+            .query_map([], |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         // ...and AI notes in 'running'
         db.execute("UPDATE recordings SET ai_status = 'queued' WHERE ai_status = 'running'", [])?;
         let replica = crate::sync::replica_for(&root.join("nurvoice.db"))?;
         let a = Self { db, root: root.to_path_buf(), watch: None, replica };
+        for id in interrupted {
+            a.stations(id, &[Station::now(Reason::Recovered), Station::now(Reason::Queued)]);
+            a.set_status(id, Status::Queued)?;
+        }
         // ops a crash or an error left out of the sync log
         a.flush_outbox(&mut crate::sync::lock(&a.replica));
         Ok(a)
@@ -760,6 +767,31 @@ impl Archive {
 
     pub fn set_name_memory(&self, names: &NameMemory) -> Result<()> {
         self.set_meta(NAMES_KEY, &serde_json::to_string(names)?)
+    }
+
+    pub fn timeline(&self, id: i64) -> Result<Timeline> {
+        let json: String = self.db.query_row("SELECT timeline FROM recordings WHERE id = ?1", [id], |r| r.get(0))?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    /// Separate writers file audio and transcribe it concurrently. Never lose
+    /// a station to another writer or turn a diagnostics error into an ASR error.
+    pub(crate) fn stations(&self, id: i64, events: &[Station]) {
+        let write = || -> Result<bool> {
+            let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+            let mut timeline = self.timeline(id)?;
+            let before = timeline.clone();
+            for &event in events { timeline.push(event); }
+            if timeline == before { return Ok(false); }
+            tx.execute("UPDATE recordings SET timeline = ?2 WHERE id = ?1", params![id, serde_json::to_string(&timeline)?])?;
+            tx.commit()?;
+            Ok(true)
+        };
+        match write() {
+            Ok(true) => self.changed(id, false),
+            Ok(false) => (),
+            Err(e) => log::warn!("recording {id} timeline: {e}"),
+        }
     }
 
     pub fn set_status(&self, recording_id: i64, status: Status) -> Result<()> {
@@ -1662,6 +1694,30 @@ mod tests {
     use crate::sync::lock;
     use nurvoice_proto::sync::Uid;
     use std::time::Duration;
+
+    #[test]
+    fn local_stations_survive_restart_and_go_with_the_recording() {
+        let dir = std::env::temp_dir().join(format!("nurvoice-timeline-{}", std::process::id()));
+        let a = Archive::open(&dir).unwrap();
+        let id = recording(&a, Kind::Memo, 42, None);
+        a.stations(id, &[Station::at(Reason::Queued, 1), Station::at(Reason::WaitingGpu, 2)]);
+        let mut sample = Station::at(Reason::WaitingGpu, 3);
+        sample.gpu_pct = Some(72);
+        a.stations(id, &[sample, Station::at(Reason::Transcribing, 4)]);
+        a.set_status(id, Status::Transcribing).unwrap();
+        drop(a);
+        let a = Archive::open(&dir).unwrap();
+        let t = a.timeline(id).unwrap();
+        assert_eq!(t.events()[1].at_ms, 2);
+        assert_eq!(t.events()[1].gpu_pct, Some(72));
+        assert_eq!(t.events().iter().map(|s| s.reason).collect::<Vec<_>>(),
+            [Reason::Queued, Reason::WaitingGpu, Reason::Transcribing, Reason::Recovered, Reason::Queued]);
+        a.delete(id).unwrap();
+        a.purge(id).unwrap();
+        assert!(a.timeline(id).is_err());
+        drop(a);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn store_list_and_retranscribe() {

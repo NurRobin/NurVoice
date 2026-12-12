@@ -529,6 +529,10 @@ impl Handler for Daemon {
                 self.send(Ev::Retranscribe(id, params, child))?;
                 Response::Done
             }
+            Request::Timeline { id } => {
+                let timeline = self.archive.lock().unwrap().timeline(id).map_err(Error::failed)?;
+                Response::Timeline(serde_json::to_value(timeline).map_err(Error::failed)?)
+            }
             Request::Transcripts { id } => {
                 let rows = self.archive.lock().unwrap().transcripts(id).map_err(Error::failed)?;
                 Response::Transcripts(serde_json::to_value(rows).map_err(Error::failed)?)

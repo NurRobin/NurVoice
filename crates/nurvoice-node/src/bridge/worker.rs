@@ -858,6 +858,7 @@ fn failed(upload: &BridgeUpload, class: JobClass, error: ApiError) -> Job {
     let now = now_ms();
     Job {
         id: upload.job,
+            timeline: Default::default(),
         state: JobState::Failed,
         class,
         position: None,

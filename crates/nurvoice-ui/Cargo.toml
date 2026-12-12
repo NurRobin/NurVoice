@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nurvoice-proto = { path = "../nurvoice-proto", default-features = false }
 # the pairing ticket as a QR code on the settings page "geräte"
 qrcodegen = "1.8"
 # opus: plays recordings from the archive's Ogg/Opus files

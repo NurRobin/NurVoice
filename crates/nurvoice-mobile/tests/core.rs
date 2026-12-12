@@ -314,6 +314,12 @@ async fn background_transfers_bring_the_transcript() {
         rounds += 1;
         assert!(rounds < 5);
     }
+    let history = core.recording_timeline(Some(rec.clone())).unwrap();
+    assert!(history.contains("\"network\":\"wifi\""));
+    for key in ["upload", "uploaded", "arrived", "done", "delivered"] {
+        assert!(history.contains(&format!("\"reason\":\"{key}\"")), "{history}");
+    }
+    assert!(!history.contains("desk"));
     let notice = out.notice.unwrap();
     assert_eq!(notice.kind, NoticeKind::TranscriptReady);
     assert_eq!(notice.recording, rec);
@@ -1722,6 +1728,32 @@ fn answer(status: u16, body: &str) -> TransferResponse {
         body: Some(body.as_bytes().to_vec()),
         body_file: None,
     }
+}
+
+#[test]
+fn recording_timeline_reopens_retries_and_purges_without_content() {
+    use nurvoice_proto::timeline::{Reason::*, Timeline};
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let item = one_take(&core, inbox.path(), "private");
+    let key = item.recording;
+    core.set_title(key.clone(), Some("private".into())).unwrap();
+    core.preview_station(key.clone(), None);
+    core.preview_station(key.clone(), Some(true));
+    core.cancel(item.id).unwrap();
+    drop(core);
+    let core = open(dir.path());
+    core.retry(item.id).unwrap();
+    let json = core.recording_timeline(None).unwrap();
+    assert!(!json.contains("private") && !json.contains(&key));
+    let t: Timeline = serde_json::from_str(&json).unwrap();
+    assert_eq!(t.events().iter().map(|s| s.reason).collect::<Vec<_>>(),
+        [Recording, Stopped, Saved, Queued, Preview, PreviewDone, Cancelled, Retry]);
+    core.delete_recording(key.clone()).unwrap();
+    assert_eq!(core.recording_timeline(None).unwrap(), "[]");
+    core.purge_recording(key.clone()).unwrap();
+    assert!(core.recording_timeline(Some(key)).is_err());
 }
 
 #[test]

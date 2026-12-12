@@ -11,6 +11,7 @@
 //! lower ones are preempted for a dictation: cancelled and put back at
 //! their old place, to start over later.
 
+use nurvoice_proto::timeline::Reason;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -184,6 +185,7 @@ impl Queue {
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);
+            let progress = Progress::new();
             if let Some(e) = st.jobs.get(&id) {
                 if e.owner != sub.owner || e.fingerprint != sub.audio.hash {
                     return Err(ApiError::new(
@@ -195,6 +197,8 @@ impl Queue {
                 if !matches!(e.job.state, JobState::Failed | JobState::Cancelled) {
                     return Ok((self.view(&st, e), false));
                 }
+                progress.resume(e.job.timeline.clone());
+                progress.mark(Reason::Retry);
                 st.jobs.remove(&id);
                 st.finished.retain(|f| *f != id);
             }
@@ -208,7 +212,10 @@ impl Queue {
                 .source
                 .clone()
                 .or_else(|| sub.client.as_ref().map(|c| c.id.clone()));
+            progress.mark(Reason::Arrived);
+            progress.mark(Reason::Queued);
             let job = Job {
+                timeline: progress.timeline(),
                 id,
                 state: JobState::Queued,
                 class: sub.class,
@@ -235,7 +242,7 @@ impl Queue {
                 },
                 audio: sub.audio,
                 source,
-                progress: Progress::new(),
+                progress,
                 client: sub.client.clone(),
             };
             let (tx, _) = watch::channel(JobState::Queued);
@@ -265,7 +272,8 @@ impl Queue {
     /// Whether one more job of `client` (not a dictation) would be taken:
     /// the queue has room, and a foreign client is below its share.
     fn room(&self, st: &State, client: Option<&ClientInfo>) -> Result<(), ApiError> {
-        let busy = |msg: &str| ApiError::new(ErrorCode::Busy, msg).with_retry(self.poll_hint_s.max(1));
+        let busy =
+            |msg: &str| ApiError::new(ErrorCode::Busy, msg).with_retry(self.poll_hint_s.max(1));
         let waiting = st
             .pending
             .iter()
@@ -291,7 +299,11 @@ impl Queue {
     /// [`Self::room`] before an upload's body is read, so a full queue
     /// costs the node no memory. A job the caller already has under `known`
     /// is answered from the queue and needs no room.
-    pub(crate) fn check_room(&self, caller: &Caller, known: Option<&JobId>) -> Result<(), ApiError> {
+    pub(crate) fn check_room(
+        &self,
+        caller: &Caller,
+        known: Option<&JobId>,
+    ) -> Result<(), ApiError> {
         let st = self.lock();
         if let Some(e) = known.and_then(|id| st.jobs.get(id))
             && e.owner == caller.owner()
@@ -407,7 +419,25 @@ impl Queue {
             }
             Some(_) => {}
         }
-        self.get(id, caller)
+        // The first successful result handoff (HTTP or the sealed reply).
+        // Receipt on the phone is a separate, local observation.
+        let mut st = self.lock();
+        let e = st
+            .jobs
+            .get_mut(id)
+            .filter(|e| caller.may_access(&e.owner))
+            .ok_or_else(job_not_found)?;
+        if e.job.state == JobState::Done
+            && !e
+                .job
+                .timeline
+                .events()
+                .iter()
+                .any(|s| s.reason == Reason::Delivered)
+        {
+            e.job.timeline.mark(Reason::Delivered);
+        }
+        Ok(self.view(&st, &st.jobs[id]))
     }
 
     /// Cancels a queued or running job; a final job is returned unchanged.
@@ -425,6 +455,7 @@ impl Queue {
                 e.job.state = JobState::Cancelled;
                 e.job.finished_ms = Some(now_ms());
                 e.job.error = Some(cancelled_error());
+                e.job.timeline.mark(Reason::Cancelled);
                 e.work = None;
                 e.tx.send_replace(JobState::Cancelled);
                 st.pending.remove(&key);
@@ -442,6 +473,9 @@ impl Queue {
 
     fn view(&self, st: &State, e: &Entry) -> Job {
         let mut j = e.job.clone();
+        if let Some(w) = &e.work {
+            j.timeline = w.progress.timeline();
+        }
         match j.state {
             JobState::Queued => {
                 let pos = st.pending.range(..(j.class, e.seq, j.id)).count();
@@ -588,6 +622,9 @@ impl Queue {
                 e.job.state = JobState::Queued;
                 e.job.started_ms = None;
                 work.progress.set(0.0);
+                work.progress.mark(Reason::Retry);
+                work.progress.mark(Reason::Queued);
+                e.job.timeline = work.progress.timeline();
                 e.tx.send_replace(JobState::Queued);
                 let key = (e.job.class, e.seq, id);
                 st.pending.insert(key);
@@ -609,6 +646,12 @@ impl Queue {
                     e.job.error = Some(err);
                 }
             }
+            e.job.timeline = work.progress.timeline();
+            e.job.timeline.mark(match e.job.state {
+                JobState::Done => Reason::Done,
+                JobState::Cancelled => Reason::Cancelled,
+                _ => Reason::Failed,
+            });
             e.work = None;
             e.tx.send_replace(e.job.state);
             let ended =

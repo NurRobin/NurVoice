@@ -540,7 +540,10 @@ final class RecordingController: RecordingCommandHandler {
         let pieces = job.pieces
         let language = settings().language
         let outcome = await vorschau.run(recording: recording, transcribe: { analysis in
-            try await PreviewTranscriber.transcribe(pieces: pieces, language: language, analysisChanged: analysis)
+            try await PreviewTranscriber.transcribe(pieces: pieces, language: language) { active in
+                if active { core.previewStation(recording: recording, success: nil) }
+                analysis(active)
+            }
         }, save: { lines in
             guard !lines.isEmpty else { return false }
             // one atomic call in the core: stored only while no PC text exists
@@ -549,6 +552,7 @@ final class RecordingController: RecordingCommandHandler {
                                                  segments: lines.map(\.segment),
                                                  language: language) != nil
         })
+        if outcome != .cancelled { core.previewStation(recording: recording, success: outcome != .failed) }
         if outcome == .saved { vorschauStand += 1 }
     }
 

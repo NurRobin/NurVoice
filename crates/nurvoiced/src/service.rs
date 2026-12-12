@@ -38,6 +38,7 @@ use nurvoice_base::ports::{
 };
 use nurvoice_base::sound::{Sound, Sounds};
 use nurvoice_proto::api::JobClass;
+use nurvoice_proto::timeline::{Reason, Station, Timeline};
 use nurvoice_proto::sync::{BlobHash, Uid};
 use nurvoice_base::i18n::{tr, trf};
 
@@ -192,6 +193,7 @@ impl crate::node::Daemon for NodeLink {
 /// that audio (`PhoneAudio`).
 #[derive(Debug)]
 pub struct PhoneResult {
+    pub timeline: Timeline,
     pub job: Uid,
     pub raw: Transcript,
     pub params: AsrParams,
@@ -206,9 +208,10 @@ const PHONE_AUDIO_WAIT: Duration = Duration::from_secs(3600);
 /// A finished recording on its way into the archive.
 enum Save {
     /// Transcribed right after it is stored.
-    Snippet { source: Source, samples: Vec<f32>, params: AsrParams },
+    Snippet { stopped_ms: u64, source: Source, samples: Vec<f32>, params: AsrParams },
     /// A memo or gespräch the spool wrote while it ran.
     Spooled(Spooled),
+    Station(i64, Station),
     /// Spool folders an earlier run left behind (it ended while recording).
     Recover(Vec<PathBuf>),
     /// The remembered names changed.
@@ -281,16 +284,21 @@ impl Store {
         let thread = thread::Builder::new().name("store".into()).spawn(move || {
             for save in rx {
                 match save {
-                    Save::Snippet { source, samples, params } => {
+                    Save::Station(id, event) => archive.stations(id, &[event]),
+                    Save::Snippet { stopped_ms, source, samples, params } => {
                         // the row first, so the worker has an id; the Opus file is
                         // written while it transcribes, off the dictation's way
                         let tracks = vec![(source, samples)];
                         match archive.reserve_recording(Kind::Snippet, 1, &tracks) {
                             Ok(r) => {
+                                let start = stopped_ms.saturating_sub(tracks[0].1.len() as u64 * 1000 / RATE as u64);
+                                archive.stations(r.id, &[Station::at(Reason::Held, start), Station::at(Reason::Stopped, stopped_ms), Station::now(Reason::Queued)]);
                                 let samples = Some(tracks[0].1.clone());
                                 let _ = jobs.send(Job::Transcribe { id: r.id, samples, params, short: true, child: None });
                                 if let Err(e) = archive.add_tracks(&r, &tracks) {
                                     log::error!("audio of schnipsel {}: {e:#}", r.id);
+                                } else {
+                                    archive.stations(r.id, &[Station::now(Reason::Saved)]);
                                 }
                             }
                             // the dictation's own error path: short_pending and the message.
@@ -365,7 +373,14 @@ fn file_spooled(archive: &Archive, events: &Sender<Ev>, s: Spooled) {
         })
         .map_err(|e| format!("{e:#}"));
     match &result {
-        Ok(_) => s.remove(),
+        Ok(id) => {
+            let start = if kind == Kind::Meeting { Reason::Conversation } else { Reason::Latched };
+            let mut events = vec![Station::at(start, s.started_ms), Station::at(Reason::Stopped, s.stopped_ms)];
+            if s.recovered { events.push(Station::now(Reason::Recovered)); }
+            events.extend([Station::now(Reason::Saved), Station::now(Reason::Queued)]);
+            archive.stations(*id, &events);
+            s.remove();
+        }
         Err(e) => log::error!("filing {}: {e}; it stays there for the next start", s.dir.display()),
     }
     let _ = events.send(Ev::Saved { kind, secs, tracks, result });
@@ -521,7 +536,14 @@ fn paste_later(paster: Arc<Mutex<Box<dyn Paster>>>, keys: &'static [Key], events
 
 // ---------------------------------------------------------------- worker
 
+enum ActiveJob {
+    Local(i64),
+    Node(nurvoice_node::Progress),
+}
+
 struct Worker {
+    active: Option<ActiveJob>,
+    transcribing: bool,
     cfg: Config,
     archive: Archive,
     replacer: Replacer,
@@ -541,6 +563,14 @@ struct Worker {
 }
 
 impl Worker {
+    fn mark(&self, reason: Reason) {
+        match &self.active {
+            Some(ActiveJob::Local(id)) => self.archive.stations(*id, &[Station::now(reason)]),
+            Some(ActiveJob::Node(progress)) => progress.mark(reason),
+            None => (),
+        }
+    }
+
     /// The child for the configured model.
     fn asr(&mut self) -> Result<&mut AsrProcess> {
         self.asr_for(&self.cfg.asr_child())
@@ -553,6 +583,7 @@ impl Worker {
             self.unload("for another model");
         }
         if self.asr.is_none() {
+            self.mark(Reason::Loading);
             self.status.lock().unwrap().asr_loading = true;
             self.hub.status_changed();
             let loaded = AsrProcess::spawn(spec).and_then(|mut p| {
@@ -574,6 +605,10 @@ impl Worker {
             drop(st);
             self.hub.status_changed();
             self.asr = Some((spec.clone(), loaded?));
+        }
+        if !self.transcribing {
+            self.mark(Reason::Transcribing);
+            self.transcribing = true;
         }
         Ok(&mut self.asr.as_mut().unwrap().1)
     }
@@ -613,6 +648,12 @@ impl Worker {
                     Err(_) => return,
                 }
             };
+            self.transcribing = false;
+            self.active = match &job {
+                Job::Transcribe { id, .. } => Some(ActiveJob::Local(*id)),
+                Job::External(w) => Some(ActiveJob::Node(w.progress.clone())),
+                _ => None,
+            };
             match job {
                 Job::Preload => {
                     if let Err(e) = self.asr() {
@@ -638,16 +679,21 @@ impl Worker {
                     if std::mem::take(&mut self.delivered) {
                         if let Err(e) = result {
                             log::error!("transcript of schnipsel {id} not stored: {e:#}");
+                            self.mark(Reason::Failed);
                             let _ = self.archive.set_status(id, Status::Failed);
                         }
                         let _ = self.events.send(Ev::DictationFiled(id));
                         continue;
                     }
                     let result = match result {
-                        Ok(text) => Ok(text),
+                        Ok(text) => {
+                            self.mark(Reason::Done);
+                            Ok(text)
+                        }
                         Err(e) if e.is::<Aborted>() => {
                             // a dictation needs the GPU; this one goes back to the queue
                             log::info!("transcription {id} aborted, back in the queue");
+                            self.archive.stations(id, &[Station::now(Reason::Retry), Station::now(Reason::Queued)]);
                             let _ = self.archive.set_status(id, Status::Queued);
                             Err("aborted".into())
                         }
@@ -655,11 +701,15 @@ impl Worker {
                             log::error!("transcribe {id}: {e:#}");
                             // a dead or confused worker is replaced on the next job
                             self.unload("after an error");
+                            self.mark(Reason::Failed);
                             let _ = self.archive.set_status(id, Status::Failed);
                             Err(format!("{e:#}"))
                         }
                     };
-                    let _ = self.events.send(Ev::JobDone { id, short, result });
+                    let ok = result.is_ok();
+                    if self.events.send(Ev::JobDone { id, short, result }).is_ok() && ok {
+                        self.mark(Reason::Delivered);
+                    }
                 }
                 Job::ShortFailed(error) => {
                     let _ = self.events.send(Ev::JobDone { id: 0, short: true, result: Err(error) });
@@ -716,6 +766,7 @@ impl Worker {
                         && result.as_ref().err().is_none_or(|e| e != "aborted")
                     {
                         let filed = result.as_ref().ok().map(|raw| PhoneResult {
+                            timeline: work.progress.timeline(),
                             job: p.job,
                             raw: raw.clone(),
                             params: params.clone(),
@@ -778,7 +829,10 @@ impl Worker {
         let text = self.replacer.apply(&raw.text);
         if short {
             // the dictation waits for the text; the archive can have it a moment later
-            let _ = self.events.send(Ev::JobDone { id, short, result: Ok(text.clone()) });
+            let done = Station::now(Reason::Done);
+            if self.events.send(Ev::JobDone { id, short, result: Ok(text.clone()) }).is_ok() {
+                self.archive.stations(id, &[done, Station::now(Reason::Delivered)]);
+            }
             self.delivered = true;
             // tests/e2e-dictation-once.sh widens the gap before the row is filed
             if let Some(ms) = std::env::var("NURVOICE_TEST_FILING_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
@@ -1218,6 +1272,8 @@ impl Service {
             store.save(Save::Recover(leftovers));
         }
         let worker = Worker {
+            active: None,
+            transcribing: false,
             cfg: cfg.clone(),
             archive: open()?,
             replacer: Replacer::new(&cfg.replacements)?,
@@ -1473,6 +1529,9 @@ impl Service {
         });
         match filed {
             Ok(true) => {
+                let mut timeline = r.timeline;
+                timeline.mark(Reason::Done);
+                self.archive.stations(id, timeline.events());
                 log::info!("{id}: transcript of the phone's job {} filed here too", r.job);
                 self.vault_refresh(id);
                 if let Err(e) = self.after_transcript(id, false) {
@@ -1618,10 +1677,12 @@ impl Service {
             }
             Ev::TranscribeNow(None) => self.force_all = true,
             Ev::TranscribeNow(Some(id)) => {
+                self.archive.stations(id, &[Station::now(Reason::Queued)]);
                 self.archive.set_status(id, Status::Queued)?;
                 self.forced.insert(id);
             }
             Ev::Retranscribe(id, params, child) => {
+                self.archive.stations(id, &[Station::now(Reason::Retry), Station::now(Reason::Queued)]);
                 self.retranscribe.insert(id, (params.clone(), child.clone()));
                 let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
                 self.forced.remove(&id);
@@ -1835,7 +1896,7 @@ impl Service {
                 if self.long_job.request() {
                     log::info!("long transcription yields to a dictation");
                 }
-                self.store.save(Save::Snippet { source: Source::Phone { device }, samples, params: self.cfg.asr_params() });
+                self.store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: Source::Phone { device }, samples, params: self.cfg.asr_params() });
                 self.short_pending += 1;
                 self.dictation_replies.push_back(Some(reply));
             }
@@ -1942,7 +2003,7 @@ impl Service {
                     if self.long_job.request() {
                         log::info!("long transcription yields to a dictation");
                     }
-                    self.store.save(Save::Snippet { source: self.cfg.mic_source(), samples, params: self.cfg.asr_params() });
+                    self.store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: self.cfg.mic_source(), samples, params: self.cfg.asr_params() });
                     self.short_pending += 1;
                     self.dictation_replies.push_back(None);
                 }
@@ -2296,6 +2357,7 @@ impl Service {
             let (params, child) = self.retranscribe.get(&id).cloned().unwrap_or_else(|| (self.cfg.asr_params(), None));
             let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
         } else {
+            self.store.save(Save::Station(id, self.gpu_wait()));
             self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
         }
     }
@@ -2314,6 +2376,7 @@ impl Service {
             self.idle_since = None;
             let _ = self.jobs.send(Job::External(w));
         } else {
+            if let Some(w) = self.node_jobs.front() { w.progress.station(self.gpu_wait()); }
             self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
         }
     }
@@ -2324,6 +2387,13 @@ impl Service {
             Some(id) => Ok(Some(*id)),
             None => self.archive.next_queued_except(&self.phone_audio_waiting()),
         }
+    }
+
+    fn gpu_wait(&self) -> Station {
+        let mut event = Station::now(Reason::WaitingGpu);
+        event.gpu_pct = self.status.lock().unwrap().last_gpu_util.map(|pct| pct.min(100) as u8);
+        event.window_s = Some((self.cfg.gpu_idle_minutes * 60.0) as u32);
+        event
     }
 
     fn gpu_idle_long_enough(&mut self) -> bool {
@@ -2605,9 +2675,9 @@ mod tests {
                 (mic.clone(), p)
             })
             .collect();
-        let s = Spooled { kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
+        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
         store.save(Save::Spooled(s));
-        store.save(Save::Snippet { source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
+        store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
         let mut names = NameMemory::default();
         names.remember(&info.source, &info.others);
         store.save(Save::Names(names.clone()));
@@ -2641,7 +2711,7 @@ mod tests {
         let archive = Archive::open(&dir).unwrap();
         let mut store = Store::spawn(Archive::open(&dir).unwrap(), jobs_tx, events_tx).unwrap();
         let mic = Source::Mic { target: None };
-        store.save(Save::Snippet { source: mic.clone(), samples: vec![0.2; 800], params: AsrParams::default() });
+        store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: mic.clone(), samples: vec![0.2; 800], params: AsrParams::default() });
         store.finish();
         let Ok(Job::Transcribe { short: true, .. }) = jobs.try_recv() else { panic!("no dictation job") };
         // the second one fails to be stored
@@ -2652,7 +2722,7 @@ mod tests {
         let (jobs_tx, jobs) = channel();
         let (events_tx, events2) = channel();
         let mut store = Store::spawn(Archive::open(&dir).unwrap(), jobs_tx, events_tx).unwrap();
-        store.save(Save::Snippet { source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
+        store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
         store.finish();
         // not straight to the control loop, where it could overtake the first one's answer
         assert!(events.try_recv().is_err() && events2.try_recv().is_err());

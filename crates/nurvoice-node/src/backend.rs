@@ -107,7 +107,10 @@ impl CancelToken {
 /// Where an engine reports how far it is (0.0..=1.0); shown as
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
-pub struct Progress(Arc<AtomicU32>);
+pub struct Progress(
+    Arc<AtomicU32>,
+    Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
+);
 
 impl Default for Progress {
     fn default() -> Self {
@@ -119,7 +122,22 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU32::new(Self::UNSET)))
+        Self(Arc::new(AtomicU32::new(Self::UNSET)), Default::default())
+    }
+    pub fn timeline(&self) -> nurvoice_proto::timeline::Timeline {
+        self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn station(&self, station: nurvoice_proto::timeline::Station) {
+        self.1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(station);
+    }
+    pub fn mark(&self, reason: nurvoice_proto::timeline::Reason) {
+        self.station(nurvoice_proto::timeline::Station::now(reason));
+    }
+    pub(crate) fn resume(&self, previous: nurvoice_proto::timeline::Timeline) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = previous;
     }
     pub fn set(&self, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
@@ -164,7 +182,9 @@ impl TranscribeJob {
     /// a recording of the user. Every kind of node files the same job under
     /// the same uids.
     pub fn uid_scope(&self) -> String {
-        self.foreign_client().map(|c| format!("{}/", c.id)).unwrap_or_default()
+        self.foreign_client()
+            .map(|c| format!("{}/", c.id))
+            .unwrap_or_default()
     }
 }
 

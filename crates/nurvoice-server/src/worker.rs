@@ -183,9 +183,11 @@ impl AsrWorker {
 
         let mut slot = self.proc.lock().await;
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let cold = slot.is_none();
         let proc = match slot.take() {
             Some(p) => p,
             None => {
+                job.progress.mark(nurvoice_proto::timeline::Reason::Loading);
                 let cfg = self.cfg.clone();
                 tokio::task::spawn_blocking(move || Proc::spawn(&cfg))
                     .await
@@ -199,10 +201,28 @@ impl AsrWorker {
                     })?
             }
         };
+        let progress = job.progress.clone();
+        let stop = cancel.clone();
         let stdin = proc.stdin.clone();
         let talk = tokio::task::spawn_blocking(move || {
             let mut proc = proc;
-            let r = converse(&mut proc, params, samples);
+            let r = (|| {
+                if cold {
+                    let mut w = proc.stdin.lock().unwrap_or_else(|p| p.into_inner());
+                    asr_proto::write_msg(&mut *w, &Request::Preload)?;
+                    w.flush()?;
+                    drop(w);
+                    match read_response(&mut proc)? {
+                        Response::Loaded { .. } => (),
+                        other => return Ok(other),
+                    }
+                }
+                if stop.is_cancelled() {
+                    return Ok(Response::Aborted);
+                }
+                progress.mark(nurvoice_proto::timeline::Reason::Transcribing);
+                converse(&mut proc, params, samples)
+            })();
             (proc, r)
         });
         tokio::pin!(talk);
@@ -290,6 +310,10 @@ fn converse(proc: &mut Proc, params: AsrParams, samples: Vec<f32>) -> anyhow::Re
         w.flush()?;
     }
     drop(samples);
+    read_response(proc)
+}
+
+fn read_response(proc: &mut Proc) -> anyhow::Result<Response> {
     let mut line = String::new();
     if proc.stdout.read_line(&mut line)? == 0 {
         anyhow::bail!("the child closed its output");

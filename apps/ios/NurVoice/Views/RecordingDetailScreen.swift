@@ -19,6 +19,7 @@ struct RecordingDetailScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let recordingID: String
     @State private var detail: RecordingDetail?
+    @State private var history = RecordingStages.History(nil)
     @State private var player = PlayerModel()
     @State private var pane = Pane.transcript
     @State private var renaming: UInt32?
@@ -94,6 +95,8 @@ struct RecordingDetailScreen: View {
         .background(T.paper)
         .toolbar(.hidden, for: .tabBar)
         .task(id: model.revision) { await reload() }
+        .onChange(of: model.wegItem(for: recordingID)?.updatedMs) { reloadHistory() }
+        .onChange(of: model.recorder.laufendeVorschauen.contains(recordingID)) { reloadHistory() }
         .onDisappear { player.unload() }
     }
 
@@ -103,6 +106,31 @@ struct RecordingDetailScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     header(d)
+                    if !history.events.isEmpty {
+                        DisclosureGroup("Timeline") {
+                            ForEach(history.events.indices, id: \.self) { i in
+                                let station = history.events[i]
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(station.date, format: .dateTime.hour().minute().second())
+                                        .monospacedDigit()
+                                    VStack(alignment: .leading) {
+                                        Text(station.title)
+                                        if !station.details.isEmpty { Text(station.details).foregroundStyle(.secondary) }
+                                    }
+                                    Spacer(minLength: 0)
+                                    if let ms = history.durationMs(at: i) {
+                                        Text(Duration.milliseconds(ms).formatted(.units(allowed: [.minutes, .seconds, .milliseconds], width: .narrow, maximumUnitCount: 2)))
+                                            .monospacedDigit()
+                                    }
+                                }
+                                .font(.footnote)
+                                .padding(.vertical, 4)
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
+                        .tint(T.ink)
+                        .padding(.top, 12)
+                    }
                     Optionen(String(localized: "View"), auswahl: $pane, optionen: panes(d))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 12)
@@ -467,6 +495,10 @@ struct RecordingDetailScreen: View {
         }
     }
 
+    private func reloadHistory() {
+        history = RecordingStages.History(try? model.core?.recordingTimeline(recording: recordingID))
+    }
+
     private func reload() async {
         #if DEBUG
         if let probe = SampleData.active?.detail(recordingID) {
@@ -482,6 +514,7 @@ struct RecordingDetailScreen: View {
         }
         #endif
         guard let d = model.detail(recordingID) else { return }
+        reloadHistory()
         // a new version while a finger is on the text waits until it lets go
         if detail != nil, rollt, d.transcript?.id != detail?.transcript?.id {
             aufgeschoben = d

@@ -879,6 +879,7 @@ impl Router {
                 Ok(j) => j,
                 Err(e) => return Follow::Retry(format!("node answered no job: {e}")),
             };
+            if !nj.timeline.is_empty() { job.update(|j| j.timeline.merge(&nj.timeline)); }
             match nj.state {
                 JobState::Done => {
                     return match nj.result {
@@ -1055,6 +1056,7 @@ impl Router {
         }
         self.prune(&mut jobs);
         let job = Job {
+            timeline: Default::default(),
             id,
             state: JobState::Queued,
             class: JobClass::for_request(req.priority, caller.own()),

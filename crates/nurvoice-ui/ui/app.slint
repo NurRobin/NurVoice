@@ -37,6 +37,8 @@ export struct Zeile {
     loeschbar: bool,
 }
 
+export struct VerlaufZeile { zeit: string, name: string, dauer: string }
+
 export struct Fassung {
     text: string,
     aktiv: bool,
@@ -360,6 +362,8 @@ export component AppWindow inherits Window {
     // memo, meeting, snippet or notiz (a free note)
     in property <string> d-art;
     in property <string> d-meta;
+    in-out property <int> verlauf-nr;
+    in property <[VerlaufZeile]> d-verlauf;
     in property <string> d-titel;
     in property <bool> d-zeige-titel;
     in property <string> d-tags;
@@ -570,7 +574,7 @@ export component AppWindow inherits Window {
         }
     }
     // tab change in the sheet: the new tab moves in from the side it lies on
-    property <int> reiter-nr: root.d-reiter == "ueberblick" ? 0 : root.d-reiter == "transkript" ? 1 : 2;
+    property <int> reiter-nr: root.d-reiter == "ueberblick" ? 0 : root.d-reiter == "transkript" ? 1 : root.d-reiter == "notiz" ? 2 : 3;
     property <int> reiter-vorige: root.reiter-nr;
     property <float> reiter-richtung: 1;
     property <bool> reiter-da: true;
@@ -1495,6 +1499,12 @@ export component AppWindow inherits Window {
                                     root.d-reiter = "notiz";
                                 }
                             }
+                            if root.d-verlauf.length > 0: Leise {
+                                text: @tr("TIMELINE");
+                                mit-led: true;
+                                aktiv: root.d-reiter == "verlauf";
+                                clicked => { root.d-reiter = "verlauf"; }
+                            }
                         }
 
                         Rectangle {
@@ -1671,6 +1681,19 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                if root.d-reiter == "verlauf": VerticalLayout {
+                                    for row in root.d-verlauf: VerticalLayout {
+                                        HorizontalLayout {
+                                            spacing: 16px;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            Text { text: row.zeit; width: 82px; color: T.muted; font-size: T.s-fein; }
+                                            Text { text: row.name; color: T.ink; font-size: 16px; wrap: word-wrap; horizontal-stretch: 1; }
+                                            Text { text: row.dauer; color: T.muted; font-size: T.s-fein; horizontal-alignment: right; }
+                                        }
+                                        Rectangle { height: 1px; background: T.rule; }
+                                    }
+                                }
                                 // the speakers of a gespräch: names, and a clip of each voice
                                 if root.d-reiter == "transkript" && root.d-art == "meeting" && Gespraech.stimmen.length > 0: SprecherNamen { }
                                 // transcript: read-only but selectable; right click quotes into the note

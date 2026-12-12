@@ -397,6 +397,8 @@ impl JobState {
 /// upload, and the long-poll answer return it.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default, skip_serializing_if = "crate::timeline::Timeline::is_empty")]
+    pub timeline: crate::timeline::Timeline,
     pub id: JobId,
     pub state: JobState,
     pub class: JobClass,
@@ -912,6 +914,7 @@ mod tests {
     #[test]
     fn job_json() {
         let j = Job {
+            timeline: Default::default(),
             id: JobId::new(),
             state: JobState::Queued,
             class: JobClass::Own,

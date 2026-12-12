@@ -42,6 +42,8 @@ use crate::app::{NurVoiceCore, conn, invalid, parse_kind, runtime, storage, uid}
 use crate::bridge::{self, UploadHeader};
 use crate::queue::{self, apply_job, awaiting_result, block_str, needs_upload};
 use crate::store;
+use crate::timeline::update;
+use nurvoice_proto::timeline::{Reason, Station};
 use crate::types::*;
 use crate::net::Resume;
 use crate::{MobileError, upload};
@@ -700,6 +702,29 @@ impl NurVoiceCore {
             // answer after the poll's): the transcript is filed already
             return Ok(());
         }
+        update(conn(r), &it.recording, |t| {
+            if job.timeline.is_empty() {
+                // Older nodes report state and start/end times only.
+                if !it.node_confirmed { t.push(Station::at(Reason::Arrived, job.created_ms)); }
+                if let Some(ms) = job.started_ms && it.stage != QueueStage::Transcribing {
+                    t.push(Station::at(Reason::Transcribing, ms));
+                }
+                if let Some(ms) = job.finished_ms {
+                    let reason = match job.state {
+                        nurvoice_proto::api::JobState::Done => Reason::Done,
+                        nurvoice_proto::api::JobState::Cancelled => Reason::Cancelled,
+                        _ => Reason::Failed,
+                    };
+                    t.push(Station::at(reason, ms));
+                }
+            } else {
+                // The node's delivery is the handoff to the transport. Here
+                // delivery means receipt by this device, not the mailbox.
+                let mut remote = job.timeline.events().to_vec();
+                remote.retain(|s| s.reason != Reason::Delivered);
+                t.merge(&remote.into());
+            }
+        });
         let stage = apply_job(it, &job);
         it.retry_at_ms = None;
         match stage {
@@ -711,6 +736,7 @@ impl NurVoiceCore {
                     )
                     .map_err(storage)?;
                 Self::save_item(r, it)?;
+                update(conn(r), &it.recording, |t| t.mark(Reason::Delivered));
                 if Self::settle_results(r, &it.recording)? {
                     let title = r
                         .recording(uid(&it.recording)?)
@@ -914,6 +940,10 @@ impl NurVoiceCore {
             )
             .map_err(storage)?;
             ids.push(db.last_insert_rowid());
+            update(db, &recording, |t| {
+                if t.events().last().is_some_and(|s| matches!(s.reason, Reason::Failed | Reason::Cancelled)) { t.mark(Reason::Retry); }
+                t.mark(Reason::Queued);
+            });
         }
         ids.into_iter().map(|id| Self::item_in(&r, id)).collect()
     }
@@ -962,6 +992,7 @@ impl NurVoiceCore {
         it.retry_at_ms = None;
         it.blocked = None;
         Self::save_item(&r, &it)?;
+        update(conn(&r), &it.recording, |t| t.mark(Reason::Retry));
         self.planned.forget_item(item);
         Ok(it)
     }
@@ -976,6 +1007,7 @@ impl NurVoiceCore {
             it.stage,
             QueueStage::Uploading | QueueStage::Waiting | QueueStage::Transcribing
         ) && it.via != Some(Via::Bridge);
+        update(conn(&r), &it.recording, |t| t.mark(Reason::Cancelled));
         it.stage = QueueStage::Cancelled;
         it.failure_origin = None;
         it.blocked = None;
@@ -1123,6 +1155,9 @@ impl NurVoiceCore {
             if it != before {
                 Self::save_item(&r, &it)?;
             }
+            if planned.is_some() && before.stage != QueueStage::Uploading && it.stage == QueueStage::Uploading {
+                update(conn(&r), &it.recording, |t| t.push(self.upload_station(it.via)));
+            }
             out.extend(planned);
         }
         out.extend(self.plan_blobs(&r, &ticket.token, &device, &in_flight, &conditions, &rules)?);
@@ -1176,6 +1211,7 @@ impl NurVoiceCore {
         if needs_upload(it.stage) {
             it.stage = QueueStage::Recorded;
         }
+        update(conn(&r), &it.recording, |t| t.mark(Reason::Retry));
         it.detail = Some(error);
         it.attempts += 1;
         it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
@@ -1339,6 +1375,7 @@ impl NurVoiceCore {
                         params![id, now_ms() as i64],
                     )
                     .map_err(storage)?;
+                update(conn(r), &recording, |t| t.mark(Reason::Delivered));
                 closed += 1;
             }
         }
@@ -1406,6 +1443,7 @@ impl NurVoiceCore {
             up.stage = QueueStage::Uploading;
             up.via = Some(Via::Direct);
             Self::save_item(&r, &up)?;
+            update(conn(&r), &up.recording, |t| t.push(self.upload_station(up.via)));
         }
         let device = self.device_id();
         let mut extra = vec![(IDEMPOTENCY_KEY, it.job.clone()), (DEVICE_HEADER, device)];
@@ -1615,6 +1653,13 @@ impl NurVoiceCore {
                     out.item = Some(it);
                     return Ok(out);
                 }
+                if ok && matches!(kind, "up" | "bup") && !it.node_confirmed {
+                    update(conn(&r), &it.recording, |t| {
+                        let mut ack = Station::now(Reason::Uploaded);
+                        ack.transfer = t.events().iter().rev().find(|s| s.reason == Reason::Upload).and_then(|s| s.transfer);
+                        t.push(ack);
+                    });
+                }
                 match (kind, ok, status) {
                     ("up", true, _) => {
                         self.remove_staging(&format!("{}.multipart", it.job));
@@ -1642,6 +1687,7 @@ impl NurVoiceCore {
                         it.node_confirmed = false;
                         it.failure_origin = None;
                         it.detail = Some("the node no longer knows the job".into());
+                        update(conn(&r), &it.recording, |t| t.mark(Reason::Retry));
                     }
                     ("bup", true, _) => {
                         self.remove_staging(&format!("{}.nvb", it.job));
@@ -1706,6 +1752,8 @@ impl NurVoiceCore {
                                 Some(BlockReason::TokenInvalid);
                         }
                         Self::http_failure(&mut it, s, &body, retry_after, &mut out);
+                        let reason = if it.stage == QueueStage::Failed { Reason::Failed } else { Reason::Retry };
+                        update(conn(&r), &it.recording, |t| t.mark(reason));
                         if awaiting_result(it.stage)
                             && it.blocked != Some(BlockReason::TokenInvalid)
                         {

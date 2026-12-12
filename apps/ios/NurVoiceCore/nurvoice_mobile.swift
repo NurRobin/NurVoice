@@ -1052,6 +1052,14 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      */
     func versionVector() throws  -> [String: UInt64]
     
+    func previewStation(recording: String, success: Bool?) 
+    
+    /**
+     * A nil key selects the last non-trashed recording, independently of
+     * the current archive filters. Only the closed wire type is returned.
+     */
+    func recordingTimeline(recording: String?) throws  -> String
+    
     /**
      * A download of a recording's audio (a PC recording heard on the go,
      * or audio freed from the phone). `None` without a direct route; then
@@ -1800,6 +1808,30 @@ open func versionVector()throws  -> [String: UInt64]  {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_version_vector(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func previewStation(recording: String, success: Bool?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_preview_station(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(recording),
+        FfiConverterOptionBool.lower(success),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * A nil key selects the last non-trashed recording, independently of
+     * the current archive filters. Only the closed wire type is returned.
+     */
+open func recordingTimeline(recording: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_recording_timeline(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(recording),uniffiCallStatus
     )
 })
 }
@@ -7550,6 +7582,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_version_vector() != 22911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_preview_station() != 45663) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_recording_timeline() != 481) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_audio_download() != 45667) {

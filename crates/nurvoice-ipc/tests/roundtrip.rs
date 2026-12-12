@@ -31,6 +31,7 @@ impl Handler for Fake {
                 return Err(Error::invalid("params must be a JSON object"));
             }
             Request::Retranscribe { .. } => Response::Done,
+            Request::Timeline { .. } => Response::Timeline(json!([{"reason":"saved", "at_ms":5}])),
             Request::Transcripts { id } => Response::Transcripts(json!([{"recording": id, "text": "hallo"}])),
             Request::CaptureHotkey { timeout_secs } => {
                 std::thread::sleep(Duration::from_millis(50 * timeout_secs as u64));
@@ -134,6 +135,7 @@ fn every_request_over_the_socket() {
     c.transcribe_now(None).unwrap();
     c.transcribe_now(Some(4)).unwrap();
     c.retranscribe(4, json!({"beam_size": 1})).unwrap();
+    assert_eq!(c.timeline(4).unwrap()[0]["reason"], "saved");
     assert_eq!(c.transcripts(4).unwrap()[0]["text"], "hallo");
     assert_eq!(c.capture_hotkey(1).unwrap(), "ctrl+a");
     c.mic_test_start("", 6.0, true).unwrap();
@@ -157,7 +159,7 @@ fn every_request_over_the_socket() {
     assert!(seen.contains(&Request::TranscribeNow { id: None }));
     assert!(seen.contains(&Request::Retranscribe { id: 4, params: json!({"beam_size": 1}) }));
     let kinds: std::collections::HashSet<_> = seen.iter().map(std::mem::discriminant).collect();
-    assert_eq!(kinds.len(), 14, "every request type reached the handler: {seen:?}");
+    assert_eq!(kinds.len(), 15, "every request type reached the handler: {seen:?}");
     drop(seen);
     remove_socket(&addr);
 }

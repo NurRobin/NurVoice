@@ -29,6 +29,7 @@ impl Handler for Fake {
             Request::Ping => Response::Pong(Pong { protocol: VERSION, daemon: "test".into(), pid: 42 }),
             Request::List { limit, .. } => Response::Recordings(json!([{"id": 1, "kind": "memo", "limit": limit}])),
             Request::TranscribeNow { .. } | Request::Retranscribe { .. } | Request::Shutdown => Response::Done,
+            Request::Timeline { .. } => Response::Timeline(json!([{"reason":"saved", "at_ms":5}])),
             Request::Transcripts { id } => Response::Transcripts(json!([{"recording": id, "text": "hallo"}])),
             Request::CaptureHotkey { .. } => Response::Hotkey("ctrl+alt+y".into()),
             Request::MicTestStart { mic, .. } if mic == "broken" => return Err(Error::failed("no such microphone")),
@@ -164,6 +165,7 @@ fn every_method_answers_the_same_on_both_ways() {
         ("TranscribeNow", vec!["x", "7"], false, Request::TranscribeNow { id: Some(7) }),
         ("Retranscribe", vec!["xs", "7", r#"{"beam_size":1}"#], false, Request::Retranscribe { id: 7, params: json!({"beam_size": 1}) }),
         ("Retranscribe", vec!["xs", "7", ""], false, Request::Retranscribe { id: 7, params: Value::Null }),
+        ("Timeline", vec!["x", "7"], true, Request::Timeline { id: 7 }),
         ("Transcripts", vec!["x", "7"], true, Request::Transcripts { id: 7 }),
         ("CaptureHotkey", vec!["u", "5"], false, Request::CaptureHotkey { timeout_secs: 5 }),
         ("MicTestStart", vec!["sdb", "", "6", "true"], false, Request::MicTestStart { mic: String::new(), gain_db: 6.0, denoise: true }),
@@ -215,7 +217,7 @@ fn every_method_answers_the_same_on_both_ways() {
             client = Client::connect_to(&addr).unwrap();
         }
     }
-    assert_eq!(kinds.len(), 17, "every request type was compared");
+    assert_eq!(kinds.len(), 18, "every request type was compared");
     assert_eq!(client.ping().unwrap().pid, 42);
     remove_socket(&addr);
     let _ = std::fs::remove_dir_all(&dir);

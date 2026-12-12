@@ -15,6 +15,7 @@ use nurvoice_net::p2p::{P2p, P2pConfig};
 use nurvoice_net::relay::RelayPolicy;
 use nurvoice_net::route::{IrohBind, NodeTarget, RedeemError, Selector};
 use nurvoice_proto::api::ClipboardRequest;
+use nurvoice_proto::timeline::{Reason, Station};
 use nurvoice_proto::pairing::{PairingTicket, fingerprint_hex};
 use nurvoice_proto::sync::{
     BlobHash, BlobRef, DeviceId, Field, Hlc, OpBody, RecordingKind, SyncResponse, TimedText,
@@ -1431,6 +1432,11 @@ impl NurVoiceCore {
             .create_recording(kind, started_ms, duration_ms, source, now_ms())
             .map_err(storage)?;
         Self::refresh(&r, [id])?;
+        crate::timeline::update(conn(&r), &id.to_string(), |t| {
+            let start = if kind == RecordingKind::Meeting { Reason::Conversation } else { Reason::Recording };
+            t.push(Station::at(start, started_ms));
+            t.push(Station::at(Reason::Stopped, started_ms.saturating_add(duration_ms)));
+        });
         Ok(id.to_string())
     }
 
@@ -1489,6 +1495,7 @@ impl NurVoiceCore {
             )
             .map_err(storage)?;
         Self::refresh(&r, [rec])?;
+        crate::timeline::update(conn(&r), &recording, |t| t.mark(Reason::Saved));
         Ok(AudioAdded {
             track: track.to_string(),
             hash: hash.to_string(),

@@ -1582,3 +1582,66 @@ msgstr "erreichbar seit {time}"
 
 msgid "RECONNECTING SINCE {time}"
 msgstr "VERBINDET NEU SEIT {time}"
+
+msgid "recording · held"
+msgstr "aufnahme · gehalten"
+
+msgid "recording · latched"
+msgstr "aufnahme · festgestellt"
+
+msgid "conversation started"
+msgstr "gespräch gestartet"
+
+msgid "recording started"
+msgstr "aufnahme gestartet"
+
+msgid "stopped"
+msgstr "gestoppt"
+
+msgid "saved"
+msgstr "gespeichert"
+
+msgid "recovered"
+msgstr "wiederhergestellt"
+
+msgid "on-device preview"
+msgstr "vorschau auf dem gerät"
+
+msgid "preview ready"
+msgstr "vorschau fertig"
+
+msgid "preview failed"
+msgstr "vorschau fehlgeschlagen"
+
+msgid "uploading"
+msgstr "lädt hoch"
+
+msgid "uploaded"
+msgstr "hochgeladen"
+
+msgid "received by PC"
+msgstr "am PC angekommen"
+
+msgid "queued"
+msgstr "eingereiht"
+
+msgid "waiting for GPU"
+msgstr "wartet auf GPU"
+
+msgid "loading model"
+msgstr "modell lädt"
+
+msgid "transcribing"
+msgstr "transkribiert"
+
+msgid "done"
+msgstr "fertig"
+
+msgid "failed"
+msgstr "fehlgeschlagen"
+
+msgid "retry"
+msgstr "neuer versuch"
+
+msgid "result delivered"
+msgstr "ergebnis übergeben"

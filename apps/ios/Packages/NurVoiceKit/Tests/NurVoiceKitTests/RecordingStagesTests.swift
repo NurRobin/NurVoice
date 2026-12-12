@@ -2,6 +2,24 @@ import XCTest
 @testable import NurVoiceKit
 
 final class RecordingStagesTests: XCTestCase {
+    func testTimelineTimesParallelStagesSeparatelyAndStripsContent() {
+        let history = RecordingStages.History(#"""
+        [{"at_ms":100,"reason":"preview","name":"private"},
+         {"at_ms":150,"reason":"upload","transfer":{"network":"wifi","route":"lan","expensive":false,"constrained":true,"ssid":"private"}},
+         {"at_ms":180,"reason":"preview_done","text":"private"},
+         {"at_ms":250,"reason":"uploaded","audio":[42]},
+         {"at_ms":260,"reason":"waiting_gpu","gpu_pct":72,"window_s":30}]
+        """#)
+        XCTAssertEqual(history.durationMs(at: 0), 80)
+        XCTAssertEqual(history.durationMs(at: 1), 100)
+        XCTAssertNil(history.durationMs(at: 4))
+        XCTAssertTrue(history.feedback.contains("LAN"))
+        XCTAssertTrue(history.feedback.contains("72 %"))
+        XCTAssertFalse(history.feedback.contains("private"))
+        XCTAssertFalse(history.feedback.contains("42"))
+        XCTAssertEqual(RecordingStages.History(nil).feedback, "")
+    }
+
     func testRecordingAndPreviewCanOverlapUpload() {
         let s = RecordingStages(journal: .stopped, hasRecording: true, previewRunning: true,
                                 previewFinished: false, tracks: [.init(stage: .uploading, size: 100, sent: 40)])

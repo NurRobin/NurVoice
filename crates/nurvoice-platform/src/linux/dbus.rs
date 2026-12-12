@@ -108,6 +108,13 @@ impl Api {
         }
     }
 
+    async fn timeline(&self, id: i64) -> fdo::Result<String> {
+        match self.call(Request::Timeline { id }).await? {
+            Response::Timeline(v) => json(&v),
+            r => Err(unexpected(r)),
+        }
+    }
+
     /// Wait for the next chord on the grabbed keyboards and return it as
     /// "ctrl+alt+space" instead of acting on it. Escape or the timeout give "".
     async fn capture_hotkey(&self, timeout_secs: u32) -> fdo::Result<String> {

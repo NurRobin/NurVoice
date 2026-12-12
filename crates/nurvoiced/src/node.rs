@@ -443,6 +443,7 @@ fn new_token() -> String {
 /// What the node asks of the daemon's control loop (service.rs).
 #[derive(Debug)]
 pub struct NodeWork {
+    pub progress: nurvoice_node::Progress,
     pub id: u64,
     /// Shared with the job: a retry after a dictation sends it again as is.
     pub samples: Arc<[f32]>,
@@ -604,7 +605,7 @@ impl Transcriber for DaemonEngine {
             loop {
                 let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, by_voice, phone, reply: tx });
+                self.daemon.transcribe(NodeWork { progress: job.progress.clone(), id, samples: samples.clone(), params: params.clone(), class: job.class, by_voice, phone, reply: tx });
                 let result = tokio::select! {
                     r = rx => r,
                     _ = cancel.cancelled() => {
@@ -617,7 +618,11 @@ impl Transcriber for DaemonEngine {
                         let lang = params.language.clone().unwrap_or_else(|| nurvoice_base::lang::AUTO.into());
                         return Ok(verbose(&t, &lang, duration, &self.model));
                     }
-                    Ok(Err(e)) if e == "aborted" && !cancel.is_cancelled() => continue,
+                    Ok(Err(e)) if e == "aborted" && !cancel.is_cancelled() => {
+                        job.progress.mark(nurvoice_proto::timeline::Reason::Retry);
+                        job.progress.mark(nurvoice_proto::timeline::Reason::Queued);
+                        continue;
+                    }
                     Ok(Err(e)) if e == "aborted" => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
                     Ok(Err(e)) => return Err(api_error(ErrorCode::Internal, e)),
                     Err(_) => return Err(api_error(ErrorCode::Busy, "the daemon is shutting down")),
@@ -655,6 +660,7 @@ struct StoreInner {
 
 /// What of a finished job goes into the archive.
 struct Filing {
+    timeline: nurvoice_proto::timeline::Timeline,
     /// The job's id: the uids of what it files derive from it.
     job: Uid,
     /// Put before the labels of those uids: empty for the user's own jobs,
@@ -729,6 +735,9 @@ impl StoreInner {
                 id
             }
         };
+        let mut timeline = f.timeline;
+        timeline.mark(nurvoice_proto::timeline::Reason::Done);
+        a.stations(id, timeline.events());
         let uid = a.row(id, true)?.and_then(|r| r.uid).and_then(|u| Uid::parse(&u).ok());
         drop(a);
         if let Some(d) = &self.daemon {
@@ -747,6 +756,7 @@ impl ArchiveHook for ArchiveStore {
             });
         }
         let filing = Filing {
+            timeline: item.job.progress.timeline(),
             job: Uid::from_bytes(*item.job.id.as_bytes()),
             scope: item.job.uid_scope(),
             recording: item.job.request.recording,

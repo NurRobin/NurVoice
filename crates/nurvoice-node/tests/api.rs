@@ -935,6 +935,9 @@ async fn a_retry_after_failure_or_cancel_runs_again() {
     assert_eq!(job(&again).id, j.id);
     let done = n.wait(&j.id).await.unwrap();
     assert_eq!(done.state, JobState::Done);
+    use nurvoice_proto::timeline::Reason::*;
+    assert_eq!(done.timeline.events().iter().map(|s| s.reason).collect::<Vec<_>>(),
+        [Arrived, Queued, Failed, Retry, Arrived, Queued, Done, Delivered]);
     assert_eq!(done.result.unwrap().text, "nochmal");
     assert_eq!(flaky.0.load(Ordering::SeqCst), 2);
     // a done job still answers from its result
@@ -946,7 +949,9 @@ async fn a_retry_after_failure_or_cancel_runs_again() {
     let j = job(&send(&n, req(b"abbruch")).await);
     wait_until(|| fake.started().len() == 1).await;
     n.cancel(&j.id).unwrap();
-    assert_eq!(n.wait(&j.id).await.unwrap().state, JobState::Cancelled);
+    let cancelled = n.wait(&j.id).await.unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.timeline.events().last().unwrap().reason, Cancelled);
     assert_eq!(send(&n, req(b"abbruch")).await.status, StatusCode::ACCEPTED);
     wait_until(|| fake.started().len() == 2).await;
     gate.add_permits(1);
