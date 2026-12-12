@@ -77,6 +77,10 @@ pub struct Station {
     /// translation to the phone clock is too uncertain for transit times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pc_clock_reliable: Option<bool>,
+    /// Original PC clock, before the phone aligned this observation. Not
+    /// part of the feedback formatter or of the local wall clock display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phone: bool,
 }
@@ -119,6 +123,7 @@ impl Station {
             window_s: None,
             transfer: None,
             pc_clock_reliable: None,
+            pc_at_ms: None,
             phone: false,
         }
     }
@@ -177,11 +182,22 @@ impl Timeline {
         for &s in report.events().iter().rev().take(LIMIT).rev() {
             if let Some(old) = self.0.iter_mut().find(|old| {
                 old.reason == s.reason
-                    && old.at_ms == s.at_ms
                     && old.phone == s.phone
-                    && old.pc_clock_reliable == s.pc_clock_reliable
+                    && match (old.pc_at_ms, s.pc_at_ms) {
+                        (Some(a), Some(b)) => a == b,
+                        (None, None) => {
+                            old.at_ms == s.at_ms && old.pc_clock_reliable == s.pc_clock_reliable
+                        }
+                        _ => false,
+                    }
             }) {
-                *old = s;
+                // A later poll can refresh utilization, but not move a station
+                // that was already bounded by the first receipt time.
+                *old = Station {
+                    at_ms: old.at_ms,
+                    pc_clock_reliable: old.pc_clock_reliable,
+                    ..s
+                };
             } else {
                 self.push(s);
             }

@@ -243,7 +243,7 @@ pub struct ArchiveItem<'a> {
 }
 
 /// A weak subscription: the archive must not keep its node alive.
-pub type RecordingForgetter = Arc<dyn Fn(Uid, &[BlobHash]) + Send + Sync>;
+pub type RecordingForgetter = Arc<dyn Fn(Uid) + Send + Sync>;
 
 /// Stores a finished job in the collection. Called only when the request
 /// asked for it (`archive=true`: audio and transcript as a new recording,

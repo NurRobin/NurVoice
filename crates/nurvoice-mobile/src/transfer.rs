@@ -348,6 +348,7 @@ impl NurVoiceCore {
             response_format: ResponseFormat::VerboseJson,
             language: f.language.clone(),
             archive: false,
+            phone_recording: Uid::parse(&it.recording).ok(),
             source: Some(self.config().source),
             priority: if it.urgent {
                 RequestedPriority::Urgent

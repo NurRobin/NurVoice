@@ -1084,6 +1084,7 @@ async fn unreachable_node_and_bridge_fallback() {
     assert!(nurvoice_node::bridge::open_upload(&KeyPair::generate(), name, &sealed).is_err());
     assert_eq!(header.reply_key, core.bridge_reply_key());
     assert_eq!(header.request.job_id.unwrap().to_string(), it.job);
+    assert_eq!(header.request.phone_recording.unwrap().to_string(), it.recording);
 
     let out = core
         .transfer_finished(

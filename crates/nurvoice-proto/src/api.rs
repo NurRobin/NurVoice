@@ -170,6 +170,10 @@ pub struct TranscriptionRequest {
     /// the transcript, not of the uploaded file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<Uid>,
+    /// The phone owns and syncs this recording. Unlike `recording`, this
+    /// only binds the cache lifetime and never asks for an archive write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_recording: Option<Uid>,
     /// Kind of recording when `archive` creates one; default `memo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<RecordingKind>,
@@ -193,6 +197,7 @@ pub mod form {
     pub const PRIORITY: &str = "priority";
     pub const JOB_ID: &str = "job_id";
     pub const RECORDING: &str = "recording";
+    pub const PHONE_RECORDING: &str = "phone_recording";
     pub const KIND: &str = "kind";
     pub const ASYNC: &str = "async";
 }
@@ -239,6 +244,9 @@ impl TranscriptionRequest {
         }
         if let Some(r) = &self.recording {
             f.push((form::RECORDING, r.to_string()));
+        }
+        if let Some(r) = &self.phone_recording {
+            f.push((form::PHONE_RECORDING, r.to_string()));
         }
         if let Some(k) = self.kind {
             f.push((
@@ -290,6 +298,7 @@ impl TranscriptionRequest {
             form::PRIORITY => self.priority = RequestedPriority::parse(value).ok_or_else(bad)?,
             form::JOB_ID => self.job_id = Some(JobId::parse(value).map_err(|_| bad())?),
             form::RECORDING => self.recording = Some(Uid::parse(value).map_err(|_| bad())?),
+            form::PHONE_RECORDING => self.phone_recording = Some(Uid::parse(value).map_err(|_| bad())?),
             form::KIND => {
                 self.kind = Some(match value {
                     "memo" => RecordingKind::Memo,
@@ -779,6 +788,7 @@ mod tests {
             priority: RequestedPriority::Urgent,
             job_id: Some(JobId::new()),
             recording: Some(Uid::new()),
+            phone_recording: None,
             kind: Some(RecordingKind::Note),
             r#async: true,
         };
@@ -787,6 +797,10 @@ mod tests {
             back.set_form_field(k, &v).unwrap();
         }
         assert_eq!(back, r);
+        let phone = TranscriptionRequest { phone_recording: Some(Uid::new()), ..Default::default() };
+        let mut back = TranscriptionRequest::default();
+        for (k, v) in phone.to_form_fields() { back.set_form_field(k, &v).unwrap(); }
+        assert_eq!(back, phone);
         assert!(TranscriptionRequest::default().to_form_fields().is_empty());
     }
 

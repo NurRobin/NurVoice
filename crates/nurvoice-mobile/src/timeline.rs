@@ -28,7 +28,7 @@ pub(crate) fn update(db: &Connection, key: &str, change: impl FnOnce(&mut Timeli
         change(&mut t);
         if t != before {
             db.execute(
-                "UPDATE m_recordings SET timeline = ?2, timeline_sent_to = NULL WHERE uid = ?1",
+                "UPDATE m_recordings SET timeline = ?2 WHERE uid = ?1",
                 params![key, serde_json::to_string(&t).map_err(storage)?],
             )
             .map_err(storage)?;
@@ -49,7 +49,8 @@ pub(crate) fn outgoing(
 ) -> rusqlite::Result<Vec<PhoneTimeline>> {
     let mut statement = db.prepare(
         "SELECT uid, timeline FROM m_recordings WHERE deleted = 0 AND timeline != '[]'
-         AND timeline_sent_to IS NOT ?1 ORDER BY started_ms DESC LIMIT ?2",
+         AND NOT EXISTS (SELECT 1 FROM m_timeline_sent WHERE recording = m_recordings.uid AND device = ?1)
+         ORDER BY started_ms DESC LIMIT ?2",
     )?;
     let rows = statement.query_map(params![to.to_string(), TIMELINE_BATCH as i64], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -72,7 +73,9 @@ pub(crate) fn sent(db: &Connection, to: DeviceId, snapshots: &[PhoneTimeline]) {
     for snapshot in snapshots {
         if let Ok(json) = serde_json::to_string(&snapshot.events) {
             let _ = db.execute(
-                "UPDATE m_recordings SET timeline_sent_to = ?1 WHERE uid = ?2 AND timeline = ?3",
+                "INSERT OR IGNORE INTO m_timeline_sent(recording, device)
+                 SELECT uid, ?1 FROM m_recordings WHERE uid = ?2 AND timeline = ?3
+                 AND EXISTS (SELECT 1 FROM m_nodes WHERE device = ?1)",
                 params![to.to_string(), snapshot.recording.to_string(), json],
             );
         }
@@ -209,6 +212,7 @@ impl Timing {
         for event in &mut events {
             let adjusted =
                 i128::from(anchor.phone) + i128::from(event.at_ms) - i128::from(anchor.pc);
+            event.pc_at_ms = Some(event.at_ms);
             event.at_ms = adjusted.clamp(0, i128::from(limit)) as u64;
             event.pc_clock_reliable = Some(anchor.reliable && adjusted <= i128::from(limit));
         }
@@ -284,6 +288,74 @@ impl NurVoiceCore {
 mod tests {
     use super::*;
     use nurvoice_proto::api::JobId;
+
+    #[test]
+    fn snapshot_acknowledgements_are_per_device_and_version() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::store::migrate(&mut db).unwrap();
+        let key = Uid::new().to_string();
+        let (a, b) = (DeviceId::new(), DeviceId::new());
+        for device in [a, b] {
+            db.execute(
+                "INSERT INTO m_nodes(device, ticket, paired_ms) VALUES (?1, '', 0)",
+                [device.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute("INSERT INTO m_recordings(uid) VALUES (?1)", [&key])
+            .unwrap();
+        update(&db, &key, |t| t.mark(Reason::Saved));
+        let pending = |device| outgoing(&db, device, 0).unwrap();
+        let first = pending(a);
+        assert_eq!(first.len(), 1);
+        sent(&db, a, &first);
+        assert_eq!(pending(b).len(), 1);
+        sent(&db, b, &pending(b));
+        assert!(pending(a).is_empty() && pending(b).is_empty());
+        update(&db, &key, |t| t.mark(Reason::Delivered));
+        sent(&db, a, &first); // stale acknowledgement after a local change
+        assert_eq!((pending(a).len(), pending(b).len()), (1, 1));
+        sent(&db, a, &pending(a));
+        sent(&db, b, &pending(b));
+        db.execute("DELETE FROM m_nodes WHERE device=?1", [a.to_string()])
+            .unwrap();
+        assert_eq!((pending(a).len(), pending(b).len()), (1, 0));
+        db.execute("DELETE FROM m_recordings WHERE uid=?1", [key])
+            .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM m_timeline_sent", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn a_late_upload_then_polls_keep_the_first_clock_correction() {
+        let mut timing = Timing {
+            start: Some(Station::at(Reason::Upload, 1000)),
+            ack: Some(2000),
+            ..Default::default()
+        };
+        let mut report: Job = serde_json::from_value(serde_json::json!({
+            "id": JobId::new(), "state": "queued", "class": "own", "created_ms": 600000
+        }))
+        .unwrap();
+        let mut history = Timeline::default();
+        timing.merge_job(&mut history, &report, 2000);
+        report.started_ms = Some(601000);
+        report.state = JobState::Running;
+        timing.merge_job(&mut history, &report, 2100); // adjusted start would be 2500
+        let before = history.clone();
+        assert_eq!(before.events()[1].at_ms, 2100);
+        timing.merge_job(&mut history, &report, 3500);
+        assert_eq!(history, before);
+        report.timeline = vec![
+            Station::at(Reason::Arrived, 600000),
+            Station::at(Reason::Transcribing, 601000),
+        ]
+        .into();
+        timing.merge_job(&mut history, &report, 4100);
+        assert_eq!(history, before);
+    }
 
     #[test]
     fn skew_in_either_direction_does_not_change_peer_durations_or_repeat_reports() {

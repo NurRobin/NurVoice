@@ -49,11 +49,10 @@ pub struct ReplicaCell {
 }
 
 impl ReplicaCell {
-    pub(crate) fn purged(&self, uid: Uid, files: &[(String, Option<BlobHash>)]) {
+    pub(crate) fn purged(&self, uid: Uid) {
         let forget = self.on_purge.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(forget) = forget {
-            let blobs: Vec<_> = files.iter().filter_map(|(_, hash)| *hash).collect();
-            forget(uid, &blobs);
+            forget(uid);
         }
     }
 
@@ -985,12 +984,9 @@ impl Archive {
     fn project(&self, rep: &mut Rep, uid: Uid, state: &RecordingState, evicted: &BTreeSet<BlobHash>) -> Result<Option<RemoteChange>> {
         let local: Option<i64> = self.id_of(uid)?;
         if state.is_purged() {
-            let Some(id) = local else {
-                self.replica.purged(uid, &[]);
-                return Ok(None);
-            };
+            self.replica.purged(uid);
+            let Some(id) = local else { return Ok(None) };
             let files = self.track_files(id)?;
-            self.replica.purged(uid, &files);
             // as a local delete: the note and its audio in the note folder go too
             let notes = crate::vault::own_files(self, id, true).unwrap_or_else(|e| {
                 log::warn!("note folder files of recording {id}: {e:#}");

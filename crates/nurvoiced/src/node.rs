@@ -485,6 +485,7 @@ impl NodeWork {
 /// under the uid the phone gives it (`job_uid(job, "transcript")`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhoneAudio {
+    pub recording: Option<Uid>,
     pub hash: BlobHash,
     pub job: Uid,
 }
@@ -615,7 +616,7 @@ impl Transcriber for DaemonEngine {
                     let hash = tokio::task::spawn_blocking(move || BlobHash::of(&bytes))
                         .await
                         .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?;
-                    Some(PhoneAudio { hash, job: Uid::from_bytes(*job.id.as_bytes()) })
+                    Some(PhoneAudio { recording: job.request.phone_recording, hash, job: Uid::from_bytes(*job.id.as_bytes()) })
                 }
                 false => None,
             };

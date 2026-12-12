@@ -277,7 +277,29 @@ async fn the_phone_takes_the_home_network_first() {
     assert!(core.iroh_paths().await.is_none(), "nothing went over iroh");
 
     let rec = memo_transcribed(&core, inbox.path(), &daemon).await;
-    fields_both_ways(&core, root.path(), &rec).await;
+    let row = fields_both_ways(&core, root.path(), &rec).await;
+    // Three identical uploads under different recording UIDs. Keep one
+    // in the cache while purging its siblings by two different paths.
+    let pending = memo_transcribed(&core, inbox.path(), &daemon).await;
+    let survivor = memo_transcribed(&core, inbox.path(), &daemon).await;
+    let job = |key: &str| {
+        let item = core.queue(true).unwrap().into_iter().find(|it| it.recording == key).unwrap();
+        nurvoice_proto::api::JobId::parse(&item.job).unwrap()
+    };
+    let (first, unsynced, other) = (job(&rec), job(&pending), job(&survivor));
+    let archive = Archive::open(root.path()).unwrap();
+    let cached = |id| host.node().job(&id).is_ok_and(|j| j.result.is_some() && !j.timeline.is_empty());
+    assert!(cached(first) && cached(unsynced) && cached(other));
+    archive.delete_audio(row).unwrap();
+    archive.purge(row).unwrap();
+    assert!(host.node().job(&first).is_err());
+    assert!(cached(unsynced) && cached(other));
+    assert!(by_uid(&archive, &pending).is_none());
+    core.delete_recording(pending.clone()).unwrap();
+    core.purge_recording(pending).unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(host.node().job(&unsynced).is_err());
+    assert!(cached(other));
     assert_eq!(core.route().unwrap().path, PathKind::HomeNetwork, "the whole exchange stayed on the home network");
 
     // A browse that found nothing this time (cut short, in the background)

@@ -294,8 +294,8 @@ impl NodeBuilder {
         ));
         if let Some(archive) = self.archive {
             let weak = Arc::downgrade(&queue);
-            archive.on_purge(Arc::new(move |uid, blobs| {
-                if let Some(queue) = weak.upgrade() { queue.forget_recording(uid, blobs); }
+            archive.on_purge(Arc::new(move |uid| {
+                if let Some(queue) = weak.upgrade() { queue.forget_recording(uid); }
             }));
         }
         let shared = Arc::new(Shared {

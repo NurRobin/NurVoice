@@ -191,6 +191,14 @@ impl Queue {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
         let own = sub.client.as_ref().is_none_or(|c| c.own);
+        if sub.request.phone_recording.is_some()
+            && (sub.request.archive || sub.request.recording.is_some())
+        {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "phone_recording cannot request archiving",
+            ));
+        }
         // not unwrap_or_default: JobId::default() is the nil UUID
         let id = match sub.request.job_id {
             Some(id) => id,
@@ -201,7 +209,13 @@ impl Queue {
             self.prune(&mut st);
             let progress = Progress::for_job(id);
             if let Some(e) = st.jobs.get(&id) {
-                if e.owner != sub.owner || e.fingerprint != sub.audio.hash {
+                if e.owner != sub.owner
+                    || e.fingerprint != sub.audio.hash
+                    || sub
+                        .request
+                        .phone_recording
+                        .is_some_and(|uid| e.destination != Some(uid))
+                {
                     return Err(ApiError::new(
                         ErrorCode::Conflict,
                         "job_id is already used for other content",
@@ -260,7 +274,7 @@ impl Queue {
                 client: sub.client.clone(),
             };
             let (tx, _) = watch::channel(JobState::Queued);
-            let destination = job.recording.or_else(|| {
+            let destination = work.request.phone_recording.or(job.recording).or_else(|| {
                 if !job.archive {
                     return None;
                 }
@@ -343,13 +357,8 @@ impl Queue {
         self.forget(|e| e.owner == owner);
     }
 
-    pub(crate) fn forget_recording(&self, uid: Uid, blobs: &[BlobHash]) {
-        self.forget(|e| {
-            e.job.recording == Some(uid) || e.destination == Some(uid)
-                // A phone can send the track before syncing its recording.
-                || (e.destination.is_none() && e.job.recording.is_none()
-                    && e.client.as_ref().is_some_and(|c| c.own) && blobs.contains(&e.fingerprint))
-        });
+    pub(crate) fn forget_recording(&self, uid: Uid) {
+        self.forget(|e| e.job.recording == Some(uid) || e.destination == Some(uid));
     }
 
     fn forget(&self, matches: impl Fn(&Entry) -> bool) {

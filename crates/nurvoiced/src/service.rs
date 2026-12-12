@@ -195,6 +195,7 @@ impl crate::node::Daemon for NodeLink {
 /// that audio (`PhoneAudio`).
 #[derive(Debug)]
 pub struct PhoneResult {
+    pub recording: Option<Uid>,
     pub timeline: Timeline,
     pub job: Uid,
     pub raw: Transcript,
@@ -631,6 +632,25 @@ impl Worker {
         }
     }
 
+    fn finish_dictation(&mut self, id: i64, result: Result<String>) {
+        // Release the caller before any diagnostic write, including
+        // failures. DictationFiled keeps the scheduler off this row.
+        let delivered = std::mem::take(&mut self.delivered);
+        if let Err(e) = result {
+            if !delivered {
+                let _ = self.events.send(Ev::JobDone { id, short: true, result: Err(format!("{e:#}")) });
+                self.unload("after an error");
+            }
+            log::error!("dictation {id}: {e:#}");
+            self.mark(Reason::Failed);
+            let _ = self.archive.set_status(id, Status::Failed);
+        }
+        if let Some(ActiveJob::Dictation(events)) = self.active.take() {
+            self.archive.stations(id, &events);
+        }
+        let _ = self.events.send(Ev::DictationFiled(id));
+    }
+
     fn run(mut self, jobs: Receiver<Job>) {
         let unload_after = Duration::from_secs(self.cfg.unload_after_secs);
         loop {
@@ -680,17 +700,8 @@ impl Worker {
                     }
                     let result = self.transcribe(id, samples, &params, short, child);
                     self.long_job.end();
-                    if let Some(ActiveJob::Dictation(events)) = &self.active {
-                        self.archive.stations(id, events);
-                        self.active = Some(ActiveJob::Local(id));
-                    }
-                    if std::mem::take(&mut self.delivered) {
-                        if let Err(e) = result {
-                            log::error!("transcript of schnipsel {id} not stored: {e:#}");
-                            self.mark(Reason::Failed);
-                            let _ = self.archive.set_status(id, Status::Failed);
-                        }
-                        let _ = self.events.send(Ev::DictationFiled(id));
+                    if short {
+                        self.finish_dictation(id, result);
                         continue;
                     }
                     let result = match result {
@@ -778,6 +789,7 @@ impl Worker {
                         && !matches!(result, Err(NodeFailure::Dictation))
                     {
                         let filed = result.as_ref().ok().map(|raw| PhoneResult {
+                            recording: p.recording,
                             timeline: work.progress.timeline(),
                             job: p.job,
                             raw: raw.clone(),
@@ -1520,7 +1532,7 @@ impl Service {
             return;
         };
         self.phone_audio.insert(hash, Some(Instant::now()));
-        let id = match self.archive.untranscribed_with_blob(&hash) {
+        let id = match self.archive.untranscribed_track(&hash, r.recording) {
             Ok(Some(id)) => id,
             Ok(None) => return,
             Err(e) => {
@@ -1747,7 +1759,7 @@ impl Service {
                 // the pasted sound tells the text is ready to paste
                 self.cue(if copy { Some(Sound::Pasted) } else { result_sound(short, &result, waited_for) });
                 if short {
-                    if result.is_ok() && id != 0 {
+                    if id != 0 {
                         self.filing.insert(id);
                     }
                     self.short_pending = self.short_pending.saturating_sub(1);
@@ -2811,6 +2823,33 @@ mod tests {
         assert!(dictation_active(Some(&Recording::new(1)), 0));
         assert!(dictation_active(None, 1));
         assert!(!dictation_active(None, 0));
+    }
+
+    #[test]
+    fn failed_dictation_replies_before_diagnostics_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let (row, _) = archive.reserve_dictation(320, nurvoice_sync::now_ms()).unwrap();
+        let status = SharedStatus::default();
+        let hub = Hub::new(status.clone(), Default::default(), Default::default(), None);
+        let (events, rx) = channel();
+        let mut worker = Worker {
+            active: Some(ActiveJob::Dictation(vec![Station::now(Reason::Loading)])), transcribing: false,
+            cfg: Config::default(), archive: archive.another().unwrap(), replacer: Replacer::new(&[]).unwrap(),
+            asr: None, events, status, hub, long_job: AbortSignal::default(), delivered: false,
+            dictating: Arc::new(AtomicBool::new(false)),
+        };
+        let tx = rusqlite::Transaction::new_unchecked(&archive.db, rusqlite::TransactionBehavior::Immediate).unwrap();
+        let join = thread::spawn(move || worker.finish_dictation(row.id, Err(anyhow::anyhow!("failed"))));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Ev::JobDone { id, short: true, result: Err(_) }) if id == row.id));
+        assert!(rx.try_recv().is_err());
+        tx.commit().unwrap();
+        join.join().unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Ev::DictationFiled(id)) if id == row.id));
+        let timeline = archive.timeline(row.id).unwrap();
+        assert_eq!(timeline.events().last().unwrap().reason, Reason::Failed);
+        assert_eq!(archive.row(row.id, true).unwrap().unwrap().status, Status::Failed);
     }
 
     #[test]

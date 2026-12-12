@@ -960,15 +960,19 @@ impl Archive {
     /// transcript but the phone's preview: one a node job of the phone
     /// just transcribed, waiting here for its text.
     pub fn untranscribed_with_blob(&self, hash: &BlobHash) -> Result<Option<i64>> {
+        self.untranscribed_track(hash, None)
+    }
+
+    pub(crate) fn untranscribed_track(&self, hash: &BlobHash, recording: Option<Uid>) -> Result<Option<i64>> {
         Ok(self
             .db
             .query_row(
-                "SELECT r.id FROM recordings r WHERE r.trashed = 0
+                "SELECT r.id FROM recordings r WHERE r.trashed = 0 AND (?3 IS NULL OR r.uid = ?3)
                    AND (SELECT count(*) FROM tracks t WHERE t.recording_id = r.id) = 1
                    AND EXISTS (SELECT 1 FROM tracks t WHERE t.recording_id = r.id AND t.blob = ?1)
                    AND NOT EXISTS (SELECT 1 FROM transcripts x WHERE x.recording_id = r.id AND x.model != ?2)
                  ORDER BY r.id LIMIT 1",
-                params![hash.to_string(), crate::sync::PREVIEW_MODEL],
+                params![hash.to_string(), crate::sync::PREVIEW_MODEL, recording.map(|uid| uid.to_string())],
                 |r| r.get(0),
             )
             .optional()?)
@@ -1317,7 +1321,7 @@ impl Archive {
         if let Some(uid) = uid {
             crate::sync::ops_fail_in_test()?;
             rep.purge(uid, nurvoice_sync::now_ms())?;
-            self.replica.purged(uid, &files);
+            self.replica.purged(uid);
         }
         match self.db.execute("DELETE FROM recordings WHERE id = ?1", [id]) {
             Ok(1) => {}
