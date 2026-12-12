@@ -193,9 +193,25 @@ pub struct TranscribeJob {
     /// ([`crate::auth::restrict_request`]); an archive hook that stores more
     /// than the request says checks it again by this.
     pub client: Option<ClientInfo>,
+    /// The job's share of its client's daily audio; `None` for a client
+    /// without that limit. Engines use [`TranscribeJob::charge_audio`].
+    pub meter: Option<crate::usage::AudioMeter>,
 }
 
 impl TranscribeJob {
+    /// Counts `secs` of audio against the client's daily limit
+    /// ([`crate::ClientLimits::max_audio_secs_per_day`]). An engine calls
+    /// it once it knows how long the audio is and before it transcribes;
+    /// on `Err` the job ends with that error and the audio is not counted.
+    /// Without the call a job is counted afterwards, by the duration of its
+    /// result, which lets one job go beyond the limit.
+    pub fn charge_audio(&self, secs: f64) -> Result<(), ApiError> {
+        match &self.meter {
+            Some(m) => m.charge(secs, crate::queue::now_ms()),
+            None => Ok(()),
+        }
+    }
+
     /// The submitting client if it is not one of the user's own devices.
     pub fn foreign_client(&self) -> Option<&ClientInfo> {
         self.client.as_ref().filter(|c| !c.own)
