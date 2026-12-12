@@ -90,8 +90,6 @@ final class AppModel {
     /// False when the settings file exists but could not be read (phone
     /// not unlocked since boot): then nothing is written back over it.
     @ObservationIgnored private var settingsReadable = true
-    /// The settings file still carried the push handle (an older build).
-    @ObservationIgnored private var pushSecretsFromFile = false
     @ObservationIgnored private(set) var transfers: TransferService!
     @ObservationIgnored private(set) var network: NetworkWatcher!
     let recorder: RecordingController
@@ -148,9 +146,7 @@ final class AppModel {
         watch = WatchReceiver(inbox: AppGroup.inboxDirectory,
                               received: AppGroup.stateDirectory.appendingPathComponent(ReceivedTakes.fileName))
         if let s = settingsStore.load() {
-            let (mine, fromFile) = Self.withPushSecrets(s)
-            settings = mine.mitStandardServer()
-            pushSecretsFromFile = fromFile
+            settings = s.mitStandardServer()
             Clock.style = settings.clock
         } else {
             settingsReadable = false
@@ -171,6 +167,7 @@ final class AppModel {
             await AppModel.shared.pushZumPC(handle: handle, gateway: gateway)
         }
         push.onStand = { AppModel.shared.pushStand = $0 }
+        push.pairedGateways = { AppModel.shared.nodes.compactMap(\.connectUrl) }
         recorder.settings = { AppModel.shared.settings }
         recorder.onQueued = { rec, urgent in AppModel.shared.recordingQueued(rec, urgent: urgent) }
         lock.enabled = { AppModel.shared.settings.appLock }
@@ -252,13 +249,8 @@ final class AppModel {
         #endif
         if !settingsReadable, let s = settingsStore.load() {
             settingsReadable = true
-            // the assignment saves the file, now without the handle
-            settings = Self.withPushSecrets(s).0.mitStandardServer()
-        } else if pushSecretsFromFile, settingsReadable {
-            // rewrite the file without the handle an older build kept in it
-            try? settingsStore.save(settings)
+            settings = s.mitStandardServer()
         }
-        pushSecretsFromFile = false
         do {
             box.set(try CoreHost.open(dataDir: AppGroup.coreDirectory, settings: settings, secrets: secrets))
         } catch {
@@ -279,6 +271,7 @@ final class AppModel {
         // the result card of the last run, if its recording is still there
         if let core { recorder.stelleErgebnisWiederHer { Self.recordingIsValid($0, in: core) } }
         reloadAll()
+        if settingsReadable { Task { await push.resume() } }
         observeRecorder()
         Task {
             await recorder.recoverPending()
@@ -771,22 +764,6 @@ final class AppModel {
         try await core.sendToClipboard(text: text)
     }
 
-    /// The settings with the push handle from the keychain; one still in
-    /// the file (older builds) moves there first. The flag says the file
-    /// has to be written again without it.
-    private static func withPushSecrets(_ loaded: AppSettings) -> (AppSettings, Bool) {
-        var s = loaded
-        var fromFile = false
-        if s.pushHandle != nil {
-            fromFile = PushSecrets.save(handle: s.pushHandle, token: s.pushToken)
-        } else if let kept = PushSecrets.load() {
-            s.pushHandle = kept.handle
-            s.pushToken = kept.token
-            s.pushGateway = kept.gateway
-        }
-        return (s, fromFile)
-    }
-
     // MARK: - Pairing
 
     /// Redeems the ticket's one-time code at the PC (home network first,
@@ -964,11 +941,9 @@ final class AppModel {
 
     private func settingsChanged(from old: AppSettings) {
         Clock.style = settings.clock
-        if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken
-            || old.pushGateway != settings.pushGateway {
-            PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken, gateway: settings.pushGateway)
-        }
-        if settingsReadable {
+        // Keep a legacy settings file intact until PushSecrets has durably
+        // moved its unscoped handle into the keychain for cleanup.
+        if settingsReadable && (settings.pushHandle == nil || settings.pushGateway != nil) {
             do {
                 try settingsStore.save(settings)
             } catch {

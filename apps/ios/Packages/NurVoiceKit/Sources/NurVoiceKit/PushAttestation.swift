@@ -6,6 +6,15 @@ import CryptoKit
 extension Connect.Register {
     /// The gateway hashes the lowercase hex string, not the raw APNs bytes.
     public var clientData: Data { Data("\(token.lowercased())\n\(topic)".utf8) }
+
+    public func stillWanted(at gateway: String, in settings: AppSettings) -> Bool {
+        settings.pushViaConnect && settings.effectiveConnectURL == gateway && settings.currentPushHandle == previous
+    }
+
+    /// A failed proof upgrade doesn't invalidate the existing registration.
+    public func reportFailure(at gateway: String, in settings: AppSettings) -> Bool {
+        stillWanted(at: gateway, in: settings) && (previous == nil || settings.pushToken != token)
+    }
 }
 
 #if canImport(CryptoKit)

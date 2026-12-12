@@ -2,6 +2,8 @@ import Foundation
 import NurVoiceKit
 import UIKit
 
+extension KeychainSecretStore: PushSecretStore {}
+
 /// Registration with a NurVoice Connect push gateway. The app gives the
 /// gateway its APNs token and gets an anonymous handle; only the handle
 /// goes to the node, which then asks the gateway to "wake handle X". No
@@ -12,11 +14,15 @@ final class PushService {
     private let update: (AppSettings) -> Void
     private let attestation = PushAttestation(service: AppleAppAttest(), store: PushAttestKeychain(),
                                               installation: PushAttestKeychain.installation())
+    private let secrets = PushSecrets(store: KeychainSecretStore(service: (Bundle.main.bundleIdentifier ?? "nurvoice") + ".push"))
+    private var restoration: Task<Bool, Never>?
+    private var cleanupAfter = Date.distantPast
     private var registering = false
     private var nextToken: String?
     /// Hands the handle (or nil: no pushes) and its gateway to the active
     /// node (`PUT /v1/push` through the core).
     var toNode: (String?, String?) async -> Void = { _, _ in }
+    var pairedGateways: () -> [String] = { [] }
     /// How the registration stands after each step that can fail.
     var onStand: (PushStand) -> Void = { _ in }
 
@@ -25,9 +31,41 @@ final class PushService {
         self.update = update
     }
 
+    /// APNs, connection and settings callbacks can all race the first read.
+    private func restore() async -> Bool {
+        if let restoration { return await restoration.value }
+        let task = Task { () -> Bool in
+            do {
+                let saved = try await secrets.restore(fileHandle: settings().pushHandle)
+                var current = settings()
+                if current.pushHandle != nil || saved != nil {
+                    current.pushHandle = saved?.handle
+                    current.pushGateway = saved?.gateway
+                    current.pushToken = saved?.token
+                    update(current)
+                }
+                return true
+            } catch {
+                // A locked keychain isn't an empty one. Retry on activation.
+                return false
+            }
+        }
+        restoration = task
+        let loaded = await task.value
+        if !loaded { restoration = nil }
+        return loaded
+    }
+
+    func resume() async {
+        guard await restore() else { return }
+        if !settings().pushViaConnect { await unregister() }
+        else if settings().currentPushHandle != nil { cleanUpLegacy() }
+    }
+
     /// Tells the active node the current handle; after connecting, since
     /// the node may be a new one or may have lost it.
     func handOverToNode() async {
+        guard await restore() else { return }
         let s = settings()
         guard s.pushViaConnect, let handle = s.currentPushHandle else { return }
         await toNode(handle, s.effectiveConnectURL)
@@ -35,8 +73,8 @@ final class PushService {
 
     /// Asks iOS for a device token if push via Connect is wanted.
     func registerIfWanted() {
-        let s = settings()
-        guard s.pushViaConnect, s.effectiveConnectURL != nil else { return }
+        Task { await resume() }
+        guard settings().pushActive else { return }
         UIApplication.shared.registerForRemoteNotifications()
     }
 
@@ -52,6 +90,7 @@ final class PushService {
         guard !registering else { return }
         registering = true
         defer { registering = false }
+        guard await restore() else { return }
         while let token = nextToken {
             nextToken = nil
             await register(token: token)
@@ -66,13 +105,8 @@ final class PushService {
             platform: Self.platform, channel: .device, token: token,
             topic: Bundle.main.bundleIdentifier ?? "", previous: s.currentPushHandle
         )
-        func stillWanted() -> Bool {
-            let current = settings()
-            return current.pushViaConnect && current.effectiveConnectURL == gateway
-                && current.pushHandle == s.pushHandle
-        }
         guard let body = await attestation.prepare(request, registeredToken: s.pushToken),
-              stillWanted() else { return }
+              body.stillWanted(at: gateway, in: settings()) else { return }
         do {
             let req = try Connect.registerRequest(base: base, body: body)
             let (data, response) = try await URLSession.shared.data(for: req)
@@ -81,39 +115,83 @@ final class PushService {
                 if code == 403, APIErrorBody.parse(data)?.param == "attestation" {
                     await attestation.rejected(body)
                 }
-                guard stillWanted() else { return }
+                guard body.reportFailure(at: gateway, in: settings()) else { return }
                 onStand(.nichtAngemeldet(String(localized: "connect answers \(code)")))
                 return
             }
             let reg = try JSONDecoder().decode(Connect.Registered.self, from: data)
-            guard stillWanted() else { return }
             var current = settings()
+            guard body.stillWanted(at: gateway, in: current) else {
+                // Push was turned off or the gateway changed during the POST.
+                await remove(reg.handle, from: base)
+                return
+            }
             current.pushHandle = reg.handle
             current.pushToken = token
             current.pushGateway = gateway
             update(current)
+            try? await secrets.save(current)
+            cleanUpLegacy()
+            if let previous = s.pushHandle, let issuer = s.pushGateway, issuer != gateway,
+               let old = URL(string: issuer) {
+                Task { await remove(previous, from: old) }
+            }
             await attestation.registered(body)
             await handOverToNode()
         } catch {
             // Push is optional: the result long poll and local notices still work.
-            guard stillWanted() else { return }
+            guard body.reportFailure(at: gateway, in: settings()) else { return }
             onStand(.nichtAngemeldet(userMessage(error)))
         }
     }
 
     /// Removes the registration (push turned off in the settings).
     func unregister() async {
+        guard await restore() else { return }
         var s = settings()
-        guard !s.pushActive, let handle = s.pushHandle else { return }
+        guard !s.pushActive else { return }
+        cleanUpLegacy()
+        guard let handle = s.pushHandle else { return }
         let base = s.pushGateway.flatMap(URL.init(string:))
         s.pushHandle = nil
         s.pushToken = nil
         s.pushGateway = nil
         update(s)
         onStand(.unbekannt)
-        await toNode(nil, nil)
-        if let base {
-            _ = try? await URLSession.shared.data(for: Connect.unregisterRequest(base: base, handle: handle))
+        try? await secrets.save(s)
+        if let base { await remove(handle, from: base) }
+        if !settings().pushActive { await toNode(nil, nil) }
+    }
+
+    private func remove(_ handle: String, from base: URL) async {
+        _ = try? await URLSession.shared.data(for: Connect.unregisterRequest(base: base, handle: handle))
+    }
+
+    /// Only try known Connect addresses. An older gateway won't accept the
+    /// sealed DELETE yet; keep it in the keychain and retry on activation.
+    private func cleanUpLegacy() {
+        guard Date() >= cleanupAfter else { return }
+        cleanupAfter = .distantFuture
+        Task {
+            do {
+                let s = settings()
+                let known = [s.effectiveConnectURL, s.pushGateway, BuildConfig.connectURL].compactMap { $0 } + pairedGateways()
+                let candidates = Set(known.compactMap(AppSettings.normalizedURL).compactMap(URL.init(string:)))
+                guard !candidates.isEmpty else { cleanupAfter = .distantPast; return }
+                let pending = try await secrets.cleanupBatch()
+                for handle in pending {
+                    for base in candidates {
+                        let deletion = try LegacyPushDeletion(handle: handle)
+                        guard let (data, response) = try? await URLSession.shared.data(for: deletion.request(base: base)),
+                              (response as? HTTPURLResponse)?.statusCode == 200, deletion.confirmed(by: data) else { continue }
+                        try await secrets.confirmedRemoval(of: handle)
+                        break
+                    }
+                }
+                cleanupAfter = Date().addingTimeInterval(3600)
+            } catch {
+                cleanupAfter = Date().addingTimeInterval(60)
+            }
         }
     }
 
@@ -139,46 +217,4 @@ enum PushStand: Equatable {
     case nichtAngemeldet(String)
     /// The PC refused the handle (e.g. a gateway it does not allow).
     case abgelehnt(String)
-}
-
-/// The push handle and the APNs token it was issued for, in the keychain
-/// (this device only, readable after the first unlock): whoever holds the
-/// handle can wake this phone and remove its registration.
-enum PushSecrets {
-    private static let store = KeychainSecretStore(service: (Bundle.main.bundleIdentifier ?? "nurvoice") + ".push")
-    struct Registration: Codable {
-        let handle: String
-        let token: String?
-        let gateway: String?
-    }
-
-    static func load() -> Registration? {
-        if let data = try? store.get(key: "registration") {
-            return try? JSONDecoder().decode(Registration.self, from: data)
-        }
-        // Older versions didn't record the issuing gateway. Request a new
-        // handle rather than disclosing the old one to a possibly new server.
-        guard let data = try? store.get(key: "handle"), let handle = String(data: data, encoding: .utf8),
-              !handle.isEmpty else { return nil }
-        let token = (try? store.get(key: "token")).flatMap { String(data: $0, encoding: .utf8) }
-        return Registration(handle: handle, token: token, gateway: nil)
-    }
-
-    /// Keep the handle and its issuing gateway in a single keychain update.
-    @discardableResult
-    static func save(handle: String?, token: String?, gateway: String? = nil) -> Bool {
-        do {
-            if let handle {
-                let record = Registration(handle: handle, token: token, gateway: gateway)
-                try store.set(key: "registration", value: JSONEncoder().encode(record))
-            } else {
-                try store.delete(key: "registration")
-            }
-            try store.delete(key: "handle")
-            try store.delete(key: "token")
-            return true
-        } catch {
-            return false
-        }
-    }
 }
