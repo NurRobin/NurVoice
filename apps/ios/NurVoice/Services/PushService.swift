@@ -19,9 +19,12 @@ final class PushService {
     private var cleanupAfter = Date.distantPast
     private var registering = false
     private var nextToken: String?
+    private var clearPending = false
+    private let nodeSync = PushNodeSync()
+    var activeNode: () -> String? = { nil }
     /// Hands the handle (or nil: no pushes) and its gateway to the active
-    /// node (`PUT /v1/push` through the core).
-    var toNode: (String?, String?) async -> Void = { _, _ in }
+    /// node (`PUT /v1/push` through the core). True only on acknowledgement.
+    var toNode: @MainActor (String?, String?) async -> Bool = { _, _ in false }
     var pairedGateways: () -> [String] = { [] }
     /// How the registration stands after each step that can fail.
     var onStand: (PushStand) -> Void = { _ in }
@@ -57,18 +60,15 @@ final class PushService {
     }
 
     func resume() async {
-        guard await restore() else { return }
-        if !settings().pushViaConnect { await unregister() }
-        else if settings().currentPushHandle != nil { cleanUpLegacy() }
+        guard settings().pushViaConnect else { await unregister(); return }
+        if await restore(), settings().currentPushHandle != nil { cleanUpLegacy() }
     }
 
     /// Tells the active node the current handle; after connecting, since
     /// the node may be a new one or may have lost it.
     func handOverToNode() async {
-        guard await restore() else { return }
-        let s = settings()
-        guard s.pushViaConnect, let handle = s.currentPushHandle else { return }
-        await toNode(handle, s.effectiveConnectURL)
+        if settings().pushActive, !(await restore()) { return }
+        await nodeSync.refresh(settings: settings, activeNode: activeNode, send: toNode)
     }
 
     /// Asks iOS for a device token if push via Connect is wanted.
@@ -120,17 +120,36 @@ final class PushService {
                 return
             }
             let reg = try JSONDecoder().decode(Connect.Registered.self, from: data)
+            var candidate = settings()
+            guard body.stillWanted(at: gateway, in: candidate) else {
+                // Push was turned off or the gateway changed during the POST.
+                if !candidate.pushActive || reg.handle != body.previous { await remove(reg.handle, from: base) }
+                return
+            }
+            candidate.pushHandle = reg.handle
+            candidate.pushToken = token
+            candidate.pushGateway = gateway
+            do {
+                try await secrets.save(candidate)
+            } catch {
+                // Compensate a new POST if even the retries failed. A rotation
+                // can return the existing handle, which must remain usable.
+                if reg.handle != body.previous { await remove(reg.handle, from: base) }
+                throw error
+            }
             var current = settings()
             guard body.stillWanted(at: gateway, in: current) else {
-                // Push was turned off or the gateway changed during the POST.
-                await remove(reg.handle, from: base)
+                // A settings change can also race the keychain write itself.
+                if !current.pushActive || reg.handle != body.previous { await remove(reg.handle, from: base) }
+                let latest = settings()
+                try await secrets.save(latest.pushActive ? latest : AppSettings())
                 return
             }
             current.pushHandle = reg.handle
             current.pushToken = token
             current.pushGateway = gateway
+            clearPending = false
             update(current)
-            try? await secrets.save(current)
             cleanUpLegacy()
             if let previous = s.pushHandle, let issuer = s.pushGateway, issuer != gateway,
                let old = URL(string: issuer) {
@@ -147,20 +166,30 @@ final class PushService {
 
     /// Removes the registration (push turned off in the settings).
     func unregister() async {
+        guard !settings().pushActive else { return }
+        onStand(.unbekannt)
+        // The PC may still hold an old target even with no local handle,
+        // an unavailable keychain or a gateway that predates sealed DELETE.
+        await handOverToNode()
         guard await restore() else { return }
         var s = settings()
         guard !s.pushActive else { return }
         cleanUpLegacy()
-        guard let handle = s.pushHandle else { return }
+        let handle = s.pushHandle
         let base = s.pushGateway.flatMap(URL.init(string:))
+        guard handle != nil || registering || clearPending else { return }
         s.pushHandle = nil
         s.pushToken = nil
         s.pushGateway = nil
         update(s)
-        onStand(.unbekannt)
-        try? await secrets.save(s)
-        if let base { await remove(handle, from: base) }
-        if !settings().pushActive { await toNode(nil, nil) }
+        do {
+            try await secrets.save(s)
+            clearPending = false
+        } catch {
+            // Retry the local clear on activation without delaying the DELETE.
+            clearPending = !settings().pushActive
+        }
+        if let handle, let base { await remove(handle, from: base) }
     }
 
     private func remove(_ handle: String, from base: URL) async {

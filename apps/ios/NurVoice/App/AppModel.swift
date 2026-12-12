@@ -167,6 +167,7 @@ final class AppModel {
             await AppModel.shared.pushZumPC(handle: handle, gateway: gateway)
         }
         push.onStand = { AppModel.shared.pushStand = $0 }
+        push.activeNode = { AppModel.shared.nodes.first(where: \.active)?.device }
         push.pairedGateways = { AppModel.shared.nodes.compactMap(\.connectUrl) }
         recorder.settings = { AppModel.shared.settings }
         recorder.onQueued = { rec, urgent in AppModel.shared.recordingQueued(rec, urgent: urgent) }
@@ -686,16 +687,21 @@ final class AppModel {
     }
 
     /// Hands the push handle to the active PC and keeps how it answered.
-    private func pushZumPC(handle: String?, gateway: String?) async {
-        guard let core else { return }
+    private func pushZumPC(handle: String?, gateway: String?) async -> Bool {
+        guard let core else { return false }
+        func stillActive() -> Bool {
+            handle != nil && settings.pushActive && settings.currentPushHandle == handle
+        }
         do {
             try await core.setPushHandle(handle: handle, gateway: gateway)
-            if handle != nil { pushStand = .angemeldet }
+            if stillActive() { pushStand = .angemeldet }
+            return true
         } catch MobileError.Http(let status, let message) where (400..<500).contains(status) && status != 401 {
-            pushStand = .abgelehnt(message)
+            if stillActive() { pushStand = .abgelehnt(message) }
         } catch {
-            pushStand = .pcOffen
+            if stillActive() { pushStand = .pcOffen }
         }
+        return false
     }
 
     func transcribe(_ recording: String, urgent: Bool) {
@@ -967,7 +973,7 @@ final class AppModel {
         } else {
             try? CoreHost.applyLive(settings, to: core)
         }
-        if old.pushActive != settings.pushActive || old.effectiveConnectURL != settings.effectiveConnectURL {
+        if old.pushViaConnect != settings.pushViaConnect || old.effectiveConnectURL != settings.effectiveConnectURL {
             if settings.pushActive {
                 // Connect's alerts need the permission; silent pushes do not
                 Task {

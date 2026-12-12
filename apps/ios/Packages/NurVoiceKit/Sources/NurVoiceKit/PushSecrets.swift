@@ -46,7 +46,26 @@ public actor PushSecrets {
         return active
     }
 
-    public func save(_ settings: AppSettings) throws {
+    private var revision = 0
+
+    /// Retry the keychain write, not the registration POST. A newer write
+    /// (especially opt-out) supersedes a suspended retry.
+    public func save(_ settings: AppSettings) async throws {
+        revision += 1
+        let current = revision
+        for delay in [250, 1000] {
+            do {
+                try write(settings)
+                return
+            } catch {
+                try await Task.sleep(for: .milliseconds(delay))
+                guard revision == current else { throw CancellationError() }
+            }
+        }
+        try write(settings)
+    }
+
+    private func write(_ settings: AppSettings) throws {
         guard let handle = settings.pushHandle, let gateway = settings.pushGateway else {
             try store.delete(key: "registration")
             return
@@ -60,14 +79,30 @@ public actor PushSecrets {
         return try JSONDecoder().decode([String].self, from: data)
     }
 
-    /// An attested registration may already have removed the old row. Don't
-    /// keep probing every time the app launches if no issuer can confirm it.
+    private struct LegacyRetry: Codable {
+        let next: Date
+        let days: Int
+    }
+
+    /// An attested POST can remove the row before DELETE reaches its issuer.
+    /// A 404 isn't a receipt. Keep the handle, but back off across launches.
     public func cleanupBatch(now: Date = Date()) throws -> [String] {
         let pending = try pendingLegacy()
         guard !pending.isEmpty else { return [] }
-        if let data = try store.get(key: "legacyRetry"),
-           let next = try? JSONDecoder().decode(Date.self, from: data), next > now { return [] }
-        try store.set(key: "legacyRetry", value: JSONEncoder().encode(now.addingTimeInterval(86400)))
+        var days = 1
+        if let data = try store.get(key: "legacyRetry") {
+            let decoder = JSONDecoder()
+            if let retry = try? decoder.decode(LegacyRetry.self, from: data) {
+                guard retry.next <= now else { return [] }
+                if (1...30).contains(retry.days) { days = min(30, retry.days * 2) }
+            } else if let next = try? decoder.decode(Date.self, from: data) {
+                // Older builds stored just the next date, one day ahead.
+                guard next <= now else { return [] }
+                days = 2
+            }
+        }
+        let retry = LegacyRetry(next: now.addingTimeInterval(Double(days) * 86400), days: days)
+        try store.set(key: "legacyRetry", value: JSONEncoder().encode(retry))
         return pending
     }
 

@@ -9,10 +9,15 @@ import CryptoKit
 private final class FakePushStore: PushSecretStore {
     enum Failure: Error { case locked }
     let locked = Mutex(false)
+    let failNextWrite = Mutex(false)
     private let items = Mutex<[String: Data]>([:])
     func get(key: String) -> Data? { items.withLock { $0[key] } }
     func set(key: String, value: Data) throws {
-        if locked.withLock({ $0 }) { throw Failure.locked }
+        let fail = failNextWrite.withLock { flag in
+            defer { flag = false }
+            return flag
+        }
+        if fail || locked.withLock({ $0 }) { throw Failure.locked }
         items.withLock { $0[key] = value }
     }
     func delete(key: String) { items.withLock { $0[key] = nil } }
@@ -45,6 +50,79 @@ private final class FakePushStore: PushSecretStore {
         #expect(try await restarted.cleanupBatch(now: now.addingTimeInterval(86400)) == ["old"])
         try await next.confirmedRemoval(of: "old")
         #expect(try await next.pendingLegacy().isEmpty)
+    }
+
+    @MainActor @Test func optOutWithoutHandleRetriesUntilTheActiveNodeConfirms() async throws {
+        let sync = PushNodeSync()
+        let secrets = PushSecrets(store: store)
+        _ = try await secrets.restore(fileHandle: "old")
+        var settings = AppSettings()
+        settings.pushViaConnect = false
+        var node = "first"
+        var attempts = 0
+        func connect() async {
+            await sync.refresh(settings: { settings }, activeNode: { node }) { handle, gateway in
+                #expect(handle == nil && gateway == nil)
+                attempts += 1
+                return attempts > 1
+            }
+        }
+        await connect()
+        await connect()
+        await connect()
+        #expect(attempts == 2)
+        node = "second"
+        await connect()
+        #expect(attempts == 3)
+        #expect(try await secrets.pendingLegacy() == ["old"])
+    }
+
+    @MainActor @Test func optOutWinsOverAnInFlightNodeUpdate() async {
+        let sync = PushNodeSync()
+        var s = AppSettings()
+        s.pushHandle = "existing"
+        s.pushGateway = gateway
+        s.connectURL = gateway
+        var sent: [String?] = []
+        func refresh() async {
+            await sync.refresh(settings: { s }, activeNode: { "node" }) { handle, _ in
+                if handle != nil {
+                    s.pushViaConnect = false
+                    await refresh()
+                }
+                sent.append(handle)
+                return true
+            }
+        }
+        await refresh()
+        #expect(sent == ["existing", nil])
+    }
+
+    @Test func retryKeychainWriteAndPreserveLastDurableRegistrationOnFailure() async throws {
+        let secrets = PushSecrets(store: store)
+        var s = AppSettings()
+        s.pushHandle = "first"
+        s.pushGateway = gateway
+        store.failNextWrite.withLock { $0 = true }
+        try await secrets.save(s)
+        s.pushHandle = "second"
+        store.locked.withLock { $0 = true }
+        await #expect(throws: FakePushStore.Failure.self) { try await secrets.save(s) }
+        let restored = try await PushSecrets(store: store).restore(fileHandle: nil)
+        #expect(restored?.handle == "first")
+    }
+
+    @Test func unconfirmedDeletesBackOffAcrossLaunchesAndStopAtThirtyDays() async throws {
+        let secrets = PushSecrets(store: store)
+        _ = try await secrets.restore(fileHandle: "old")
+        var now = Date(timeIntervalSince1970: 100)
+        for days in [1, 2, 4, 8, 16, 30, 30] {
+            let restarted = PushSecrets(store: store)
+            #expect(try await restarted.cleanupBatch(now: now) == ["old"])
+            now.addTimeInterval(Double(days) * 86400)
+            #expect(try await restarted.cleanupBatch(now: now.addingTimeInterval(-1)).isEmpty)
+        }
+        #expect(try await secrets.pendingLegacy() == ["old"])
     }
 
     @Test func unscopedRegistrationAndSettingsMigrateOnlyAfterDurableWrite() async throws {
