@@ -159,6 +159,43 @@ async fn unknown_and_malformed() {
 }
 
 #[tokio::test]
+async fn only_the_issuer_can_confirm_legacy_unregistration() {
+    use nurvoice_connect::store::handle_key;
+    use nurvoice_proto::connect::PushHandle;
+
+    // Same deterministic CryptoKit vector as the iOS tests (nonce 00..0b).
+    let handle = PushHandle("A".repeat(26));
+    let sealed = "BvRpyXwU6Ex0hTu5aqeTBQABAgMEBQYHCAkKC8xrAuUxf6FSv1CoasatL766c9md34ZULdRuKJ+DQMF2UH10IYjHNQZtpg==";
+    let wrong = "BvRpyXwU6Ex0hTu5aqeTBQABAgMEBQYHCAkKC89oAeYyfKJRvFOracWuLL25cNqe3IVXLtdt+mVQk7fPPcYijpIOeXijqQ==";
+    let s = start("").await;
+    let other = start("").await;
+    let old = s.register(&token(8)).await;
+    rusqlite::Connection::open(s.dir.path().join("connect.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE handles SET key = ?1 WHERE key = ?2",
+            [handle_key(&handle), handle_key(&old.handle)],
+        )
+        .unwrap();
+    let new = s.register(&token(8)).await;
+    let del = |server: &Server, packet: &str| {
+        server.client.delete(format!("{}/connect/v1/push/register", server.base))
+            .header("authorization", format!("LegacyPushV1 {packet}"))
+            .send()
+    };
+    assert_eq!(del(&other, sealed).await.unwrap().status(), 404);
+    assert_eq!(del(&s, wrong).await.unwrap().status(), 404);
+    assert_eq!(del(&s, &sealed[..20]).await.unwrap().status(), 404);
+    assert_eq!(s.wake(&handle.0).await.status(), 200);
+    let r = del(&s, sealed).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "BzT8UvhI7F/JsczSf0vwaw59CsJCeA2DyKrCDA/xfSo=");
+    assert_eq!(s.wake(&handle.0).await.status(), 404);
+    assert_eq!(del(&s, sealed).await.unwrap().status(), 404);
+    assert_eq!(s.wake(&new.handle.0).await.status(), 200);
+}
+
+#[tokio::test]
 async fn unregister_and_previous() {
     let s = start("").await;
     let a = s.register(&token(2)).await;

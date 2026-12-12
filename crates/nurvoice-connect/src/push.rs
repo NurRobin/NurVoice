@@ -225,6 +225,43 @@ impl PushService {
         }
     }
 
+    /// Old clients kept a handle but not its issuer. Only its gateway knows
+    /// the second half of SHA-256(handle); the first half locates the row.
+    /// A database key alone must not authorize deletion: check the preimage.
+    pub(crate) fn unregister_legacy(&self, sealed: &str) -> HttpResult<String> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use ring::{aead, hmac};
+
+        let packet = STANDARD.decode(sealed).map_err(|_| handle_not_found())?;
+        if packet.len() != 16 + 12 + crate::store::HANDLE_LEN + 16 {
+            return Err(handle_not_found().into());
+        }
+        let prefix = packet[..16].try_into().unwrap();
+        let key = self
+            .store
+            .legacy_key(prefix)?
+            .ok_or_else(handle_not_found)?;
+        let cipher = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_128_GCM, &key[16..]).expect("16-byte key"),
+        );
+        let mut ciphertext = packet[28..].to_vec();
+        let plaintext = cipher
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(packet[16..28].try_into().unwrap()),
+                aead::Aad::from(b"NurVoice legacy unregister v1"),
+                &mut ciphertext,
+            )
+            .map_err(|_| handle_not_found())?;
+        let handle =
+            PushHandle(String::from_utf8(plaintext.to_vec()).map_err(|_| handle_not_found())?);
+        if !valid_handle(&handle) || handle_key(&handle) != key || !self.store.remove(&key)? {
+            return Err(handle_not_found().into());
+        }
+        let receipt = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), &packet);
+        Ok(STANDARD.encode(receipt.as_ref()))
+    }
+
     fn known_key(&self, handle: &PushHandle) -> HttpResult<HandleKey> {
         if valid_handle(handle) {
             Ok(handle_key(handle))
