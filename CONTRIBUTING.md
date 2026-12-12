@@ -80,7 +80,7 @@ See [Translating](README.md#translating).
 
 ## License
 
-NurVoice is licensed under the GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)). Version 0.1.0 remains available under the GPL, version 3 or later.
+NurVoice is licensed under the GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)). Version 0.1.0 is the last version under the GPL, version 3 or later, and remains available under it.
 
 ## Contributor License Agreement
 

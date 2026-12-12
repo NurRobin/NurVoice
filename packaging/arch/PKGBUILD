@@ -1,6 +1,6 @@
 # Maintainer: NurVoice <nurvoice@users.noreply.github.com>
 pkgname=nurvoice
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Local speech to text with global shortcuts: dictation, memos and meetings, transcribed on your machine'
 arch=('x86_64')

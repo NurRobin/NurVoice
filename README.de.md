@@ -25,7 +25,7 @@
 - Geht in jeder App, Wayland und X11
 - Behält jede Aufnahme, durchsuchbar
 - iPhone nimmt auf, dein PC schreibt
-- Kein Konto, keine Telemetrie, GPL
+- Kein Konto, keine Telemetrie, AGPL
 
 ## So geht's
 

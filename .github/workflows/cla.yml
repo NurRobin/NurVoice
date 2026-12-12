@@ -1,8 +1,10 @@
 name: cla
 
 # A pull request from anyone but the repository owner or dependabot must have
-# the CLA box of the pull request template checked. Runs on pull_request (not
-# pull_request_target), reads only the event payload, needs no secrets.
+# the CLA box of the pull request template checked, with the full declaration
+# (including the authority confirmation) as the template words it. Runs on
+# pull_request (not pull_request_target), reads only the event payload, needs
+# no secrets.
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
@@ -24,7 +26,17 @@ jobs:
           case "$PR_AUTHOR" in
             "$REPO_OWNER"|"dependabot[bot]") exit 0 ;;
           esac
-          if ! printf '%s\n' "$PR_BODY" | grep -Eq '^- \[[xX]\] I have read and agree to the .*Contributor License Agreement'; then
-            echo "Check the Contributor License Agreement box in the pull request description (see CLA.md)."
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os, re, sys
+          body = os.environ.get("PR_BODY", "").replace("\r\n", "\n").replace("\r", "\n")
+          # text that is not rendered or is only quoted does not count
+          body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+          body = re.sub(r"^ {0,3}(`{3,}|~{3,}).*?^ {0,3}\1[`~]*[ \t]*$", "", body, flags=re.S | re.M)
+          lines = [l for l in body.split("\n") if not re.match(r"^( {4,}|\t)", l)]
+          want = ("- [x] I have read and agree to the [Contributor License Agreement]"
+                  "(https://github.com/NurRobin/NurVoice/blob/main/CLA.md), "
+                  "and I am authorized to make this contribution.")
+          if not any(l.rstrip().lower() == want.lower() for l in lines):
+              print("Check the Contributor License Agreement box of the pull request template, unchanged (see CLA.md).")
+              sys.exit(1)
+          PY
