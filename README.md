@@ -196,6 +196,22 @@ Open NurVoice; the setup assistant picks the microphone and downloads a model. W
 
 Shortcuts can be changed in the settings. Record other people only with their consent.
 
+## Transcribe a file from a script or agent
+
+With `nurvoiced` running and a speech model installed, use the local socket without pairing:
+
+```sh
+nurvoicectl transcribe message.opus > message.txt
+nurvoicectl transcribe interview.m4a --lang en --model whisper-turbo-q8 --json --keep
+```
+
+The command accepts Ogg Opus (`.opus`, `.ogg`), M4A (AAC), MP3 and WAV. Each file must be at most 64 MiB and 20 minutes long.
+It writes plain text to stdout. With `--json` you get `text`, `language` (the language setting or `auto`), `model` and `segments` (`start_ms`, `end_ms`, `text`). On failure the command writes to stderr and exits with a nonzero code.
+
+The daemon processes one local file at a time. Dictations take priority. Longer files wait for an idle GPU at the same duration threshold as memos. `--lang` and `--model` apply only to this file.
+
+Nothing is archived by default. `--keep` saves the audio and transcript as a memo. If AI summaries are enabled, the configured provider also receives the transcript.
+
 ## What leaves your computer
 
 | What | When |

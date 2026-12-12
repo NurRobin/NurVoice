@@ -5,6 +5,7 @@
 //!   nurvoicectl list [N] | brief [N] | transcripts ID | timeline ID | now [ID] | capture [SECS]
 //!   nurvoicectl events [levels]   (one JSON line per event until the daemon ends the stream)
 //!   nurvoicectl mictest MIC GAIN_DB DENOISE   (starts the test of one microphone; level, stop)
+//!   nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]
 //!   nurvoicectl retranscribe ID '{"beam_size":1}' | resummarize ID
 //!   nurvoicectl diagnose [LOG_LINES]   (writes the diagnostics zip, prints its path and files)
 //!   nurvoicectl ai-test CONFIG_JSON [KEY] | ai-models CONFIG_JSON [KEY]   (the [ai] section as JSON)
@@ -36,6 +37,7 @@ use nurvoice_ipc::{Client, default_addr};
 fn usage() -> ExitCode {
     eprintln!(
         "usage: nurvoicectl --version | ping|status|mics|gpu|shutdown|level|stop|list [N]|brief [N]|transcripts ID|timeline ID|now [ID]|capture [SECS]\n\
+         \x20      nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]\n\
          \x20      nurvoicectl events [levels]\n\
          \x20      nurvoicectl mictest MIC GAIN_DB DENOISE | retranscribe ID JSON | resummarize ID | ai-cancel ID | raw REQUEST_LINE\n\
          \x20      nurvoicectl ai-test CONFIG_JSON [KEY] | ai-models CONFIG_JSON [KEY] | accel-test VARIANT [MODEL] | diagnose [LOG_LINES]\n\
@@ -122,6 +124,32 @@ fn pair(args: &[String]) -> Option<Request> {
     Some(Request::Pair { name, own, valid_for_secs })
 }
 
+fn transcribe(args: &[String]) -> Option<Request> {
+    let (file, flags) = args.split_first()?;
+    if file.is_empty() || file.starts_with("--") {
+        return None;
+    }
+    let path = std::path::absolute(file).ok()?.into_os_string().into_string().ok()?;
+    let (mut language, mut model, mut keep) = (None, None, false);
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--lang" | "--model" => {
+                let value = flags.next()?.trim();
+                let slot = if flag == "--lang" { &mut language } else { &mut model };
+                if value.is_empty() || value.starts_with("--") || slot.is_some() {
+                    return None;
+                }
+                *slot = Some(value.to_string());
+            }
+            "--keep" => keep = true,
+            "--json" => {}
+            _ => return None,
+        }
+    }
+    Some(Request::TranscribeFile { path, language, model, keep })
+}
+
 fn parse(args: &[String]) -> Option<Request> {
     let a = |i: usize| args.get(i).map(String::as_str);
     let num = |i: usize| a(i).and_then(|s| s.parse::<i64>().ok());
@@ -137,6 +165,7 @@ fn parse(args: &[String]) -> Option<Request> {
         "brief" => Request::List { limit: num(1).unwrap_or(20) as u32, brief: true, before: None, query: None },
         "timeline" => Request::Timeline { id: num(1)? },
         "transcripts" => Request::Transcripts { id: num(1)? },
+        "transcribe" => transcribe(&args[1..])?,
         "now" => Request::TranscribeNow { id: num(1).filter(|i| *i > 0) },
         "capture" => Request::CaptureHotkey { timeout_secs: num(1).unwrap_or(15) as u32 },
         "mictest" => Request::MicTestStart {
@@ -348,6 +377,10 @@ fn main() -> ExitCode {
         Ok(resp) => {
             let out = match resp {
                 Response::Done => return ExitCode::SUCCESS,
+                Response::Transcription { text, .. } if args[0] == "transcribe" && !args.iter().any(|a| a == "--json") => {
+                    println!("{text}");
+                    return ExitCode::SUCCESS;
+                }
                 Response::Pairing(p) => {
                     print_pairing(&p);
                     return ExitCode::SUCCESS;

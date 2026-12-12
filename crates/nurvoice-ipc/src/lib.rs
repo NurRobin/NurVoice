@@ -132,6 +132,8 @@ pub fn default_timeout(req: &Request) -> Duration {
         Request::MicTestStop => 70,
         // starts a child and loads a Whisper model; Vulkan compiles its shaders on first use
         Request::AccelTest { .. } => 300,
+        // Waiting for an idle GPU can take much longer than decoding the file.
+        Request::TranscribeFile { .. } => 24 * 60 * 60,
         // finds and reaches the other node, over a relay if need be
         Request::PairPeer { .. } => 100,
         r if r.is_slow() => 15,
@@ -139,25 +141,12 @@ pub fn default_timeout(req: &Request) -> Duration {
     })
 }
 
-/// Reads from a stream that the client keeps writing to.
-struct Shared(Arc<Stream>);
-
-impl Read for Shared {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        (&*self.0).read(buf)
-    }
-}
-
 pub struct Client {
-    stream: Arc<Stream>,
-    /// None only while a timed-out read thread still holds it; the client is
-    /// stale then and reconnects
-    reader: Option<BufReader<Shared>>,
+    /// A failed call drops the connection. The next one reconnects rather
+    /// than reading a late reply as its own.
+    reader: Option<BufReader<Stream>>,
     line: String,
     addr: String,
-    /// an I/O error or timeout left a late answer or half a line on the
-    /// stream; the next call reconnects instead of reading it as its own
-    stale: bool,
     /// wait for answers on a thread instead of with a socket timeout
     read_thread: bool,
 }
@@ -180,9 +169,8 @@ impl Client {
     pub fn connect_to(addr: &str) -> Result<Self> {
         let stream = connect_stream(addr).map_err(ClientError::Unreachable)?;
         check_owner(&stream).map_err(ClientError::Unreachable)?;
-        let stream = Arc::new(stream);
-        let reader = Some(BufReader::new(Shared(stream.clone())));
-        Ok(Self { stream, reader, line: String::new(), addr: addr.to_string(), stale: false, read_thread: false })
+        let reader = Some(BufReader::new(stream));
+        Ok(Self { reader, line: String::new(), addr: addr.to_string(), read_thread: false })
     }
 
     /// Always wait for answers on a thread, as on Windows where named pipes
@@ -199,33 +187,42 @@ impl Client {
     }
 
     pub fn call_timeout(&mut self, req: &Request, timeout: Duration) -> Result<Response> {
-        if self.stale {
+        if self.reader.is_none() {
             let read_thread = self.read_thread;
             *self = Self::connect_to(&self.addr)?;
             self.read_thread = read_thread;
         }
         let r = self.exchange(req, timeout);
         if matches!(r, Err(ClientError::Io(_))) {
-            self.stale = true;
+            self.reader = None;
         }
         r
     }
 
     fn exchange(&mut self, req: &Request, timeout: Duration) -> Result<Response> {
         let mut threaded = self.read_thread;
+        let mut reader = self.reader.take().ok_or_else(|| ClientError::Io(io::ErrorKind::NotConnected.into()))?;
         // named pipes have no socket timeouts (Unsupported); a request line
         // is small enough that writing it never waits on the daemon
         for set in [Stream::set_recv_timeout, Stream::set_send_timeout] {
-            match set(&self.stream, Some(timeout)) {
+            match set(reader.get_ref(), Some(timeout)) {
                 Err(e) if e.kind() == io::ErrorKind::Unsupported => threaded = true,
                 Err(e) => return Err(ClientError::Io(e)),
                 Ok(()) => {}
             }
         }
-        let mut reader = self.reader.take().ok_or_else(|| ClientError::Io(io::ErrorKind::NotConnected.into()))?;
         let mut line = encode_request(req);
         line.push('\n');
-        (&*self.stream).write_all(line.as_bytes()).map_err(ClientError::Io)?;
+        reader.get_mut().write_all(line.as_bytes()).map_err(ClientError::Io)?;
+        if threaded && matches!(req, Request::TranscribeFile { .. }) {
+            // A blocked pipe reader would keep the connection (and the job)
+            // alive after timeout. Wait for the reply before starting a read.
+            let start = std::time::Instant::now();
+            while !readable(reader.get_ref()).map_err(ClientError::Io)? {
+                let left = timeout.checked_sub(start.elapsed()).ok_or(ClientError::Io(io::ErrorKind::TimedOut.into()))?;
+                thread::sleep(left.min(Duration::from_millis(50)));
+            }
+        }
         let got = if threaded {
             match read_line_within(reader, std::mem::take(&mut self.line), timeout) {
                 Some((r, l, got)) => {
@@ -318,23 +315,22 @@ impl Client {
     pub fn subscribe(mut self, levels: bool) -> Result<Events> {
         let req = Request::Subscribe { levels };
         expect!(self.call(&req)?, Response::Done => ())?;
+        let reader = self.reader.take().ok_or_else(|| ClientError::Io(io::ErrorKind::NotConnected.into()))?;
         // events come whenever they come: no timeout from here on
         for set in [Stream::set_recv_timeout, Stream::set_send_timeout] {
-            match set(&self.stream, None) {
+            match set(reader.get_ref(), None) {
                 Err(e) if e.kind() != io::ErrorKind::Unsupported => return Err(ClientError::Io(e)),
                 _ => {}
             }
         }
-        let reader = self.reader.take().ok_or_else(|| ClientError::Io(io::ErrorKind::NotConnected.into()))?;
-        Ok(Events { reader, line: String::new(), _stream: self.stream })
+        Ok(Events { reader, line: String::new() })
     }
 }
 
 /// A subscribed connection (`Client::subscribe`).
 pub struct Events {
-    reader: BufReader<Shared>,
+    reader: BufReader<Stream>,
     line: String,
-    _stream: Arc<Stream>,
 }
 
 impl Events {
@@ -486,6 +482,46 @@ impl Server {
     }
 }
 
+/// Probe without consuming a byte or starting a blocking pipe read. EOF is
+/// distinct from an open connection with no data yet.
+fn readable(stream: &Stream) -> io::Result<bool> {
+    match stream {
+        #[cfg(unix)]
+        Stream::UdSocket(s) => {
+            use std::os::fd::AsRawFd;
+            let mut byte = 0u8;
+            // SAFETY: the socket stays open and byte is writable for this call.
+            let n = unsafe { libc::recv(s.inner().as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+            match n {
+                0 => Err(io::ErrorKind::UnexpectedEof.into()),
+                -1 => {
+                    let e = io::Error::last_os_error();
+                    match e.kind() {
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(false),
+                        _ => Err(e),
+                    }
+                }
+                _ => Ok(true),
+            }
+        }
+        #[cfg(windows)]
+        Stream::NamedPipe(p) => {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+            use std::ptr::null_mut;
+            let mut available = 0;
+            // SAFETY: the pipe stays open; only the byte count is requested.
+            let ok = unsafe {
+                windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                    p.inner().as_handle().as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut(),
+                )
+            };
+            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(available != 0) }
+        }
+        #[allow(unreachable_patterns)]
+        _ => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
 fn connection(stream: Stream, handler: Arc<dyn Handler>) {
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
@@ -517,7 +553,7 @@ fn connection(stream: Stream, handler: Arc<dyn Handler>) {
             }
         }
         let shutdown = matches!(req, Ok(Request::Shutdown));
-        let outcome = req.and_then(|req| handler.handle(req));
+        let outcome = req.and_then(|req| handler.handle_connected(req, &|| readable(&stream).is_ok()));
         let mut out = encode_response(outcome);
         out.push('\n');
         if (&stream).write_all(out.as_bytes()).and_then(|_| (&stream).flush()).is_err() {

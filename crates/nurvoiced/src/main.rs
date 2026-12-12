@@ -143,7 +143,7 @@ fn run() -> Result<()> {
     let daemon = Arc::new(
         Daemon::new(Archive::open(&Archive::default_root())?, tx.clone(), status, cfg.asr_params())
             .with_ai(cfg.ai.clone(), cfg.prompt_context())
-            .with_child(cfg.asr_child())
+            .with_asr_config(&cfg)
             .with_node(node.clone())
             .with_hub(hub.clone()),
     );
