@@ -27,6 +27,12 @@ impl Handler for Fake {
             Request::Ping => Response::Pong(Pong { protocol: VERSION, daemon: "test".into(), pid: 7 }),
             Request::List { limit, .. } => Response::Recordings(json!([{"id": 1, "limit": limit}])),
             Request::TranscribeNow { .. } => Response::Done,
+            Request::TranscribeFile { language, model, .. } => Response::Transcription {
+                text: "hello".into(),
+                language: language.unwrap_or_else(|| "auto".into()),
+                model: model.unwrap_or_else(|| "default".into()),
+                segments: vec![nurvoice_base::asr_proto::Segment::new(0, 500, "hello")],
+            },
             Request::Retranscribe { params, .. } if !params.is_object() && !params.is_null() => {
                 return Err(Error::invalid("params must be a JSON object"));
             }
@@ -133,6 +139,8 @@ fn every_request_over_the_socket() {
     assert_eq!(c.list(20).unwrap(), json!([{"id": 1, "limit": 20}]));
     c.transcribe_now(None).unwrap();
     c.transcribe_now(Some(4)).unwrap();
+    let file = Request::TranscribeFile { path: "/tmp/a.opus".into(), language: Some("en".into()), model: None, keep: false };
+    assert!(matches!(c.call(&file).unwrap(), Response::Transcription { language, segments, .. } if language == "en" && segments[0].end_ms == 500));
     c.retranscribe(4, json!({"beam_size": 1})).unwrap();
     assert_eq!(c.transcripts(4).unwrap()[0]["text"], "hallo");
     assert_eq!(c.capture_hotkey(1).unwrap(), "ctrl+a");
@@ -157,7 +165,7 @@ fn every_request_over_the_socket() {
     assert!(seen.contains(&Request::TranscribeNow { id: None }));
     assert!(seen.contains(&Request::Retranscribe { id: 4, params: json!({"beam_size": 1}) }));
     let kinds: std::collections::HashSet<_> = seen.iter().map(std::mem::discriminant).collect();
-    assert_eq!(kinds.len(), 14, "every request type reached the handler: {seen:?}");
+    assert_eq!(kinds.len(), 15, "every request type reached the handler: {seen:?}");
     drop(seen);
     remove_socket(&addr);
 }

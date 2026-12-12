@@ -273,10 +273,7 @@ pub fn serve(handler: Arc<dyn Handler>) -> Result<()> {
             }
         };
         rt.block_on(async move {
-            let conn = async {
-                zbus::connection::Builder::session()?.name(BUS_NAME)?.serve_at(PATH, api)?.build().await
-            }
-            .await;
+            let conn = zbus::connection::Builder::session().name(BUS_NAME).serve_at(PATH, api).build().await;
             match conn {
                 Ok(_conn) => {
                     let _ = ready_tx.send(Ok(()));

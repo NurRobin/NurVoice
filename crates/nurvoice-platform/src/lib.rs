@@ -14,11 +14,11 @@ pub mod autostart;
 pub mod locale;
 /// Graphics cards from sysfs (vendor, name, VRAM), without a driver library.
 #[cfg(target_os = "linux")]
-pub mod drm;
+pub use nurvoice_gpu::drm;
 pub mod logfile;
 pub mod proxy;
 pub mod service;
-/// Registry access for autostart and the GPU name (Windows).
+/// Registry access for autostart and OS version checks (Windows).
 #[cfg(windows)]
 pub mod winreg;
 
@@ -61,7 +61,7 @@ pub mod cpal_audio;
 pub mod clipboard;
 /// Windows GPU counters, toast id and session end, as plain logic.
 #[cfg(feature = "backends")]
-pub mod gpu_select;
+pub use nurvoice_gpu::gpu_select;
 #[cfg(feature = "backends")]
 pub mod session_end;
 #[cfg(feature = "backends")]
@@ -82,18 +82,7 @@ pub mod macos;
 #[cfg(all(target_os = "macos", feature = "backends"))]
 use macos as imp;
 
-/// Whether the NVIDIA driver is installed and loaded, checked without loading
-/// any of its libraries: it decides whether the CUDA build of the
-/// transcription child can run.
-pub fn nvidia_driver() -> bool {
-    #[cfg(target_os = "linux")]
-    return std::path::Path::new("/proc/driver/nvidia/version").exists();
-    #[cfg(windows)]
-    return std::env::var_os("SystemRoot")
-        .is_some_and(|r| std::path::Path::new(&r).join("System32").join("nvcuda.dll").exists());
-    #[cfg(not(any(target_os = "linux", windows)))]
-    return false;
-}
+pub use nurvoice_gpu::nvidia_driver;
 
 /// Whether this process may write /dev/uinput, which the paste keyboard and
 /// the mirrors of grabbed keyboards need (Linux); None on other systems.

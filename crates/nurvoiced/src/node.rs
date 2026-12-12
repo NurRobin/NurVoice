@@ -440,6 +440,15 @@ fn new_token() -> String {
 
 // ------------------------------------------------------------------ engine
 
+/// Only a dictation interruption is retryable, never a client cancellation
+/// or a child error (even if its message happens to say "aborted").
+#[derive(Debug, PartialEq, Eq)]
+pub enum NodeFailure {
+    Dictation,
+    Cancelled,
+    Failed(String),
+}
+
 /// What the node asks of the daemon's control loop (service.rs).
 #[derive(Debug)]
 pub struct NodeWork {
@@ -448,13 +457,24 @@ pub struct NodeWork {
     pub samples: Arc<[f32]>,
     pub params: AsrParams,
     pub class: nurvoice_proto::api::JobClass,
+    pub progress: nurvoice_node::Progress,
+    /// Model override for this job only; otherwise the daemon's default.
+    pub child: Option<crate::asr_process::ChildSpec>,
     /// A gespräch from a phone: one track with every voice on it, told
     /// apart when the speaker model is here (segments carry `speaker`).
     pub by_voice: bool,
     /// The audio came from one of the user's own devices for its own
     /// recording: what the archive may hold already (`PhoneAudio`).
     pub phone: Option<PhoneAudio>,
-    pub reply: tokio::sync::oneshot::Sender<Result<Transcript, String>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Transcript, NodeFailure>>,
+}
+
+impl NodeWork {
+    /// Cancellation and completion share one id space across the node and local IPC.
+    pub(crate) fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The audio of a job from one of the user's own devices that the archive
@@ -509,12 +529,11 @@ pub struct DaemonEngine {
     /// `Config::speaker_model`, looked at per `/health`: a download in the
     /// app shows up without a restart.
     speaker_model: std::path::PathBuf,
-    next: std::sync::atomic::AtomicU64,
 }
 
 impl DaemonEngine {
     pub fn new(daemon: Arc<dyn Daemon>, params: AsrParams, model: String, speaker_model: std::path::PathBuf) -> Self {
-        Self { daemon, params, model, speaker_model, next: 1.into() }
+        Self { daemon, params, model, speaker_model }
     }
 }
 
@@ -602,9 +621,9 @@ impl Transcriber for DaemonEngine {
             };
             // a dictation takes the worker in between; the job then starts over
             loop {
-                let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let id = NodeWork::next_id();
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, by_voice, phone, reply: tx });
+                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, child: None, progress: job.progress.clone(), by_voice, phone, reply: tx });
                 let result = tokio::select! {
                     r = rx => r,
                     _ = cancel.cancelled() => {
@@ -617,9 +636,9 @@ impl Transcriber for DaemonEngine {
                         let lang = params.language.clone().unwrap_or_else(|| nurvoice_base::lang::AUTO.into());
                         return Ok(verbose(&t, &lang, duration, &self.model));
                     }
-                    Ok(Err(e)) if e == "aborted" && !cancel.is_cancelled() => continue,
-                    Ok(Err(e)) if e == "aborted" => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
-                    Ok(Err(e)) => return Err(api_error(ErrorCode::Internal, e)),
+                    Ok(Err(NodeFailure::Dictation)) if !cancel.is_cancelled() => continue,
+                    Ok(Err(NodeFailure::Dictation | NodeFailure::Cancelled)) => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
+                    Ok(Err(NodeFailure::Failed(e))) => return Err(api_error(ErrorCode::Internal, e)),
                     Err(_) => return Err(api_error(ErrorCode::Busy, "the daemon is shutting down")),
                 }
             }
@@ -1928,6 +1947,7 @@ mod tests {
         let wav = crate::audio_in::wav_bytes(&[0.1; 1600]).unwrap();
         TranscribeJob {
             id,
+            batch: 1,
             class: JobClass::Own,
             request: TranscriptionRequest { archive, recording, job_id: Some(id), ..Default::default() },
             audio: Audio::new(Bytes::from(wav), None, Some("audio/wav".into())),

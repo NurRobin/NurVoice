@@ -5,13 +5,14 @@
 //! Usage:
 //!   asr-bench <voice-dir> <ggml-model> [vad-model]
 //!       whisper variants against the transformers baseline in result.json
-//!   asr-bench <voice-dir> --models ID[,ID...] [--cpu]
-//!       catalog models side by side with the daemon's default parameters:
-//!       load time, time per sentence, WER (plain and with the replacement
-//!       table), WER of all sentences as one recording (cut into pieces by
-//!       the ONNX engines) and peak VRAM of the child (nvidia-smi)
-//!       Language and replacements come from the config; the English set in
-//!       tests/voice wants one with language = "en" (NURVOICE_CONFIG).
+//!   asr-bench <voice-dir> --models ID[,ID...] [--cpu] [--long | --check-long] [--summary-only]
+//!       catalog models side by side: load time, time per sentence, WER (plain
+//!       and with replacements), WER of the concatenated clips and peak VRAM.
+//!       --long adds a 3–5 minute recording; --check-long also exits nonzero
+//!       for lost sentences or >2 percentage points extra WER in either join.
+//!       Use --summary-only to omit transcript text for private recordings.
+//!       Language and replacements come from the config; for tests/voice set
+//!       language = "en" (NURVOICE_CONFIG).
 //!   asr-bench <voice-dir> --onset ID[,ID...] [--cpu] [--start SOUND] [--sounds A.wav,B.wav] [--cases a),K]
 //!       word onset with the start sound: every sentence starts its first
 //!       word right at the capture start (or 90 ms later), then the start
@@ -33,7 +34,17 @@ use nurvoiced::asr::{AsrParams, read_wav_16k_mono};
 use nurvoiced::asr_process::{AsrProcess, ChildSpec};
 use nurvoiced::config::Config;
 use nurvoiced::replace::Replacer;
-use nurvoiced::wer::wer;
+use nurvoiced::wer::{normalize, wer};
+
+#[path = "asr_bench/long.rs"]
+mod long;
+
+struct CatalogOptions {
+    use_gpu: bool,
+    long: bool,
+    check: bool,
+    summary_only: bool,
+}
 
 struct Mode {
     name: &'static str,
@@ -47,8 +58,14 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("--models") => {
             let ids = args.get(2).context("--models ID[,ID...]")?;
-            let cpu = args.iter().any(|a| a == "--cpu");
-            catalog_bench(&dir, &ids.split(',').map(str::trim).collect::<Vec<_>>(), !cpu)
+            let has = |flag: &str| args[3..].iter().any(|a| a == flag);
+            let check = has("--check-long");
+            catalog_bench(&dir, &ids.split(',').map(str::trim).collect::<Vec<_>>(), CatalogOptions {
+                use_gpu: !has("--cpu"),
+                long: has("--long") || check,
+                check,
+                summary_only: has("--summary-only"),
+            })
         }
         Some("--onset") => {
             let ids = args.get(2).context("--onset ID[,ID...]")?;
@@ -61,7 +78,7 @@ fn main() -> Result<()> {
             onset_bench(&dir, &ids.split(',').map(str::trim).collect::<Vec<_>>(), !cpu, start, &extra, &filter)
         }
         Some(model) => whisper_bench(&dir, PathBuf::from(model), args.get(2).cloned()),
-        None => Err(anyhow!("usage: asr-bench DIR (MODEL [VAD] | --models ID,... [--cpu] | --onset ID,... [--cpu] [--start SOUND] [--sounds A.wav,...] [--cases P,...])")),
+        None => Err(anyhow!("usage: asr-bench DIR (MODEL [VAD] | --models ID,... [--cpu] [--long | --check-long] [--summary-only] | --onset ID,... [--cpu] [--start SOUND] [--sounds A.wav,...] [--cases P,...])")),
     }
 }
 
@@ -98,9 +115,12 @@ fn watch_vram(pid: u32, stop: Arc<AtomicBool>, peak: Arc<AtomicU64>) -> std::thr
     })
 }
 
-fn catalog_bench(dir: &Path, ids: &[&str], use_gpu: bool) -> Result<()> {
+fn catalog_bench(dir: &Path, ids: &[&str], opts: CatalogOptions) -> Result<()> {
+    let use_gpu = opts.use_gpu;
     let sents = sentences(dir)?;
-    let words: usize = sents.iter().map(|(_, r)| nurvoiced::wer::normalize(r).len()).sum();
+    let refs: Vec<_> = sents.iter().map(|(_, r)| normalize(r)).collect();
+    anyhow::ensure!(!refs.is_empty() && refs.iter().all(|r| !r.is_empty()), "no recorded sentences or empty references");
+    let words: usize = refs.iter().map(Vec::len).sum();
     let (catalog, _) = nurvoice_models::Catalog::load();
     let models_dir = nurvoice_models::models_dir();
     // language and replacement table as in the user's config
@@ -109,8 +129,13 @@ fn catalog_bench(dir: &Path, ids: &[&str], use_gpu: bool) -> Result<()> {
     let replacer = Replacer::new(&cfg.replacements)?;
     let audio: Vec<Vec<f32>> = sents.iter().map(|(p, _)| read_wav_16k_mono(p)).collect::<Result<_>>()?;
     let audio_secs: f64 = audio.iter().map(|a| a.len() as f64 / 16_000.0).sum();
+    let mut recordings = vec![long::Recording::once(&audio)];
+    if opts.long {
+        recordings.push(long::Recording::minutes(&audio)?);
+    }
 
     let mut rows = vec![];
+    let mut regressions = vec![];
     for id in ids {
         // the bench compares processor and card on purpose: --cpu decides for ONNX too
         let spec = ChildSpec::for_model(&catalog, &models_dir, id, None, use_gpu, Default::default()).map_err(|e| anyhow!("{id}: {e}"))?;
@@ -125,22 +150,37 @@ fn catalog_bench(dir: &Path, ids: &[&str], use_gpu: bool) -> Result<()> {
         // warm-up: the first run carries CUDA and graph initialisation
         child.transcribe(&audio[0], &params, None)?;
         let (mut err_plain, mut err_repl, mut secs) = (0.0, 0.0, 0.0);
-        for ((_, reference), samples) in sents.iter().zip(&audio) {
+        let mut short_wer = vec![];
+        for (i, ((_, reference), samples)) in sents.iter().zip(&audio).enumerate() {
             let tr = child.transcribe(samples, &params, None)?;
-            let n = nurvoiced::wer::normalize(reference).len() as f64;
+            let n = refs[i].len() as f64;
+            let score = wer(reference, &replacer.apply(&tr.text));
+            short_wer.push(score);
             err_plain += wer(reference, &tr.text) * n;
-            err_repl += wer(reference, &replacer.apply(&tr.text)) * n;
+            err_repl += score * n;
             secs += tr.elapsed.as_secs_f64();
-            eprintln!("{id:<24} {:.3} {:.2}s {}", wer(reference, &replacer.apply(&tr.text)), tr.elapsed.as_secs_f64(), tr.text);
+            if !opts.summary_only {
+                eprintln!("{id:<24} {score:.3} {:.2}s {}", tr.elapsed.as_secs_f64(), tr.text);
+            }
         }
-        // all sentences in one recording with short pauses: longer than the
-        // 30 s Canary and Cohere take at once, so the VAD has to cut it
-        let pause = vec![0.0f32; 16_000 * 6 / 10];
-        let long: Vec<f32> = audio.iter().flat_map(|a| a.iter().chain(&pause)).copied().collect();
-        let joined = sents.iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>().join(" ");
-        let tr = child.transcribe(&long, &params, None)?;
-        let long_wer = wer(&joined, &replacer.apply(&tr.text));
-        eprintln!("{id:<24} lang {:.0} s: {long_wer:.3} {:.2}s {}", long.len() as f64 / 16_000.0, tr.elapsed.as_secs_f64(), tr.text);
+        let mut long_cells = String::new();
+        for recording in &recordings {
+            let tr = child.transcribe(&recording.samples, &params, None)?;
+            let joined = recording.order.iter().map(|&i| sents[i].1.as_str()).collect::<Vec<_>>().join(" ");
+            let text = replacer.apply(&tr.text);
+            let long_wer = wer(&joined, &text);
+            let lost = long::lost_sentences(&recording.order, &refs, &short_wer, &normalize(&text));
+            let duration = recording.seconds();
+            let baseline = recording.order.iter().map(|&i| short_wer[i] * refs[i].len() as f64).sum::<f64>()
+                / recording.order.iter().map(|&i| refs[i].len()).sum::<usize>() as f64;
+            let delta = long_wer - baseline;
+            if opts.check && (lost > 0 || delta > long::MAX_WER_INCREASE + 1e-9) {
+                regressions.push(format!("{id} ({duration:.0} s): ΔWER {delta:+.3}, {lost} verlorene Sätze"));
+            }
+            let detail = if opts.summary_only { "" } else { tr.text.as_str() };
+            eprintln!("{id:<24} lang {duration:.0} s: {long_wer:.3} (Δ {delta:+.3}, {lost} verloren), {:.2}s {detail}", tr.elapsed.as_secs_f64());
+            long_cells += &format!(" {long_wer:.3} | {lost} |");
+        }
         drop(child);
         stop.store(true, Ordering::Relaxed);
         if let Some(w) = watcher {
@@ -148,7 +188,7 @@ fn catalog_bench(dir: &Path, ids: &[&str], use_gpu: bool) -> Result<()> {
         }
         let vram = peak.load(Ordering::Relaxed);
         rows.push(format!(
-            "| {id} | {} | {:.2} s | {:.2} s | ×{:.0} | {:.3} | {:.3} | {long_wer:.3} | {} |",
+            "| {id} | {} | {:.2} s | {:.2} s | ×{:.0} | {:.3} | {:.3} |{long_cells} {} |",
             spec.engine.as_deref().unwrap_or("?"),
             load.as_secs_f64(),
             secs / sents.len() as f64,
@@ -167,11 +207,16 @@ fn catalog_bench(dir: &Path, ids: &[&str], use_gpu: bool) -> Result<()> {
         params.beam_size,
         if params.vad_model.is_some() { "an" } else { "aus" }
     );
-    println!("| Modell | Engine | Laden | Zeit/Satz | Tempo | WER | WER+Ersetzung | WER am Stück | VRAM-Spitze |");
-    println!("|---|---|---|---|---|---|---|---|---|");
+    print!("| Modell | Engine | Laden | Zeit/Satz | Tempo | WER | WER+Ersetzung |");
+    for recording in &recordings {
+        print!(" WER {:.0} s | Sätze verloren |", recording.seconds());
+    }
+    println!(" VRAM-Spitze |");
+    println!("|{}", "---|".repeat(8 + 2 * recordings.len()));
     for r in rows {
         println!("{r}");
     }
+    anyhow::ensure!(regressions.is_empty(), "Langaufnahme-Regression: {}", regressions.join("; "));
     Ok(())
 }
 

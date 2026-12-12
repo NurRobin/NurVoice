@@ -1,8 +1,8 @@
 //! Control loop and transcription worker.
 //!
 //! The control loop owns recording state and the queue policy. It blocks on its
-//! channel without a timeout unless something is queued, so an idle daemon
-//! does not wake up. The worker thread drives the Whisper child process
+//! channel without a timeout unless something is queued. GPU history is
+//! collected separately when enabled. The worker thread drives the Whisper child process
 //! (asr_process.rs), starts it on demand and ends it after `unload_after_secs`,
 //! so an idle daemon holds no VRAM.
 
@@ -21,7 +21,7 @@ use crate::asr::{Aborted, AsrParams, Transcript};
 use crate::asr_process::{AbortSignal, AsrProcess, ChildSpec};
 use crate::config::Config;
 use crate::events::Hub;
-use crate::node::NodeWork;
+use crate::node::{NodeFailure, NodeWork};
 use crate::notes::NotesHandle;
 use crate::replace::Replacer;
 use crate::spool::{self, Spool, Spooled};
@@ -33,7 +33,7 @@ use nurvoice_base::keys::Key;
 use nurvoice_base::meeting::{self as mtg, MeetingDefaults, MeetingInfo, MeetingSource, MeetingStatus, NameMemory};
 use nurvoice_base::overlay;
 use nurvoice_base::ports::{
-    AudioBackend, Clipboard, GpuProbe, GpuSample, HotkeySource, InputDevice, Notifier, OverlaySink, PasteBlocked, Paster,
+    AudioBackend, Clipboard, GpuProbe, HotkeySource, InputDevice, Notifier, OverlaySink, PasteBlocked, Paster,
     Platform,
 };
 use nurvoice_base::sound::{Sound, Sounds};
@@ -52,6 +52,8 @@ pub enum Ev {
     /// A new version with these parameters, by another model if given.
     Retranscribe(i64, AsrParams, Option<ChildSpec>),
     JobDone { id: i64, short: bool, result: Result<String, String> },
+    /// A locally imported memo has both audio and a transcript.
+    FileKept { id: i64, forced: bool },
     /// The transcript of dictation `id`, whose text went out before it was
     /// stored, is in the archive now (or failed to get there).
     DictationFiled(i64),
@@ -390,7 +392,7 @@ enum Job {
     Probe { samples: Vec<f32>, params: AsrParams, reply: Sender<Result<String, String>> },
     /// A node job: transcribed, not archived here (the node's archive hook
     /// decides), and yields to a dictation like a queued recording.
-    External(NodeWork),
+    External(NodeWork, AbortSignal),
 }
 
 pub fn mic_stats(samples: &[f32], wav: String) -> MicStats {
@@ -526,7 +528,8 @@ struct Worker {
     archive: Archive,
     replacer: Replacer,
     /// The running child and what it was started for.
-    asr: Option<(ChildSpec, AsrProcess)>,
+    asr: Option<(ChildSpec, bool, AsrProcess)>,
+    background: bool,
     events: Sender<Ev>,
     status: SharedStatus,
     hub: Arc<Hub>,
@@ -549,13 +552,15 @@ impl Worker {
     /// The child for `spec`; a child holding another model is ended first,
     /// since one process holds one model.
     fn asr_for(&mut self, spec: &ChildSpec) -> Result<&mut AsrProcess> {
-        if self.asr.as_ref().is_some_and(|(s, _)| s != spec) {
-            self.unload("for another model");
+        // Change priority only after the cancellation and dictation checks.
+        // An unprivileged process cannot undo nice(10) on a cached child.
+        if self.asr.as_ref().is_some_and(|(s, background, _)| s != spec || *background != self.background) {
+            self.unload("for another model or priority");
         }
         if self.asr.is_none() {
             self.status.lock().unwrap().asr_loading = true;
             self.hub.status_changed();
-            let loaded = AsrProcess::spawn(spec).and_then(|mut p| {
+            let loaded = AsrProcess::spawn_for(spec, self.background).and_then(|mut p| {
                 if let Some(t) = p.preload()? {
                     log::info!("model {} loaded in {t:.2?} (worker pid {}, {:?})", spec.model_name(), p.pid(), p.caps());
                 }
@@ -573,14 +578,14 @@ impl Worker {
             }
             drop(st);
             self.hub.status_changed();
-            self.asr = Some((spec.clone(), loaded?));
+            self.asr = Some((spec.clone(), self.background, loaded?));
         }
-        Ok(&mut self.asr.as_mut().unwrap().1)
+        Ok(&mut self.asr.as_mut().unwrap().2)
     }
 
     /// Ends the child (frees its memory); `why` goes to the log.
     fn unload(&mut self, why: &str) {
-        if let Some((spec, p)) = self.asr.take() {
+        if let Some((spec, _, p)) = self.asr.take() {
             drop(p);
             log::info!("model {} unloaded {why}", spec.model_name());
         }
@@ -612,6 +617,12 @@ impl Worker {
                     Ok(j) => j,
                     Err(_) => return,
                 }
+            };
+            self.background = match &job {
+                Job::Transcribe { short, .. } => !short,
+                Job::External(work, _) => work.class != JobClass::Dictation,
+                Job::Preload | Job::Probe { .. } => false,
+                Job::Unload { .. } | Job::ShortFailed(_) => self.background,
             };
             match job {
                 Job::Preload => {
@@ -676,22 +687,25 @@ impl Worker {
                     }
                     let _ = reply.send(result);
                 }
-                Job::External(work) => {
+                Job::External(work, abort) => {
                     let id = work.id;
-                    self.long_job.begin();
-                    let spec = self.cfg.asr_child();
+                    let spec = work.child.unwrap_or_else(|| self.cfg.asr_child());
                     let params = spec.fit_language(&work.params);
-                    let abort = self.long_job.clone();
                     let voiced = match work.by_voice {
                         true => self.transcribe_by_voice(&format!("node job {id}"), &work.samples, &spec, &params, Some(&abort)),
                         false => Ok(None),
                     };
+                    // Switching children is not interruptible. The key may have
+                    // gone down since dispatch, or the caller may have left.
+                    let dictating = self.dictating.load(Ordering::Relaxed);
                     let result = match voiced {
                         Ok(Some(t)) => Ok(t),
-                        Ok(None) => self.asr().and_then(|asr| asr.transcribe(&work.samples, &params, Some(&abort))),
+                        Ok(None) if work.reply.is_closed() || abort.requested() || dictating => Err(Aborted.into()),
+                        Ok(None) => self.asr_for(&spec).and_then(|asr| asr.transcribe(&work.samples, &params, Some(&abort))),
                         Err(e) => Err(e),
                     };
-                    self.long_job.end();
+                    let interrupted = (dictating || abort.requested()) && !abort.cancelled();
+                    abort.end();
                     let result = match result {
                         Ok(mut raw) => {
                             drop_unheard(&mut raw, &work.samples);
@@ -702,18 +716,19 @@ impl Worker {
                             log::info!("node job {id}: {:.1} s audio in {:.2?}", work.samples.len() as f32 / RATE as f32, raw.elapsed);
                             Ok(raw)
                         }
+                        Err(e) if e.is::<Aborted>() && (!interrupted || work.reply.is_closed()) => Err(NodeFailure::Cancelled),
                         Err(e) if e.is::<Aborted>() => {
-                            log::info!("node job {id} aborted for a dictation; it starts over");
-                            Err("aborted".to_string())
+                            log::info!("node job {id} yielded to a dictation");
+                            Err(NodeFailure::Dictation)
                         }
                         Err(e) => {
                             log::error!("node job {id}: {e:#}");
                             self.unload("after an error");
-                            Err(format!("{e:#}"))
+                            Err(NodeFailure::Failed(format!("{e:#}")))
                         }
                     };
                     if let Some(p) = work.phone
-                        && result.as_ref().err().is_none_or(|e| e != "aborted")
+                        && !matches!(result, Err(NodeFailure::Dictation))
                     {
                         let filed = result.as_ref().ok().map(|raw| PhoneResult {
                             job: p.job,
@@ -845,21 +860,21 @@ impl Worker {
         if let Some(t) = self.archive.speaker_turns(id)? {
             return Ok(Some((t, false)));
         }
-        Ok(self.separate_speakers(&format!("gespräch {id}"), other)?.map(|t| (t, true)))
+        Ok(self.separate_speakers(&format!("gespräch {id}"), other, Some(&self.long_job))?.map(|t| (t, true)))
     }
 
     /// Who speaks when in `samples` (`what` names them in the log): the
     /// speaker separation in a child of its own, which ends right
     /// afterwards. None without the model or when it fails (the track then
     /// keeps one label); an abort for a dictation is passed on.
-    fn separate_speakers(&mut self, what: &str, samples: &[f32]) -> Result<Option<Vec<nurvoice_base::asr_proto::Segment>>> {
+    fn separate_speakers(&self, what: &str, samples: &[f32], abort: Option<&AbortSignal>) -> Result<Option<Vec<nurvoice_base::asr_proto::Segment>>> {
         let Some(spec) = self.cfg.speaker_child() else {
             log::info!("{what}: no speaker model at {}, one label for all voices", self.cfg.speaker_model.display());
             return Ok(None);
         };
         let secs = samples.len() as f32 / RATE as f32;
         let t0 = Instant::now();
-        let mut child = match AsrProcess::spawn(&spec) {
+        let mut child = match AsrProcess::spawn_for(&spec, self.background) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("speaker separation of {what}: {e:#}");
@@ -868,7 +883,7 @@ impl Worker {
         };
         let pid = child.pid();
         log::info!("separating the speakers of {what} ({secs:.1} s) in process {pid}");
-        let result = child.transcribe(samples, &AsrParams::default(), Some(&self.long_job));
+        let result = child.transcribe(samples, &AsrParams::default(), abort);
         // the model is not kept: the process ends here and frees its memory
         drop(child);
         match result {
@@ -908,7 +923,7 @@ impl Worker {
         params: &AsrParams,
         abort: Option<&AbortSignal>,
     ) -> Result<Option<nurvoice_base::asr_proto::Transcript>> {
-        let Some(turns) = self.separate_speakers(what, samples)? else {
+        let Some(turns) = self.separate_speakers(what, samples, abort)? else {
             return Ok(None);
         };
         let runs = mtg::speaker_runs(&turns);
@@ -1152,8 +1167,8 @@ pub struct Service {
     /// an aborted one resumes with them
     retranscribe: HashMap<i64, (AsrParams, Option<ChildSpec>)>,
     gpu: Box<dyn GpuProbe>,
-    idle_since: Option<Instant>,
-    next_sample: Option<Instant>,
+    asr_uses_gpu: bool,
+    gate: nurvoice_gpu::Gate,
     /// The AI worker; None when AI notes are off.
     notes: Option<NotesHandle>,
     /// Local AI jobs waiting for the GPU queue, oldest first.
@@ -1180,12 +1195,26 @@ pub struct Service {
     /// running, else when the job ended (`PHONE_AUDIO_WAIT`).
     phone_audio: HashMap<BlobHash, Option<Instant>>,
     /// The node job the worker has.
-    node_running: Option<u64>,
+    node_running: Option<(u64, AbortSignal)>,
     /// One entry per dictation on its way through the worker, in order:
     /// where its text goes besides the clipboard (the phone that dictated).
     dictation_replies: VecDeque<Option<Sender<Result<String, String>>>>,
     /// The hotkeys start nothing (`Ev::SetPaused`).
     paused: bool,
+}
+
+fn dictation_active(short: Option<&Recording>, pending: usize) -> bool {
+    short.is_some() || pending > 0
+}
+
+/// Admission is valid only for uninterrupted work. A game may have started
+/// while the user was dictating, even if the worker has not replied yet.
+fn yield_to_dictation(batch: &mut bool, short: Option<&Recording>, pending: usize) -> bool {
+    let active = dictation_active(short, pending);
+    if active {
+        *batch = false;
+    }
+    active
 }
 
 impl Service {
@@ -1197,6 +1226,7 @@ impl Service {
         let watch = Some(hub.archive_watch());
         let open = || Archive::open(&root).map(|a| a.watched(watch.clone()));
         let archive = open()?;
+        archive.remove_partial_tracks();
         let status = hub.status_handle();
         let (jobs_tx, jobs_rx) = channel();
         let long_job = AbortSignal::default();
@@ -1222,6 +1252,7 @@ impl Service {
             archive: open()?,
             replacer: Replacer::new(&cfg.replacements)?,
             asr: None,
+            background: false,
             events,
             status: status.clone(),
             hub: hub.clone(),
@@ -1245,6 +1276,11 @@ impl Service {
             log::error!("remembered names: {e:#}");
             NameMemory::default()
         });
+        let spec = cfg.asr_child();
+        let asr_uses_gpu = spec.on_gpu() && AsrProcess::child_path(&spec).is_ok_and(|path| !nurvoice_gpu::cpu_only(&path));
+        if cfg.gpu_wait == nurvoice_gpu::GpuWait::Idle && asr_uses_gpu {
+            platform.gpu.start_history(cfg.gpu_policy().window);
+        }
         platform.hotkeys.start(hotkeys)?;
         let sounds = Sounds::new(cfg.sounds, cfg.sound_volume, platform.sound);
         Ok(Self {
@@ -1283,8 +1319,8 @@ impl Service {
             forced: HashSet::new(),
             retranscribe: HashMap::new(),
             gpu: platform.gpu,
-            idle_since: None,
-            next_sample: None,
+            asr_uses_gpu,
+            gate: Default::default(),
             notes: None,
             notes_queue: VecDeque::new(),
             notes_forced: HashSet::new(),
@@ -1313,7 +1349,7 @@ impl Service {
     /// Tells the node whether a dictation holds the worker (recording or
     /// waiting for its text); only changes are passed on.
     fn tell_node(&mut self) {
-        let dictating = self.short.is_some() || self.short_pending > 0;
+        let dictating = dictation_active(self.short.as_ref(), self.short_pending);
         if dictating != self.node_dictating {
             self.node_dictating = dictating;
             if let Some(n) = &self.node {
@@ -1528,7 +1564,7 @@ impl Service {
             self.dictating.store(self.short.is_some(), Ordering::Relaxed);
             self.schedule();
             self.publish_status();
-            let wake = match (self.next_sample, self.tapped.as_ref().map(|(_, until)| *until)) {
+            let wake = match (self.gate.next, self.tapped.as_ref().map(|(_, until)| *until)) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -1612,7 +1648,7 @@ impl Service {
                     asr_variants: crate::asr_process::installed_variants().iter().map(|v| v.name().to_string()).collect(),
                 });
                 let _ = reply.send(report);
-                if self.next_sample.is_none() {
+                if self.gate.next.is_none() {
                     self.gpu.release();
                 }
             }
@@ -1627,6 +1663,10 @@ impl Service {
                 self.forced.remove(&id);
                 // counts as a running queued job so the scheduler does not start a second one
                 self.queued_running.get_or_insert(id);
+            }
+            Ev::FileKept { id, forced } => {
+                self.vault_refresh(id);
+                self.after_transcript(id, forced)?;
             }
             Ev::DictationFiled(id) => {
                 self.filing.remove(&id);
@@ -1817,14 +1857,16 @@ impl Service {
                         if let Some(p) = &w.phone {
                             self.phone_audio.remove(&p.hash);
                         }
-                        let _ = w.reply.send(Err("aborted".into()));
+                        let _ = w.reply.send(Err(NodeFailure::Cancelled));
                     }
-                } else if self.node_running == Some(id) && self.long_job.request() {
+                } else if let Some((running, abort)) = &self.node_running
+                    && *running == id && abort.cancel()
+                {
                     log::info!("node job {id} cancelled while it runs");
                 }
             }
             Ev::NodeDone(id) => {
-                if self.node_running == Some(id) {
+                if self.node_running.as_ref().is_some_and(|(running, _)| *running == id) {
                     self.node_running = None;
                 }
             }
@@ -1832,7 +1874,7 @@ impl Service {
             Ev::RemoteDictation { samples, device, reply } => {
                 let ms = samples.len() as u64 * 1000 / RATE as u64;
                 log::info!("dictation of {ms} ms from {}", device.as_deref().unwrap_or("this machine"));
-                if self.long_job.request() {
+                if self.interrupt_for_dictation() {
                     log::info!("long transcription yields to a dictation");
                 }
                 self.store.save(Save::Snippet { source: Source::Phone { device }, samples, params: self.cfg.asr_params() });
@@ -1939,7 +1981,7 @@ impl Service {
                         return Ok(());
                     }
                     // a long transcription yields the GPU; it is requeued and resumes later
-                    if self.long_job.request() {
+                    if self.interrupt_for_dictation() {
                         log::info!("long transcription yields to a dictation");
                     }
                     self.store.save(Save::Snippet { source: self.cfg.mic_source(), samples, params: self.cfg.asr_params() });
@@ -2206,6 +2248,10 @@ impl Service {
         }
     }
 
+    fn interrupt_for_dictation(&self) -> bool {
+        self.node_running.as_ref().is_some_and(|(_, abort)| abort.request()) || self.long_job.request()
+    }
+
     /// A memo or gespräch is in the archive; short ones are transcribed at
     /// once, the rest waits for an idle GPU.
     fn saved_long(&mut self, kind: Kind, id: i64, secs: f32, tracks: usize) {
@@ -2229,93 +2275,120 @@ impl Service {
     }
 
     fn schedule(&mut self) {
-        self.schedule_queue();
-        // nothing to poll until the queue changes: no reason to keep NVML loaded
-        if self.next_sample.is_none() {
+        if !self.schedule_queue() {
+            // Only the queue poll stops; NVML history and known load survive.
+            self.gate.pause();
             self.gpu.release();
         }
     }
 
-    fn schedule_queue(&mut self) {
-        self.next_sample = None;
+    /// True only when the queue needs another GPU poll.
+    fn schedule_queue(&mut self) -> bool {
         // dictations first: one may still be on its way through the store thread
-        if self.queued_running.is_some() || self.notes_running.is_some() || self.node_running.is_some() || self.short_pending > 0 {
-            return;
+        if yield_to_dictation(&mut self.batch, self.short.as_ref(), self.short_pending)
+            || self.queued_running.is_some() || self.notes_running.is_some() || self.node_running.is_some()
+        {
+            return false;
         }
         // a local AI model runs in the GPU queue like a transcription, under the
         // same rule, and first: it belongs to a recording that was just transcribed
         if let Some(&id) = self.notes_queue.front() {
             let forced = self.force_all || self.notes_forced.contains(&id);
-            if forced || self.batch || self.gpu_idle_long_enough() {
-                self.notes_queue.pop_front();
-                self.notes_forced.remove(&id);
-                self.notes_running = Some(id);
-                self.idle_since = None;
-                // the AI job starts only after the worker has dropped Whisper
-                let _ = self.jobs.send(Job::Unload { then: self.notes.clone().map(|n| (n, id)) });
-            } else {
-                self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
+            let admission = self.can_start(forced);
+            if matches!(admission, Ok(false)) {
+                return true;
             }
-            return;
+            self.notes_queue.pop_front();
+            self.notes_forced.remove(&id);
+            if let Err(message) = admission {
+                let tid = self.archive.latest_transcript(id).ok().flatten().map(|(t, _)| t);
+                if let Err(e) = self.archive.set_ai_failed(id, tid, &message) {
+                    log::error!("AI notes for {id}: {e:#}");
+                }
+                let _ = self.events.send(Ev::NotesDone { id, result: Err(message) });
+                return false;
+            }
+            self.notes_running = Some(id);
+            // the AI job starts only after the worker has dropped Whisper
+            let _ = self.jobs.send(Job::Unload { then: self.notes.clone().map(|n| (n, id)) });
+            return false;
         }
         // the user's own devices come before the recordings waiting here
         // (they were sent to be transcribed, maybe in a hurry), foreign
         // services after them
         if self.node_jobs.front().is_some_and(|w| w.class <= JobClass::Own) {
-            self.start_node_job();
-            return;
+            return self.start_node_job();
         }
         let next = match self.next_queued() {
             Ok(n) => n,
             Err(e) => {
                 log::error!("queue: {e:#}");
-                return;
+                return false;
             }
         };
         if next.is_none() && !self.node_jobs.is_empty() {
-            self.start_node_job();
-            return;
+            return self.start_node_job();
         }
         let Some(id) = next else {
             self.batch = false;
             self.force_all = false;
-            self.idle_since = None;
-            return;
+            return false;
         };
         // a dictation still being filed: it was transcribed, DictationFiled comes next
         if self.filing.contains(&id) {
-            return;
+            return false;
         }
         let forced = self.force_all || self.forced.contains(&id);
-        if forced || self.batch || self.gpu_idle_long_enough() {
-            if !forced {
-                self.batch = true;
+        if self.asr_uses_gpu {
+            match self.can_start(forced) {
+                Ok(false) => return true,
+                Ok(true) => self.batch |= !forced,
+                Err(message) => {
+                    if let Err(e) = self.archive.set_status(id, Status::Failed) {
+                        log::error!("marking {id} failed: {e:#}");
+                    } else {
+                        let _ = self.events.send(Ev::JobDone { id, short: false, result: Err(message) });
+                    }
+                    return false;
+                }
             }
-            self.queued_running = Some(id);
-            self.idle_since = None;
-            let (params, child) = self.retranscribe.get(&id).cloned().unwrap_or_else(|| (self.cfg.asr_params(), None));
-            let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
-        } else {
-            self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
         }
+        self.queued_running = Some(id);
+        let (params, child) = self.retranscribe.get(&id).cloned().unwrap_or_else(|| (self.cfg.asr_params(), None));
+        let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
+        false
     }
 
     /// The first node job to the worker under the GPU rule; an urgent one
     /// (the phone asked for it) does not wait for an idle GPU.
-    fn start_node_job(&mut self) {
-        let Some(class) = self.node_jobs.front().map(|w| w.class) else { return };
-        let forced = class <= JobClass::Urgent || self.force_all;
-        if forced || self.batch || self.gpu_idle_long_enough() {
-            if !forced {
-                self.batch = true;
+    fn start_node_job(&mut self) -> bool {
+        let Some(work) = self.node_jobs.front() else { return false };
+        let forced = work.class <= JobClass::Urgent || self.force_all;
+        let uses_gpu = work.child.as_ref().map_or(self.asr_uses_gpu, ChildSpec::on_gpu);
+        let admission = if uses_gpu { self.can_start(forced) } else { Ok(true) };
+        if matches!(admission, Ok(false)) {
+            if let Some(w) = self.node_jobs.front() {
+                w.progress.set_gpu_wait(self.gate.reason.clone());
             }
-            let Some(w) = self.node_jobs.pop_front() else { return };
-            self.node_running = Some(w.id);
-            self.idle_since = None;
-            let _ = self.jobs.send(Job::External(w));
-        } else {
-            self.next_sample = Some(Instant::now() + Duration::from_secs(self.cfg.gpu_poll_secs));
+            return true;
         }
+        let Some(w) = self.node_jobs.pop_front() else { return false };
+        w.progress.set_gpu_wait(None);
+        if let Err(message) = admission {
+            if let Some(p) = w.phone {
+                self.phone_audio.remove(&p.hash);
+            }
+            let _ = w.reply.send(Err(NodeFailure::Failed(message)));
+            let _ = self.events.send(Ev::NodeDone(w.id));
+            return false;
+        }
+        self.batch |= !forced && uses_gpu;
+        // Arm before dispatch: cancellation can beat the worker to the job.
+        let abort = AbortSignal::default();
+        abort.begin();
+        self.node_running = Some((w.id, abort.clone()));
+        let _ = self.jobs.send(Job::External(w, abort));
+        false
     }
 
     fn next_queued(&self) -> Result<Option<i64>> {
@@ -2326,30 +2399,36 @@ impl Service {
         }
     }
 
-    fn gpu_idle_long_enough(&mut self) -> bool {
-        match self.gpu.sample() {
-            // nothing to measure on this platform: the GPU counts as free
-            Ok(None) => true,
-            Ok(Some(s)) => {
-                {
-                    let mut st = self.status.lock().unwrap();
-                    st.last_gpu_util = Some(s.util_pct);
-                    st.last_vram_free_mb = Some(s.mem_free_mb);
-                    st.last_vram_total_mb = Some(s.mem_free_mb + s.mem_used_mb);
-                }
-                if gpu_free_enough(&s, &self.cfg) {
-                    let since = *self.idle_since.get_or_insert_with(Instant::now);
-                    since.elapsed().as_secs_f64() >= self.cfg.gpu_idle_minutes * 60.0
-                } else {
-                    self.idle_since = None;
-                    false
-                }
-            }
+    fn can_start(&mut self, forced: bool) -> Result<bool, String> {
+        if self.cfg.gpu_wait.bypass(forced, self.batch) {
+            return Ok(true);
+        }
+        // Other events must not restart a PDH interval.
+        if self.gate.next.is_some_and(|next| next > Instant::now()) {
+            return Ok(false);
+        }
+        let policy = self.cfg.gpu_policy();
+        let sample = match self.gate.poll(&mut *self.gpu, policy) {
+            Ok(s) => s,
             Err(e) => {
                 log::warn!("GPU probe: {e}; treating GPU as busy");
-                false
+                self.gate.pause();
+                self.gate.next = Some(Instant::now() + policy.poll);
+                self.gate.reason = Some("GPU measurement unavailable".into());
+                return Ok(false);
             }
+        };
+        if let Some(s) = sample {
+            if let Err(e) = policy.check_capacity(s) {
+                log::error!("GPU admission failed: {e}");
+                return Err(e.to_string());
+            }
+            let mut st = self.status.lock().unwrap();
+            st.last_gpu_util = Some(s.util_pct);
+            st.last_vram_free_mb = Some(s.mem_free_mb);
+            st.last_vram_total_mb = Some(s.mem_free_mb.saturating_add(s.mem_used_mb));
         }
+        Ok(self.gate.next.is_none())
     }
 
     /// Plays a feedback sound. Silent while a gespräch records: its desktop
@@ -2426,7 +2505,8 @@ impl Service {
         s.mic_test = self.mic_test.is_some();
         s.paused = self.paused;
         s.queued_job_running = self.queued_running;
-        s.gpu_idle_secs = self.idle_since.map(|t| t.elapsed().as_secs());
+        s.gpu_wait_reason.clone_from(&self.gate.reason);
+        s.gpu_idle_secs = self.gate.idle.map(|t| t.as_secs());
     }
 
     /// Save recordings in progress so a service stop loses nothing.
@@ -2463,11 +2543,6 @@ impl Service {
             }
         }
     }
-}
-
-/// Whisper fits next to what is loaded, and nobody is gaming or rendering.
-fn gpu_free_enough(s: &GpuSample, cfg: &Config) -> bool {
-    s.util_pct < cfg.gpu_idle_threshold_pct && s.mem_free_mb >= cfg.gpu_min_free_vram_mb
 }
 
 #[cfg(test)]
@@ -2703,11 +2778,57 @@ mod tests {
     }
 
     #[test]
-    fn gpu_needs_low_load_and_free_vram() {
-        let cfg = Config::default();
-        let s = |util_pct, mem_free_mb| GpuSample { util_pct, mem_used_mb: 0, mem_free_mb };
-        assert!(gpu_free_enough(&s(20, 4500), &cfg), "desktop with browser");
-        assert!(!gpu_free_enough(&s(95, 4500), &cfg), "game running");
-        assert!(!gpu_free_enough(&s(5, 1500), &cfg), "game in its menu holds the VRAM");
+    fn interrupted_batch_rechecks_gpu_before_resuming() {
+        for (held, pending) in [(Some(Recording::new(1)), 0), (None, 1)] {
+            let mut batch = true;
+            let wait = nurvoice_gpu::GpuWait::Idle;
+            assert!(wait.bypass(false, batch));
+            assert!(yield_to_dictation(&mut batch, held.as_ref(), pending));
+            assert!(!yield_to_dictation(&mut batch, None, 0));
+            assert!(!wait.bypass(false, batch), "resume must check for new load");
+            assert!(wait.bypass(true, batch), "explicit requests stay forced");
+        }
+    }
+
+    #[test]
+    fn the_queue_waits_from_key_down_until_dictation_is_delivered() {
+        assert!(dictation_active(Some(&Recording::new(1)), 0));
+        assert!(dictation_active(None, 1));
+        assert!(!dictation_active(None, 0));
+    }
+
+    #[test]
+    fn a_dispatched_file_cannot_switch_models_after_key_down_or_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        for (held, cancelled) in [(true, false), (false, false), (false, true)] {
+            let status = SharedStatus::default();
+            let hub = Hub::new(status.clone(), Default::default(), Default::default(), None);
+            let (events, _) = channel();
+            let worker = Worker {
+                cfg: Config::default(), archive: Archive::open(dir.path()).unwrap(), replacer: Replacer::new(&[]).unwrap(),
+                asr: None, background: false, events, status: status.clone(), hub, long_job: AbortSignal::default(), delivered: false,
+                dictating: Arc::new(AtomicBool::new(held)),
+            };
+            let abort = AbortSignal::default();
+            abort.begin();
+            if cancelled {
+                assert!(abort.cancel());
+            } else if !held {
+                assert!(abort.request());
+            }
+            let (reply, result) = tokio::sync::oneshot::channel();
+            let work = NodeWork {
+                id: NodeWork::next_id(), samples: Arc::from([0.1; 320]), params: Default::default(), class: JobClass::Urgent,
+                by_voice: false, phone: None, reply, progress: Default::default(),
+                child: Some(ChildSpec { model: dir.path().join("missing.bin"), ..worker.cfg.asr_child() }),
+            };
+            let (tx, rx) = channel();
+            tx.send(Job::External(work, abort)).unwrap();
+            drop(tx);
+            worker.run(rx);
+            let expected = if cancelled { NodeFailure::Cancelled } else { NodeFailure::Dictation };
+            assert_eq!(result.blocking_recv().unwrap().unwrap_err(), expected);
+            assert!(status.lock().unwrap().asr_error.is_none(), "never tried to load the other model");
+        }
     }
 }

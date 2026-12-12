@@ -101,9 +101,7 @@ pub fn keepalive(tcp: &TcpStream) -> std::io::Result<()> {
         .with_retries(KEEPALIVE_PROBES);
     sock.set_tcp_keepalive(&ka)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    sock.set_tcp_user_timeout(Some(
-        KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES,
-    ))?;
+    sock.set_tcp_user_timeout(Some(KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES))?;
     Ok(())
 }
 
@@ -470,7 +468,9 @@ mod tests {
     fn the_answer_limit_follows_the_long_poll() {
         let plain = Request::get("/v1/jobs/x/result").body(()).unwrap();
         assert_eq!(AnswerWithin::of(&plain), ANSWER_TIMEOUT);
-        let poll = Request::get("/v1/jobs/x/result?a=1&wait=55").body(()).unwrap();
+        let poll = Request::get("/v1/jobs/x/result?a=1&wait=55")
+            .body(())
+            .unwrap();
         assert_eq!(
             AnswerWithin::of(&poll),
             ANSWER_TIMEOUT + Duration::from_secs(55)

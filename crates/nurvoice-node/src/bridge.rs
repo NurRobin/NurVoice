@@ -60,6 +60,15 @@ pub fn open_upload(
     name: &str,
     envelope: &[u8],
 ) -> Result<BridgeUpload, BridgeError> {
+    open_upload_stream(node, name, &mut &envelope[..])
+}
+
+/// Öffnet denselben Upload aus einem Reader, ohne den Chiffretext zu sammeln.
+pub fn open_upload_stream(
+    node: &KeyPair,
+    name: &str,
+    input: &mut impl std::io::Read,
+) -> Result<BridgeUpload, BridgeError> {
     let job_str = name
         .strip_suffix(".upload")
         .ok_or_else(|| format(format!("{name} is no upload object")))?;
@@ -69,7 +78,7 @@ pub fn open_upload(
     if job.to_string() != job_str {
         return Err(format(format!("{name}: job id not in canonical form")));
     }
-    let (header, audio) = nurvoice_bridge::open_upload(node, job_str, envelope)?;
+    let (header, audio) = nurvoice_bridge::open_upload_stream(node, job_str, input)?;
     let reply_key =
         parse_hex32(&header.reply_key).ok_or_else(|| format("reply key is not 64 hex"))?;
     if !node.can_reach(&reply_key) {

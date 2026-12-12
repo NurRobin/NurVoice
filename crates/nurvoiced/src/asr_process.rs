@@ -227,6 +227,7 @@ pub struct AbortSignal(Arc<Mutex<AbortState>>);
 struct AbortState {
     active: bool,
     requested: bool,
+    cancelled: bool,
     /// Set once the job's Transcribe is fully written, so Abort always follows it.
     pipe: Option<Pipe>,
 }
@@ -234,11 +235,21 @@ struct AbortState {
 impl AbortSignal {
     /// Returns whether a long job was running.
     pub fn request(&self) -> bool {
+        self.stop(false)
+    }
+
+    /// The caller left: unlike yielding to a dictation, this is final.
+    pub(crate) fn cancel(&self) -> bool {
+        self.stop(true)
+    }
+
+    fn stop(&self, cancelled: bool) -> bool {
         let mut s = self.0.lock().unwrap();
         if !s.active {
             return false;
         }
         s.requested = true;
+        s.cancelled |= cancelled;
         if let Some(p) = &s.pipe {
             send_abort(p);
         }
@@ -253,7 +264,11 @@ impl AbortSignal {
         *self.0.lock().unwrap() = AbortState::default();
     }
 
-    fn requested(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    pub(crate) fn requested(&self) -> bool {
         self.0.lock().unwrap().requested
     }
 
@@ -338,11 +353,20 @@ impl AsrProcess {
     }
 
     pub fn spawn(spec: &ChildSpec) -> Result<Self> {
-        Self::spawn_at(&Self::child_path(spec)?, spec)
+        Self::spawn_for(spec, false)
+    }
+
+    pub fn spawn_for(spec: &ChildSpec, background: bool) -> Result<Self> {
+        Self::spawn_child(&Self::child_path(spec)?, spec, background)
     }
 
     pub fn spawn_at(exe: &Path, spec: &ChildSpec) -> Result<Self> {
+        Self::spawn_child(exe, spec, false)
+    }
+
+    fn spawn_child(exe: &Path, spec: &ChildSpec, background: bool) -> Result<Self> {
         let mut cmd = Command::new(exe);
+        cmd.env(nurvoice_base::asr_proto::BACKGROUND_ENV, if background { "1" } else { "0" });
         cmd.arg("--model").arg(&spec.model);
         if let Some(e) = spec.engine.as_deref().filter(|e| !e.trim().is_empty()) {
             cmd.arg("--engine").arg(e);

@@ -396,6 +396,12 @@ async fn classes_run_in_order() {
     // the local user sees all
     let all = call(&n, From::Local, get("/v1/jobs")).await.json();
     assert_eq!(all.as_array().unwrap().len(), 5);
+    let batches = fake.batches.lock().unwrap().clone();
+    assert!(batches.iter().all(|b| *b == batches[0]));
+    gate.add_permits(1);
+    let later = job(&submit(b"later", OWN, "normal").await);
+    n.wait(&later.id).await.unwrap();
+    assert_ne!(fake.batches.lock().unwrap().last(), Some(&batches[0]));
 }
 
 #[tokio::test]
@@ -483,6 +489,7 @@ async fn long_poll_waits_for_the_result() {
     assert!(t0.elapsed() >= Duration::from_millis(900));
     assert_eq!(job(&r).state, JobState::Running);
     assert_eq!(job(&r).retry_after_s, Some(0));
+    assert_eq!(job(&r).gpu_wait_reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
 
     // the result arrives while the client waits
     let g = gate.clone();
@@ -495,6 +502,7 @@ async fn long_poll_waits_for_the_result() {
     assert!(t0.elapsed() < Duration::from_secs(5));
     let done = job(&r);
     assert_eq!(done.state, JobState::Done);
+    assert!(done.gpu_wait_reason.is_none());
     assert_eq!(done.result.unwrap().text, "lang");
     assert!(done.retry_after_s.is_none());
     assert!(r.headers.get("retry-after").is_none());

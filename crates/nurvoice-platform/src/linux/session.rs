@@ -14,7 +14,7 @@
 use std::thread;
 
 use zbus::names::InterfaceName;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 const LOGIND: &str = "org.freedesktop.login1";
 const USER: &str = "org.freedesktop.login1.User";
@@ -54,8 +54,8 @@ async fn run(is_present: &mut bool, on_change: &impl Fn(bool)) -> zbus::Result<(
     // the session the user's display runs in; the service itself is a unit
     // of the user manager and belongs to none
     let user = zbus::fdo::PropertiesProxy::builder(&conn)
-        .destination(LOGIND)?
-        .path("/org/freedesktop/login1/user/self")?
+        .destination(LOGIND)
+        .path("/org/freedesktop/login1/user/self")
         .build()
         .await?;
     let display = user.get(InterfaceName::from_static_str_unchecked(USER), "Display").await?;
@@ -63,7 +63,7 @@ async fn run(is_present: &mut bool, on_change: &impl Fn(bool)) -> zbus::Result<(
     if id.is_empty() {
         return Err(zbus::Error::Failure("the user has no graphical session".into()));
     }
-    let session = zbus::fdo::PropertiesProxy::builder(&conn).destination(LOGIND)?.path(path)?.build().await?;
+    let session = zbus::fdo::PropertiesProxy::builder(&conn).destination(LOGIND).path(path).build().await?;
     // subscribed before the first read, so no change in between is lost
     let mut changes = session.receive_properties_changed().await?;
     let iface = InterfaceName::from_static_str_unchecked(SESSION);

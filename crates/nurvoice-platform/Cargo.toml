@@ -15,7 +15,7 @@ default = ["backends"]
 # leaves them out and only takes `keylabels` and `service`.
 backends = [
     "nurvoice-base/dsp",
-    "dep:log", "dep:evdev", "dep:libc", "dep:nix", "dep:pipewire", "dep:nvml-wrapper",
+    "dep:log", "dep:evdev", "dep:libc", "dep:nix", "dep:pipewire", "nurvoice-gpu/probe",
     "dep:smithay-client-toolkit", "dep:wayland-client", "dep:serde", "dep:serde_json", "dep:zbus", "dep:tokio",
     "dep:cpal", "dep:notify-rust", "dep:wasapi", "dep:windows", "dep:x11rb", "sound", "clipboard", "keylabels",
 ]
@@ -30,6 +30,7 @@ sound = ["dep:log", "dep:pipewire", "dep:cpal"]
 keylabels = ["dep:xkbcommon"]
 
 [dependencies]
+nurvoice-gpu = { path = "../nurvoice-gpu", default-features = false }
 nurvoice-base = { path = "../nurvoice-base", default-features = false }
 anyhow = "1"
 # Linux: X11 only (XWayland included); the Wayland side stays with wl-copy
@@ -42,17 +43,16 @@ libc = { version = "0.2", optional = true }
 nix = { version = "0.32", features = ["ioctl", "poll", "signal"], optional = true }
 # v0_3_49 for the requested size of a playback buffer
 pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
-nvml-wrapper = { version = "0.13", optional = true }
 smithay-client-toolkit = { version = "0.21", default-features = false, optional = true }
 wayland-client = { version = "0.31", optional = true }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 # D-Bus adapter: tokio backend on a current-thread runtime, never async-io (its blocking pool wakes every 500 ms when idle)
-zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"], optional = true }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
 xkbcommon = { version = "0.9", optional = true }
 # the recording pill as an X11 window where the compositor has no layer shell
-x11rb = { version = "0.13", features = ["shape", "randr"], optional = true }
+x11rb = { version = "0.14", features = ["shape", "randr"], optional = true }
 
 # Windows and macOS: capture through cpal (WASAPI, CoreAudio, both with
 # loopback for the desktop sound)
@@ -61,10 +61,9 @@ log = { version = "0.4", optional = true }
 cpal = { version = "0.18.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinHttp", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # ServiceControl asks the daemon over its pipe (Ping, Shutdown)
 nurvoice-ipc = { path = "../nurvoice-ipc" }
-nvml-wrapper = { version = "0.13", optional = true }
 # toasts through WinRT (tauri-winrt-notification); macOS needs objc2 instead
 notify-rust = { version = "4.19", default-features = false, optional = true }
 # process loopback (one app) and the echo-cancelled microphone of a gespräch

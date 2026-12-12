@@ -64,6 +64,7 @@ targets:
       - framework: NurVoiceCore/NurVoiceCoreFFI.xcframework
         embed: false
       - sdk: Security.framework
+      - sdk: DeviceCheck.framework
       - sdk: SystemConfiguration.framework
       # the core's netdev crate (via iroh) reads the DNS servers with res_9_*
       - sdk: libresolv.tbd
@@ -147,6 +148,8 @@ targets:
         com.apple.security.application-groups: [$(NURVOICE_APP_GROUP)]
         aps-environment: development
         com.apple.developer.default-data-protection: NSFileProtectionComplete
+        # Local builds use the sandbox. TestFlight and the App Store always
+        # use production, regardless of this entitlement.
         com.apple.developer.devicecheck.appattest-environment: development
 
   # Fills in the recording's local title on Connect's content-free alerts

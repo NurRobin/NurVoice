@@ -15,7 +15,7 @@ net = ["dep:nurvoice-net"]
 # a SyncStore backed by a nurvoice-sync replica
 replica = ["dep:nurvoice-sync"]
 # poll the node's mailbox on a NurVoice Connect bridge (bridge::worker)
-bridge-worker = ["net", "tls", "dep:rustls-platform-verifier"]
+bridge-worker = ["net", "tls", "dep:rustls-platform-verifier", "dep:tempfile", "tokio/fs"]
 apns = ["tls", "dep:ring", "dep:base64", "dep:rustls-platform-verifier", "hyper/client", "hyper/http2"]
 
 [dependencies]
@@ -40,6 +40,7 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 ring = { version = "0.17", optional = true }
 base64 = { version = "0.23", optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 nurvoice-net = { path = "../nurvoice-net" }

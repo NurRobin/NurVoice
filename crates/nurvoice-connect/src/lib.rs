@@ -219,9 +219,16 @@ async fn push_unregister(
     State(s): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> HttpResult<StatusCode> {
+) -> HttpResult<Response> {
     guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
-    push_of(&s).unregister(&headers)
+    if let Some(sealed) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("LegacyPushV1 "))
+    {
+        return Ok(push_of(&s).unregister_legacy(sealed)?.into_response());
+    }
+    Ok(push_of(&s).unregister(&headers)?.into_response())
 }
 
 async fn push_wake(

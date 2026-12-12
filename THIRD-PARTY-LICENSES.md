@@ -25,7 +25,7 @@ and shows it under Einstellungen › Über › Lizenzen.
 
 ## Overview
 
-- MIT License (MIT): 634
+- MIT License (MIT): 639
 - Apache License 2.0 (Apache-2.0): 31
 - BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License (BSD-3-Clause): 30
 - ISC License (ISC): 26
@@ -1829,7 +1829,7 @@ Apache License
 
 ### Apache License 2.0 (Apache-2.0)
 
-Used by: ab_glyph 0.2.33, ab_glyph_rasterizer 0.1.10, accesskit_winit 0.34.2, audio-codec-algorithms 0.8.1, blake3 1.8.7, constant_time_eq 0.4.2, interprocess 2.4.10, owned_ttf_parser 0.25.3, ryu 1.0.23, sync_wrapper 1.0.2
+Used by: ab_glyph 0.2.33, ab_glyph_rasterizer 0.1.10, accesskit_winit 0.34.2, audio-codec-algorithms 0.8.1, blake3 1.8.7, constant_time_eq 0.4.2, interprocess 2.4.11, owned_ttf_parser 0.25.3, ryu 1.0.23, sync_wrapper 1.0.2
 
 ```
 Apache License
@@ -4594,7 +4594,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: sha1 0.10.7, sha2 0.10.9
+Used by: sha2 0.10.9
 
 ```
 Copyright (c) 2006-2009 Graydon Hoare
@@ -5010,7 +5010,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: uuid 1.29.2
+Used by: uuid 1.29.3
 
 ```
 Copyright (c) 2014 The Rust Project Developers
@@ -5402,7 +5402,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: fs4 0.13.1, heck 0.5.0, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-width 0.2.3, unicode-xid 0.2.6
+Used by: fs4 1.1.0, heck 0.5.0, unicode-bidi 0.3.18, unicode-segmentation 1.13.3, unicode-width 0.2.3, unicode-xid 0.2.6
 
 ```
 Copyright (c) 2015 The Rust Project Developers
@@ -5940,7 +5940,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: hyper-rustls 0.27.10, rustls-native-certs 0.8.5, rustls 0.23.46
+Used by: hyper-rustls 0.27.10, rustls-native-certs 0.8.5, rustls 0.23.47
 
 ```
 Copyright (c) 2016 Joseph Birr-Pixton &lt;jpixton@gmail.com&gt;
@@ -6169,7 +6169,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: dbus-secret-service-keyring-store 1.0.1, keyring-core 1.1.0
+Used by: dbus-secret-service-keyring-store 1.1.0, keyring-core 1.1.0
 
 ```
 Copyright (c) 2016 keyring Developers
@@ -6235,7 +6235,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: dbus-secret-service 4.1.0
+Used by: dbus-secret-service 4.2.1
 
 ```
 Copyright (c) 2016 secret-service Developers
@@ -9579,7 +9579,7 @@ THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRES
 
 ### MIT License (MIT)
 
-Used by: zbus 5.19.0, zbus_macros 5.19.0, zbus_names 4.3.5, zbus_xml 5.2.1, zvariant 5.15.1, zvariant_derive 5.15.1
+Used by: zbus 5.19.0, zbus 6.3.0, zbus_macros 5.19.0, zbus_macros 6.6.0, zbus_names 4.3.5, zbus_utils 6.2.0, zbus_xml 5.2.1, zvariant 5.15.1, zvariant_derive 5.15.1
 
 ```
 Copyright (c) 2024 Zeeshan Ali Khan &amp; zbus contributors
@@ -9731,7 +9731,46 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: annotate-snippets 0.12.18, anstream 1.0.0, anstyle-parse 1.0.0, anstyle-query 1.1.5, anstyle-wincon 3.0.11, anstyle 1.0.14, clap 4.6.9, clap_builder 4.6.7, clap_derive 4.6.9, clap_lex 1.1.2, colorchoice 1.0.5, env_filter 2.0.0, env_logger 0.10.2, env_logger 0.11.12, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, serde_spanned 1.1.3, toml 1.2.1+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_edit 0.25.19+spec-1.1.0, toml_parser 1.1.5+spec-1.1.0, toml_writer 1.2.0+spec-1.1.0
+Used by: zruntime 0.2.5
+
+```
+Copyright (c) 2026 Zeeshan Ali Khan &amp; zruntime contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+The broadcast channel (&#x60;src/broadcast.rs&#x60;), its tests (&#x60;src/tests/broadcast.rs&#x60;) and its
+benchmark (&#x60;benches/broadcast.rs&#x60;) come from the async-broadcast crate
+(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+
+Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina &amp; Zeeshan Ali Khan
+
+```
+
+### MIT License (MIT)
+
+Used by: annotate-snippets 0.12.18, anstream 1.0.0, anstyle-parse 1.0.0, anstyle-query 1.1.5, anstyle-wincon 3.0.11, anstyle 1.0.14, clap 4.6.9, clap_builder 4.6.7, clap_derive 4.6.9, clap_lex 1.1.2, colorchoice 1.0.5, env_filter 2.0.0, env_logger 0.10.2, env_logger 0.11.12, is_terminal_polyfill 1.70.2, once_cell_polyfill 1.70.2, serde_spanned 1.1.3, toml 1.2.3+spec-1.1.0, toml_datetime 1.1.3+spec-1.1.0, toml_edit 0.25.21+spec-1.1.0, toml_parser 1.1.7+spec-1.1.0, toml_writer 1.2.0+spec-1.1.0
 
 ```
 Copyright (c) Individual contributors
@@ -10108,7 +10147,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: x11rb-protocol 0.13.2, x11rb 0.13.2
+Used by: x11rb-protocol 0.13.2, x11rb-protocol 0.14.0, x11rb 0.13.2, x11rb 0.14.0
 
 ```
 Copyright 2019 x11rb Contributers
@@ -11503,7 +11542,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: mdns-sd 0.22.0
+Used by: mdns-sd 0.22.1
 
 ```
 MIT License

@@ -295,7 +295,11 @@ mod tests {
         // another address, and loopback, are not held up by it
         assert!(s.take("192.0.2.8".parse().unwrap(), 3).is_ok());
         assert!(s.take("127.0.0.1".parse().unwrap(), 0).unwrap().is_none());
-        assert!(s.take("::ffff:127.0.0.1".parse().unwrap(), 0).unwrap().is_none());
+        assert!(
+            s.take("::ffff:127.0.0.1".parse().unwrap(), 0)
+                .unwrap()
+                .is_none()
+        );
         // IPv6 counts by /64
         let v6: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let _one = s.take(v6, 1).unwrap();
@@ -357,7 +361,11 @@ mod tests {
             },
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(accepted.load(Ordering::SeqCst), 2, "two slots, two connections");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "two slots, two connections"
+        );
         release.notify_one();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(accepted.load(Ordering::SeqCst), 3, "a slot came free");
