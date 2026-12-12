@@ -12,9 +12,16 @@
 //! further jobs of the client end as failed with `rate_limited` right when
 //! they arrive.
 //!
+//! A job whose audio is longer than what is left of the day is refused and
+//! counts as [`REFUSED_COUNTS_MS`]: the upload and its decoding were work,
+//! and attempts that cost nothing could be repeated without end. An engine
+//! decodes no further than what is left
+//! ([`TranscribeJob::audio_left_ms`](crate::TranscribeJob::audio_left_ms)):
+//! a small upload can hold hours.
+//!
 //! The ledger holds client ids and milliseconds, nothing of the audio. With
 //! a path it survives a restart; days that are over are dropped on the next
-//! write.
+//! write. The file is written off the async threads.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +32,10 @@ use serde::{Deserialize, Serialize};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 
+/// What a job refused for its length counts as (or what is left of the
+/// day, if that is less).
+pub const REFUSED_COUNTS_MS: u64 = 60 * 1000;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Spent {
     /// Days since the Unix epoch (UTC).
@@ -32,11 +43,20 @@ struct Spent {
     ms: u64,
 }
 
+#[derive(Debug, Default)]
+struct Ledger {
+    spent: BTreeMap<String, Spent>,
+    /// Counts the changes, so that the file ends up with the newest one.
+    version: u64,
+}
+
 /// What each limited client used today.
 #[derive(Debug, Default)]
 pub struct AudioUsage {
     path: Option<PathBuf>,
-    spent: Mutex<BTreeMap<String, Spent>>,
+    ledger: Mutex<Ledger>,
+    /// The version of the ledger that is in the file.
+    written: Arc<Mutex<u64>>,
 }
 
 impl AudioUsage {
@@ -45,32 +65,50 @@ impl AudioUsage {
         Self::default()
     }
 
-    /// The ledger at `path`; a missing or unreadable file starts empty.
+    /// The ledger at `path`. Without the file it starts empty; so it does
+    /// with a file that cannot be read, which is said in the log: every
+    /// client's day then starts anew.
     pub fn open(path: &Path) -> Self {
-        let spent = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let spent = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                log::warn!(
+                    "audio usage: {} is not readable ({e}); every client's day starts anew",
+                    path.display()
+                );
+                BTreeMap::new()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => {
+                log::warn!(
+                    "audio usage: {}: {e}; every client's day starts anew",
+                    path.display()
+                );
+                BTreeMap::new()
+            }
+        };
         Self {
             path: Some(path.to_path_buf()),
-            spent: Mutex::new(spent),
+            ledger: Mutex::new(Ledger { spent, version: 0 }),
+            written: Arc::default(),
         }
     }
 
-    fn map(&self) -> MutexGuard<'_, BTreeMap<String, Spent>> {
-        self.spent.lock().unwrap_or_else(|p| p.into_inner())
+    fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Milliseconds of audio `client` used on the day of `now_ms`.
     pub fn used_ms(&self, client: &str, now_ms: u64) -> u64 {
         let day = now_ms / DAY_MS;
-        self.map()
+        self.ledger()
+            .spent
             .get(client)
             .filter(|s| s.day == day)
             .map_or(0, |s| s.ms)
     }
 
-    /// Counts `ms` for `client` unless that goes beyond `limit_ms`. `None`
+    /// Counts `ms` for `client` unless that goes beyond `limit_ms`; then
+    /// the refused attempt counts instead ([`REFUSED_COUNTS_MS`]). `None`
     /// as the limit counts in any case.
     pub(crate) fn charge(
         &self,
@@ -80,46 +118,71 @@ impl AudioUsage {
         now_ms: u64,
     ) -> Result<(), ApiError> {
         let day = now_ms / DAY_MS;
-        let mut m = self.map();
-        let used = m.get(client).filter(|s| s.day == day).map_or(0, |s| s.ms);
-        if let Some(limit) = limit_ms
-            && used.saturating_add(ms) > limit
-        {
-            return Err(limit_reached(limit, now_ms));
+        let mut l = self.ledger();
+        let used = l
+            .spent
+            .get(client)
+            .filter(|s| s.day == day)
+            .map_or(0, |s| s.ms);
+        let (counted, refused) = match limit_ms {
+            Some(limit) if used.saturating_add(ms) > limit => (
+                used.saturating_add(REFUSED_COUNTS_MS).min(limit.max(used)),
+                Some(limit_reached(limit, now_ms)),
+            ),
+            _ => (used.saturating_add(ms), None),
+        };
+        if counted != used {
+            l.spent
+                .insert(client.to_string(), Spent { day, ms: counted });
+            self.save(&mut l, day);
         }
-        m.insert(
-            client.to_string(),
-            Spent {
-                day,
-                ms: used.saturating_add(ms),
-            },
-        );
-        self.save(&mut m, day);
-        Ok(())
+        refused.map_or(Ok(()), Err)
     }
 
     /// Forgets what is kept under the name of `client`.
     pub fn forget(&self, client: &str) {
-        let mut m = self.map();
-        if m.remove(client).is_some() {
-            let today = m.values().map(|s| s.day).max().unwrap_or(0);
-            self.save(&mut m, today);
+        let mut l = self.ledger();
+        if l.spent.remove(client).is_some() {
+            let today = l.spent.values().map(|s| s.day).max().unwrap_or(0);
+            self.save(&mut l, today);
         }
     }
 
-    fn save(&self, m: &mut BTreeMap<String, Spent>, today: u64) {
-        m.retain(|_, s| s.day >= today && s.ms > 0);
-        let Some(path) = &self.path else { return };
-        let write = || -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(m).map_err(std::io::Error::other)?)?;
-            std::fs::rename(tmp, path)
+    /// Writes the ledger to its file. Under the lock only the text is
+    /// made; the file is written on a blocking thread (callers are async
+    /// handlers and engines), or right here outside a runtime.
+    fn save(&self, l: &mut Ledger, today: u64) {
+        l.spent.retain(|_, s| s.day >= today && s.ms > 0);
+        let Some(path) = self.path.clone() else { return };
+        l.version += 1;
+        let version = l.version;
+        let text = match serde_json::to_vec_pretty(&l.spent) {
+            Ok(t) => t,
+            Err(e) => return log::warn!("audio usage: {e}"),
         };
-        if let Err(e) = write() {
-            log::warn!("audio usage: {}: {e}", path.display());
+        let written = self.written.clone();
+        let write = move || {
+            let mut on_disk = written.lock().unwrap_or_else(|p| p.into_inner());
+            // a later change may have been written first
+            if *on_disk >= version {
+                return;
+            }
+            let put = || -> std::io::Result<()> {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let tmp = path.with_extension("tmp");
+                std::fs::write(&tmp, &text)?;
+                std::fs::rename(tmp, &path)
+            };
+            match put() {
+                Ok(()) => *on_disk = version,
+                Err(e) => log::warn!("audio usage: {}: {e}", path.display()),
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(write)),
+            Err(_) => write(),
         }
     }
 }
@@ -177,6 +240,27 @@ impl AudioMeter {
             .then(|| limit_reached(self.limit_ms, now_ms))
     }
 
+    /// What is left of the client's day; `None` once this job is counted
+    /// (it runs again and its audio is the same).
+    pub(crate) fn left_ms(&self, now_ms: u64) -> Option<u64> {
+        if *self.charged() {
+            return None;
+        }
+        Some(
+            self.limit_ms
+                .saturating_sub(self.usage.used_ms(&self.client, now_ms)),
+        )
+    }
+
+    /// The job's audio is longer than what was left: counts the refused
+    /// attempt and gives the error the job ends with.
+    pub(crate) fn refuse(&self, now_ms: u64) -> ApiError {
+        self.usage
+            .charge(&self.client, u64::MAX, Some(self.limit_ms), now_ms)
+            .err()
+            .unwrap_or_else(|| limit_reached(self.limit_ms, now_ms))
+    }
+
     /// Counts the job's audio once; a second call (the job runs again
     /// after it made way for a dictation) changes nothing.
     pub(crate) fn charge(&self, secs: f64, now_ms: u64) -> Result<(), ApiError> {
@@ -213,41 +297,72 @@ mod tests {
     use super::*;
 
     const NOON: u64 = 20_000 * DAY_MS + DAY_MS / 2;
+    /// Five minutes a day.
+    const LIMIT: u64 = 300_000;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nurvoice-usage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn a_day_holds_only_its_limit_and_the_next_day_starts_empty() {
         let u = AudioUsage::in_memory();
-        let limit = Some(60_000);
-        u.charge("alex", 40_000, limit, NOON).unwrap();
-        let e = u.charge("alex", 20_001, limit, NOON).unwrap_err();
+        let limit = Some(LIMIT);
+        u.charge("alex", 100_000, limit, NOON).unwrap();
+        let e = u.charge("alex", 200_001, limit, NOON).unwrap_err();
         assert_eq!(e.code, ErrorCode::RateLimited);
         assert_eq!(e.retry_after_s, Some(12 * 3600));
-        assert!(e.message.contains("1 min per day"), "{}", e.message);
-        // exactly the rest still fits, and another client has its own day
-        u.charge("alex", 20_000, limit, NOON).unwrap();
-        u.charge("sam", 60_000, limit, NOON).unwrap();
-        assert_eq!(u.used_ms("alex", NOON), 60_000);
+        assert!(e.message.contains("5 min per day"), "{}", e.message);
+        // the refused attempt counted as a minute; exactly the rest still
+        // fits, and another client has its own day
+        assert_eq!(u.used_ms("alex", NOON), 160_000);
+        u.charge("alex", 140_000, limit, NOON).unwrap();
+        u.charge("sam", LIMIT, limit, NOON).unwrap();
+        assert_eq!(u.used_ms("alex", NOON), LIMIT);
         assert_eq!(u.used_ms("alex", NOON + DAY_MS), 0);
-        u.charge("alex", 60_000, limit, NOON + DAY_MS).unwrap();
+        u.charge("alex", LIMIT, limit, NOON + DAY_MS).unwrap();
         assert_eq!(u.used_ms("sam", NOON + DAY_MS), 0);
     }
 
     #[test]
     fn a_job_is_counted_once_however_often_it_runs() {
         let u = Arc::new(AudioUsage::in_memory());
-        let m = AudioMeter::new(u.clone(), "alex", 60);
+        let m = AudioMeter::new(u.clone(), "alex", 300);
+        assert_eq!(m.left_ms(NOON), Some(LIMIT));
         m.charge(45.0, NOON).unwrap();
-        // it made way for a dictation and runs again, then ends as done
+        // it made way for a dictation and runs again, then ends as done:
+        // its own audio is not what is left for it
+        assert_eq!(m.left_ms(NOON), None);
         m.charge(45.0, NOON).unwrap();
         m.done(45.0, NOON);
         assert_eq!(u.used_ms("alex", NOON), 45_000);
         assert!(m.used_up(NOON).is_none());
+    }
 
-        let next = AudioMeter::new(u.clone(), "alex", 60);
-        assert_eq!(next.charge(30.0, NOON).unwrap_err().code, ErrorCode::RateLimited);
-        assert_eq!(u.used_ms("alex", NOON), 45_000, "a refused job counts nothing");
-        next.charge(15.0, NOON).unwrap();
-        assert!(next.used_up(NOON).is_some());
+    #[test]
+    fn attempts_beyond_the_rest_of_the_day_count_until_the_day_is_used_up() {
+        let u = Arc::new(AudioUsage::in_memory());
+        u.charge("alex", 45_000, Some(LIMIT), NOON).unwrap();
+        let long = AudioMeter::new(u.clone(), "alex", 300);
+        assert_eq!(long.left_ms(NOON), Some(255_000));
+        assert_eq!(long.charge(256.0, NOON).unwrap_err().code, ErrorCode::RateLimited);
+        assert_eq!(u.used_ms("alex", NOON), 105_000, "the attempt counts as a minute");
+        // an engine that stopped decoding at the rest of the day says so
+        let e = AudioMeter::new(u.clone(), "alex", 300).refuse(NOON);
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        assert_eq!(u.used_ms("alex", NOON), 165_000);
+        // what fits is still taken
+        AudioMeter::new(u.clone(), "alex", 300).charge(15.0, NOON).unwrap();
+        assert_eq!(u.used_ms("alex", NOON), 180_000);
+        // never beyond the limit, however often
+        for _ in 0..10 {
+            AudioMeter::new(u.clone(), "alex", 300).refuse(NOON);
+        }
+        assert_eq!(u.used_ms("alex", NOON), LIMIT);
+        assert!(AudioMeter::new(u.clone(), "alex", 300).used_up(NOON).is_some());
+        assert_eq!(u.used_ms("sam", NOON), 0);
     }
 
     #[test]
@@ -256,27 +371,63 @@ mod tests {
         let m = AudioMeter::new(u.clone(), "alex", 60);
         m.done(90.0, NOON);
         assert_eq!(u.used_ms("alex", NOON), 90_000);
-        let e = AudioMeter::new(u.clone(), "alex", 60).used_up(NOON).unwrap();
-        assert_eq!(e.code, ErrorCode::RateLimited);
+        let next = AudioMeter::new(u.clone(), "alex", 60);
+        assert_eq!(next.used_up(NOON).unwrap().code, ErrorCode::RateLimited);
+        next.refuse(NOON);
+        assert_eq!(u.used_ms("alex", NOON), 90_000, "nothing is added beyond the limit");
         u.forget("alex");
         assert_eq!(u.used_ms("alex", NOON), 0);
     }
 
     #[test]
     fn the_ledger_survives_a_restart_and_drops_old_days() {
-        let dir = std::env::temp_dir().join(format!("nurvoice-usage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = dir("restart");
         let path = dir.join("usage.json");
         let u = AudioUsage::open(&path);
-        u.charge("alex", 5_000, Some(60_000), NOON).unwrap();
-        u.charge("sam", 7_000, Some(60_000), NOON).unwrap();
+        u.charge("alex", 5_000, Some(LIMIT), NOON).unwrap();
+        u.charge("sam", 7_000, Some(LIMIT), NOON).unwrap();
         let again = AudioUsage::open(&path);
         assert_eq!(again.used_ms("alex", NOON), 5_000);
         assert_eq!(again.used_ms("sam", NOON), 7_000);
         // the next day's first write leaves yesterday out
-        again.charge("alex", 1_000, Some(60_000), NOON + DAY_MS).unwrap();
+        again.charge("alex", 1_000, Some(LIMIT), NOON + DAY_MS).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("sam"), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_starts_empty_and_is_replaced_by_the_next_write() {
+        let dir = dir("broken");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.json");
+        std::fs::write(&path, "{ \"alex\": { \"day\": ").unwrap();
+        let u = AudioUsage::open(&path);
+        assert_eq!(u.used_ms("alex", NOON), 0);
+        u.charge("alex", 5_000, Some(LIMIT), NOON).unwrap();
+        assert_eq!(AudioUsage::open(&path).used_ms("alex", NOON), 5_000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Inside a runtime the file is written on a blocking thread; whatever
+    /// order those writes run in, the file ends up with the last change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writes_from_async_code_end_with_the_newest_state() {
+        let dir = dir("async");
+        let path = dir.join("usage.json");
+        let u = AudioUsage::open(&path);
+        for _ in 0..200 {
+            u.charge("alex", 1_000, Some(LIMIT), NOON).unwrap();
+        }
+        let mut on_disk = 0;
+        for _ in 0..500 {
+            on_disk = AudioUsage::open(&path).used_ms("alex", NOON);
+            if on_disk == 200_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(on_disk, 200_000);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

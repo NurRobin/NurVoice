@@ -2,7 +2,7 @@
 //! server from a configuration file with one client of `[[tokens]]`, the
 //! `nurvoice-server tester` commands of the real binary, and the protocol
 //! stub of nurvoice-asr as the engine. Everything on 127.0.0.1, no relay.
-#![cfg(feature = "worker")]
+#![cfg(feature = "opus")]
 
 mod common;
 
@@ -82,6 +82,14 @@ fn wav(seconds: f32) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Silence as Ogg/Opus: minutes of audio in a small upload.
+fn opus(seconds: f32) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("silence.opus");
+    nurvoice_base::opusfile::write(&path, &vec![0.0; (seconds * 16_000.0) as usize]).unwrap();
+    std::fs::read(&path).unwrap()
+}
+
 struct Review {
     dir: tempfile::TempDir,
     config: PathBuf,
@@ -125,7 +133,7 @@ token_sha256 = "{review}"
 [testers]
 max_active_jobs = 2
 max_upload_mb = 1
-max_audio_minutes_per_day = 1
+max_audio_minutes_per_day = 3
 keep_finished_secs = 60
 
 [worker]
@@ -251,6 +259,11 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
 
     // the server runs already: testers are added beside it
     let qr = r.dir.path().join("alex.png");
+    // a link someone left at that place is replaced, not written through
+    let elsewhere = r.dir.path().join("elsewhere");
+    std::fs::write(&elsewhere, "untouched").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&elsewhere, &qr).unwrap();
     let out = r.tester(&["add", "alex", "--qr", qr.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let alex = added(&String::from_utf8(out.stdout).unwrap());
@@ -259,8 +272,10 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&qr).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "the picture holds the token");
+        let meta = std::fs::symlink_metadata(&qr).unwrap();
+        assert!(meta.is_file(), "the link is gone");
+        assert_eq!(meta.permissions().mode() & 0o077, 0, "the picture holds the token");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
     }
     // the picture on stdout, the text for the operator on stderr
     let out = r.tester(&["add", "sam", "--qr", "-"]);
@@ -277,6 +292,7 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
         if path == qr {
             continue;
         }
+        assert!(!contains(&bytes, "PNG"), "a picture in {}", path.display());
         for token in [&alex.token, &sam.token, &REVIEW.to_string()] {
             assert!(!contains(&bytes, token), "a token in {}", path.display());
         }
@@ -344,18 +360,24 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
     let done = job_of(route, &sam, &waiting.id.to_string(), 10).await.json();
     assert_eq!(done["state"], "done", "{done}");
 
-    // audio per day: one minute. Alex has 1.35 s so far: the job that
+    // audio per day: three minutes. Alex has 1.35 s so far: the job that
     // was cancelled while it ran counts, the one cancelled in the queue
     // never reached the engine.
     let half = wav(30.0);
     assert!(half.len() < 1 << 20);
     assert_eq!(upload(route, Some(&alex), TEXT, &half).await.status, 200);
-    let over = upload(route, Some(&alex), TEXT, &half).await;
+    // a recording longer than the rest of the day, small as an upload: it
+    // is refused with the limit's words, and the attempt counts as a minute
+    let long = opus(300.0);
+    assert!(long.len() < 1 << 20, "{} bytes", long.len());
+    let over = upload(route, Some(&alex), TEXT, &long).await;
     assert_eq!(over.status, 429, "{}", over.text());
     assert_eq!(over.json()["error"]["code"], "rate_limited");
     assert!(over.headers.contains_key("retry-after"));
-    // what still fits is taken
+    // what still fits is taken: 91.35 s are counted now
     assert_eq!(upload(route, Some(&alex), TEXT, &wav(20.0)).await.status, 200);
+    assert_eq!(upload(route, Some(&alex), TEXT, &half).await.status, 200);
+    assert_eq!(upload(route, Some(&alex), TEXT, &half).await.status, 200);
     // as the app sees it: the job is there and ends as failed, with words
     let over = upload(route, Some(&alex), ASYNC, &wav(20.0)).await;
     assert_eq!(over.status, 202, "{}", over.text());
@@ -365,19 +387,32 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
     assert_eq!(failed.state, JobState::Failed);
     let error = failed.error.unwrap();
     assert_eq!(error.code, ErrorCode::RateLimited);
-    assert!(error.message.contains("1 min per day"), "{}", error.message);
+    assert!(error.message.contains("3 min per day"), "{}", error.message);
+    // that attempt used the day up: the next upload ends when it arrives
+    let late = upload(route, Some(&alex), ASYNC, &short).await;
+    assert_eq!(late.status, 202, "{}", late.text());
+    let late: Job = serde_json::from_slice(&late.body).unwrap();
+    assert_eq!(late.state, JobState::Failed);
     // the day is each tester's own, and appreview has no such limit
     assert_eq!(upload(route, Some(&sam), TEXT, &half).await.status, 200);
     for _ in 0..3 {
         assert_eq!(upload(route, Some(REVIEW), TEXT, &half).await.status, 200);
     }
-    // the count on disk: client ids and milliseconds
-    let usage: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(r.data().join("usage.json")).unwrap()).unwrap();
-    let usage = usage.as_object().unwrap();
-    assert_eq!(usage.len(), 2, "{usage:?}");
-    let alex_id = usage.keys().find(|k| k.starts_with("alex.")).unwrap();
-    assert_eq!(usage[alex_id]["ms"], 51_350);
+    assert_eq!(upload(route, Some(REVIEW), TEXT, &long).await.status, 200);
+    // the count on disk (written beside the requests): client ids and
+    // milliseconds
+    let on_disk = || -> Option<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(r.data().join("usage.json")).ok()?).ok()
+    };
+    let alexs = |usage: &serde_json::Value| -> Option<u64> {
+        let (_, spent) = usage.as_object()?.iter().find(|(k, _)| k.starts_with("alex."))?;
+        spent["ms"].as_u64()
+    };
+    until("alex's day is on disk", || {
+        on_disk().is_some_and(|u| alexs(&u) == Some(180_000))
+    })
+    .await;
+    assert_eq!(on_disk().unwrap().as_object().unwrap().len(), 2);
 
     // retention: a tester's results go soon after the job ended (here 1 s)
     let last: Job = serde_json::from_slice(&upload(route, Some(&sam), ASYNC, &short).await.body).unwrap();
@@ -454,6 +489,42 @@ async fn a_revoked_tester_is_out_and_the_others_stay() {
     let config = std::fs::read_to_string(&r.config).unwrap();
     assert!(config.contains("client = \"appreview\"") && !config.contains("alex"));
     assert_logs_hold_no_content(&[&alex, &alex2, &sam, REVIEW]);
+}
+
+/// Two commands at once each read the table, change it and write it. With
+/// the lock none of them writes over what another just wrote: no `add` is
+/// lost, and no `add` brings back whom a `revoke` took out meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_at_once_do_not_undo_each_other() {
+    let r = Review::start().await;
+    r.add("gone");
+    let config = r.config.clone();
+    let run = move |args: Vec<String>| {
+        let config = config.clone();
+        std::thread::spawn(move || {
+            Command::new(env!("CARGO_BIN_EXE_nurvoice-server"))
+                .arg("--config")
+                .arg(&config)
+                .arg("tester")
+                .args(&args)
+                .output()
+                .unwrap()
+        })
+    };
+    let mut running: Vec<_> = (0..8)
+        .map(|i| run(vec!["add".into(), format!("tester{i}")]))
+        .collect();
+    running.insert(4, run(vec!["revoke".into(), "gone".into()]));
+    for c in running {
+        let out = c.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let table = nurvoice_server::testers::TesterTable::load(&r.data().join("testers.toml")).unwrap();
+    let mut names: Vec<&str> = table.testers().iter().map(|t| t.name.as_str()).collect();
+    names.sort_unstable();
+    let expected: Vec<String> = (0..8).map(|i| format!("tester{i}")).collect();
+    assert_eq!(names, expected);
+    assert_eq!(table.revoked().len(), 1);
 }
 
 /// A tester is an own client. Next to an archive, a cache or a router it

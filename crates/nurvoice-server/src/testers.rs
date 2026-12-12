@@ -111,6 +111,36 @@ pub fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Holds the table for one command, from reading it to writing it. Two
+/// commands at once would each write what they read: an `add` could bring
+/// back a tester a `revoke` just took out.
+#[derive(Debug)]
+pub struct TableLock(#[allow(dead_code)] std::fs::File);
+
+/// Takes the lock of the table at `table` (a file next to it), waiting for
+/// another command that holds it. Released when the value is dropped.
+pub fn lock(table: &Path) -> Result<TableLock> {
+    let mut path = table.as_os_str().to_owned();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(TableLock(file))
+}
+
 impl TesterTable {
     /// Reads the table at `path`; a missing file is an empty table.
     pub fn load(path: &Path) -> Result<Self> {
@@ -303,6 +333,36 @@ mod tests {
         t.save(20 + REMEMBER_REVOKED_SECS).unwrap();
         assert!(table(dir.path()).revoked().is_empty());
         assert_eq!(table(dir.path()).testers().len(), 3);
+    }
+
+    #[test]
+    fn one_command_at_a_time_has_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("testers.toml");
+        let held = lock(&path).unwrap();
+        // another command (its own open file) has to wait
+        let other = std::fs::File::open(dir.path().join("testers.toml.lock")).unwrap();
+        assert!(other.try_lock().is_err());
+        drop(held);
+        other.try_lock().unwrap();
+        drop(other);
+
+        // read, change and write under the lock: none of many is lost
+        let adds: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let _lock = lock(&path).unwrap();
+                    let mut t = TesterTable::load(&path).unwrap();
+                    t.add(&format!("tester{i}"), &[], 1).unwrap();
+                    t.save(1).unwrap();
+                })
+            })
+            .collect();
+        for a in adds {
+            a.join().unwrap();
+        }
+        assert_eq!(table(dir.path()).testers().len(), 16);
     }
 
     #[test]

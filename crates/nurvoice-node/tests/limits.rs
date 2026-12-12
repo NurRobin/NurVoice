@@ -218,7 +218,7 @@ impl Transcriber for Metered {
 async fn an_engine_that_knows_the_length_refuses_before_it_transcribes() {
     let n = Node::builder(config())
         .tokens(guests(ClientLimits {
-            max_audio_secs_per_day: Some(10),
+            max_audio_secs_per_day: Some(600),
             ..Default::default()
         }))
         .transcriber(Arc::new(Metered))
@@ -226,15 +226,19 @@ async fn an_engine_that_knows_the_length_refuses_before_it_transcribes() {
     let send = |fields: &'static [(&'static str, &'static str)], a: &'static [u8]| {
         call(&n, From::Net(Some(ALEX)), upload(fields, a))
     };
-    assert_eq!(send(&[], b"123456").await.status, StatusCode::OK);
-    // six of ten seconds are used: five more do not fit and count nothing
-    let r = send(&[], b"12345").await;
+    static FIVE_MINUTES: [u8; 300] = [b'a'; 300];
+    static A_SECOND_MORE: [u8; 301] = [b'a'; 301];
+    static TWO_MINUTES: [u8; 120] = [b'a'; 120];
+    assert_eq!(send(&[], &FIVE_MINUTES).await.status, StatusCode::OK);
+    // five of ten minutes are used: a second more than the rest does not
+    // fit, and the attempt counts as a minute
+    let r = send(&[], &A_SECOND_MORE).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
     assert_eq!(r.json()["error"]["code"], "rate_limited");
-    assert_eq!(send(&[], b"12").await.status, StatusCode::OK);
+    assert_eq!(send(&[], &TWO_MINUTES).await.status, StatusCode::OK);
     // counted audio stays counted when the job fails afterwards: ending a
     // job late is no way around the limit
-    let r = send(&[("prompt", "break")], b"12").await;
+    let r = send(&[("prompt", "break")], &TWO_MINUTES).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
     // now the day is used up: the next job does not reach the engine
     let r = send(&[("async", "true")], b"1").await;
@@ -274,6 +278,66 @@ async fn refused_jobs_cost_the_other_clients_nothing() {
         serde_json::from_slice(&call(&n, From::Net(Some(ALEX)), get("/v1/jobs")).await.body).unwrap();
     let failed = mine.iter().filter(|j| j.state == JobState::Failed).count();
     assert_eq!((mine.len(), failed), (5, 4), "the done one and the last four refused");
+}
+
+/// A limited client's finished jobs have places of their own: however many
+/// small jobs it runs, the results the others have not fetched yet stay.
+#[tokio::test]
+async fn many_jobs_of_a_limited_client_push_nobody_elses_result_out() {
+    let mut cfg = config();
+    cfg.keep_finished = 3;
+    let n = Node::builder(cfg)
+        .tokens(guests(ClientLimits {
+            max_active_jobs: Some(2),
+            ..Default::default()
+        }))
+        .transcriber(Arc::new(Fake::default()))
+        .build();
+    let own = job(&call(&n, From::Net(Some(OWN)), upload(&[("async", "true")], b"mine")).await);
+    n.wait(&own.id).await.unwrap();
+    for _ in 0..40 {
+        let r = call(&n, From::Net(Some(ALEX)), upload(&[], b"tiny")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let kept = n.job(&own.id).unwrap();
+    assert_eq!(kept.result.unwrap().text, "mine", "still there to be fetched");
+    let alexs: Vec<Job> =
+        serde_json::from_slice(&call(&n, From::Net(Some(ALEX)), get("/v1/jobs")).await.body).unwrap();
+    assert_eq!(alexs.len(), 16, "its own places, the oldest go first");
+    // and the node's own places still turn over among the unlimited
+    for _ in 0..4 {
+        call(&n, From::Net(Some(OWN)), upload(&[], b"more")).await;
+    }
+    assert!(n.job(&own.id).is_err());
+}
+
+/// A token store that knows its one client for the first look only: the
+/// pairing ends while the upload is on its way.
+struct RemovedMeanwhile {
+    looks: std::sync::atomic::AtomicUsize,
+}
+
+impl nurvoice_node::TokenStore for RemovedMeanwhile {
+    fn authenticate(&self, _token: &str) -> Option<ClientInfo> {
+        let first = self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        first.then(|| ClientInfo::own("alex"))
+    }
+}
+
+#[tokio::test]
+async fn a_pairing_removed_during_the_upload_leaves_no_job() {
+    let (fake, _gate) = Fake::gated();
+    let n = Node::builder(config())
+        .tokens(Arc::new(RemovedMeanwhile {
+            looks: Default::default(),
+        }))
+        .transcriber(fake.clone())
+        .build();
+    let r = call(&n, From::Net(Some(ALEX)), upload(&[("async", "true")], b"late")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "invalid_token");
+    let all = call(&n, From::Local, get("/v1/jobs")).await.json();
+    assert_eq!(all, serde_json::json!([]), "nothing runs for a client that is gone");
 }
 
 #[tokio::test(start_paused = true)]

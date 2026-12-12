@@ -430,6 +430,11 @@ impl Node {
         self.shared.queue.cancel(id, &Caller::Local)
     }
 
+    /// Takes a job out as if it had never been queued.
+    pub(crate) fn drop_job(&self, id: &JobId) {
+        self.shared.queue.forget_job(id);
+    }
+
     /// The daemon records or transcribes a hotkey dictation outside the
     /// queue: no job starts meanwhile, and jobs of the preemptible classes
     /// yield. Report `false` when it is done.
@@ -756,10 +761,18 @@ async fn transcriptions(
         req.job_id = Some(key);
     }
     caller.restrict(&mut req)?;
-    // the upload took its time: a pairing removed meanwhile gets no job
-    s.still_paired(&caller, &headers)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
-    let (job, _) = s.queue.submit(sub)?;
+    let (job, new) = s.queue.submit(sub)?;
+    // The upload took its time; the pairing may have been removed since
+    // the token was looked at. Looked up once more with the job in the
+    // queue: a removal before this moment is found here, one after it
+    // finds the job and ends it.
+    if let Err(gone) = s.still_paired(&caller, &headers) {
+        if new {
+            s.queue.forget_job(&job.id);
+        }
+        return Err(gone);
+    }
     if req.r#async {
         let mut resp = (StatusCode::ACCEPTED, Json(&job)).into_response();
         let h = resp.headers_mut();

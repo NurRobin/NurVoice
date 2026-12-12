@@ -257,10 +257,21 @@ impl AsrWorker {
     ) -> Result<TranscriptionVerbose, ApiError> {
         let bytes = job.audio.bytes.clone();
         let ffmpeg = self.cfg.ffmpeg.clone();
-        let samples =
-            tokio::task::spawn_blocking(move || decode::to_16k_mono(&bytes, ffmpeg.as_deref()))
-                .await
-                .map_err(|e| ApiError::new(ErrorCode::Internal, format!("decoding: {e}")))??;
+        // A few megabytes can hold hours, and hours decoded are more than
+        // the process may hold: a client with a daily limit is decoded no
+        // further than what is left of its day.
+        let (max, daily) = sample_budget(job.audio_left_ms());
+        let decoded = tokio::task::spawn_blocking(move || {
+            decode::to_16k_mono_within(&bytes, ffmpeg.as_deref(), max)
+        })
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("decoding: {e}")))?;
+        let samples = match decoded {
+            Err(e) if daily && e.code == ErrorCode::PayloadTooLarge => {
+                return Err(job.audio_refused().unwrap_or(e));
+            }
+            other => other?,
+        };
         if samples.is_empty() {
             return Err(
                 ApiError::new(ErrorCode::BadRequest, "the upload holds no audio")
@@ -397,6 +408,17 @@ impl AsrWorker {
     }
 }
 
+/// How many samples to decode at most for a job whose client has `left_ms`
+/// of its day left (`None`: no daily limit), and whether that is less than
+/// the longest audio taken anyway ([`decode::MAX_SAMPLES`]).
+fn sample_budget(left_ms: Option<u64>) -> (usize, bool) {
+    let per_ms = u64::from(decode::RATE / 1000);
+    match left_ms.map(|ms| ms.saturating_mul(per_ms)) {
+        Some(left) if left < decode::MAX_SAMPLES as u64 => (left as usize, true),
+        _ => (decode::MAX_SAMPLES, false),
+    }
+}
+
 /// One transcription over the child's pipes. An `Err` means the child is
 /// unusable (it died or spoke nonsense).
 fn converse(proc: &mut Proc, params: AsrParams, samples: Vec<f32>) -> anyhow::Result<Response> {
@@ -474,6 +496,39 @@ mod tests {
             admitted: None,
             gate: Gate::default(),
         }
+    }
+
+    #[test]
+    fn a_daily_limit_bounds_what_is_decoded() {
+        // no daily limit, or more left than any upload may hold
+        assert_eq!(sample_budget(None), (decode::MAX_SAMPLES, false));
+        assert_eq!(sample_budget(Some(u64::MAX)), (decode::MAX_SAMPLES, false));
+        assert_eq!(sample_budget(Some(7 * 3600 * 1000)), (decode::MAX_SAMPLES, false));
+        // an hour left: 16000 samples a second, not the 1.4 GB of six hours
+        assert_eq!(sample_budget(Some(3600 * 1000)), (57_600_000, true));
+        assert_eq!(sample_budget(Some(1)), (16, true));
+        assert_eq!(sample_budget(Some(0)), (0, true));
+        // audio that is exactly what is left passes, a sample more does not
+        let wav = |frames: u32| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let spec = hound::WavSpec {
+                channels: 1,
+                sample_rate: decode::RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
+            for _ in 0..frames {
+                w.write_sample(0i16).unwrap();
+            }
+            w.finalize().unwrap();
+            out.into_inner()
+        };
+        let (max, daily) = sample_budget(Some(1000));
+        assert!(daily);
+        assert_eq!(decode::to_16k_mono_within(&wav(16_000), None, max).unwrap().len(), 16_000);
+        let e = decode::to_16k_mono_within(&wav(16_001), None, max).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PayloadTooLarge);
     }
 
     #[test]

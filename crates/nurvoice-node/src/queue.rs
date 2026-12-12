@@ -106,6 +106,11 @@ const REFUSED_KEEP: Duration = Duration::from_secs(60);
 /// Refused jobs kept per client: uploads that keep coming after the day
 /// is used up leave no pile behind.
 const REFUSED_KEPT: usize = 4;
+/// Finished jobs kept per client that has limits of its own. They are
+/// kept apart from [`State::finished`], which the other clients share: no
+/// number of small jobs pushes anyone else's result out before it was
+/// fetched.
+const LIMITED_KEPT: usize = 16;
 
 #[derive(Default)]
 struct State {
@@ -118,7 +123,9 @@ struct State {
     dictation_hold: bool,
     seq: u64,
     batch: u64,
-    /// Final jobs in the order they ended, for pruning.
+    /// Final jobs in the order they ended, for pruning. Without the jobs
+    /// of limited clients and the refused ones, which have places of
+    /// their own.
     finished: VecDeque<JobId>,
 }
 
@@ -148,6 +155,11 @@ pub(crate) struct Queue {
 }
 
 impl Entry {
+    /// The job of a client with limits of its own.
+    fn limited(&self) -> bool {
+        self.client.as_ref().is_some_and(|c| !c.limits.is_unlimited())
+    }
+
     fn mark(&mut self, reason: Reason) {
         let event = nurvoice_proto::timeline::Station::now(reason);
         self.job.timeline.push(event);
@@ -441,6 +453,11 @@ impl Queue {
         self.forget(|e| e.owner == owner);
     }
 
+    /// Takes one job out, whatever its state: a running one is cancelled.
+    pub(crate) fn forget_job(&self, id: &JobId) {
+        self.forget(|e| e.job.id == *id);
+    }
+
     pub(crate) fn forget_recording(&self, uid: Uid) {
         self.forget(|e| e.job.recording == Some(uid) || e.destination == Some(uid));
     }
@@ -586,8 +603,7 @@ impl Queue {
                 e.work = None;
                 e.tx.send_replace(JobState::Cancelled);
                 st.pending.remove(&key);
-                st.finished.push_back(*id);
-                self.expire_later(&st.jobs[id]);
+                self.keep_final(&mut st, *id);
             }
             JobState::Running => {
                 e.user_cancelled = true;
@@ -644,8 +660,37 @@ impl Queue {
         }
     }
 
+    /// Files the job `id`, which just became final. A client without
+    /// limits shares the node's `keep_finished` places; a limited client
+    /// has [`LIMITED_KEPT`] of its own and its oldest job goes first.
+    fn keep_final(self: &Arc<Self>, st: &mut State, id: JobId) {
+        let e = &st.jobs[&id];
+        if e.limited() {
+            let mut mine: Vec<(u64, u64, JobId)> = st
+                .jobs
+                .iter()
+                .filter(|(_, o)| o.job.state.is_final() && !o.refused && o.owner == e.owner)
+                .map(|(id, o)| (o.job.finished_ms.unwrap_or(0), o.seq, *id))
+                .collect();
+            mine.sort_unstable();
+            let drop = mine.len().saturating_sub(LIMITED_KEPT);
+            for (_, _, old) in mine.into_iter().take(drop) {
+                st.jobs.remove(&old);
+            }
+        } else {
+            st.finished.push_back(id);
+        }
+        if let Some(e) = st.jobs.get(&id) {
+            self.expire_later(e);
+        }
+    }
+
     fn prune(&self, st: &mut State) {
         let cutoff = now_ms().saturating_sub(self.keep_finished_ms);
+        // a limited client's jobs are not in `finished`; they age the same
+        st.jobs.retain(|_, e| {
+            !(e.limited() && e.job.state.is_final() && e.job.finished_ms.unwrap_or(0) < cutoff)
+        });
         while let Some(id) = st.finished.front().copied() {
             let old = st
                 .jobs
@@ -834,8 +879,7 @@ impl Queue {
             e.tx.send_replace(e.job.state);
             let ended =
                 (e.job.class != JobClass::Dictation).then(|| (e.job.clone(), e.client.clone()));
-            st.finished.push_back(id);
-            self.expire_later(&st.jobs[&id]);
+            self.keep_final(&mut st, id);
             ended
         };
         if let (Some((job, client)), Some(n)) = (ended, &self.notifier) {

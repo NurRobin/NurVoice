@@ -213,6 +213,23 @@ impl TranscribeJob {
         }
     }
 
+    /// How much audio the client may still send today, in milliseconds;
+    /// `None` for a client without a daily limit. An engine decodes no
+    /// further than this: a small upload can hold hours of audio, and
+    /// decoded they fill the memory long before [`Self::charge_audio`]
+    /// would refuse them. When the audio turns out longer, the job ends
+    /// with [`Self::audio_refused`].
+    pub fn audio_left_ms(&self) -> Option<u64> {
+        self.meter.as_ref()?.left_ms(crate::queue::now_ms())
+    }
+
+    /// The audio is longer than [`Self::audio_left_ms`]: counts the refused
+    /// attempt and returns the error the job ends with. `None` for a
+    /// client without a daily limit.
+    pub fn audio_refused(&self) -> Option<ApiError> {
+        Some(self.meter.as_ref()?.refuse(crate::queue::now_ms()))
+    }
+
     /// The submitting client if it is not one of the user's own devices.
     pub fn foreign_client(&self) -> Option<&ClientInfo> {
         self.client.as_ref().filter(|c| !c.own)

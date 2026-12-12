@@ -15,6 +15,10 @@ The name is yours to pick (`a-z`, `0-9`, `-`, `_`). It shows up in the server's 
 
 The command prints the pairing ticket as a link (`NURVOICE://PAIR/...`) and as a code (`NV1...`) and writes it as a QR picture. The ticket holds the token and is shown this once. The server keeps only the SHA-256 of the token, in `testers.toml` in its data volume; `server.toml` is not touched. The running server knows the tester from its next request on, without a restart.
 
+The ticket reaches your terminal through the output of a one-off container. The script runs that container without a log driver (`tester.compose.yaml`): journald or syslog, the default of Podman and of many Docker hosts, would otherwise keep the token in the host's log. If you run the command by hand with `docker compose run`, lay that file over `compose.yaml` the same way.
+
+With `sudo docker compose` or Podman set `COMPOSE`, for example `COMPOSE="sudo docker compose" ./tester.sh add alex`; for `podman-compose` also `ENGINE=podman`.
+
 ## Hand over the ticket
 
 1. Invite the person to the TestFlight build.
@@ -41,7 +45,7 @@ Tell them before they pair, in your own words:
 ./tester.sh list
 ```
 
-This removes that one tester; the other testers and the clients of `server.toml` are not touched. The token stops working with the next request. The script also sends the server SIGHUP, which ends the tester's jobs at once and forgets its results, push targets and the day's count. If the running container is older than the image, the script says so and skips the signal.
+This removes that one tester; the other testers and the clients of `server.toml` are not touched. The token stops working with the next request. The script also sends the server SIGHUP, which ends the tester's jobs at once and forgets its results, push targets and the day's count. Whenever it cannot send the signal (no running server, a container older than the image, an engine it cannot ask), it says so; the tester is out all the same, only a job of theirs that runs at that moment still runs to its end.
 
 The same name added again is a new client with a new token and inherits nothing.
 
@@ -53,14 +57,16 @@ All testers share the limits of `[testers]` in `server.toml` (see `server.exampl
 | --- | --- | --- |
 | `max_active_jobs` | 2 | `503 busy`: the app shows "PC busy" and sends again by itself; a bridge upload waits. |
 | `max_upload_mb` | 50 | `413 payload_too_large`: the app marks the recording as failed and shows the limit. |
-| `max_audio_minutes_per_day` | 60 | The job ends as failed with `rate_limited` and a message; "Try again" works from 00:00 UTC. |
+| `max_audio_minutes_per_day` | 60 | The job ends as failed with `rate_limited` and a message. From 00:00 UTC "Try again" works when the app reaches the node directly (app open); see below for the bridge. |
 | `keep_finished_secs` | 900 | Not a limit: a tester's result is forgotten this long after its job ended. |
 
-A job counts toward the day once its audio is decoded, however it ends; a job cancelled before it started does not. A tester's job never runs as urgent, whatever the app asks for. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
+A job counts toward the day once its audio is decoded, however it ends; a job cancelled before it started does not. A recording longer than what is left of the day is refused, is decoded no further than that rest, and the attempt counts as one minute. A tester's job never runs as urgent, whatever the app asks for.
+
+"Try again" keeps the job's id. Over the bridge the node runs an upload once per job id and remembers the id for 30 days (`bridge.done`), whether the job ended as done or failed. A retry that travels over the bridge is therefore not run again, also not on the next day. It runs only when the app sends it to the node directly (app open, node reachable over iroh); otherwise the tester records again. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
 
 ## What the node keeps
 
-In memory: the audio of a job until it ends, and a tester's result for `keep_finished_secs` after that. An Ogg/Opus upload is unpacked through a temporary file in `/tmp`, a memory file system in `compose.yaml`, and removed right after.
+In memory: the audio of a job until it ends, and a tester's result for `keep_finished_secs` after that, at most the last 16 per tester. An Ogg/Opus upload is unpacked through a temporary file in `/tmp`, a memory file system in `compose.yaml`, and removed right after.
 
 In the data volume, besides the node's keys:
 

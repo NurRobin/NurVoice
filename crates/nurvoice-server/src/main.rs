@@ -189,17 +189,11 @@ fn tester_limits(cfg: &Config) -> String {
     )
 }
 
-/// Writes the QR picture for the owner alone: it holds the token.
+/// Writes the QR picture for the owner alone: it holds the token. A file
+/// that is there is replaced, not written into, so it cannot keep wider
+/// rights, and a link at that place is not followed.
 fn write_qr(path: &Path, png: &[u8]) -> Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-        .and_then(|mut f| f.write_all(png))
+    nurvoice_net::keys::write_private(path, png)
         .with_context(|| format!("writing {}", path.display()))
 }
 
@@ -238,6 +232,8 @@ fn run_tester(cfg: &Config, cmd: TesterCmd) -> Result<()> {
              or a router a tester would reach more than its own transcriptions"
         );
     }
+    // from reading the table to writing it: a second command waits
+    let _lock = testers::lock(&cfg.testers_file())?;
     let mut table = TesterTable::load(&cfg.testers_file())?;
     let now = testers::unix_now();
     match cmd {
