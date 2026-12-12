@@ -748,6 +748,16 @@ impl StoreInner {
 }
 
 impl ArchiveHook for ArchiveStore {
+    fn on_purge(&self, forget: nurvoice_node::RecordingForgetter) {
+        let a = self.inner.archive.lock().unwrap_or_else(|p| p.into_inner());
+        *a.replica.on_purge.lock().unwrap_or_else(|p| p.into_inner()) = Some(forget);
+    }
+
+    fn destination(&self, job: &TranscribeJob) -> Option<Uid> {
+        let id = Uid::from_bytes(*job.id.as_bytes());
+        Some(crate::sync::job_uid(id, &format!("{}recording", job.uid_scope())))
+    }
+
     fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>> {
         let foreign = item.job.foreign_client();
         if foreign.is_some() && item.job.request.recording.is_some() {
@@ -1950,6 +1960,40 @@ mod tests {
     fn said(text: &str) -> TranscriptionVerbose {
         let t = Transcript { text: text.into(), segments: vec![], elapsed: Duration::ZERO };
         verbose(&t, "de", 0.1, "fake")
+    }
+
+    #[tokio::test]
+    async fn both_purge_paths_invalidate_the_live_job_cache() {
+        use nurvoice_node::{Caller, Submission};
+        struct Engine;
+        impl Transcriber for Engine {
+            fn transcribe<'a>(&'a self, _: &'a TranscribeJob, _: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+                Box::pin(async { Ok(said("sample")) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open(dir.path()).unwrap();
+        let node = Node::builder(NodeConfig::new(a.device(), "test", Roles::COMPUTE))
+            .archive(Arc::new(ArchiveStore::new(a.reopen().unwrap(), None)))
+            .transcriber(Arc::new(Engine)).build();
+        for remote in [false, true] {
+            let j = job(JobId::new(), None, true, None);
+            let (queued, _) = node.submit(Submission::from_caller(&Caller::Local, j.request, j.audio)).unwrap();
+            let done = node.wait(&queued.id).await.unwrap();
+            let uid = done.recording.unwrap();
+            assert!(!node.job(&done.id).unwrap().timeline.is_empty());
+            if remote {
+                let mut peer = nurvoice_sync::Replica::open(nurvoice_sync::MemoryStore::new()).unwrap();
+                peer.purge(uid, nurvoice_sync::now_ms()).unwrap();
+                let (ops, _) = peer.ops_since(&a.version_vector().unwrap(), None).unwrap();
+                let changed = crate::sync::lock(&a.replica).receive(ops, nurvoice_sync::now_ms()).unwrap().changed;
+                a.apply_remote(changed).unwrap();
+            } else {
+                Archive::open(dir.path()).unwrap().purge(a.id_of(uid).unwrap().unwrap()).unwrap();
+            }
+            assert!(a.id_of(uid).unwrap().is_none());
+            assert_eq!(node.job(&done.id).unwrap_err().code, ErrorCode::NotFound);
+        }
     }
 
     #[tokio::test]

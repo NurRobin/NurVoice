@@ -21,7 +21,7 @@ use futures_util::FutureExt;
 use nurvoice_proto::api::{
     ApiError, ErrorCode, Job, JobClass, JobId, JobState, TranscriptionRequest, TranscriptionVerbose,
 };
-use nurvoice_proto::sync::BlobHash;
+use nurvoice_proto::sync::{BlobHash, Uid};
 use tokio::sync::watch;
 
 use crate::auth::{Caller, ClientInfo, Owner, restrict_request};
@@ -81,6 +81,7 @@ struct Entry {
     seq: u64,
     owner: Owner,
     fingerprint: BlobHash,
+    destination: Option<Uid>,
     /// The work while the job is not final; dropped at the end so the
     /// audio does not stay in memory.
     work: Option<Arc<TranscribeJob>>,
@@ -177,6 +178,7 @@ impl Queue {
     pub(crate) fn submit(self: &Arc<Self>, mut sub: Submission) -> Result<(Job, bool), ApiError> {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
+        let own = sub.client.as_ref().is_none_or(|c| c.own);
         // not unwrap_or_default: JobId::default() is the nil UUID
         let id = match sub.request.job_id {
             Some(id) => id,
@@ -195,7 +197,7 @@ impl Queue {
                     .with_param("job_id"));
                 }
                 if !matches!(e.job.state, JobState::Failed | JobState::Cancelled) {
-                    return Ok((self.view(&st, e), false));
+                    return Ok((self.view(&st, e, own), false));
                 }
                 progress.resume(e.job.timeline.clone());
                 progress.mark(Reason::Retry);
@@ -246,7 +248,12 @@ impl Queue {
                 client: sub.client.clone(),
             };
             let (tx, _) = watch::channel(JobState::Queued);
+            let destination = job.recording.or_else(|| {
+                if !job.archive { return None; }
+                self.archive.as_ref()?.destination(&work)
+            });
             let entry = Entry {
+                destination,
                 job,
                 seq,
                 owner: sub.owner,
@@ -263,7 +270,7 @@ impl Queue {
             if sub.class == JobClass::Dictation {
                 self.preempt(&mut st);
             }
-            self.view(&st, &st.jobs[&id])
+            self.view(&st, &st.jobs[&id], own)
         };
         self.pump();
         Ok((job, true))
@@ -319,11 +326,24 @@ impl Queue {
     /// under the name next finds nothing of its predecessor.
     pub(crate) fn forget_owner(&self, client: &str) {
         let owner = Owner::Client(client.to_string());
+        self.forget(|e| e.owner == owner);
+    }
+
+    pub(crate) fn forget_recording(&self, uid: Uid, blobs: &[BlobHash]) {
+        self.forget(|e| {
+            e.job.recording == Some(uid) || e.destination == Some(uid)
+                // A phone can send the track before syncing its recording.
+                || (e.destination.is_none() && e.job.recording.is_none()
+                    && e.client.as_ref().is_some_and(|c| c.own) && blobs.contains(&e.fingerprint))
+        });
+    }
+
+    fn forget(&self, matches: impl Fn(&Entry) -> bool) {
         let mut st = self.lock();
         let ids: Vec<JobId> = st
             .jobs
             .iter()
-            .filter(|(_, e)| e.owner == owner)
+            .filter(|(_, e)| matches(e))
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
@@ -377,7 +397,7 @@ impl Queue {
     pub(crate) fn get(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
         let st = self.lock();
         match st.jobs.get(id) {
-            Some(e) if caller.may_access(&e.owner) => Ok(self.view(&st, e)),
+            Some(e) if caller.may_access(&e.owner) => Ok(self.view(&st, e, caller.own())),
             _ => Err(job_not_found()),
         }
     }
@@ -389,7 +409,7 @@ impl Queue {
             .jobs
             .values()
             .filter(|e| caller.may_access(&e.owner))
-            .map(|e| self.view(&st, e))
+            .map(|e| self.view(&st, e, caller.own()))
             .collect();
         jobs.sort_by_key(|j| (j.created_ms, j.id));
         jobs
@@ -437,7 +457,7 @@ impl Queue {
         {
             e.job.timeline.mark(Reason::Delivered);
         }
-        Ok(self.view(&st, &st.jobs[id]))
+        Ok(self.view(&st, &st.jobs[id], caller.own()))
     }
 
     /// Cancels a queued or running job; a final job is returned unchanged.
@@ -468,12 +488,15 @@ impl Queue {
             _ => {}
         }
         let e = &st.jobs[id];
-        Ok(self.view(&st, e))
+        Ok(self.view(&st, e, caller.own()))
     }
 
-    fn view(&self, st: &State, e: &Entry) -> Job {
+    fn view(&self, st: &State, e: &Entry, own: bool) -> Job {
         let mut j = e.job.clone();
-        if let Some(w) = &e.work {
+        // Bridge workers wait locally on behalf of the authenticated submitter.
+        if !own || e.client.as_ref().is_some_and(|c| !c.own) {
+            j.timeline = Default::default();
+        } else if let Some(w) = &e.work {
             j.timeline = w.progress.timeline();
         }
         match j.state {
@@ -615,6 +638,8 @@ impl Queue {
             let Some(e) = st.jobs.get_mut(&id) else {
                 return;
             };
+            // A purge may have freed this ID for an unrelated submission.
+            if !e.work.as_deref().is_some_and(|active| std::ptr::eq(work, active)) { return; }
             if e.preempted && !e.user_cancelled && res.is_err() {
                 // back to its old place; starts over when the dictation is done
                 e.preempted = false;

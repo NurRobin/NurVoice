@@ -529,7 +529,7 @@ fn zeichne_blatt(ui: &AppWindow, s: &State) {
     ui.set_d_tags_roh(r.tags.join(" ").into());
     // another recording drawn: an open tags field belonged to the last one
     thread_local!(static GEZEICHNET: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) });
-    if GEZEICHNET.with(|g| g.replace(r.id)) != r.id {
+    if GEZEICHNET.with(|g| g.replace(r.id)) != r.id || !ui.get_offen() {
         ui.set_d_tags_offen(false);
         ui.set_d_verlauf(ModelRc::default());
         ui.set_verlauf_nr(ui.get_verlauf_nr().wrapping_add(1));

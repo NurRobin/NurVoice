@@ -266,7 +266,9 @@ struct RJob {
 
 impl RJob {
     fn view(&self) -> Job {
-        self.job.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        let mut job = self.job.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if self.sender.foreign { job.timeline = Default::default(); }
+        job
     }
 
     /// Failed or cancelled: an upload with its id is a retry and replaces it.
@@ -879,7 +881,7 @@ impl Router {
                 Ok(j) => j,
                 Err(e) => return Follow::Retry(format!("node answered no job: {e}")),
             };
-            if !nj.timeline.is_empty() { job.update(|j| j.timeline.merge(&nj.timeline)); }
+            if !job.sender.foreign && !nj.timeline.is_empty() { job.update(|j| j.timeline.merge(&nj.timeline)); }
             match nj.state {
                 JobState::Done => {
                     return match nj.result {

@@ -288,10 +288,16 @@ impl NodeBuilder {
             &self.cfg,
             identity.clone(),
             transcriber,
-            self.archive,
+            self.archive.clone(),
             notifier,
             rt,
         ));
+        if let Some(archive) = self.archive {
+            let weak = Arc::downgrade(&queue);
+            archive.on_purge(Arc::new(move |uid, blobs| {
+                if let Some(queue) = weak.upgrade() { queue.forget_recording(uid, blobs); }
+            }));
+        }
         let shared = Arc::new(Shared {
             identity,
             tokens: self.tokens.unwrap_or_else(|| Arc::new(StaticTokens::new())),

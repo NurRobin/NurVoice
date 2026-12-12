@@ -289,10 +289,8 @@ impl Store {
                         // the row first, so the worker has an id; the Opus file is
                         // written while it transcribes, off the dictation's way
                         let tracks = vec![(source, samples)];
-                        match archive.reserve_recording(Kind::Snippet, 1, &tracks) {
+                        match archive.reserve_dictation(tracks[0].1.len(), stopped_ms) {
                             Ok(r) => {
-                                let start = stopped_ms.saturating_sub(tracks[0].1.len() as u64 * 1000 / RATE as u64);
-                                archive.stations(r.id, &[Station::at(Reason::Held, start), Station::at(Reason::Stopped, stopped_ms), Station::now(Reason::Queued)]);
                                 let samples = Some(tracks[0].1.clone());
                                 let _ = jobs.send(Job::Transcribe { id: r.id, samples, params, short: true, child: None });
                                 if let Err(e) = archive.add_tracks(&r, &tracks) {
@@ -537,6 +535,7 @@ fn paste_later(paster: Arc<Mutex<Box<dyn Paster>>>, keys: &'static [Key], events
 // ---------------------------------------------------------------- worker
 
 enum ActiveJob {
+    Dictation(Vec<Station>),
     Local(i64),
     Node(nurvoice_node::Progress),
 }
@@ -563,8 +562,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn mark(&self, reason: Reason) {
-        match &self.active {
+    fn mark(&mut self, reason: Reason) {
+        match &mut self.active {
+            Some(ActiveJob::Dictation(events)) => events.push(Station::now(reason)),
             Some(ActiveJob::Local(id)) => self.archive.stations(*id, &[Station::now(reason)]),
             Some(ActiveJob::Node(progress)) => progress.mark(reason),
             None => (),
@@ -650,6 +650,7 @@ impl Worker {
             };
             self.transcribing = false;
             self.active = match &job {
+                Job::Transcribe { short: true, .. } => Some(ActiveJob::Dictation(Vec::new())),
                 Job::Transcribe { id, .. } => Some(ActiveJob::Local(*id)),
                 Job::External(w) => Some(ActiveJob::Node(w.progress.clone())),
                 _ => None,
@@ -676,6 +677,10 @@ impl Worker {
                     }
                     let result = self.transcribe(id, samples, &params, short, child);
                     self.long_job.end();
+                    if let Some(ActiveJob::Dictation(events)) = &self.active {
+                        self.archive.stations(id, events);
+                        self.active = Some(ActiveJob::Local(id));
+                    }
                     if std::mem::take(&mut self.delivered) {
                         if let Err(e) = result {
                             log::error!("transcript of schnipsel {id} not stored: {e:#}");
@@ -829,9 +834,9 @@ impl Worker {
         let text = self.replacer.apply(&raw.text);
         if short {
             // the dictation waits for the text; the archive can have it a moment later
-            let done = Station::now(Reason::Done);
+            self.mark(Reason::Done);
             if self.events.send(Ev::JobDone { id, short, result: Ok(text.clone()) }).is_ok() {
-                self.archive.stations(id, &[done, Station::now(Reason::Delivered)]);
+                self.mark(Reason::Delivered);
             }
             self.delivered = true;
             // tests/e2e-dictation-once.sh widens the gap before the row is filed
@@ -2691,6 +2696,8 @@ mod tests {
         };
         assert_eq!(s.len(), 800, "the dictation goes on with its samples");
         let a = Archive::open(&dir).unwrap();
+        let reasons = |id| a.timeline(id).unwrap().events().iter().map(|s| s.reason).collect::<Vec<_>>();
+        assert_eq!(reasons(id), [Reason::Held, Reason::Stopped, Reason::Queued, Reason::Saved]);
         assert_eq!(a.kind(meeting).unwrap(), Kind::Meeting);
         assert_eq!(a.tracks(meeting).unwrap().len(), 2);
         assert_eq!(a.load_tracks(meeting).unwrap()[0].1.len(), RATE as usize * 2);

@@ -222,6 +222,9 @@ pub struct ArchiveItem<'a> {
     pub result: &'a TranscriptionVerbose,
 }
 
+/// A weak subscription: the archive must not keep its node alive.
+pub type RecordingForgetter = Arc<dyn Fn(Uid, &[BlobHash]) + Send + Sync>;
+
 /// Stores a finished job in the collection. Called only when the request
 /// asked for it (`archive=true`: audio and transcript as a new recording,
 /// tagged with the job's source; `recording=<uid>`: the transcript as a
@@ -231,6 +234,12 @@ pub struct ArchiveItem<'a> {
 /// A failing hook does not fail the job: the client still gets its text,
 /// with `recording` unset, and the error is logged.
 pub trait ArchiveHook: Send + Sync + 'static {
+    fn on_purge(&self, _forget: RecordingForgetter) {}
+
+    /// Deterministic destination of a new recording, before the worker starts.
+    /// Called under the queue lock: no I/O or callbacks.
+    fn destination(&self, _job: &TranscribeJob) -> Option<Uid> { None }
+
     fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>>;
 }
 

@@ -49,7 +49,7 @@ pub use auth::{
 };
 pub use backend::{
     ArchiveHook, ArchiveItem, Audio, BackendStatus, BoxFuture, CancelToken, Progress,
-    TranscribeJob, Transcriber,
+    RecordingForgetter, TranscribeJob, Transcriber,
 };
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;

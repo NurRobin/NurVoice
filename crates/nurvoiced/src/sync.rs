@@ -42,12 +42,21 @@ pub type SharedReplica = Arc<ReplicaCell>;
 /// The replica of one archive file and who wants to hear of local changes.
 pub struct ReplicaCell {
     rep: Mutex<Rep>,
+    pub(crate) on_purge: Mutex<Option<nurvoice_node::RecordingForgetter>>,
     /// Called after a local change went into the op log (not for ops from
     /// other devices): the peer sync's nudge.
     on_local: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ReplicaCell {
+    pub(crate) fn purged(&self, uid: Uid, files: &[(String, Option<BlobHash>)]) {
+        let forget = self.on_purge.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(forget) = forget {
+            let blobs: Vec<_> = files.iter().filter_map(|(_, hash)| *hash).collect();
+            forget(uid, &blobs);
+        }
+    }
+
     pub(crate) fn local_change(&self) {
         let f = self.on_local.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(f) = f {
@@ -89,7 +98,7 @@ pub(crate) fn replica_for(db_path: &Path) -> Result<SharedReplica> {
     // the archive rows are a view of the merged states: changes from peers
     // stay marked until they are in the rows
     let store = SqliteStore::open(&key).context("sync tables")?.tracking_projection();
-    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None) });
+    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None) });
     reg.push((key, Arc::downgrade(&r)));
     Ok(r)
 }
@@ -976,8 +985,12 @@ impl Archive {
     fn project(&self, rep: &mut Rep, uid: Uid, state: &RecordingState, evicted: &BTreeSet<BlobHash>) -> Result<Option<RemoteChange>> {
         let local: Option<i64> = self.id_of(uid)?;
         if state.is_purged() {
-            let Some(id) = local else { return Ok(None) };
+            let Some(id) = local else {
+                self.replica.purged(uid, &[]);
+                return Ok(None);
+            };
             let files = self.track_files(id)?;
+            self.replica.purged(uid, &files);
             // as a local delete: the note and its audio in the note folder go too
             let notes = crate::vault::own_files(self, id, true).unwrap_or_else(|e| {
                 log::warn!("note folder files of recording {id}: {e:#}");

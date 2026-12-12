@@ -583,17 +583,23 @@ impl Archive {
     }
 
     fn reserve(&self, kind: Kind, project_id: i64, samples: usize) -> Result<Reserved> {
-        self.reserve_as(crate::sync::new_uid(), kind, project_id, samples)
+        self.reserve_as(crate::sync::new_uid(), kind, project_id, samples, &[])
     }
 
-    fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize) -> Result<Reserved> {
+    pub(crate) fn reserve_dictation(&self, samples: usize, stopped_ms: u64) -> Result<Reserved> {
+        let start = stopped_ms.saturating_sub(samples as u64 * 1000 / RATE as u64);
+        let events = [Station::at(Reason::Held, start), Station::at(Reason::Stopped, stopped_ms), Station::now(Reason::Queued)];
+        self.reserve_as(crate::sync::new_uid(), Kind::Snippet, 1, samples, &events)
+    }
+
+    fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station]) -> Result<Reserved> {
         let created = now();
         let duration_ms = samples as i64 * 1000 / RATE as i64;
         let id = self.synced_insert(uid, |a| {
             a.db.execute(
-                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1)",
-                params![kind.as_str(), project_id, created, duration_ms, uid.to_string()],
+                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6)",
+                params![kind.as_str(), project_id, created, duration_ms, uid.to_string(), serde_json::to_string(events)?],
             )?;
             Ok(a.db.last_insert_rowid())
         }, |rep, now_ms, _| crate::sync::op_created(rep, uid, kind, created, duration_ms, now_ms))?;
@@ -673,7 +679,7 @@ impl Archive {
             return Ok((id, true));
         }
         let samples = tracks.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
-        let r = self.reserve_as(uid, kind, project_id, samples)?;
+        let r = self.reserve_as(uid, kind, project_id, samples, &[])?;
         let uids: Vec<Uid> = (0..tracks.len()).map(|i| crate::sync::job_uid(job, &format!("{scope}track{i}"))).collect();
         self.add_tracks_as(&r, tracks, Some(&uids))?;
         Ok((r.id, false))
@@ -1244,6 +1250,7 @@ impl Archive {
         if let Some(uid) = uid {
             crate::sync::ops_fail_in_test()?;
             rep.purge(uid, nurvoice_sync::now_ms())?;
+            self.replica.purged(uid, &files);
         }
         match self.db.execute("DELETE FROM recordings WHERE id = ?1", [id]) {
             Ok(1) => {}

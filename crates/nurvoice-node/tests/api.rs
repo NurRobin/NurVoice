@@ -615,6 +615,29 @@ async fn a_foreign_client_gets_only_its_share() {
 /// When a pairing ends, its jobs go with it: whoever is paired under the
 /// name next finds none of them, and a running one frees the engine.
 #[tokio::test]
+async fn only_own_devices_receive_stations_including_on_the_bridge() {
+    let n = node(Arc::new(Fake::default()));
+    for (token, visible) in [(FOREIGN, false), (OWN, true)] {
+        let send = || call(&n, From::Net(Some(token)), upload(&[("async", "true")], b"sample"));
+        let submitted = send().await;
+        let id = job(&submitted).id;
+        assert_eq!(submitted.json().get("timeline").is_some(), visible);
+        // The bridge uses the local wait on behalf of the submitting client.
+        let waited = n.wait(&id).await.unwrap();
+        assert_eq!(!waited.timeline.is_empty(), visible);
+        let path = format!("/v1/jobs/{id}");
+        for url in [path.clone(), format!("{path}/result")] {
+            let response = call(&n, From::Net(Some(token)), get(&url)).await;
+            assert_eq!(response.json().get("timeline").is_some(), visible);
+        }
+        let list = call(&n, From::Net(Some(token)), get("/v1/jobs")).await.json();
+        assert_eq!(list[0].get("timeline").is_some(), visible);
+        let replay = call(&n, From::Net(Some(token)), upload(&[("async", "true"), ("job_id", &id.to_string())], b"sample")).await;
+        assert_eq!(replay.json().get("timeline").is_some(), visible);
+    }
+}
+
+#[tokio::test]
 async fn a_forgotten_client_leaves_no_jobs() {
     let (fake, _gate) = Fake::gated();
     let n = Node::builder(config())
