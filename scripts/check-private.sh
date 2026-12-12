@@ -31,8 +31,9 @@ case "${1:-}" in
   '') ;;
   *) echo "usage: $0 [--cached | --tree REV]" >&2; exit 2 ;;
 esac
-# THIRD-PARTY-LICENSES.md is generated and names the authors of other projects
-exclude=(-- . ':!scripts/check-private.sh' ':!Cargo.lock' ':!**/Cargo.lock' ':!THIRD-PARTY-LICENSES.md')
+# THIRD-PARTY-LICENSES.md is generated and names the authors of other projects;
+# CLA.md has to name the legal entity the contributor grants rights to
+exclude=(-- . ':!scripts/check-private.sh' ':!Cargo.lock' ':!**/Cargo.lock' ':!THIRD-PARTY-LICENSES.md' ':!CLA.md')
 
 # generic, safe to publish: private IPv4 range of home routers, the shared
 # range overlay networks hand out (100.64.0.0/10), home paths other than the

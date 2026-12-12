@@ -8,7 +8,7 @@
 
 **English** · [Deutsch](README.de.md)
 
-[![Release](https://img.shields.io/github/v/release/NurRobin/NurVoice?style=flat-square&color=121212&label=release)](https://github.com/NurRobin/NurVoice/releases) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#install) [![Windows](https://img.shields.io/badge/windows-experimental-ff5500?style=flat-square)](#install) [![iPhone](https://img.shields.io/badge/iphone-build%20it%20yourself-121212?style=flat-square)](#iphone)
+[![Release](https://img.shields.io/github/v/release/NurRobin/NurVoice?style=flat-square&color=121212&label=release)](https://github.com/NurRobin/NurVoice/releases) [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#install) [![Windows](https://img.shields.io/badge/windows-experimental-ff5500?style=flat-square)](#install) [![iPhone](https://img.shields.io/badge/iphone-build%20it%20yourself-121212?style=flat-square)](#iphone)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
@@ -25,7 +25,7 @@
 - Works in any app, Wayland and X11
 - Keeps every recording, searchable
 - iPhone records, your PC transcribes
-- No account, no telemetry, GPL
+- No account, no telemetry, AGPL
 
 ## How it works
 
@@ -123,7 +123,7 @@ Everything the phone talks to can run on your own machines. Both parts are optio
 - **Headless server** (`nurvoice-server`): the PC's transcription service for a machine without a desktop, such as a home server or a container. Roles: *worker* transcribes, *router* is one address for all clients and hands each job to whichever node is free, *cache* keeps sync data until every device has it. Docker and systemd files: [deploy/server](deploy/server).
 - **NurVoice Connect** (`nurvoice-connect`): push wake-ups without content, an iroh relay, and an encrypted mailbox so the phone can upload in the background. It has no accounts and cannot read what it stores. Docker files and a VPS setup: [deploy/connect](deploy/connect).
 
-What each of them can see: [docs/security.md](docs/security.md).
+What each of them can see: [docs/security.md](docs/security.md). NurVoice is under the AGPL: whoever offers a modified NurVoice to others over a network must offer them its source.
 
 ## Install
 
@@ -264,7 +264,7 @@ Reports, translations, tests on other desktops (and on Windows) and code are wel
 
 ## License
 
-GPL-3.0-or-later ([LICENSE](LICENSE)). Fonts Archivo and Doto: SIL OFL. Compiled-in libraries: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+AGPL-3.0-or-later ([LICENSE](LICENSE)). Fonts Archivo and Doto: SIL OFL. Compiled-in libraries: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
 
 <details>
 <summary><b>Speech model licenses</b></summary>

@@ -14,6 +14,8 @@ What NurVoice can reach, where it trusts input, and the known weak spots. Writte
 | `nurvoice-connect` (optional, self-hosted) | a container user (uid 10001), read-only, no capabilities | the internet: phones and nodes; Apple's push service |
 | iPhone app | the iOS sandbox | paired nodes (home network, configured addresses, iroh), a Connect gateway |
 
+NurVoice is under the AGPL: whoever offers a modified NurVoice to others over a network must offer them its source.
+
 Nothing of NurVoice keeps running as root. Setting up keyboard access once runs a helper as root through `pkexec` (Linux): it installs a udev rule and adds the user to the group `nurvoice`; the packages ship the same rule. A package's helper in `/usr/lib/nurvoice` is started as it is. An AppImage or a build from source has no file that only root can change, so the app hands `pkexec bash -s` the helper compiled into it on standard input and never starts a file from the home folder; `pkexec` and `bash` are taken from the system's folders, not from `PATH`.
 
 ## Trust boundaries

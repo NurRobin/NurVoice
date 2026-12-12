@@ -8,7 +8,7 @@
 
 [English](README.md) · **Deutsch**
 
-[![Release](https://img.shields.io/github/v/release/NurRobin/NurVoice?style=flat-square&color=121212&label=release)](https://github.com/NurRobin/NurVoice/releases) [![Lizenz: GPL-3.0-or-later](https://img.shields.io/badge/lizenz-GPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#installieren) [![Windows](https://img.shields.io/badge/windows-experimentell-ff5500?style=flat-square)](#installieren) [![iPhone](https://img.shields.io/badge/iphone-selbst%20bauen-121212?style=flat-square)](#iphone)
+[![Release](https://img.shields.io/github/v/release/NurRobin/NurVoice?style=flat-square&color=121212&label=release)](https://github.com/NurRobin/NurVoice/releases) [![Lizenz: AGPL-3.0-or-later](https://img.shields.io/badge/lizenz-AGPL--3.0--or--later-121212?style=flat-square)](LICENSE) [![Linux](https://img.shields.io/badge/linux-KDE%20%C2%B7%20GNOME%20%C2%B7%20Wayland%20%C2%B7%20X11-121212?style=flat-square)](#installieren) [![Windows](https://img.shields.io/badge/windows-experimentell-ff5500?style=flat-square)](#installieren) [![iPhone](https://img.shields.io/badge/iphone-selbst%20bauen-121212?style=flat-square)](#iphone)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.webp" />
@@ -123,7 +123,7 @@ Alles, womit das Handy spricht, kann auf deinen eigenen Maschinen laufen. Beide 
 - **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server).
 - **NurVoice Connect** (`nurvoice-connect`): Weck-Pushes ohne Inhalt, ein iroh-Relay und ein verschlüsseltes Postfach, über das das Handy im Hintergrund hochladen kann. Es hat keine Konten und kann nicht lesen, was es speichert. Docker-Dateien und eine VPS-Einrichtung: [deploy/connect](deploy/connect).
 
-Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch).
+Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch). NurVoice steht unter der AGPL: Wer ein verändertes NurVoice anderen über ein Netzwerk anbietet, muss ihnen dessen Quelltext anbieten.
 
 ## Installieren
 
@@ -257,7 +257,7 @@ Fehlerberichte, Übersetzungen, Tests auf anderen Desktops (und unter Windows) u
 
 ## Lizenz
 
-GPL-3.0-or-later ([LICENSE](LICENSE)). Schriften Archivo und Doto: SIL OFL. Einkompilierte Bibliotheken: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
+AGPL-3.0-or-later ([LICENSE](LICENSE)). Schriften Archivo und Doto: SIL OFL. Einkompilierte Bibliotheken: [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md).
 
 <details>
 <summary><b>Lizenzen der Sprachmodelle</b></summary>

@@ -4,6 +4,10 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Changed
+
+- **License**: changed from GPL-3.0-or-later to AGPL-3.0-or-later; contributions now require the [CLA](CLA.md). Version 0.1.0 remains available under GPL-3.0-or-later.
+
 ### Fixed
 
 - **Desktop**: a long dictation is transcribed once; the queue no longer picked it up a second time in the moment between pasting the text and storing it, which cost a whole second transcription and left a second version.

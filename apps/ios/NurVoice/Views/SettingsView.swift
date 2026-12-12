@@ -888,7 +888,7 @@ struct LizenzenView: View {
     var body: some View {
         EinstellungsSeite(.lizenzen) {
             SeitenAbschnitt("app")
-            EZeile("nurvoice") { Wert(String(localized: "GPL 3.0 or later")) }
+            EZeile("nurvoice") { Wert(String(localized: "AGPL 3.0 or later")) }
             SeitenAbschnitt(String(localized: "libraries"))
             EZeile(String(localized: "rust libraries")) { Wert("THIRD-PARTY-LICENSES.md", mono: true) }
             SeitenAbschnitt(String(localized: "fonts"))

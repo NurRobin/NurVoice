@@ -80,4 +80,8 @@ See [Translating](README.md#translating).
 
 ## License
 
-By contributing you agree that your contribution is licensed under the GNU General Public License, version 3 or later, like the rest of NurVoice.
+NurVoice is licensed under the GNU Affero General Public License, version 3 or later ([LICENSE](LICENSE)). Version 0.1.0 remains available under the GPL, version 3 or later.
+
+## Contributor License Agreement
+
+Every contribution must satisfy the [CLA](CLA.md). You keep the copyright in your contribution and grant the company named in the CLA the right to use it, including under other licenses later (for example commercial ones). Checking the CLA box in the pull request template records your acceptance; there is no bot that can accept it for you, and a pull request from someone else without the box checked fails the `cla` check.

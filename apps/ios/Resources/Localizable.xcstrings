@@ -1109,12 +1109,12 @@
         }
       }
     },
-    "GPL 3.0 or later" : {
+    "AGPL 3.0 or later" : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "GPL 3.0 oder neuer"
+            "value" : "AGPL 3.0 oder neuer"
           }
         }
       }

@@ -1,0 +1,30 @@
+name: cla
+
+# A pull request from anyone but the repository owner or dependabot must have
+# the CLA box of the pull request template checked. Runs on pull_request (not
+# pull_request_target), reads only the event payload, needs no secrets.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  cla:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check the CLA declaration
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -eu
+          case "$PR_AUTHOR" in
+            "$REPO_OWNER"|"dependabot[bot]") exit 0 ;;
+          esac
+          if ! printf '%s\n' "$PR_BODY" | grep -Eq '^- \[[xX]\] I have read and agree to the .*Contributor License Agreement'; then
+            echo "Check the Contributor License Agreement box in the pull request description (see CLA.md)."
+            exit 1
+          fi
