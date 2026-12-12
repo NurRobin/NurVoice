@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nurvoice_base::audio::{Processing, Recording, fill_gap};
@@ -26,7 +26,7 @@ use nurvoice_base::dsp::DeviceChain;
 use nurvoice_base::meeting::AudioApp;
 use wasapi::{AudioClient, Direction, DeviceEnumerator, Role, SampleType, SessionState, StreamCategory, StreamMode, WaveFormat};
 
-use super::meeting_logic::{Session, desktop_capture, exe_name, form_factor_is_speaker, pick, process_loopback};
+use super::meeting_logic::{Session, desktop_capture, exe_name, form_factor_is_speaker, pick, process_loopback, resolve};
 
 /// Format asked of WASAPI; it converts (autoconvert) from what the device has.
 const RATE: usize = 48_000;
@@ -152,12 +152,12 @@ enum Kind {
     EchoCancelledMic { proc: Processing },
 }
 
-fn open(kind: &Kind) -> Result<(AudioClient, bool)> {
+fn open(kind: &Kind, app_pid: Option<u32>) -> Result<(AudioClient, bool)> {
     let format = WaveFormat::new(32, 32, SampleType::Float, RATE, CHANNELS as usize, None);
     let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
     match kind {
         Kind::App { exe } => {
-            let pid = pick(&sessions()?, exe).ok_or_else(|| anyhow!("{exe} plays no sound right now"))?;
+            let pid = app_pid.ok_or_else(|| anyhow!("{exe} plays no sound right now"))?;
             let mut client = AudioClient::new_application_loopback_client(pid, true)?;
             client.initialize_client(&format, Direction::Capture, mode, None)?;
             Ok((client, true))
@@ -190,15 +190,19 @@ fn run(kind: Kind, rec: Recording, stop: Arc<AtomicBool>, ready: mpsc::Sender<Re
         Kind::EchoCancelledMic { proc } => *proc,
         Kind::App { .. } | Kind::DesktopExceptSelf => Processing::default(),
     };
-    let setup = || -> Result<_> {
-        let (client, by_clock) = open(&kind)?;
+    let mut pid = match &kind {
+        Kind::App { exe } => sessions().ok().and_then(|s| pick(&s, exe)),
+        _ => None,
+    };
+    let setup = |pid| -> Result<_> {
+        let (client, by_clock) = open(&kind, pid)?;
         let event = client.set_get_eventhandle()?;
         let capture = client.get_audiocaptureclient()?;
         let chain = DeviceChain::new(RATE as u32, CHANNELS, proc)?;
         client.start_stream()?;
         Ok((client, event, capture, chain, by_clock))
     };
-    let (client, event, capture, mut chain, by_clock) = match setup() {
+    let first = match setup(pid) {
         Ok(v) => v,
         Err(e) => {
             let _ = ready.send(Err(format!("{e:#}")));
@@ -207,29 +211,61 @@ fn run(kind: Kind, rec: Recording, stop: Arc<AtomicBool>, ready: mpsc::Sender<Re
     };
     let _ = ready.send(Ok(()));
     let t0 = Instant::now();
+    let mut next_resolve = Instant::now() + Duration::from_secs(1);
+    let mut stream = Some(first);
     let mut bytes: VecDeque<u8> = VecDeque::new();
     let mut frame: Vec<f32> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        // a silent app sends no packets: wake now and then to see the stop flag
+        if let Kind::App { exe } = &kind
+            && Instant::now() >= next_resolve
+        {
+            next_resolve = Instant::now() + Duration::from_secs(1);
+            if let Ok(s) = sessions() {
+                let next = resolve(&s, exe, pid);
+                if next != pid {
+                    if let Some((client, ..)) = stream.take() {
+                        let _ = client.stop_stream();
+                    }
+                    bytes.clear();
+                    pid = next;
+                }
+                if stream.is_none() && pid.is_some() {
+                    stream = setup(pid).ok();
+                }
+            }
+        }
+        let Some((client, event, capture, chain, by_clock)) = stream.as_mut() else {
+            fill_gap(&mut rec.samples.lock().unwrap(), rec.drained.load(Ordering::Relaxed), t0.elapsed(), 0);
+            rec.level.store(0.0f32.to_bits(), Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
         if event.wait_for_event(200).is_err() {
             continue;
         }
         if capture.read_from_device_to_deque(&mut bytes).is_err() {
             log::warn!("gespräch capture: the stream ended");
+            let _ = client.stop_stream();
+            if matches!(kind, Kind::App { .. }) {
+                stream = None;
+                pid = None;
+                bytes.clear();
+                continue;
+            }
             break;
         }
         let whole = bytes.len() / 4 * 4;
         frame.clear();
         frame.extend(bytes.drain(..whole).collect::<Vec<u8>>().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
         let mut out = rec.samples.lock().unwrap();
-        if by_clock {
+        if *by_clock {
             let incoming = frame.len() / CHANNELS as usize * nurvoice_base::audio::RATE as usize / RATE;
             fill_gap(&mut out, rec.drained.load(Ordering::Relaxed), t0.elapsed(), incoming);
         }
         let peak = chain.push(&frame, &mut out);
         rec.level.store(peak.to_bits(), Ordering::Relaxed);
     }
-    let _ = client.stop_stream();
+    if let Some((client, ..)) = stream { let _ = client.stop_stream(); }
 }
 
 fn spawn(kind: Kind, rec: Recording) -> Result<Capture> {

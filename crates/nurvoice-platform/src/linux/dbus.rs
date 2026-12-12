@@ -11,6 +11,11 @@
 //!   busctl --user call ... Ping | ListMicrophones | GpuInfo | Shutdown
 //!   busctl --user --timeout=150 call ... AiTest ss '{"provider":"program",...}' ''   (config JSON, key or '')
 //!   busctl --user call ... AiModels ss '{"provider":"openai","url":"http://localhost:11434"}' ''
+//!   busctl --user call ... ListAudioApps | MeetingLevels | MeetingStop
+//!   busctl --user call ... MeetingDefaults s 'null'
+//!   busctl --user call ... MeetingStart sss '{"type":"desktop"}' '["Sam"]' 'null'
+//!   busctl --user call ... MeetingUpdate sss 'null' '[]' '"Alex"'
+//!   busctl --user call ... ForgetNames s 'null'
 //!   busctl --user call ... Resummarize x 7
 //!   busctl --user --timeout=60 call ... KeepAsNote x 7   (path of the note file)
 
@@ -49,6 +54,10 @@ fn json(v: &impl serde::Serialize) -> fdo::Result<String> {
 fn ai_args(config_json: &str, api_key: &str) -> fdo::Result<(AiConfig, Option<Secret>)> {
     let config = serde_json::from_str(config_json).map_err(|e| fdo::Error::InvalidArgs(format!("config: {e}")))?;
     Ok((config, (!api_key.is_empty()).then(|| Secret(api_key.to_string()))))
+}
+
+fn parse_arg<T: serde::de::DeserializeOwned>(s: &str) -> fdo::Result<T> {
+    serde_json::from_str(s).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))
 }
 
 fn unexpected(r: Response) -> fdo::Error {
@@ -160,6 +169,45 @@ impl Api {
             Response::Microphones(m) => json(&m),
             r => Err(unexpected(r)),
         }
+    }
+
+    /// Audio applications as JSON.
+    async fn list_audio_apps(&self) -> fdo::Result<String> {
+        match self.call(Request::ListAudioApps).await? {
+            Response::AudioApps(v) => json(&v),
+            r => Err(unexpected(r)),
+        }
+    }
+
+    /// Optional arguments are JSON values; use null to leave one unchanged.
+    async fn meeting_start(&self, source: &str, names: &str, me: &str) -> fdo::Result<()> {
+        self.done(Request::MeetingStart { source: parse_arg(source)?, names: parse_arg(names)?, me: parse_arg(me)? }).await
+    }
+
+    async fn meeting_update(&self, source: &str, names: &str, me: &str) -> fdo::Result<()> {
+        self.done(Request::MeetingUpdate { source: parse_arg(source)?, names: parse_arg(names)?, me: parse_arg(me)? }).await
+    }
+
+    async fn meeting_stop(&self) -> fdo::Result<()> {
+        self.done(Request::MeetingStop).await
+    }
+
+    async fn meeting_defaults(&self, source: &str) -> fdo::Result<String> {
+        match self.call(Request::MeetingDefaults { source: parse_arg(source)? }).await? {
+            Response::MeetingDefaults(v) => json(&v),
+            r => Err(unexpected(r)),
+        }
+    }
+
+    async fn meeting_levels(&self) -> fdo::Result<String> {
+        match self.call(Request::MeetingLevels).await? {
+            Response::MeetingLevels(v) => json(&v),
+            r => Err(unexpected(r)),
+        }
+    }
+
+    async fn forget_names(&self, source: &str) -> fdo::Result<()> {
+        self.done(Request::ForgetNames { source: parse_arg(source)? }).await
     }
 
     /// The watched GPU as JSON (name, vram_total_mb, vram_free_mb), or null.

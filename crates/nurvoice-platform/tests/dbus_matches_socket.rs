@@ -39,7 +39,11 @@ impl Handler for Fake {
                 text: Some("hallo welt".into()),
                 error: None,
             }),
-            Request::Status => Response::Status(StatusInfo { mic_test: true, gpu_idle_secs: Some(12), ..Default::default() }),
+            Request::Status => Response::Status(StatusInfo { mic_test: true, gpu_idle_secs: Some(12), meeting: Some(Box::new(Default::default())), ..Default::default() }),
+            Request::ListAudioApps => Response::AudioApps(vec![]),
+            Request::MeetingDefaults { .. } => Response::MeetingDefaults(Box::new(Default::default())),
+            Request::MeetingLevels => Response::MeetingLevels(Default::default()),
+            Request::MeetingStart { .. } | Request::MeetingUpdate { .. } | Request::MeetingStop | Request::ForgetNames { .. } => Response::Done,
             Request::ListMicrophones => Response::Microphones(vec![InputDevice { id: "alsa_input.x".into(), name: "X".into() }]),
             Request::GpuInfo => Response::Gpu(Some(GpuReport { name: "RTX".into(), vram_total_mb: 8192, vram_free_mb: None, vendor: Default::default(), asr_variants: vec![] })),
             Request::AiTest { config, .. } if config.url.contains("broken") => return Err(Error::failed("keine Verbindung zum Anbieter")),
@@ -63,13 +67,6 @@ impl Handler for Fake {
             | Request::Restore { .. }
             | Request::EmptyTrash
             | Request::Export { .. }
-            | Request::ListAudioApps
-            | Request::MeetingStart { .. }
-            | Request::MeetingUpdate { .. }
-            | Request::MeetingStop
-            | Request::MeetingLevels
-            | Request::MeetingDefaults { .. }
-            | Request::ForgetNames { .. }
             | Request::SetSpeakers { .. }
             | Request::Pair { .. }
             | Request::PairPeer { .. }
@@ -173,6 +170,13 @@ fn every_method_answers_the_same_on_both_ways() {
         ("MicTestStop", vec![], true, Request::MicTestStop),
         ("Status", vec![], true, Request::Status),
         ("ListMicrophones", vec![], true, Request::ListMicrophones),
+        ("ListAudioApps", vec![], true, Request::ListAudioApps),
+        ("MeetingDefaults", vec!["s", "null"], true, Request::MeetingDefaults { source: None }),
+        ("MeetingStart", vec!["sss", r#"{"type":"desktop"}"#, r#"["Sam"]"#, r#""Alex""#], false, Request::MeetingStart { source: Some(nurvoice_base::meeting::MeetingSource::Desktop), names: Some(vec!["Sam".into()]), me: Some("Alex".into()) }),
+        ("MeetingUpdate", vec!["sss", "null", "[]", "null"], false, Request::MeetingUpdate { source: None, names: Some(vec![]), me: None }),
+        ("MeetingLevels", vec![], true, Request::MeetingLevels),
+        ("MeetingStop", vec![], false, Request::MeetingStop),
+        ("ForgetNames", vec!["s", "null"], false, Request::ForgetNames { source: None }),
         ("GpuInfo", vec![], true, Request::GpuInfo),
         ("Shutdown", vec![], false, Request::Shutdown),
     ];
@@ -216,7 +220,8 @@ fn every_method_answers_the_same_on_both_ways() {
             client = Client::connect_to(&addr).unwrap();
         }
     }
-    assert_eq!(kinds.len(), 17, "every request type was compared");
+    assert_eq!(kinds.len(), 24, "every request type was compared");
+    assert!(busctl(&bus, "MeetingStart", &["sss", "invalid", "null", "null"], false).is_err());
     assert_eq!(client.ping().unwrap().pid, 42);
     remove_socket(&addr);
     let _ = std::fs::remove_dir_all(&dir);
