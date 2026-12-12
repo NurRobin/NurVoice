@@ -227,6 +227,7 @@ pub struct AbortSignal(Arc<Mutex<AbortState>>);
 struct AbortState {
     active: bool,
     requested: bool,
+    cancelled: bool,
     /// Set once the job's Transcribe is fully written, so Abort always follows it.
     pipe: Option<Pipe>,
 }
@@ -234,11 +235,21 @@ struct AbortState {
 impl AbortSignal {
     /// Returns whether a long job was running.
     pub fn request(&self) -> bool {
+        self.stop(false)
+    }
+
+    /// The caller left: unlike yielding to a dictation, this is final.
+    pub(crate) fn cancel(&self) -> bool {
+        self.stop(true)
+    }
+
+    fn stop(&self, cancelled: bool) -> bool {
         let mut s = self.0.lock().unwrap();
         if !s.active {
             return false;
         }
         s.requested = true;
+        s.cancelled |= cancelled;
         if let Some(p) = &s.pipe {
             send_abort(p);
         }
@@ -253,7 +264,11 @@ impl AbortSignal {
         *self.0.lock().unwrap() = AbortState::default();
     }
 
-    fn requested(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.0.lock().unwrap().cancelled
+    }
+
+    pub(crate) fn requested(&self) -> bool {
         self.0.lock().unwrap().requested
     }
 

@@ -78,9 +78,9 @@ mod linux {
     pub fn main() -> anyhow::Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         rt.block_on(async {
-            let conn = zbus::connection::Builder::session()?.build().await?;
+            let conn = zbus::connection::Builder::session().build().await?;
             conn.object_server().at(WATCHER_PATH, Watcher { conn: conn.clone().into() }).await?;
-            match conn.request_name_with_flags(WATCHER, RequestNameFlags::DoNotQueue.into()).await? {
+            match conn.request_name_with_flags(WATCHER, RequestNameFlags::DO_NOT_QUEUE).await? {
                 RequestNameReply::PrimaryOwner => {}
                 r => anyhow::bail!("{WATCHER} is taken ({r:?}): run this on a private bus (dbus-run-session)"),
             }

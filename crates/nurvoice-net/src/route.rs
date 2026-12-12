@@ -317,7 +317,9 @@ impl Selector {
             .iroh_bind
             .as_ref()
             .ok_or_else(|| Failure::Config("iroh is not enabled on this device".into()))?;
-        let p2p = bind().await.map_err(|e| Failure::Unreachable(e.to_string()))?;
+        let p2p = bind()
+            .await
+            .map_err(|e| Failure::Unreachable(e.to_string()))?;
         Ok(Client::new(Some(p2p)))
     }
 
@@ -434,10 +436,7 @@ impl Selector {
             .map_err(|e| Failure::Config(e.to_string()))?;
         let work = async {
             let client = self.client_for(kind).await?;
-            let resp = client
-                .send(route, req)
-                .await
-                .map_err(transport_failure)?;
+            let resp = client.send(route, req).await.map_err(transport_failure)?;
             let status = resp.status();
             let retry_header = resp
                 .headers()

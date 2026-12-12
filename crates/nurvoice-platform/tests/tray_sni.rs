@@ -19,7 +19,7 @@ use nurvoice_platform::tray::{TrayCommand, TrayView};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 use zbus::message::Header;
-use zbus::zvariant::{OwnedValue, Structure, Value};
+use zbus::{OwnedVariant, Structure, Variant};
 
 /// A bus with no service files: nothing can be activated on it.
 struct Bus {
@@ -98,11 +98,8 @@ impl Watcher {
 
 async fn watcher(address: &str, seen: UnboundedSender<(String, String)>) -> zbus::Connection {
     zbus::connection::Builder::address(address)
-        .unwrap()
         .name(WATCHER)
-        .unwrap()
         .serve_at(WATCHER_PATH, Watcher { seen })
-        .unwrap()
         .build()
         .await
         .expect("test watcher on the private bus")
@@ -114,18 +111,18 @@ fn status(f: impl FnOnce(&mut StatusInfo)) -> StatusInfo {
     s
 }
 
-async fn prop(conn: &zbus::Connection, dest: &str, path: &str, iface: &str, name: &str) -> OwnedValue {
+async fn prop(conn: &zbus::Connection, dest: &str, path: &str, iface: &str, name: &str) -> OwnedVariant {
     let reply = conn
         .call_method(Some(dest), path, Some("org.freedesktop.DBus.Properties"), "Get", &(iface, name))
         .await
         .unwrap_or_else(|e| panic!("Get {name}: {e}"));
-    reply.body().deserialize::<OwnedValue>().unwrap()
+    reply.body().deserialize::<OwnedVariant>().unwrap()
 }
 
 async fn tooltip(conn: &zbus::Connection, dest: &str) -> String {
     let v = prop(conn, dest, ITEM_PATH, "org.kde.StatusNotifierItem", "ToolTip").await;
-    let fields = Structure::try_from(Value::from(v)).unwrap().into_fields();
-    assert_eq!(fields[2], Value::from("NurVoice"));
+    let fields = Structure::try_from(Variant::from(v)).unwrap().into_fields();
+    assert_eq!(fields[2], Variant::from("NurVoice"));
     String::try_from(fields[3].try_clone().unwrap()).unwrap()
 }
 
@@ -145,14 +142,14 @@ async fn layout(conn: &zbus::Connection, dest: &str) -> (u32, Vec<(i32, String, 
         .call_method(Some(dest), MENU_PATH, Some("com.canonical.dbusmenu"), "GetLayout", &(0i32, -1i32, Vec::<String>::new()))
         .await
         .expect("GetLayout");
-    type Node = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+    type Node = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
     let (revision, (_id, _props, children)): (u32, Node) = reply.body().deserialize().unwrap();
     let items = children
         .into_iter()
         .map(|c| {
-            let f = Structure::try_from(Value::from(c)).unwrap().into_fields();
+            let f = Structure::try_from(Variant::from(c)).unwrap().into_fields();
             let id = i32::try_from(&f[0]).unwrap();
-            let props: HashMap<String, OwnedValue> = HashMap::try_from(f[1].try_clone().unwrap()).unwrap();
+            let props: HashMap<String, OwnedVariant> = HashMap::try_from(f[1].try_clone().unwrap()).unwrap();
             let s = |k: &str| props.get(k).map(|v| String::try_from(v.try_clone().unwrap()).unwrap()).unwrap_or_default();
             let enabled = props.get("enabled").is_none_or(|v| bool::try_from(v).unwrap());
             (id, s("label"), enabled, s("type"))
@@ -162,7 +159,7 @@ async fn layout(conn: &zbus::Connection, dest: &str) -> (u32, Vec<(i32, String, 
 }
 
 async fn click(conn: &zbus::Connection, dest: &str, id: i32) {
-    conn.call_method(Some(dest), MENU_PATH, Some("com.canonical.dbusmenu"), "Event", &(id, "clicked", Value::from(0i32), 0u32))
+    conn.call_method(Some(dest), MENU_PATH, Some("com.canonical.dbusmenu"), "Event", &(id, "clicked", Variant::from(0i32), 0u32))
         .await
         .expect("Event");
 }
@@ -194,7 +191,7 @@ fn the_symbol_registers_shows_its_state_and_answers_its_menu() {
     };
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let test = zbus::connection::Builder::address(bus.address.as_str()).unwrap().build().await.unwrap();
+        let test = zbus::connection::Builder::address(bus.address.as_str()).build().await.unwrap();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let cmd_tx = std::sync::Mutex::new(cmd_tx);
         let on_command = Arc::new(move |c: TrayCommand| {
@@ -232,7 +229,7 @@ fn the_symbol_registers_shows_its_state_and_answers_its_menu() {
         assert_eq!(items[3].3, "separator");
 
         // a recording: new icon, tooltip and status, each with its signal
-        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).build();
+        let rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal).build().unwrap();
         let mut stream = zbus::MessageStream::for_match_rule(rule, &test, None).await.unwrap();
         tray.set(TrayView::of(&status(|s| s.short_recording = true)));
         signal(&mut stream, "NewIcon").await;

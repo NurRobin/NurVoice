@@ -48,11 +48,11 @@ wayland-client = { version = "0.31", optional = true }
 serde = { version = "1", optional = true }
 serde_json = { version = "1", optional = true }
 # D-Bus adapter: tokio backend on a current-thread runtime, never async-io (its blocking pool wakes every 500 ms when idle)
-zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy", "service"], optional = true }
 tokio = { version = "1", features = ["rt", "net", "time", "sync"], optional = true }
 xkbcommon = { version = "0.9", optional = true }
 # the recording pill as an X11 window where the compositor has no layer shell
-x11rb = { version = "0.13", features = ["shape", "randr"], optional = true }
+x11rb = { version = "0.14", features = ["shape", "randr"], optional = true }
 
 # Windows and macOS: capture through cpal (WASAPI, CoreAudio, both with
 # loopback for the desktop sound)

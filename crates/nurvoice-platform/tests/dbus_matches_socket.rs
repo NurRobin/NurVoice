@@ -56,6 +56,7 @@ impl Handler for Fake {
             Request::SetTags { .. } | Request::ShowVersion { .. } | Request::SetVault { .. } => Response::Done,
             // socket only, no D-Bus method
             Request::Diagnose { .. }
+            | Request::TranscribeFile { .. }
             | Request::Delete { .. }
             | Request::DeleteAudio { .. }
             | Request::DeleteAll
