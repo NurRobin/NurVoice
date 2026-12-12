@@ -15,7 +15,7 @@
 //! mismatched client is deleted without running.
 
 use std::io::{BufReader, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -354,6 +354,7 @@ struct Shared {
     connect: Connect,
     mailbox: String,
     max_object: u64,
+    spool_dir: Option<PathBuf>,
     /// The gateway's key once an answer named it; a gateway from before
     /// mailbox owners were checked names none and wants no proof.
     gateway: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
@@ -378,6 +379,7 @@ impl BridgeWorker {
                 mailbox: bridge_mailbox(&key.public()),
                 // the sealed audio: a 16-byte tag per 1 MiB chunk, header and request
                 max_object: max_upload + max_upload / 1024 + (1 << 20),
+                spool_dir: None,
                 node,
                 key: Arc::new(key),
                 connect,
@@ -398,8 +400,16 @@ impl BridgeWorker {
 
     /// Keeps the finished jobs in `path` (next to the bridge key), so an
     /// upload object that comes back after a restart does not run again.
-    pub fn remember_in(self, path: &Path) -> Self {
+    /// Temporäre Downloads liegen im selben Verzeichnis, weil `/tmp` in
+    /// Containern ein kleines tmpfs sein kann.
+    pub fn remember_in(mut self, path: &Path) -> Self {
         *self.shared.done.lock().unwrap_or_else(|e| e.into_inner()) = Done::load(path);
+        self.shared.spool_dir = Some(
+            path.parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+        );
         self
     }
 
@@ -734,10 +744,14 @@ impl Shared {
             s => return Err(format!("download: {s}")),
         }
         let limit = usize::try_from(self.max_object).unwrap_or(usize::MAX);
-        let file = tokio::task::spawn_blocking(tempfile::tempfile)
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("temporary bridge file: {e}"))?;
+        let spool_dir = self.spool_dir.clone();
+        let file = tokio::task::spawn_blocking(move || match spool_dir {
+            Some(dir) => tempfile::tempfile_in(dir),
+            None => tempfile::tempfile(),
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("temporary bridge file: {e}"))?;
         let mut envelope = tokio::fs::File::from_std(file);
         copy_body(resp.into_body(), limit, &mut envelope).await?;
         let envelope = envelope.into_std().await;
