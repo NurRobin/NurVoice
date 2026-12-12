@@ -2,8 +2,8 @@
 # material (App Store Connect key, build keychain).
 #
 # Pull requests build without signing or secrets on a GitHub-hosted Mac.
-# TestFlight runs only in the private repository, on relevant pushes to
-# main, for version tags and by hand.
+# TestFlight runs on relevant pushes to main, for version tags and by hand,
+# never for pull requests.
 #
 # No runner is registered at this repository: a pull request could name it
 # in a workflow of its own. A broker on the Mac (macmini repo,
@@ -77,7 +77,7 @@ jobs:
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
 
   testflight:
-    if: github.event.repository.private && github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request'
     environment: testflight
     # dwl is the account that holds the team key and its development
     # certificate (Apple keeps one per key and Mac); nv-run-<id> is the
