@@ -238,10 +238,9 @@ impl PushService {
             return Err(handle_not_found().into());
         }
         let prefix = packet[..16].try_into().unwrap();
-        let key = self
-            .store
-            .legacy_key(prefix)?
-            .ok_or_else(handle_not_found)?;
+        // Also authenticate unknown prefixes so a miss doesn't skip AES-GCM.
+        let found = self.store.legacy_key(prefix)?;
+        let key = found.unwrap_or_default();
         let cipher = aead::LessSafeKey::new(
             aead::UnboundKey::new(&aead::AES_128_GCM, &key[16..]).expect("16-byte key"),
         );
@@ -252,7 +251,9 @@ impl PushService {
                 aead::Aad::from(b"NurVoice legacy unregister v1"),
                 &mut ciphertext,
             )
-            .map_err(|_| handle_not_found())?;
+            .ok()
+            .filter(|_| found.is_some())
+            .ok_or_else(handle_not_found)?;
         let handle =
             PushHandle(String::from_utf8(plaintext.to_vec()).map_err(|_| handle_not_found())?);
         if !valid_handle(&handle) || handle_key(&handle) != key || !self.store.remove(&key)? {
