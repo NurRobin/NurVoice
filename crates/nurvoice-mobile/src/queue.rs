@@ -208,12 +208,18 @@ pub fn apply_job(item: &mut QueueItem, job: &Job) -> QueueStage {
     item.blocked = None;
     let stage = match job.state {
         JobState::Queued => QueueStage::Waiting,
+        // The node owns the job before the GPU admits it.
+        JobState::Running if job.gpu_wait_reason.is_some() => QueueStage::Waiting,
         JobState::Running => QueueStage::Transcribing,
         JobState::Done => QueueStage::Transcribed,
         JobState::Failed => QueueStage::Failed,
         JobState::Cancelled => QueueStage::Cancelled,
     };
-    item.detail = job.error.as_ref().map(|e| e.message.clone());
+    item.detail = if stage == QueueStage::Waiting {
+        job.gpu_wait_reason.clone()
+    } else {
+        job.error.as_ref().map(|e| e.message.clone())
+    };
     item.stage = stage;
     stage
 }
@@ -253,6 +259,21 @@ mod tests {
             constrained: false,
             low_power,
         }
+    }
+
+    #[test]
+    fn gpu_wait_is_not_transcription_and_clears_on_admission() {
+        let mut it = item(100, false);
+        let mut job: Job = serde_json::from_value(serde_json::json!({
+            "id": nurvoice_proto::api::JobId::new(), "class": "own",
+            "state": "running", "created_ms": 1,
+            "gpu_wait_reason": "GPU busy: 72 % in the last 60 s"
+        })).unwrap();
+        assert_eq!(apply_job(&mut it, &job), QueueStage::Waiting);
+        assert_eq!(it.detail, job.gpu_wait_reason);
+        job.gpu_wait_reason = None;
+        assert_eq!(apply_job(&mut it, &job), QueueStage::Transcribing);
+        assert!(it.detail.is_none());
     }
 
     #[test]
