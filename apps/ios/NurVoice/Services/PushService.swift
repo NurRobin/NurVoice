@@ -10,6 +10,10 @@ import UIKit
 final class PushService {
     private let settings: () -> AppSettings
     private let update: (AppSettings) -> Void
+    private let attestation = PushAttestation(service: AppleAppAttest(), store: PushAttestKeychain(),
+                                              installation: PushAttestKeychain.installation())
+    private var registering = false
+    private var nextToken: String?
     /// Hands the handle (or nil: no pushes) and its gateway to the active
     /// node (`PUT /v1/push` through the core).
     var toNode: (String?, String?) async -> Void = { _, _ in }
@@ -25,7 +29,7 @@ final class PushService {
     /// the node may be a new one or may have lost it.
     func handOverToNode() async {
         let s = settings()
-        guard s.pushViaConnect, let handle = s.pushHandle else { return }
+        guard s.pushViaConnect, let handle = s.currentPushHandle else { return }
         await toNode(handle, s.effectiveConnectURL)
     }
 
@@ -43,39 +47,56 @@ final class PushService {
 
     /// From `application(_:didRegisterForRemoteNotificationsWithDeviceToken:)`.
     func didReceive(deviceToken: Data) async {
-        await register(token: hexString(deviceToken), channel: .device)
+        // Serialize callbacks through both Apple and Connect, keeping token rotations.
+        nextToken = hexString(deviceToken)
+        guard !registering else { return }
+        registering = true
+        defer { registering = false }
+        while let token = nextToken {
+            nextToken = nil
+            await register(token: token)
+        }
     }
 
-    private func register(token: String, channel: Connect.Channel) async {
-        var s = settings()
-        guard s.pushViaConnect, let base = s.effectiveConnectURL.flatMap(URL.init(string:)) else {
-            return
-        }
-        if channel == .device, s.pushToken == token, s.pushHandle != nil { return }
-        let body = Connect.Register(
-            platform: Self.platform,
-            channel: channel,
-            token: token,
-            topic: Bundle.main.bundleIdentifier ?? "",
-            previous: channel == .device ? s.pushHandle : nil
+    private func register(token: String) async {
+        let s = settings()
+        guard s.pushViaConnect, let gateway = s.effectiveConnectURL,
+              let base = URL(string: gateway) else { return }
+        let request = Connect.Register(
+            platform: Self.platform, channel: .device, token: token,
+            topic: Bundle.main.bundleIdentifier ?? "", previous: s.currentPushHandle
         )
+        func stillWanted() -> Bool {
+            let current = settings()
+            return current.pushViaConnect && current.effectiveConnectURL == gateway
+                && current.pushHandle == s.pushHandle
+        }
+        guard let body = await attestation.prepare(request, registeredToken: s.pushToken),
+              stillWanted() else { return }
         do {
             let req = try Connect.registerRequest(base: base, body: body)
             let (data, response) = try await URLSession.shared.data(for: req)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 403, APIErrorBody.parse(data)?.param == "attestation" {
+                    await attestation.rejected(body)
+                }
+                guard stillWanted() else { return }
                 onStand(.nichtAngemeldet(String(localized: "connect answers \(code)")))
                 return
             }
             let reg = try JSONDecoder().decode(Connect.Registered.self, from: data)
-            if channel == .device {
-                s.pushHandle = reg.handle
-                s.pushToken = token
-                update(s)
-                await toNode(reg.handle, s.effectiveConnectURL)
-            }
+            guard stillWanted() else { return }
+            var current = settings()
+            current.pushHandle = reg.handle
+            current.pushToken = token
+            current.pushGateway = gateway
+            update(current)
+            await attestation.registered(body)
+            await handOverToNode()
         } catch {
             // Push is optional: the result long poll and local notices still work.
+            guard stillWanted() else { return }
             onStand(.nichtAngemeldet(userMessage(error)))
         }
     }
@@ -83,14 +104,17 @@ final class PushService {
     /// Removes the registration (push turned off in the settings).
     func unregister() async {
         var s = settings()
-        guard let handle = s.pushHandle,
-              let base = s.effectiveConnectURL.flatMap(URL.init(string:)) else { return }
-        _ = try? await URLSession.shared.data(for: Connect.unregisterRequest(base: base, handle: handle))
-        await toNode(nil, nil)
+        guard !s.pushActive, let handle = s.pushHandle else { return }
+        let base = s.pushGateway.flatMap(URL.init(string:))
         s.pushHandle = nil
         s.pushToken = nil
+        s.pushGateway = nil
         update(s)
         onStand(.unbekannt)
+        await toNode(nil, nil)
+        if let base {
+            _ = try? await URLSession.shared.data(for: Connect.unregisterRequest(base: base, handle: handle))
+        }
     }
 
     /// Development builds get sandbox tokens.
@@ -122,30 +146,36 @@ enum PushStand: Equatable {
 /// handle can wake this phone and remove its registration.
 enum PushSecrets {
     private static let store = KeychainSecretStore(service: (Bundle.main.bundleIdentifier ?? "nurvoice") + ".push")
-    private static let handleKey = "handle"
-    private static let tokenKey = "token"
-
-    static func load() -> (handle: String, token: String?)? {
-        guard let h = (try? store.get(key: handleKey)).flatMap({ $0 }).flatMap({ String(data: $0, encoding: .utf8) }),
-              !h.isEmpty else { return nil }
-        let t = (try? store.get(key: tokenKey)).flatMap { $0 }.flatMap { String(data: $0, encoding: .utf8) }
-        return (h, t)
+    struct Registration: Codable {
+        let handle: String
+        let token: String?
+        let gateway: String?
     }
 
-    /// Whether the keychain holds what was asked for.
+    static func load() -> Registration? {
+        if let data = try? store.get(key: "registration") {
+            return try? JSONDecoder().decode(Registration.self, from: data)
+        }
+        // Older versions didn't record the issuing gateway. Request a new
+        // handle rather than disclosing the old one to a possibly new server.
+        guard let data = try? store.get(key: "handle"), let handle = String(data: data, encoding: .utf8),
+              !handle.isEmpty else { return nil }
+        let token = (try? store.get(key: "token")).flatMap { String(data: $0, encoding: .utf8) }
+        return Registration(handle: handle, token: token, gateway: nil)
+    }
+
+    /// Keep the handle and its issuing gateway in a single keychain update.
     @discardableResult
-    static func save(handle: String?, token: String?) -> Bool {
+    static func save(handle: String?, token: String?, gateway: String? = nil) -> Bool {
         do {
             if let handle {
-                try store.set(key: handleKey, value: Data(handle.utf8))
+                let record = Registration(handle: handle, token: token, gateway: gateway)
+                try store.set(key: "registration", value: JSONEncoder().encode(record))
             } else {
-                try store.delete(key: handleKey)
+                try store.delete(key: "registration")
             }
-            if let token {
-                try store.set(key: tokenKey, value: Data(token.utf8))
-            } else {
-                try store.delete(key: tokenKey)
-            }
+            try store.delete(key: "handle")
+            try store.delete(key: "token")
             return true
         } catch {
             return false

@@ -30,8 +30,7 @@ public enum Connect {
         public var topic: String
         /// The old handle when the token changed, so the handle stays.
         public var previous: String?
-        /// App Attest attestation, base64. The app sends none so far; a
-        /// gateway with `attest.mode = "required"` turns this app away.
+        /// Standard base64 of the App Attest CBOR object for this token and topic.
         public var attestation: String?
 
         public init(platform: Platform, channel: Channel, token: String, topic: String,
@@ -87,10 +86,11 @@ public struct APIErrorBody: Codable, Sendable, Equatable {
         public var message: String
         public var type: String?
         public var code: String?
+        public var param: String?
         public var retryAfterS: UInt32?
 
         enum CodingKeys: String, CodingKey {
-            case message, type, code
+            case message, type, code, param
             case retryAfterS = "retry_after_s"
         }
     }

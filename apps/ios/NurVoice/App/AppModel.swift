@@ -782,6 +782,7 @@ final class AppModel {
         } else if let kept = PushSecrets.load() {
             s.pushHandle = kept.handle
             s.pushToken = kept.token
+            s.pushGateway = kept.gateway
         }
         return (s, fromFile)
     }
@@ -963,8 +964,9 @@ final class AppModel {
 
     private func settingsChanged(from old: AppSettings) {
         Clock.style = settings.clock
-        if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken {
-            PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken)
+        if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken
+            || old.pushGateway != settings.pushGateway {
+            PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken, gateway: settings.pushGateway)
         }
         if settingsReadable {
             do {
