@@ -4,9 +4,10 @@ use nurvoice_base::asr_proto::Caps;
 use nurvoice_base::i18n::{tr, trf};
 use serde::{Deserialize, Serialize};
 
-/// Obergrenze für ein ONNX-Teilstück. Parakeet kann zwar längere Eingaben
-/// annehmen, überspringt darin aber ganze Sätze. Canary und Cohere sind
-/// ohnehin auf kurze Eingaben ausgelegt.
+/// Longest piece an ONNX engine gets at once. Parakeet accepts much longer
+/// input but silently drops whole sentences in it (68 s lost 4 of 10);
+/// Canary and Cohere were trained on pieces of 30 to 40 s and decode at most
+/// a few hundred tokens per piece. The child can only stop between pieces.
 const ONNX_MAX_SECS: u32 = 30;
 
 /// Parakeet TDT 0.6B v3 and Canary 1B v2 (the model cards on Hugging Face).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optionaler Modelltest: startet nur asr-bench und das gebaute ASR-Kind.
+# Optional model test: runs only asr-bench and the built ASR child, never the service.
 set -euo pipefail
 
 voice_dir=${NURVOICE_VOICE_DIR:-}

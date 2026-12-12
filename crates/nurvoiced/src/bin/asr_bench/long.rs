@@ -5,7 +5,7 @@ pub const MAX_WER_INCREASE: f64 = 0.02;
 
 pub struct Recording {
     pub samples: Vec<f32>,
-    /// Original Satznummern in der Reihenfolge der Aufnahme.
+    /// Index of each sentence, in the order they appear in the recording.
     pub order: Vec<usize>,
 }
 
@@ -21,8 +21,8 @@ impl Recording {
     pub fn minutes(audio: &[Vec<f32>]) -> Result<Self> {
         let mut recording = Self { samples: Vec::new(), order: Vec::new() };
         let pauses = [280, 740, 410, 1250, 530, 900];
-        // Unterschiedliche Pausen und Reihenfolgen verschieben die Schnittpunkte
-        // gegenüber dem einfachen Zusammenschnitt. Kein Satz wird abgeschnitten.
+        // varied pauses and order move the cut points away from those of the
+        // plain concatenation; no sentence is ever cut
         ensure!(!audio.is_empty(), "keine Clips für den Zusammenschnitt");
         while recording.samples.len() < 240 * RATE {
             let n = recording.order.len();
@@ -49,9 +49,9 @@ impl Recording {
     }
 }
 
-/// Wort-Ausrichtung für die Satzabdeckung: Eine kleine Gesamt-WER kann in
-/// einer langen Aufnahme trotzdem einen vollständig fehlenden Satz verbergen.
-/// Zählt Übereinstimmungen pro Referenzwort auf einem kürzesten Editierpfad.
+/// Word alignment for sentence coverage: a small overall WER can still hide a
+/// sentence that is missing completely from a long recording. Counts the
+/// matches per reference word along one shortest edit path.
 fn matched_words(reference: &[&str], hypothesis: &[String]) -> Vec<bool> {
     let mut distance = vec![vec![0; hypothesis.len() + 1]; reference.len() + 1];
     for (j, cell) in distance[0].iter_mut().enumerate() {
@@ -94,8 +94,8 @@ pub fn lost_sentences(order: &[usize], refs: &[Vec<String>], short_wer: &[f64], 
             let len = refs[i].len();
             let hits = matched[start..start + len].iter().filter(|&&hit| hit).count();
             start += len;
-            // Nur einzeln gut verstandene Sätze; ein paar zufällig passende
-            // Funktionswörter reichen nicht aus, um einen Satz als erkannt zu zählen.
+            // only sentences recognised well on their own count, and a few
+            // function words matching by chance do not make a sentence found
             short_wer[i] <= 0.25 && hits * 4 < len
         })
         .count()

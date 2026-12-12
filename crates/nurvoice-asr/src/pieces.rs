@@ -210,7 +210,7 @@ mod tests {
     fn pieces_are_joined_with_absolute_times() {
         let audio = vec![0.0f32; 90 * SEC];
         let ranges = [0..30 * SEC, 30 * SEC..50 * SEC, 50 * SEC..70 * SEC, 70 * SEC..90 * SEC];
-        // Das stumme Stück bleibt in der Zeitachse, erreicht aber nicht das Modell.
+        // the silent piece keeps its place on the time line but never reaches the engine
         let speech = scores(90.0, &[(30.0, 50.0)]);
         let mut calls = vec![];
         let raw = transcribe_pieces(&audio, &ranges, Some(&speech), &AtomicBool::new(false), |p| {
