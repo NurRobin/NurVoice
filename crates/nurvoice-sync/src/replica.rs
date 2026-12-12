@@ -1062,6 +1062,7 @@ impl<S: Store> Replica<S> {
         };
         let have = self.version_vector()?;
         Ok(SyncRequest {
+            timelines: Vec::new(),
             device: self.device(),
             tips: self.tips(&have, server_have)?,
             have,
@@ -1094,6 +1095,7 @@ impl<S: Store> Replica<S> {
         let (ops, more) = self.ops_since(&req.have, Some(limit))?;
         let have = self.version_vector()?;
         let resp = SyncResponse {
+            timeline_clock_ms: None,
             device: self.device(),
             tips: self.tips(&have, Some(&req.have))?,
             have,

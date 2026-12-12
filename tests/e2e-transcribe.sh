@@ -104,6 +104,10 @@ for _ in $(seq 100); do
 done
 grep -q 'summary-test summary' "$WORK/ai.log" || fail 'missing automatic AI summary'
 ctl transcripts 1 >"$WORK/versions.json"
+ctl timeline 1 >"$WORK/timeline.json"
+for station in queued loading transcribing done saved; do
+  [ "$(grep -c "timeline rec=1 station=$station at_ms=" "$WORK/daemon.log")" = 1 ] || fail "missing or duplicate station: $station"
+done
 python3 -I - "$WORK" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -117,6 +121,9 @@ assert segment['text'] == kept['text'] and 0 <= segment['start_ms'] < segment['e
 memo, = load('list')
 assert memo['kind'] == 'memo' and memo['status'] == 'done' and memo['text'] == kept['text'], memo
 assert memo['ai_status'] == 'done' and memo['summary']['overview'], memo
+events = load('timeline')
+assert [s['reason'] for s in events] == ['queued', 'loading', 'transcribing', 'done', 'saved'], events
+assert all(set(s) == {'at_ms', 'reason'} for s in events)
 version, = load('versions')
 assert version['segments'] == kept['segments'] and version['model'] == kept['model'] and version['params']['language'] == 'de', version
 track, = (root / 'data/audio').rglob('*.opus')

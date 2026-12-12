@@ -108,6 +108,8 @@ impl CancelToken {
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
 pub struct Progress {
+    timeline: Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
+    job: Option<JobId>,
     fraction: Arc<AtomicU32>,
     gpu_wait: Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -122,13 +124,43 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default() }
+        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default(), timeline: Arc::default(), job: None }
     }
     pub fn set_gpu_wait(&self, reason: Option<String>) {
         *self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()) = reason;
     }
     pub fn gpu_wait_reason(&self) -> Option<String> {
         self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    pub fn for_job(id: JobId) -> Self {
+        let mut progress = Self::new();
+        progress.job = Some(id);
+        progress
+    }
+    pub fn timeline(&self) -> nurvoice_proto::timeline::Timeline {
+        self.timeline.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn station(&self, station: nurvoice_proto::timeline::Station) {
+        let mut timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
+        let refresh = station.reason == nurvoice_proto::timeline::Reason::WaitingGpu
+            && timeline
+                .events()
+                .last()
+                .is_some_and(|last| last.reason == station.reason);
+        timeline.push(station);
+        drop(timeline);
+        if !refresh && let Some(id) = self.job {
+            log::info!(
+                "timeline job={id} station={station} at_ms={}",
+                station.at_ms
+            );
+        }
+    }
+    pub fn mark(&self, reason: nurvoice_proto::timeline::Reason) {
+        self.station(nurvoice_proto::timeline::Station::now(reason));
+    }
+    pub(crate) fn resume(&self, previous: nurvoice_proto::timeline::Timeline) {
+        *self.timeline.lock().unwrap_or_else(|e| e.into_inner()) = previous;
     }
     pub fn set(&self, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
@@ -176,7 +208,9 @@ impl TranscribeJob {
     /// a recording of the user. Every kind of node files the same job under
     /// the same uids.
     pub fn uid_scope(&self) -> String {
-        self.foreign_client().map(|c| format!("{}/", c.id)).unwrap_or_default()
+        self.foreign_client()
+            .map(|c| format!("{}/", c.id))
+            .unwrap_or_default()
     }
 }
 
@@ -214,6 +248,9 @@ pub struct ArchiveItem<'a> {
     pub result: &'a TranscriptionVerbose,
 }
 
+/// A weak subscription: the archive must not keep its node alive.
+pub type RecordingForgetter = Arc<dyn Fn(Uid) + Send + Sync>;
+
 /// Stores a finished job in the collection. Called only when the request
 /// asked for it (`archive=true`: audio and transcript as a new recording,
 /// tagged with the job's source; `recording=<uid>`: the transcript as a
@@ -223,6 +260,14 @@ pub struct ArchiveItem<'a> {
 /// A failing hook does not fail the job: the client still gets its text,
 /// with `recording` unset, and the error is logged.
 pub trait ArchiveHook: Send + Sync + 'static {
+    fn on_purge(&self, _forget: RecordingForgetter) {}
+
+    /// Deterministic destination of a new recording, before the worker starts.
+    /// Called under the queue lock: no I/O or callbacks.
+    fn destination(&self, _job: &TranscribeJob) -> Option<Uid> {
+        None
+    }
+
     fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>>;
 }
 

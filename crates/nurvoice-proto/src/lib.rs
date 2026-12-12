@@ -92,6 +92,7 @@ pub mod connect;
 pub mod endpoints;
 pub mod pairing;
 pub mod sync;
+pub mod timeline;
 
 /// Protocol generation. Bumped only for changes an older peer cannot ignore;
 /// reported in [`api::Health::protocol`] and in the ticket prefix.

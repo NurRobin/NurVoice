@@ -238,6 +238,9 @@ pub fn restrict_request(client: Option<&ClientInfo>, req: &mut TranscriptionRequ
     let Some(c) = client.filter(|c| !c.own) else {
         return Ok(());
     };
+    // A foreign token can submit audio but cannot bind a cache entry to
+    // a recording in the owner's collection.
+    req.phone_recording = None;
     if req.recording.is_some() {
         return Err(ApiError::new(ErrorCode::Forbidden, "only the user's own devices may add to a recording")
             .with_param(form::RECORDING));

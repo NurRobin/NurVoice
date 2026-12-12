@@ -199,6 +199,8 @@ fn log_text(lines: &[String], home: Option<&str>) -> String {
         }
     };
     for line in lines {
+        // Station history has its own explicit opt-in and preview.
+        if line.contains("timeline rec=") || line.contains("timeline job=") { continue; }
         // a line of the logger again: "[2026-… INFO  nurvoiced] …", in the journal after "nurvoiced[123]: "
         let logged = line.starts_with('[') || line.contains("]: [");
         if in_panic && !logged {
@@ -455,6 +457,12 @@ mod zip {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn log_bundle_does_not_bypass_the_timeline_opt_in() {
+        let logs = ["[INFO] timeline rec=1 station=loading", "[INFO] timeline job=2 station=done", "[INFO] ready"].map(str::to_string);
+        assert_eq!(super::log_text(&logs, None), "[INFO] ready\n");
+    }
+
     use super::*;
     use crate::replace::Rule;
 

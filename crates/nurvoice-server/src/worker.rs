@@ -124,7 +124,7 @@ impl Admission {
         self.probe.release();
     }
 
-    fn poll(&mut self, batch: u64) -> anyhow::Result<Option<(std::time::Instant, String)>> {
+    fn poll(&mut self, batch: u64) -> anyhow::Result<Option<(std::time::Instant, String, nurvoice_proto::timeline::Station)>> {
         if self.admitted == Some(batch) {
             return Ok(None);
         }
@@ -132,7 +132,8 @@ impl Admission {
             self.policy.check_capacity(sample)?;
         }
         if let Some(next) = self.gate.next {
-            return Ok(Some((next, self.gate.reason.clone().unwrap_or_default())));
+            let station = nurvoice_proto::timeline::Station::gpu_wait(self.gate.busy_pct, self.policy.window);
+            return Ok(Some((next, self.gate.reason.clone().unwrap_or_default(), station)));
         }
         self.admitted = Some(batch);
         self.pause();
@@ -233,11 +234,12 @@ impl AsrWorker {
             .await
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| ApiError::new(ErrorCode::ModelUnavailable, format!("GPU admission failed: {e}")))?;
-            let Some((next, reason)) = result else {
+            let Some((next, reason, station)) = result else {
                 job.progress.set_gpu_wait(None);
                 return Ok(());
             };
             job.progress.set_gpu_wait(Some(reason));
+            job.progress.station(station);
             tokio::select! {
                 _ = cancel.cancelled() => {
                     admission.lock().unwrap_or_else(|e| e.into_inner()).pause();
@@ -282,9 +284,11 @@ impl AsrWorker {
             tokio::task::spawn_blocking(move || old.end()).await
                 .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
         }
+        let cold = slot.is_none();
         let proc = match slot.take() {
             Some(p) => p,
             None => {
+                job.progress.mark(nurvoice_proto::timeline::Reason::Loading);
                 let cfg = self.cfg.clone();
                 tokio::task::spawn_blocking(move || Proc::spawn(&cfg, background))
                     .await
@@ -298,10 +302,28 @@ impl AsrWorker {
                     })?
             }
         };
+        let progress = job.progress.clone();
+        let stop = cancel.clone();
         let stdin = proc.stdin.clone();
         let talk = tokio::task::spawn_blocking(move || {
             let mut proc = proc;
-            let r = converse(&mut proc, params, samples);
+            let r = (|| {
+                if cold {
+                    let mut w = proc.stdin.lock().unwrap_or_else(|p| p.into_inner());
+                    asr_proto::write_msg(&mut *w, &Request::Preload)?;
+                    w.flush()?;
+                    drop(w);
+                    match read_response(&mut proc)? {
+                        Response::Loaded { .. } => (),
+                        other => return Ok(other),
+                    }
+                }
+                if stop.is_cancelled() {
+                    return Ok(Response::Aborted);
+                }
+                progress.mark(nurvoice_proto::timeline::Reason::Transcribing);
+                converse(&mut proc, params, samples)
+            })();
             (proc, r)
         });
         tokio::pin!(talk);
@@ -389,6 +411,10 @@ fn converse(proc: &mut Proc, params: AsrParams, samples: Vec<f32>) -> anyhow::Re
         w.flush()?;
     }
     drop(samples);
+    read_response(proc)
+}
+
+fn read_response(proc: &mut Proc) -> anyhow::Result<Response> {
     let mut line = String::new();
     if proc.stdout.read_line(&mut line)? == 0 {
         anyhow::bail!("the child closed its output");
@@ -463,6 +489,9 @@ mod tests {
         let mut a = admission(4096);
         assert!(a.poll(1).unwrap().is_none());
         assert!(a.poll(1).unwrap().is_none());
-        assert!(a.poll(2).unwrap().is_some());
+        let (_, reason, event) = a.poll(2).unwrap().unwrap();
+        assert_eq!(reason, "GPU busy: 90 % in the last 0 s");
+        assert_eq!(event.gpu_pct, Some(90));
+        assert_eq!(event.window_s, Some(0));
     }
 }

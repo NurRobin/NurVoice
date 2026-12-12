@@ -210,6 +210,10 @@ pub fn apply_job(item: &mut QueueItem, job: &Job) -> QueueStage {
         JobState::Queued => QueueStage::Waiting,
         // The node owns the job before the GPU admits it.
         JobState::Running if job.gpu_wait_reason.is_some() => QueueStage::Waiting,
+        JobState::Running if job.timeline.events().last().is_some_and(|s| {
+            use nurvoice_proto::timeline::Reason;
+            matches!(s.reason, Reason::WaitingGpu | Reason::Queued)
+        }) => QueueStage::Waiting,
         JobState::Running => QueueStage::Transcribing,
         JobState::Done => QueueStage::Transcribed,
         JobState::Failed => QueueStage::Failed,

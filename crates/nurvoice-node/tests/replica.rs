@@ -25,6 +25,7 @@ impl SyncStore for EchoSync {
         self.seen.lock().unwrap().push(from.clone());
         Box::pin(async move {
             Ok(SyncResponse {
+                timeline_clock_ms: None,
                 device: DeviceId::from_bytes([7; 16]),
                 have: req.have,
                 ops: Vec::new(),
@@ -48,6 +49,7 @@ fn replica_node(sync: Arc<EchoSync>) -> Node {
 
 fn sync_req(device: [u8; 16]) -> Request<Body> {
     let req = SyncRequest {
+        timelines: Vec::new(),
         device: DeviceId::from_bytes(device),
         have: VersionVector::default(),
         ops: Vec::new(),
@@ -66,6 +68,9 @@ fn sync_req(device: [u8; 16]) -> Request<Body> {
 async fn sync_goes_to_the_store() {
     let sync = Arc::new(EchoSync::default());
     let n = replica_node(sync.clone());
+    let rejected = call(&n, From::Net(Some(FOREIGN)), sync_req([1; 16])).await;
+    assert_eq!(rejected.status, StatusCode::FORBIDDEN);
+    assert!(sync.seen.lock().unwrap().is_empty());
     let r = call(&n, From::Net(Some(OWN)), sync_req([1; 16])).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let resp: SyncResponse = serde_json::from_slice(&r.body).unwrap();
@@ -94,6 +99,7 @@ async fn sync_goes_to_the_store() {
     assert_eq!(r.json()["error"]["code"], "bad_request");
     // without a token, only a body that says it is JSON (no web page form)
     let body = serde_json::to_vec(&SyncRequest {
+        timelines: Vec::new(),
         device: DeviceId::from_bytes([1; 16]),
         have: VersionVector::default(),
         ops: Vec::new(),
@@ -251,6 +257,7 @@ impl SyncStore for Waiting {
         *self.asked.lock().unwrap() += 1;
         Box::pin(async move {
             Ok(SyncResponse {
+                timeline_clock_ms: None,
                 device: DeviceId::from_bytes([7; 16]),
                 have: req.have,
                 ops: Vec::new(),
@@ -281,6 +288,7 @@ async fn a_held_sync_gives_nothing_to_a_client_unpaired_meanwhile() {
         .build();
     let held = |n: Node| {
         let body = serde_json::to_vec(&SyncRequest {
+            timelines: Vec::new(),
             device: DeviceId::from_bytes([1; 16]),
             have: VersionVector::default(),
             ops: Vec::new(),

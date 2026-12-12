@@ -819,7 +819,7 @@ impl Shared {
         match self.node.submit(sub) {
             Ok((job, _)) => Some(
                 self.node
-                    .wait(&job.id)
+                    .wait_for(&job.id, &caller)
                     .await
                     .unwrap_or_else(|e| failed(upload, class, e)),
             ),
@@ -858,6 +858,7 @@ fn failed(upload: &BridgeUpload, class: JobClass, error: ApiError) -> Job {
     let now = now_ms();
     Job {
         id: upload.job,
+            timeline: Default::default(),
         state: JobState::Failed,
         class,
         position: None,

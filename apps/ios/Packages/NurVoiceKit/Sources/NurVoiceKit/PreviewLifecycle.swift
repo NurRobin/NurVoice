@@ -29,6 +29,9 @@ public final class PreviewLifecycle {
     /// Called after `running` or `failed` changed.
     public var changed: (() -> Void)?
 
+    /// One pair per run, even when each piece starts its own analysis.
+    public var station: ((String, PreviewOutcome?) -> Void)?
+    private var started: Set<String> = []
     private var tasks: [String: Task<PreviewOutcome, Never>] = [:]
 
     public init() {}
@@ -52,7 +55,10 @@ public final class PreviewLifecycle {
             do {
                 let lines = try await transcribe { on in
                     // a cancelled run does not light the signal again
-                    if on, !Task.isCancelled { self?.running.insert(recording) }
+                    if on, !Task.isCancelled {
+                        if self?.started.insert(recording).inserted == true { self?.station?(recording, nil) }
+                        self?.running.insert(recording)
+                    }
                     else if !on { self?.running.remove(recording) }
                 }
                 try Task.checkCancellation()
@@ -68,6 +74,8 @@ public final class PreviewLifecycle {
         tasks[recording] = task
         let outcome = await task.value
         tasks[recording] = nil
+        started.remove(recording)
+        station?(recording, outcome)
         return outcome
     }
 

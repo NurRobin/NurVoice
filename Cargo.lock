@@ -5859,6 +5859,7 @@ dependencies = [
  "nurvoice-ipc",
  "nurvoice-models",
  "nurvoice-platform",
+ "nurvoice-proto",
  "qrcodegen",
  "rfd",
  "serde",

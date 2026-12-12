@@ -166,6 +166,15 @@ pub enum BlockReason {
     ForegroundOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PreviewStep {
+    Started,
+    Saved,
+    Skipped,
+    Failed,
+    Cancelled,
+}
+
 /// Stage of a queue item, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, uniffi::Enum)]
 pub enum QueueStage {

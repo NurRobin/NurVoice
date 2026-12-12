@@ -55,6 +55,9 @@ impl Policy {
 pub struct Gate {
     pub idle: Option<Duration>,
     pub reason: Option<String>,
+    /// Numeric evidence for the current busy reason, including a sample
+    /// from the lookback window rather than just the latest reading.
+    pub busy_pct: Option<u32>,
     pub next: Option<Instant>,
     last_busy: Option<(Instant, u32)>,
     current_since: Option<Instant>,
@@ -65,6 +68,7 @@ impl Gate {
     pub fn pause(&mut self) {
         self.next = None;
         self.reason = None;
+        self.busy_pct = None;
         self.idle = None;
         self.current_since = None;
         self.counter_end = None;
@@ -83,6 +87,7 @@ impl Gate {
             self.pause();
         }
         self.next = Some(now + poll);
+        self.busy_pct = None;
         let s = match reading {
             GpuReading::Unmetered => {
                 self.pause();
@@ -91,6 +96,7 @@ impl Gate {
                     && now.duration_since(at) < p.window
                 {
                     self.next = Some(now + poll);
+                    self.busy_pct = Some(pct);
                     self.reason = Some(format!(
                         "GPU busy: {pct} % in the last {} s",
                         p.window.as_secs_f64().ceil()
@@ -125,6 +131,7 @@ impl Gate {
             self.idle = None;
             self.current_since = None;
             self.counter_end = None;
+            self.busy_pct = Some(s.util_pct);
             self.reason = Some(busy(s.util_pct));
             return;
         }
@@ -155,6 +162,7 @@ impl Gate {
             let age = now.duration_since(at);
             if age < p.window {
                 quiet = quiet.min(age);
+                self.busy_pct = Some(pct);
                 self.reason = Some(busy(pct));
             } else {
                 self.last_busy = None;
@@ -162,6 +170,7 @@ impl Gate {
         }
         self.idle = Some(quiet);
         if s.mem_free_mb < p.min_free_mb {
+            self.busy_pct = None;
             self.reason = Some(format!(
                 "GPU memory: {} MiB free, {} MiB needed",
                 s.mem_free_mb, p.min_free_mb
@@ -268,6 +277,7 @@ mod tests {
         }
         g.observe(now, p, &load);
         assert_eq!(g.reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
+        assert_eq!(g.busy_pct, Some(72));
         g.pause();
         assert!(g.next.is_none());
         g.observe(now + secs(39), p, &history(60));

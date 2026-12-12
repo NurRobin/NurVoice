@@ -11,6 +11,20 @@ private final class Seen: @unchecked Sendable {
 final class PreviewLifecycleTests: XCTestCase {
     struct Boom: Error {}
 
+    func testOneStartForAllPiecesAndNoFalseSuccess() async {
+        let life = PreviewLifecycle()
+        var events: [PreviewOutcome?] = []
+        life.station = { _, outcome in events.append(outcome) }
+        await life.run(recording: "piecewise") { analysis in
+            for _ in 0..<3 {
+                await analysis(true)
+                await analysis(false)
+            }
+            return [String]()
+        } save: { _ in false }
+        XCTAssertEqual(events, [nil, .notNeeded])
+    }
+
     func testSignalIsOnlyLitDuringAnalysisAndResetsOnSuccess() async {
         let life = PreviewLifecycle()
         let seen = Seen()
