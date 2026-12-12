@@ -15,7 +15,10 @@ Copy `connect.example.toml` to `connect.toml` alongside `docker-compose.yml` and
    ```
 
 3. Check with `nurvoice-connect --config connect.toml --check`, restart the gateway and look for `attested=true` on new registrations from TestFlight or the App Store. Both use [production App Attest](https://developer.apple.com/documentation/devicecheck/preparing-to-use-the-app-attest-service). In `log` mode missing or invalid proofs are logged and accepted. Registrations made while verification was off are not rechecked retroactively.
-4. Only after the update has spread and you have confirmed valid proofs, change `mode` to `"require"`, check and restart again. Missing or invalid proofs now get HTTP 403, including on unsupported devices and during Apple outages. Return to `"log"` if needed. This setting does not protect mailbox writes, wake requests or unregister requests.
+4. **Keep `mode = "log"` as long as you support older app versions or devices without App Attest.** With `require`, older versions lose push when their APNs token rotates. Unsupported devices cannot register at all, even after an app update.
+5. Only after ending support for those clients and confirming valid proofs, set `mode = "require"`, check and restart again. Missing or invalid proofs get HTTP 403, including during Apple outages. Return to `"log"` if needed. This setting does not protect mailbox writes, wake requests or unregister requests.
+
+Older apps stored handles without the issuing gateway. Keep the gateway database across the update and forward the `Authorization` header on `DELETE /connect/v1/push/register` unchanged. The updated gateway also accepts `LegacyPushV1` for these encrypted deletions, even in `off` mode. Until the issuer confirms deletion, the app keeps the pending handle in the keychain and retries on activation at most once a day. If the original gateway is no longer among the app's known addresses, it cannot complete cleanup.
 
 ## Bridge rollout
 
