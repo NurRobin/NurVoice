@@ -52,11 +52,12 @@ pub(crate) struct Shared {
     pub(crate) push: Option<Arc<crate::push::PushBook>>,
     pub(crate) has_engine: bool,
     pub(crate) identity: Arc<dyn Identity>,
-    /// Uploads in flight per foreign client.
+    /// Uploads in flight per foreign or limited client.
     uploads: Mutex<HashMap<String, usize>>,
 }
 
-/// One upload of a foreign client in flight; dropping it frees the place.
+/// One upload of a foreign or limited client in flight; dropping it frees
+/// the place.
 struct UploadPlace {
     shared: Arc<Shared>,
     client: String,
@@ -82,24 +83,35 @@ pub type ClientForgetter = Arc<dyn Fn(&str, bool) + Send + Sync>;
 pub(crate) struct Auth(pub Caller);
 
 impl Shared {
-    /// Largest upload body `caller` may send.
-    fn upload_limit(&self, caller: &Caller) -> usize {
-        if caller.own() {
+    /// Largest upload body `caller` may send, and the limit of its own
+    /// token entry when that is what holds it.
+    fn upload_limit(&self, caller: &Caller) -> (usize, Option<usize>) {
+        let node = if caller.own() {
             self.cfg.max_upload_bytes
         } else {
             self.cfg.max_upload_bytes.min(self.cfg.max_foreign_upload_bytes)
+        };
+        match caller.client().and_then(|c| c.limits.max_upload_bytes) {
+            Some(own) if own < node => (own, Some(own)),
+            _ => (node, None),
         }
     }
 
-    /// A place for one more upload of `caller`; the user's own devices and
-    /// the local user need none.
+    /// A place for one more upload of `caller`; the user's own devices
+    /// without a limit of their own and the local user need none.
     fn upload_place(self: &Arc<Self>, caller: &Caller) -> Result<Option<UploadPlace>, Failure> {
-        let Some(c) = caller.client().filter(|c| !c.own) else {
+        let Some(c) = caller.client() else {
             return Ok(None);
+        };
+        let at_once = match (c.own, c.limits.max_active_jobs) {
+            (true, None) => return Ok(None),
+            (true, Some(n)) => n,
+            (false, None) => self.cfg.foreign_uploads_at_once,
+            (false, Some(n)) => n.min(self.cfg.foreign_uploads_at_once),
         };
         let mut m = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
         let n = m.entry(c.id.clone()).or_insert(0);
-        if *n >= self.cfg.foreign_uploads_at_once.max(1) {
+        if *n >= at_once.max(1) {
             return Err(Failure(
                 ApiError::new(ErrorCode::Busy, "too many uploads of this client at once")
                     .with_retry(self.cfg.poll_hint_s.max(1)),
@@ -133,15 +145,17 @@ impl Shared {
     }
 
     /// Forgets what the node keeps under the name of a paired client: its
-    /// jobs, and with `push` its push targets. A pairing that is replaced
-    /// keeps the targets: it is mostly the same phone pairing again, which
-    /// announces its target only when that changes.
+    /// jobs, and with `push` its push targets and the audio it used today.
+    /// A pairing that is replaced keeps both: it is mostly the same phone
+    /// pairing again, which announces its target only when that changes.
     pub(crate) fn forget_client(&self, client: &str, push: bool) {
-        if push
-            && let Some(book) = &self.push
-            && let Err(e) = book.set(client, Vec::new())
-        {
-            log::warn!("push targets of {client:?}: {e}");
+        if push {
+            if let Some(book) = &self.push
+                && let Err(e) = book.set(client, Vec::new())
+            {
+                log::warn!("push targets of {client:?}: {e}");
+            }
+            self.queue.usage().forget(client);
         }
         self.queue.forget_owner(client);
     }
@@ -221,6 +235,7 @@ pub struct NodeBuilder {
     blobs: Option<Arc<dyn BlobStore>>,
     notifier: Option<Notifier>,
     push: Option<Arc<crate::push::PushBook>>,
+    usage: Option<Arc<crate::usage::AudioUsage>>,
     runtime: Option<tokio::runtime::Handle>,
     identity: Option<Arc<dyn Identity>>,
 }
@@ -266,6 +281,13 @@ impl NodeBuilder {
         self.push = Some(b);
         self
     }
+    /// Where the audio of clients with a daily limit is counted
+    /// ([`crate::ClientLimits::max_audio_secs_per_day`]); default: in
+    /// memory, so a restart starts every client's day anew.
+    pub fn usage(mut self, u: Arc<crate::usage::AudioUsage>) -> Self {
+        self.usage = Some(u);
+        self
+    }
     /// The runtime jobs run on; default: the one `build` is called in.
     pub fn runtime(mut self, h: tokio::runtime::Handle) -> Self {
         self.runtime = Some(h);
@@ -290,6 +312,7 @@ impl NodeBuilder {
             transcriber,
             self.archive.clone(),
             notifier,
+            self.usage.unwrap_or_default(),
             rt,
         ));
         if let Some(archive) = self.archive {
@@ -342,6 +365,7 @@ impl Node {
             blobs: None,
             notifier: None,
             push: None,
+            usage: None,
             runtime: None,
             identity: None,
         }
@@ -404,6 +428,11 @@ impl Node {
 
     pub fn cancel(&self, id: &JobId) -> Result<Job, ApiError> {
         self.shared.queue.cancel(id, &Caller::Local)
+    }
+
+    /// Takes a job out as if it had never been queued.
+    pub(crate) fn drop_job(&self, id: &JobId) {
+        self.shared.queue.forget_job(id);
     }
 
     /// The daemon records or transcribes a hotkey dictation outside the
@@ -668,8 +697,8 @@ async fn transcriptions(
             "this node does not transcribe",
         ));
     }
-    let too_large = || Failure::new(ErrorCode::PayloadTooLarge, "upload too large");
-    let limit = s.upload_limit(&caller);
+    let (limit, own_limit) = s.upload_limit(&caller);
+    let too_large = || Failure(crate::queue::too_large(own_limit));
     let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -733,7 +762,17 @@ async fn transcriptions(
     }
     caller.restrict(&mut req)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
-    let (job, _) = s.queue.submit(sub)?;
+    let (job, new) = s.queue.submit(sub)?;
+    // The upload took its time; the pairing may have been removed since
+    // the token was looked at. Looked up once more with the job in the
+    // queue: a removal before this moment is found here, one after it
+    // finds the job and ends it.
+    if let Err(gone) = s.still_paired(&caller, &headers) {
+        if new {
+            s.queue.forget_job(&job.id);
+        }
+        return Err(gone);
+    }
     if req.r#async {
         let mut resp = (StatusCode::ACCEPTED, Json(&job)).into_response();
         let h = resp.headers_mut();

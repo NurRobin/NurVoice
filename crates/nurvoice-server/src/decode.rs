@@ -19,7 +19,7 @@ pub const RATE: u32 = 16_000;
 /// of compressed silence decode to hours: the decoders stop at this many
 /// samples instead of filling memory.
 pub const MAX_SECONDS: u64 = 6 * 3600;
-const MAX_SAMPLES: usize = (MAX_SECONDS * RATE as u64) as usize;
+pub const MAX_SAMPLES: usize = (MAX_SECONDS * RATE as u64) as usize;
 
 /// Lowest and highest input sample rate taken.
 const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
@@ -41,8 +41,9 @@ pub fn to_16k_mono(bytes: &[u8], ffmpeg: Option<&Path>) -> Result<Vec<f32>, ApiE
     to_16k_mono_within(bytes, ffmpeg, MAX_SAMPLES)
 }
 
-/// [`to_16k_mono`] with at most `max` output samples.
-fn to_16k_mono_within(
+/// [`to_16k_mono`] with at most `max` output samples; audio beyond them
+/// is `payload_too_large`, found out without decoding the rest.
+pub fn to_16k_mono_within(
     bytes: &[u8],
     ffmpeg: Option<&Path>,
     max: usize,

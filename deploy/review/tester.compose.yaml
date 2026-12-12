@@ -1,0 +1,10 @@
+# Laid over compose.yaml by tester.sh, for its one-off runs only.
+#
+# `tester add` hands the pairing ticket to the terminal through the
+# container's output. A log driver that keeps output (journald, syslog; the
+# default of Podman and of many Docker hosts) would keep the ticket, and
+# with it the token, after the container is gone. These runs log nowhere.
+services:
+  server:
+    logging:
+      driver: none

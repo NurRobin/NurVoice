@@ -105,6 +105,35 @@ pub fn client_of(
     tokens: &dyn TokenStore,
     upload: &BridgeUpload,
 ) -> Result<ClientInfo, BridgeError> {
+    proven_client(tokens, upload).map(|p| p.client)
+}
+
+/// The client an upload proved, with what it takes to ask the token store
+/// once more ([`Proven::still_paired`]).
+#[derive(Clone, Debug)]
+pub struct Proven {
+    pub client: ClientInfo,
+    audio_sha256: [u8; 32],
+}
+
+impl Proven {
+    /// Whether the proof in `header` still finds this client in `tokens`:
+    /// asked again once the upload's job is in the queue, since the
+    /// pairing may have been removed after [`proven_client`] looked.
+    pub fn still_paired(&self, tokens: &dyn TokenStore, header: &UploadHeader) -> bool {
+        tokens
+            .find_by_token_hash(&mut |key| {
+                nurvoice_bridge::verify_client_proof_digest(key, header, &self.audio_sha256)
+            })
+            .is_some_and(|c| c.id == self.client.id && c.own == self.client.own)
+    }
+}
+
+/// [`client_of`], keeping the audio's digest for a second look.
+pub fn proven_client(
+    tokens: &dyn TokenStore,
+    upload: &BridgeUpload,
+) -> Result<Proven, BridgeError> {
     let device = DeviceId::parse(&upload.header.client.device)
         .map_err(|_| format("upload names no device id"))?;
     if nurvoice_proto::pairing::parse_hex32(&upload.header.client.proof).is_none() {
@@ -124,7 +153,10 @@ pub fn client_of(
             client.id
         )));
     }
-    Ok(client)
+    Ok(Proven {
+        client,
+        audio_sha256,
+    })
 }
 
 /// Seals the finished `job` of `upload` to the app's reply key,
@@ -307,6 +339,23 @@ mod tests {
             }
         }
         assert!(client_of(&Opaque, &from_client("phone-token", &phone.to_string())).is_err());
+    }
+
+    /// Between the proof and the job in the queue a pairing can end; the
+    /// second look uses the digest of the first and finds that out.
+    #[test]
+    fn a_proven_client_is_asked_for_again_after_its_job_is_queued() {
+        let phone = DeviceId::new();
+        let tokens = crate::auth::StaticTokens::new().with("phone-token", ClientInfo::own("phone"));
+        let up = from_client("phone-token", &phone.to_string());
+        let proven = proven_client(&tokens, &up).unwrap();
+        assert!(proven.still_paired(&tokens, &up.header));
+        // the pairing was removed
+        let without = crate::auth::StaticTokens::new().with("friend-token", ClientInfo::foreign("friend"));
+        assert!(!proven.still_paired(&without, &up.header));
+        // the token now belongs to another client
+        let renamed = crate::auth::StaticTokens::new().with("phone-token", ClientInfo::own("tablet"));
+        assert!(!proven.still_paired(&renamed, &up.header));
     }
 
     #[test]

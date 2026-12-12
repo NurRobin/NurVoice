@@ -14,6 +14,7 @@ The last version under GPL-3.0-or-later; later versions move to AGPL-3.0-or-late
 - **Desktop**: `nurvoicectl transcribe FILE` transcribes an audio file through the running service.
 - **Desktop**: `nurvoicectl timeline ID` shows what happened to one recording and when, and the log carries the same lines, which makes it easier to find out where a recording got stuck.
 - **Linux**: meeting recording can be started, stopped and queried over D-Bus.
+- **Server**: testers. A worker can take guests who each get a token of their own: `nurvoice-server tester add <name>` prints the pairing ticket once (link, code, QR picture) and stores only the token's hash, `tester revoke <name>` takes one tester out without touching anyone else, and the running server takes both over without a restart. Clients can be given limits (jobs at once, upload size, minutes of audio per day) and a short retention for their finished jobs; testers always have them. `deploy/review` has the script and the operator's steps.
 - **iPhone**: push registrations with NurVoice Connect are checked with App Attest. The display shows the stages of a recording, and the device has a more analog look.
 
 ### Changed

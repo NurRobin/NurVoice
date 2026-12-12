@@ -10,6 +10,10 @@
 //! dictation) no other job starts. Running jobs of the configured class and
 //! lower ones are preempted for a dictation: cancelled and put back at
 //! their old place, to start over later.
+//!
+//! A client may carry limits of its own ([`crate::ClientLimits`]): jobs at
+//! once, upload size, audio per day, and how long its finished jobs are
+//! kept. They are checked here, the one way in for HTTP and bridge uploads.
 
 use nurvoice_proto::timeline::Reason;
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -30,6 +34,7 @@ use crate::backend::{
 };
 use crate::config::{Identity, NodeConfig};
 use crate::notify::Notifier;
+use crate::usage::{AudioMeter, AudioUsage};
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -90,7 +95,22 @@ struct Entry {
     user_cancelled: bool,
     tx: watch::Sender<JobState>,
     client: Option<ClientInfo>,
+    /// Ended as failed when it arrived (the client's day was used up).
+    /// Such a job never takes one of the places of [`State::finished`].
+    refused: bool,
 }
+
+/// A job refused on arrival is kept this long, for a client that asks for
+/// it once more; the answer to its upload already said how it ended.
+const REFUSED_KEEP: Duration = Duration::from_secs(60);
+/// Refused jobs kept per client: uploads that keep coming after the day
+/// is used up leave no pile behind.
+const REFUSED_KEPT: usize = 4;
+/// Finished jobs kept per client that has limits of its own. They are
+/// kept apart from [`State::finished`], which the other clients share: no
+/// number of small jobs pushes anyone else's result out before it was
+/// fetched.
+const LIMITED_KEPT: usize = 16;
 
 #[derive(Default)]
 struct State {
@@ -103,7 +123,9 @@ struct State {
     dictation_hold: bool,
     seq: u64,
     batch: u64,
-    /// Final jobs in the order they ended, for pruning.
+    /// Final jobs in the order they ended, for pruning. Without the jobs
+    /// of limited clients and the refused ones, which have places of
+    /// their own.
     finished: VecDeque<JobId>,
 }
 
@@ -128,10 +150,16 @@ pub(crate) struct Queue {
     transcriber: Arc<dyn Transcriber>,
     archive: Option<Arc<dyn ArchiveHook>>,
     notifier: Option<Arc<Notifier>>,
+    usage: Arc<AudioUsage>,
     rt: tokio::runtime::Handle,
 }
 
 impl Entry {
+    /// The job of a client with limits of its own.
+    fn limited(&self) -> bool {
+        self.client.as_ref().is_some_and(|c| !c.limits.is_unlimited())
+    }
+
     fn mark(&mut self, reason: Reason) {
         let event = nurvoice_proto::timeline::Station::now(reason);
         self.job.timeline.push(event);
@@ -150,6 +178,7 @@ impl Queue {
         transcriber: Arc<dyn Transcriber>,
         archive: Option<Arc<dyn ArchiveHook>>,
         notifier: Option<Arc<Notifier>>,
+        usage: Arc<AudioUsage>,
         rt: tokio::runtime::Handle,
     ) -> Self {
         Self {
@@ -165,8 +194,13 @@ impl Queue {
             transcriber,
             archive,
             notifier,
+            usage,
             rt,
         }
+    }
+
+    pub(crate) fn usage(&self) -> &AudioUsage {
+        &self.usage
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -192,6 +226,16 @@ impl Queue {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
         let own = sub.client.as_ref().is_none_or(|c| c.own);
+        if sub.class == JobClass::Urgent && sub.client.as_ref().is_some_and(|c| c.limits.no_urgent) {
+            sub.class = JobClass::Own;
+        }
+        // an HTTP upload was held to this while it arrived; a bridge
+        // upload is known by its client only now
+        if let Some(max) = sub.client.as_ref().and_then(|c| c.limits.max_upload_bytes)
+            && sub.audio.bytes.len() > max
+        {
+            return Err(too_large(Some(max)));
+        }
         if sub.request.phone_recording.is_some()
             && (sub.request.archive || sub.request.recording.is_some())
         {
@@ -244,8 +288,21 @@ impl Queue {
                 .source
                 .clone()
                 .or_else(|| sub.client.as_ref().map(|c| c.id.clone()));
+            let meter = sub.client.as_ref().and_then(|c| {
+                let limit = c.limits.max_audio_secs_per_day?;
+                Some(AudioMeter::new(self.usage.clone(), &c.id, limit))
+            });
+            // The day's audio is used up: the job ends as failed at once.
+            // Not an HTTP error: the app shows a failed job with its
+            // message, while "429" only reads as "the node is busy". Such
+            // a job costs the others nothing: it is not among the finished
+            // jobs they share, starts no notification, and only a few are
+            // kept per client, for a short time.
+            let used_up = meter.as_ref().and_then(|m| m.used_up(now_ms()));
             progress.mark(Reason::Arrived);
-            progress.mark(Reason::Queued);
+            if used_up.is_none() {
+                progress.mark(Reason::Queued);
+            }
             let job = Job {
                 timeline: progress.timeline(),
                 id,
@@ -278,6 +335,7 @@ impl Queue {
                 source,
                 progress,
                 client: sub.client.clone(),
+                meter,
             };
             let (tx, _) = watch::channel(JobState::Queued);
             let destination = work.request.phone_recording.or(job.recording).or_else(|| {
@@ -286,7 +344,7 @@ impl Queue {
                 }
                 self.archive.as_ref()?.destination(&work)
             });
-            let entry = Entry {
+            let mut entry = Entry {
                 destination,
                 job,
                 seq,
@@ -298,11 +356,37 @@ impl Queue {
                 user_cancelled: false,
                 tx,
                 client: sub.client,
+                refused: used_up.is_some(),
             };
-            st.pending.insert((sub.class, seq, id));
-            st.jobs.insert(id, entry);
-            if sub.class == JobClass::Dictation {
-                self.preempt(&mut st);
+            match used_up {
+                Some(error) => {
+                    entry.job.state = JobState::Failed;
+                    entry.job.finished_ms = Some(now_ms());
+                    entry.job.error = Some(error);
+                    entry.mark(Reason::Failed);
+                    entry.work = None;
+                    entry.tx.send_replace(JobState::Failed);
+                    let mut earlier: Vec<(u64, JobId)> = st
+                        .jobs
+                        .iter()
+                        .filter(|(_, e)| e.refused && e.owner == entry.owner)
+                        .map(|(id, e)| (e.seq, *id))
+                        .collect();
+                    earlier.sort_unstable();
+                    let drop = (earlier.len() + 1).saturating_sub(REFUSED_KEPT);
+                    for (_, old) in earlier.into_iter().take(drop) {
+                        st.jobs.remove(&old);
+                    }
+                    st.jobs.insert(id, entry);
+                    self.expire_after(id, seq, REFUSED_KEEP);
+                }
+                None => {
+                    st.pending.insert((sub.class, seq, id));
+                    st.jobs.insert(id, entry);
+                    if sub.class == JobClass::Dictation {
+                        self.preempt(&mut st);
+                    }
+                }
             }
             self.view(&st, &st.jobs[&id], own)
         };
@@ -311,7 +395,8 @@ impl Queue {
     }
 
     /// Whether one more job of `client` (not a dictation) would be taken:
-    /// the queue has room, and a foreign client is below its share.
+    /// the queue has room, and a foreign or limited client is below its
+    /// share.
     fn room(&self, st: &State, client: Option<&ClientInfo>) -> Result<(), ApiError> {
         let busy =
             |msg: &str| ApiError::new(ErrorCode::Busy, msg).with_retry(self.poll_hint_s.max(1));
@@ -323,14 +408,19 @@ impl Queue {
         if waiting >= self.max_queued {
             return Err(busy("the queue is full"));
         }
-        if let Some(c) = client.filter(|c| !c.own) {
+        let share = client.and_then(|c| match (c.own, c.limits.max_active_jobs) {
+            (true, own_limit) => own_limit,
+            (false, None) => Some(self.foreign_active_jobs),
+            (false, Some(n)) => Some(n.min(self.foreign_active_jobs)),
+        });
+        if let (Some(c), Some(share)) = (client, share) {
             let owner = Owner::Client(c.id.clone());
             let active = st
                 .jobs
                 .values()
                 .filter(|e| e.owner == owner && !e.job.state.is_final())
                 .count();
-            if active >= self.foreign_active_jobs {
+            if active >= share.max(1) {
                 return Err(busy("too many jobs of this client at once"));
             }
         }
@@ -361,6 +451,11 @@ impl Queue {
     pub(crate) fn forget_owner(&self, client: &str) {
         let owner = Owner::Client(client.to_string());
         self.forget(|e| e.owner == owner);
+    }
+
+    /// Takes one job out, whatever its state: a running one is cancelled.
+    pub(crate) fn forget_job(&self, id: &JobId) {
+        self.forget(|e| e.job.id == *id);
     }
 
     pub(crate) fn forget_recording(&self, uid: Uid) {
@@ -490,7 +585,7 @@ impl Queue {
     }
 
     /// Cancels a queued or running job; a final job is returned unchanged.
-    pub(crate) fn cancel(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+    pub(crate) fn cancel(self: &Arc<Self>, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
         let mut st = self.lock();
         let Some(e) = st.jobs.get_mut(id) else {
             return Err(job_not_found());
@@ -508,7 +603,7 @@ impl Queue {
                 e.work = None;
                 e.tx.send_replace(JobState::Cancelled);
                 st.pending.remove(&key);
-                st.finished.push_back(*id);
+                self.keep_final(&mut st, *id);
             }
             JobState::Running => {
                 e.user_cancelled = true;
@@ -565,8 +660,37 @@ impl Queue {
         }
     }
 
+    /// Files the job `id`, which just became final. A client without
+    /// limits shares the node's `keep_finished` places; a limited client
+    /// has [`LIMITED_KEPT`] of its own and its oldest job goes first.
+    fn keep_final(self: &Arc<Self>, st: &mut State, id: JobId) {
+        let e = &st.jobs[&id];
+        if e.limited() {
+            let mut mine: Vec<(u64, u64, JobId)> = st
+                .jobs
+                .iter()
+                .filter(|(_, o)| o.job.state.is_final() && !o.refused && o.owner == e.owner)
+                .map(|(id, o)| (o.job.finished_ms.unwrap_or(0), o.seq, *id))
+                .collect();
+            mine.sort_unstable();
+            let drop = mine.len().saturating_sub(LIMITED_KEPT);
+            for (_, _, old) in mine.into_iter().take(drop) {
+                st.jobs.remove(&old);
+            }
+        } else {
+            st.finished.push_back(id);
+        }
+        if let Some(e) = st.jobs.get(&id) {
+            self.expire_later(e);
+        }
+    }
+
     fn prune(&self, st: &mut State) {
         let cutoff = now_ms().saturating_sub(self.keep_finished_ms);
+        // a limited client's jobs are not in `finished`; they age the same
+        st.jobs.retain(|_, e| {
+            !(e.limited() && e.job.state.is_final() && e.job.finished_ms.unwrap_or(0) < cutoff)
+        });
         while let Some(id) = st.finished.front().copied() {
             let old = st
                 .jobs
@@ -579,6 +703,35 @@ impl Queue {
                 break;
             }
         }
+    }
+
+    /// Arms the one-shot timer that forgets the final job `e` when its
+    /// client has a retention of its own
+    /// ([`crate::ClientLimits::keep_finished`]). No timer runs otherwise.
+    fn expire_later(self: &Arc<Self>, e: &Entry) {
+        if let Some(after) = e.client.as_ref().and_then(|c| c.limits.keep_finished) {
+            self.expire_after(e.job.id, e.seq, after);
+        }
+    }
+
+    /// Forgets the final job `id` after `after`, unless the id belongs to
+    /// another submission (`seq`) by then.
+    fn expire_after(self: &Arc<Self>, id: JobId, seq: u64, after: Duration) {
+        let weak = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            tokio::time::sleep(after).await;
+            let Some(q) = weak.upgrade() else { return };
+            let mut st = q.lock();
+            // a retry under the same id is another entry and stays
+            if st
+                .jobs
+                .get(&id)
+                .is_some_and(|e| e.seq == seq && e.job.state.is_final())
+            {
+                st.jobs.remove(&id);
+                st.finished.retain(|f| *f != id);
+            }
+        });
     }
 
     /// Starts whatever may start now.
@@ -656,12 +809,16 @@ impl Queue {
     }
 
     fn finish(
-        &self,
+        self: &Arc<Self>,
         id: JobId,
         work: &TranscribeJob,
         cancel: &CancelToken,
         res: Result<TranscriptionVerbose, ApiError>,
     ) {
+        // a job whose engine never said how long its audio is counts now
+        if let (Some(m), Ok(r)) = (&work.meter, &res) {
+            m.done(r.duration, now_ms());
+        }
         let ended = {
             let mut st = self.lock();
             if work.class == JobClass::Dictation {
@@ -722,7 +879,7 @@ impl Queue {
             e.tx.send_replace(e.job.state);
             let ended =
                 (e.job.class != JobClass::Dictation).then(|| (e.job.clone(), e.client.clone()));
-            st.finished.push_back(id);
+            self.keep_final(&mut st, id);
             ended
         };
         if let (Some((job, client)), Some(n)) = (ended, &self.notifier) {
@@ -737,4 +894,17 @@ fn job_not_found() -> ApiError {
 
 fn cancelled_error() -> ApiError {
     ApiError::new(ErrorCode::Cancelled, "the job was cancelled")
+}
+
+/// An upload beyond the node's limit, or beyond `client_limit` bytes of the
+/// client's own.
+pub(crate) fn too_large(client_limit: Option<usize>) -> ApiError {
+    let message = match client_limit {
+        Some(max) => format!(
+            "upload too large: this client may send up to {} MB",
+            (max >> 20).max(1)
+        ),
+        None => "upload too large".into(),
+    };
+    ApiError::new(ErrorCode::PayloadTooLarge, message)
 }
