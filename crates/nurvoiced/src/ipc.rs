@@ -236,6 +236,7 @@ impl Daemon {
                 samples: samples.clone(),
                 params: params.clone(),
                 class,
+                progress: Default::default(),
                 child: child.clone(),
                 by_voice: false,
                 phone: None,

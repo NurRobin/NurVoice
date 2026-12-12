@@ -526,6 +526,9 @@ pub struct StatusInfo {
     pub mic_test: bool,
     pub queued_job_running: Option<i64>,
     pub gpu_idle_secs: Option<u64>,
+    /// Why the next queued job is waiting, cleared when it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait_reason: Option<String>,
     pub last_gpu_util: Option<u32>,
     pub last_vram_free_mb: Option<u64>,
     /// The GPU's memory at that sample (used plus free).

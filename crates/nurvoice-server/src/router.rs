@@ -300,6 +300,7 @@ impl RJob {
             }
             j.state = state;
             j.finished_ms = Some(nurvoice_sync::now_ms());
+            j.gpu_wait_reason = None;
             j.position = None;
             j.retry_after_s = None;
             if state == JobState::Done {
@@ -901,6 +902,7 @@ impl Router {
                     j.state = nj.state;
                     j.position = nj.position;
                     j.progress = nj.progress;
+                    j.gpu_wait_reason = nj.gpu_wait_reason;
                     if nj.state == JobState::Running && j.started_ms.is_none() {
                         j.started_ms = nj.started_ms.or(Some(nurvoice_sync::now_ms()));
                     }
@@ -980,6 +982,7 @@ impl Router {
                     log::info!("job {id} on {}", self.name(pl.pick));
                     job.update(|j| {
                         j.node = pl.node;
+                        j.gpu_wait_reason = None;
                         j.state = JobState::Queued;
                     });
                     match self.follow(&job, id, &pl).await {
@@ -1060,6 +1063,7 @@ impl Router {
             class: JobClass::for_request(req.priority, caller.own()),
             position: None,
             progress: None,
+            gpu_wait_reason: None,
             created_ms: nurvoice_sync::now_ms(),
             started_ms: None,
             finished_ms: None,

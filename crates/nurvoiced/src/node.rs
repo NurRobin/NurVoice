@@ -457,6 +457,7 @@ pub struct NodeWork {
     pub samples: Arc<[f32]>,
     pub params: AsrParams,
     pub class: nurvoice_proto::api::JobClass,
+    pub progress: nurvoice_node::Progress,
     /// Model override for this job only; otherwise the daemon's default.
     pub child: Option<crate::asr_process::ChildSpec>,
     /// A gespräch from a phone: one track with every voice on it, told
@@ -622,7 +623,7 @@ impl Transcriber for DaemonEngine {
             loop {
                 let id = NodeWork::next_id();
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, child: None, by_voice, phone, reply: tx });
+                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, child: None, progress: job.progress.clone(), by_voice, phone, reply: tx });
                 let result = tokio::select! {
                     r = rx => r,
                     _ = cancel.cancelled() => {
@@ -1946,6 +1947,7 @@ mod tests {
         let wav = crate::audio_in::wav_bytes(&[0.1; 1600]).unwrap();
         TranscribeJob {
             id,
+            batch: 1,
             class: JobClass::Own,
             request: TranscriptionRequest { archive, recording, job_id: Some(id), ..Default::default() },
             audio: Audio::new(Bytes::from(wav), None, Some("audio/wav".into())),

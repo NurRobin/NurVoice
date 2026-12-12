@@ -8,7 +8,7 @@ pub mod apps;
 pub mod audio;
 pub mod dbus;
 pub mod desktop;
-pub mod gpu;
+pub use nurvoice_gpu::linux as gpu;
 pub mod hotkeys;
 pub mod overlay;
 pub mod overlay_x11;
