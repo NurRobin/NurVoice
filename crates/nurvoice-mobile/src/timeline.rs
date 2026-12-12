@@ -1,8 +1,9 @@
-//! Kept on the local projection, never in the replicated recording.
+//! Local projection with one-way snapshots to own desktops. Never a sync op.
 use crate::MobileError;
 use crate::app::{NurVoiceCore, conn, storage};
 use crate::types::{NetworkConditions, NetworkKind, PathKind, PreviewStep, Via};
 use nurvoice_proto::api::{Job, JobState};
+use nurvoice_proto::sync::{DeviceId, PhoneTimeline, TIMELINE_BATCH, Uid};
 use nurvoice_proto::timeline::{Network, Reason, Route, Station, Timeline, Transfer};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ pub(crate) fn update(db: &Connection, key: &str, change: impl FnOnce(&mut Timeli
         change(&mut t);
         if t != before {
             db.execute(
-                "UPDATE m_recordings SET timeline = ?2 WHERE uid = ?1",
+                "UPDATE m_recordings SET timeline = ?2, timeline_sent_to = NULL WHERE uid = ?1",
                 params![key, serde_json::to_string(&t).map_err(storage)?],
             )
             .map_err(storage)?;
@@ -36,6 +37,45 @@ pub(crate) fn update(db: &Connection, key: &str, change: impl FnOnce(&mut Timeli
     };
     if let Err(e) = write() {
         log::warn!("timeline: {e}");
+    }
+}
+
+/// Called only after an authenticated sync round advertised support. A
+/// concurrent change keeps its row dirty, including a late job response.
+pub(crate) fn outgoing(
+    db: &Connection,
+    to: DeviceId,
+    offset_ms: i64,
+) -> rusqlite::Result<Vec<PhoneTimeline>> {
+    let mut statement = db.prepare(
+        "SELECT uid, timeline FROM m_recordings WHERE deleted = 0 AND timeline != '[]'
+         AND timeline_sent_to IS NOT ?1 ORDER BY started_ms DESC LIMIT ?2",
+    )?;
+    let rows = statement.query_map(params![to.to_string(), TIMELINE_BATCH as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, json) = row?;
+        if let (Ok(recording), Ok(events)) = (Uid::parse(&key), serde_json::from_str(&json)) {
+            out.push(PhoneTimeline {
+                recording,
+                events,
+                offset_ms,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn sent(db: &Connection, to: DeviceId, snapshots: &[PhoneTimeline]) {
+    for snapshot in snapshots {
+        if let Ok(json) = serde_json::to_string(&snapshot.events) {
+            let _ = db.execute(
+                "UPDATE m_recordings SET timeline_sent_to = ?1 WHERE uid = ?2 AND timeline = ?3",
+                params![to.to_string(), snapshot.recording.to_string(), json],
+            );
+        }
     }
 }
 

@@ -110,6 +110,7 @@ impl CancelToken {
 pub struct Progress(
     Arc<AtomicU32>,
     Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
+    Option<JobId>,
 );
 
 impl Default for Progress {
@@ -122,16 +123,35 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU32::new(Self::UNSET)), Default::default())
+        Self(
+            Arc::new(AtomicU32::new(Self::UNSET)),
+            Default::default(),
+            None,
+        )
+    }
+    pub fn for_job(id: JobId) -> Self {
+        let mut progress = Self::new();
+        progress.2 = Some(id);
+        progress
     }
     pub fn timeline(&self) -> nurvoice_proto::timeline::Timeline {
         self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn station(&self, station: nurvoice_proto::timeline::Station) {
-        self.1
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(station);
+        let mut timeline = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let refresh = station.reason == nurvoice_proto::timeline::Reason::WaitingGpu
+            && timeline
+                .events()
+                .last()
+                .is_some_and(|last| last.reason == station.reason);
+        timeline.push(station);
+        drop(timeline);
+        if !refresh && let Some(id) = self.2 {
+            log::info!(
+                "timeline job={id} station={station} at_ms={}",
+                station.at_ms
+            );
+        }
     }
     pub fn mark(&self, reason: nurvoice_proto::timeline::Reason) {
         self.station(nurvoice_proto::timeline::Station::now(reason));
@@ -238,7 +258,9 @@ pub trait ArchiveHook: Send + Sync + 'static {
 
     /// Deterministic destination of a new recording, before the worker starts.
     /// Called under the queue lock: no I/O or callbacks.
-    fn destination(&self, _job: &TranscribeJob) -> Option<Uid> { None }
+    fn destination(&self, _job: &TranscribeJob) -> Option<Uid> {
+        None
+    }
 
     fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>>;
 }

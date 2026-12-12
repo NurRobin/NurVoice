@@ -24,10 +24,10 @@ drop_gpu_lock
 trap_signals
 export BIN=${NURVOICE_BIN:-$PWD/target/release} SHOTS=${1:?usage: tests/ui-pages.sh SHOTS_DIR} GUARD=$PWD/tests/guard.sh LIB=$PWD/tests/perf-lib.sh
 export UI_PAGES_SIZES=${UI_PAGES_SIZES:-1360x820 960x560} UI_PAGES_LANGS=${UI_PAGES_LANGS:-en de} UI_PAGES_ONLY=${UI_PAGES_ONLY:-.}
-for b in nurvoiced nurvoice-ui nurvoicectl fake-kbd asr-stub; do
+for b in nurvoiced nurvoice-ui fake-kbd asr-stub; do
   [ -x "$BIN/$b" ] || { echo "missing $BIN/$b (see Needs: above)"; exit 1; }
 done
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/nurvoice-pages.XXXXXX")
+WORK=$(mktemp -d /tmp/nurvoice-pages.XXXXXX)
 export WORK TAG=pages-${WORK##*.}
 trap 'rc=$?; if [ $rc -eq 0 ]; then rm -rf "$WORK"; else echo "logs kept in $WORK"; fi' EXIT
 
@@ -88,21 +88,6 @@ for LANG_UI in $UI_PAGES_LANGS; do
   # recordings of the daemon's own archive (only those can be deleted)
   python3 -I "$PWD/tests/perf-fill.py" "$WORK/data/nurvoice.db" 40
   memo=$(python3 -I -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("select min(id) from recordings where kind=?", ("memo",)).fetchone()[0])' "$WORK/data/nurvoice.db")
-  # Synthetic station timestamps for the recording sheet and the CLI.
-  python3 -I - "$WORK/data/nurvoice.db" "$memo" <<'PY'
-import json, sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    rid = int(sys.argv[2])
-    start = db.execute("SELECT created_at FROM recordings WHERE id=?", (rid,)).fetchone()[0] * 1000
-    steps = [(0, "latched"), (64000, "stopped"), (64020, "saved"), (64024, "queued"),
-             (64100, "waiting_gpu"), (89100, "loading"), (90000, "transcribing"),
-             (92800, "done"), (92802, "delivered")]
-    timeline = [{"reason": reason, "at_ms": start + ms} for ms, reason in steps]
-    timeline[4].update(gpu_pct=72, window_s=60)
-    db.execute("UPDATE recordings SET timeline=? WHERE id=?", (json.dumps(timeline), rid))
-PY
-  ctl timeline "$memo" | grep -q 'waiting_gpu'
-  shot 14-verlauf "$CFG" "${a[@]}" NV_OFFEN="$memo" NV_REITER=verlauf
   shot 08-loeschen-frage "$CFG" "${a[@]}" NV_OFFEN="$memo" NV_DATEN=loeschen
   shot 11-archiv "$CFG" "${a[@]}"
   shot 12-schnipsel "$CFG" "${a[@]}" NV_BEREICH=schnipsel

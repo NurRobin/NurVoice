@@ -130,6 +130,18 @@ pub(crate) struct Queue {
     rt: tokio::runtime::Handle,
 }
 
+impl Entry {
+    fn mark(&mut self, reason: Reason) {
+        let event = nurvoice_proto::timeline::Station::now(reason);
+        self.job.timeline.push(event);
+        log::info!(
+            "timeline job={} station={event} at_ms={}",
+            self.job.id,
+            event.at_ms
+        );
+    }
+}
+
 impl Queue {
     pub(crate) fn new(
         cfg: &NodeConfig,
@@ -187,7 +199,7 @@ impl Queue {
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);
-            let progress = Progress::new();
+            let progress = Progress::for_job(id);
             if let Some(e) = st.jobs.get(&id) {
                 if e.owner != sub.owner || e.fingerprint != sub.audio.hash {
                     return Err(ApiError::new(
@@ -249,7 +261,9 @@ impl Queue {
             };
             let (tx, _) = watch::channel(JobState::Queued);
             let destination = job.recording.or_else(|| {
-                if !job.archive { return None; }
+                if !job.archive {
+                    return None;
+                }
                 self.archive.as_ref()?.destination(&work)
             });
             let entry = Entry {
@@ -455,7 +469,7 @@ impl Queue {
                 .iter()
                 .any(|s| s.reason == Reason::Delivered)
         {
-            e.job.timeline.mark(Reason::Delivered);
+            e.mark(Reason::Delivered);
         }
         Ok(self.view(&st, &st.jobs[id], caller.own()))
     }
@@ -475,7 +489,7 @@ impl Queue {
                 e.job.state = JobState::Cancelled;
                 e.job.finished_ms = Some(now_ms());
                 e.job.error = Some(cancelled_error());
-                e.job.timeline.mark(Reason::Cancelled);
+                e.mark(Reason::Cancelled);
                 e.work = None;
                 e.tx.send_replace(JobState::Cancelled);
                 st.pending.remove(&key);
@@ -639,7 +653,13 @@ impl Queue {
                 return;
             };
             // A purge may have freed this ID for an unrelated submission.
-            if !e.work.as_deref().is_some_and(|active| std::ptr::eq(work, active)) { return; }
+            if !e
+                .work
+                .as_deref()
+                .is_some_and(|active| std::ptr::eq(work, active))
+            {
+                return;
+            }
             if e.preempted && !e.user_cancelled && res.is_err() {
                 // back to its old place; starts over when the dictation is done
                 e.preempted = false;
@@ -672,7 +692,7 @@ impl Queue {
                 }
             }
             e.job.timeline = work.progress.timeline();
-            e.job.timeline.mark(match e.job.state {
+            e.mark(match e.job.state {
                 JobState::Done => Reason::Done,
                 JobState::Cancelled => Reason::Cancelled,
                 _ => Reason::Failed,

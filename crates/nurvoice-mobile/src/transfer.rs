@@ -699,7 +699,10 @@ impl NurVoiceCore {
         }
         let mut timing = Timing::load(conn(r), it.id);
         update(conn(r), &it.recording, |t| timing.merge_job(t, &job, now_ms()));
-        if job.state.is_final() { timing.via_sync = false; }
+        if job.state.is_final() {
+            out.sync_suggested = timing.via_sync;
+            timing.via_sync = false;
+        }
         timing.save(conn(r), it.id);
         // Sync or another poll may already have filed the transcript. Only
         // the authenticated station report was still missing in that case.

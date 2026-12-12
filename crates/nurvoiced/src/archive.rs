@@ -330,6 +330,7 @@ const MIGRATIONS: &[&str] = &[
          created_at INTEGER NOT NULL
      );",
     "ALTER TABLE recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE recordings ADD COLUMN phone_offset_ms INTEGER;",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an
@@ -612,10 +613,10 @@ impl Archive {
         self.reserve_as(crate::sync::new_uid(), kind, project_id, samples, &[])
     }
 
-    pub(crate) fn reserve_dictation(&self, samples: usize, stopped_ms: u64) -> Result<Reserved> {
+    pub(crate) fn reserve_dictation(&self, samples: usize, stopped_ms: u64) -> Result<(Reserved, [Station; 3])> {
         let start = stopped_ms.saturating_sub(samples as u64 * 1000 / RATE as u64);
         let events = [Station::at(Reason::Held, start), Station::at(Reason::Stopped, stopped_ms), Station::now(Reason::Queued)];
-        self.reserve_as(crate::sync::new_uid(), Kind::Snippet, 1, samples, &events)
+        Ok((self.reserve_as(crate::sync::new_uid(), Kind::Snippet, 1, samples, &events)?, events))
     }
 
     fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station]) -> Result<Reserved> {
@@ -806,24 +807,64 @@ impl Archive {
         Ok(serde_json::from_str(&json)?)
     }
 
-    /// Separate writers file audio and transcribe it concurrently. Never lose
-    /// a station to another writer or turn a diagnostics error into an ASR error.
+    pub(crate) fn log_station(id: i64, s: &Station) {
+        let source = if s.phone && s.pc_clock_reliable.is_none() { "phone" } else { "pc" };
+        log::info!("timeline rec={id} station={s} at_ms={} source={source}", s.at_ms);
+    }
+
     pub(crate) fn stations(&self, id: i64, events: &[Station]) {
-        let write = || -> Result<bool> {
-            let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
-            let mut timeline = self.timeline(id)?;
-            let before = timeline.clone();
-            for &event in events { timeline.push(event); }
-            if timeline == before { return Ok(false); }
-            tx.execute("UPDATE recordings SET timeline = ?2 WHERE id = ?1", params![id, serde_json::to_string(&timeline)?])?;
-            tx.commit()?;
-            Ok(true)
-        };
-        match write() {
-            Ok(true) => self.changed(id, false),
-            Ok(false) => (),
-            Err(e) => log::warn!("recording {id} timeline: {e}"),
+        if let Err(e) = self.write_stations(id, events, None) {
+            log::warn!("recording {id} timeline: {e}");
         }
+    }
+
+    pub(crate) fn phone_stations(&self, snapshot: &nurvoice_proto::sync::PhoneTimeline) -> Result<()> {
+        // Never create a recording (or bring a purged one back) for diagnostics.
+        if let Some(id) = self.id_of(snapshot.recording)? {
+            self.write_stations(id, snapshot.events.events(), Some(snapshot.offset_ms))?;
+        }
+        Ok(())
+    }
+
+    /// Separate writers file audio and transcribe it concurrently. The
+    /// first phone clock estimate stays fixed so retries are idempotent.
+    fn write_stations(&self, id: i64, events: &[Station], offset: Option<i64>) -> Result<()> {
+        if events.is_empty() { return Ok(()); }
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let before = self.timeline(id)?;
+        let mut timeline = before.clone();
+        if let Some(estimate) = offset {
+            let known: Option<i64> = tx.query_row("SELECT phone_offset_ms FROM recordings WHERE id=?1", [id], |r| r.get(0))?;
+            let skew = known.unwrap_or(estimate);
+            let native = before.events().iter().any(|s| !s.phone && s.reason == Reason::Arrived);
+            let mut rows = Vec::new();
+            for mut event in events.iter().copied() {
+                // Prefer the local worker clock when this PC already filed the job.
+                if native && event.pc_clock_reliable.is_some() { continue; }
+                event.phone = true;
+                event.at_ms = event.at_ms.saturating_add_signed(skew);
+                rows.push(event);
+            }
+            timeline.merge(&rows.into());
+        } else {
+            if events.iter().any(|e| e.reason == Reason::Arrived) {
+                // The phone's result poll may have beaten the local archive hook.
+                let local: Vec<_> = before.events().iter().copied()
+                    .filter(|s| !s.phone || s.pc_clock_reliable.is_none()).collect();
+                timeline = local.into();
+            }
+            for &event in events { timeline.push(event); }
+        }
+        if timeline == before { return Ok(()); }
+        tx.execute("UPDATE recordings SET timeline = ?2, phone_offset_ms = coalesce(phone_offset_ms, ?3) WHERE id = ?1",
+            params![id, serde_json::to_string(&timeline)?, offset])?;
+        tx.commit()?;
+        for event in timeline.events() {
+            if !before.events().iter().any(|s| (s.at_ms, s.reason, s.phone) == (event.at_ms, event.reason, event.phone)) {
+                Self::log_station(id, event);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_status(&self, recording_id: i64, status: Status) -> Result<()> {

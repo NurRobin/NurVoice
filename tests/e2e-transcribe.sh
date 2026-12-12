@@ -105,6 +105,9 @@ done
 grep -q 'summary-test summary' "$WORK/ai.log" || fail 'missing automatic AI summary'
 ctl transcripts 1 >"$WORK/versions.json"
 ctl timeline 1 >"$WORK/timeline.json"
+for station in queued loading transcribing done saved; do
+  [ "$(grep -c "timeline rec=1 station=$station at_ms=" "$WORK/daemon.log")" = 1 ] || fail "missing or duplicate station: $station"
+done
 python3 -I - "$WORK" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])

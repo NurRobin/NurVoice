@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 mod assistent;
 mod daten;
 mod feedback;
-mod verlauf;
 mod dienst;
 mod eigenes;
 mod geraete;
@@ -38,6 +37,7 @@ mod rechte;
 mod settings;
 mod sound;
 mod update;
+mod verlauf;
 #[cfg(test)]
 mod uebersetzung;
 
@@ -529,11 +529,8 @@ fn zeichne_blatt(ui: &AppWindow, s: &State) {
     ui.set_d_tags_roh(r.tags.join(" ").into());
     // another recording drawn: an open tags field belonged to the last one
     thread_local!(static GEZEICHNET: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) });
-    if GEZEICHNET.with(|g| g.replace(r.id)) != r.id || !ui.get_offen() {
+    if GEZEICHNET.with(|g| g.replace(r.id)) != r.id {
         ui.set_d_tags_offen(false);
-        ui.set_d_verlauf(ModelRc::default());
-        ui.set_verlauf_nr(ui.get_verlauf_nr().wrapping_add(1));
-        if r.quelle.is_some() { verlauf::laden(ui, r.id, s.off); }
     }
     let notiz_datei = r.quelle.as_ref().and_then(|q| q.note.clone()).unwrap_or_default();
     ui.set_d_notiz_datei(notiz_datei.into());
@@ -1025,10 +1022,7 @@ fn nachricht(ui: &AppWindow, s: &Rc<RefCell<State>>, n: dienst::AboNachricht) {
         }
         Nachricht::Ereignis(Event::Status(status)) => kopf_zeigen(ui, Some(&status)),
         Nachricht::Ereignis(Event::Recording(v)) => match serde_json::from_value::<dienst::Aufnahme>(v) {
-            Ok(z) => {
-                if s.borrow().offen == Some(z.id) { verlauf::laden(ui, z.id, s.borrow().off); }
-                zeilen_einpflegen(ui, s, vec![z], vec![]);
-            }
+            Ok(z) => zeilen_einpflegen(ui, s, vec![z], vec![]),
             Err(e) => eprintln!("event: {e}"),
         },
         Nachricht::Ereignis(Event::Transcript { id }) => {

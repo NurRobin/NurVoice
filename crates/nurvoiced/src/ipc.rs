@@ -226,7 +226,11 @@ impl Daemon {
             nurvoice_proto::api::JobClass::Own
         };
         use nurvoice_proto::timeline::Reason;
-        let progress = nurvoice_node::Progress::new();
+        let progress = if keep {
+            nurvoice_node::Progress::new()
+        } else {
+            nurvoice_node::Progress::for_job(nurvoice_proto::api::JobId::new())
+        };
         let mut transcript = loop {
             progress.mark(Reason::Queued);
             if !connected() {
@@ -267,8 +271,8 @@ impl Daemon {
         };
         transcript.text = transcript.text.trim().to_string();
         let model = spec.model_name();
+        progress.mark(Reason::Done);
         if keep {
-            progress.mark(Reason::Done);
             let id = self.keep_file(&samples, &model, &params, &transcript, &progress).map_err(|e| Error::failed(format!("save memo: {e:#}")))?;
             self.send(Ev::FileKept { id, forced: class == nurvoice_proto::api::JobClass::Urgent })?;
         }

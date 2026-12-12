@@ -474,6 +474,7 @@ fn another_body_under_a_held_seq_is_refused() {
     // a third device sends a's op 2 again with another title
     let mallory = DeviceId::from_bytes([9; 16]);
     let req = SyncRequest {
+        timelines: Vec::new(),
         device: mallory,
         have: VersionVector::default(),
         ops: vec![forged(&title, "falsch")],
@@ -490,6 +491,7 @@ fn another_body_under_a_held_seq_is_refused() {
     // the honest copy, passed on by a device that is not its origin, is a
     // plain duplicate: relays stay allowed
     let req = SyncRequest {
+        timelines: Vec::new(),
         device: mallory,
         have: VersionVector::default(),
         ops: vec![title.clone()],

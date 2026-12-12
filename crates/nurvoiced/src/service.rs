@@ -292,9 +292,10 @@ impl Store {
                         // written while it transcribes, off the dictation's way
                         let tracks = vec![(source, samples)];
                         match archive.reserve_dictation(tracks[0].1.len(), stopped_ms) {
-                            Ok(r) => {
+                            Ok((r, initial)) => {
                                 let samples = Some(tracks[0].1.clone());
                                 let _ = jobs.send(Job::Transcribe { id: r.id, samples, params, short: true, child: None });
+                                for event in &initial { Archive::log_station(r.id, event); }
                                 if let Err(e) = archive.add_tracks(&r, &tracks) {
                                     log::error!("audio of schnipsel {}: {e:#}", r.id);
                                 } else {

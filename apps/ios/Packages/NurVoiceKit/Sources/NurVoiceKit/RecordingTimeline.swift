@@ -19,22 +19,9 @@ extension RecordingStages {
             let constrained: Bool
 
             var labels: [String] {
-                var result: [String] = []
-                switch route {
-                case .lan: result.append("LAN")
-                case .relay: result.append(tr("Relay"))
-                case .bridge: result.append(tr("Bridge"))
-                case .direct: result.append(tr("Direct"))
-                case .unknown: break
-                }
-                switch network {
-                case .wifi: result.append(tr("Wi-Fi"))
-                case .cellular: result.append(tr("Cellular"))
-                case .wired: result.append(tr("Ethernet"))
-                case .other: break
-                }
-                if expensive { result.append(tr("Metered")) }
-                if constrained { result.append(tr("Low Data Mode")) }
+                var result = [route.rawValue.uppercased(), network.rawValue]
+                if expensive { result.append("expensive") }
+                if constrained { result.append("constrained") }
                 return result
             }
         }
@@ -45,33 +32,6 @@ extension RecordingStages {
         let transfer: Transfer?
         let pc_clock_reliable: Bool?
 
-        public var date: Date { Date(timeIntervalSince1970: Double(at_ms) / 1000) }
-        public var title: String {
-            switch reason {
-            case .recording, .held, .latched, .conversation: tr("Recording started")
-            case .stopped: StageKey.recorded.title
-            case .saved: tr("Saved")
-            case .recovered: tr("Recovered")
-            case .preview: tr("On-device preview")
-            case .previewDone: tr("Preview ready")
-            case .previewFailed: tr("Preview failed")
-            case .previewSkipped: tr("Preview skipped")
-            case .previewCancelled: tr("Preview cancelled")
-            case .upload: StageKey.uploading.title
-            case .uploaded: tr("Uploaded")
-            case .arrived: tr("Received by PC")
-            case .queued: tr("Queued")
-            case .waitingGPU: tr("Waiting for GPU")
-            case .loading: tr("Loading model")
-            case .transcribing: StageKey.transcribing.title
-            case .done: StageKey.transcribed.title
-            case .failed: StageKey.failed.title
-            case .cancelled: StageKey.cancelled.title
-            case .retry: tr("Retry")
-            case .delivered: tr("Result received")
-            case .unknown: "–"
-            }
-        }
         public var details: String {
             var labels = transfer?.labels ?? []
             if let gpu_pct { labels.append("\(gpu_pct) %") }
@@ -111,7 +71,7 @@ extension RecordingStages {
         public var feedback: String {
             guard let start = events.first?.at_ms else { return "" }
             return events.map { item in
-                ["+\(item.at_ms - start) ms", item.title, item.details].filter { !$0.isEmpty }.joined(separator: " · ")
+                ["+\(item.at_ms - start) ms", item.reason.rawValue, item.details].filter { !$0.isEmpty }.joined(separator: " · ")
             }.joined(separator: "\n")
         }
     }

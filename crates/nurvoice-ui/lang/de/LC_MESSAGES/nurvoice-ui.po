@@ -1247,8 +1247,5 @@ msgstr "VERBINDUNGEN"
 msgid "not running"
 msgstr "läuft nicht"
 
-msgid "TIMELINE"
-msgstr "VERLAUF"
-
 msgid "last recording timeline"
 msgstr "verlauf der letzten aufnahme"

@@ -1364,11 +1364,28 @@ impl Shared {
 }
 
 impl SyncStore for ArchiveSync {
-    fn sync<'a>(&'a self, _from: &'a SyncCaller, req: SyncRequest) -> BoxFuture<'a, Result<SyncResponse, ApiError>> {
+    fn sync<'a>(&'a self, from: &'a SyncCaller, mut req: SyncRequest) -> BoxFuture<'a, Result<SyncResponse, ApiError>> {
         let shared = self.shared.clone();
+        let own = from.caller.client().is_some_and(|c| c.own && c.device.is_none_or(|d| d == req.device));
         Box::pin(async move {
             let round = tokio::task::spawn_blocking(move || {
-                let r = serve_round(&shared.archive(), req);
+                let snapshots = std::mem::take(&mut req.timelines);
+                let r = {
+                    let a = shared.archive();
+                    serve_round(&a, req).map(|(mut response, changes)| {
+                        if own && snapshots.len() <= nurvoice_proto::sync::TIMELINE_BATCH {
+                            let mut accepted = true;
+                            for snapshot in &snapshots {
+                                if let Err(e) = a.phone_stations(snapshot) {
+                                    log::warn!("phone stations: {e}");
+                                    accepted = false;
+                                }
+                            }
+                            if accepted { response.timeline_clock_ms = Some(nurvoice_sync::now_ms()); }
+                        }
+                        (response, changes)
+                    })
+                };
                 if let Ok((_, changes)) = &r
                     && !changes.is_empty()
                 {
@@ -1583,7 +1600,7 @@ pub async fn wait_for_ops(
     have: VersionVector,
     wait_s: u32,
 ) -> Result<bool> {
-    let req = SyncRequest { device, have, ops: Vec::new(), limit: Some(1), wait: Some(wait_s), tips: Vec::new() };
+    let req = SyncRequest { timelines: Vec::new(), device, have, ops: Vec::new(), limit: Some(1), wait: Some(wait_s), tips: Vec::new() };
     let mut http = hyper::Request::post(nurvoice_proto::endpoints::SYNC)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&req)?)))?;

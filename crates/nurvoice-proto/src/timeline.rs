@@ -1,4 +1,4 @@
-//! Local diagnostics and the authenticated job view. Never part of sync ops.
+//! Content-free diagnostics. The own-device sync envelope can carry a snapshot, never a replicated op.
 //! Keep the vocabulary closed: no host, model, error message or user input.
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,37 @@ pub struct Station {
     /// translation to the phone clock is too uncertain for transit times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pc_clock_reliable: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phone: bool,
+}
+
+impl std::fmt::Display for Station {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn code(value: impl Serialize) -> String {
+            serde_json::to_value(value)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        }
+        write!(f, "{}", code(self.reason))?;
+        if let Some(p) = self.gpu_pct {
+            write!(f, " util={p}")?;
+        }
+        if let Some(w) = self.window_s {
+            write!(f, " window={w}s")?;
+        }
+        if let Some(t) = self.transfer {
+            write!(
+                f,
+                " route={} network={} expensive={} constrained={}",
+                code(t.route),
+                code(t.network),
+                t.expensive,
+                t.constrained
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Station {
@@ -88,6 +119,7 @@ impl Station {
             window_s: None,
             transfer: None,
             pc_clock_reliable: None,
+            phone: false,
         }
     }
     pub fn now(reason: Reason) -> Self {
@@ -124,6 +156,7 @@ impl Timeline {
         if let Some(last) = self.0.last_mut()
             && last.reason == Reason::WaitingGpu
             && event.reason == last.reason
+            && event.phone == last.phone
         {
             // Keep the start of the wait, refresh only the observation.
             *last = Station {
@@ -145,6 +178,7 @@ impl Timeline {
             if let Some(old) = self.0.iter_mut().find(|old| {
                 old.reason == s.reason
                     && old.at_ms == s.at_ms
+                    && old.phone == s.phone
                     && old.pc_clock_reliable == s.pc_clock_reliable
             }) {
                 *old = s;
