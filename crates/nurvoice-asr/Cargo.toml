@@ -38,7 +38,7 @@ transcribe-rs = { version = "=0.3.12", default-features = false, features = ["on
 # (Session::builder takes an environment there). The default features fetch
 # ORT's prebuilt binaries at build time: onnxruntime itself links statically,
 # the GPU providers are shared libraries next to the binary.
-ort = { version = "=2.0.0-rc.12", optional = true }
+ort = { version = "=2.0.0-rc.15", optional = true }
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
