@@ -20,7 +20,7 @@ use anyhow::Result;
 use serde::Serialize;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Type, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Type, Variant};
 
 use crate::tray::{MenuItem, OnCommand, TITLE, TrayCommand, TrayState, TrayView, command_of, icon_rgba, menu};
 
@@ -156,14 +156,14 @@ impl Item {
 #[derive(Debug, Serialize, Type)]
 pub struct Layout {
     pub id: i32,
-    pub properties: HashMap<String, OwnedValue>,
-    pub children: Vec<Value<'static>>,
+    pub properties: HashMap<String, OwnedVariant>,
+    pub children: Vec<Variant<'static>>,
 }
 
-impl From<Layout> for Value<'static> {
+impl From<Layout> for Variant<'static> {
     fn from(l: Layout) -> Self {
-        Value::from(
-            zbus::zvariant::StructureBuilder::new()
+        Variant::from(
+            zbus::Structure::builder()
                 .add_field(l.id)
                 .add_field(l.properties)
                 .add_field(l.children)
@@ -173,12 +173,12 @@ impl From<Layout> for Value<'static> {
     }
 }
 
-fn owned(v: impl Into<Value<'static>>) -> OwnedValue {
+fn owned(v: impl Into<Variant<'static>>) -> OwnedVariant {
     v.into().try_into_owned().expect("no file descriptors in a menu")
 }
 
 /// The properties of one menu item; `names` empty means all.
-fn properties(item: &MenuItem, names: &[String]) -> HashMap<String, OwnedValue> {
+fn properties(item: &MenuItem, names: &[String]) -> HashMap<String, OwnedVariant> {
     let mut p = HashMap::new();
     if item.separator {
         p.insert("type".to_string(), owned("separator"));
@@ -244,7 +244,7 @@ impl Menu {
             } else {
                 items
                     .iter()
-                    .map(|i| Value::from(Layout { id: i.id, properties: properties(i, &property_names), children: Vec::new() }))
+                    .map(|i| Variant::from(Layout { id: i.id, properties: properties(i, &property_names), children: Vec::new() }))
                     .collect()
             };
             let mut root = HashMap::new();
@@ -255,7 +255,7 @@ impl Menu {
         Ok((revision, Layout { id: item.id, properties: properties(item, &property_names), children: Vec::new() }))
     }
 
-    fn get_group_properties(&self, ids: Vec<i32>, property_names: Vec<String>) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+    fn get_group_properties(&self, ids: Vec<i32>, property_names: Vec<String>) -> Vec<(i32, HashMap<String, OwnedVariant>)> {
         self.items()
             .iter()
             .filter(|i| ids.is_empty() || ids.contains(&i.id))
@@ -263,18 +263,18 @@ impl Menu {
             .collect()
     }
 
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         let items = self.items();
         let item = items.iter().find(|i| i.id == id).ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("no item {id}")))?;
         properties(item, &[]).remove(&name).ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("no property {name}")))
     }
 
-    fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) -> zbus::fdo::Result<()> {
+    fn event(&self, id: i32, event_id: String, _data: OwnedVariant, _timestamp: u32) -> zbus::fdo::Result<()> {
         if self.click(id, &event_id) { Ok(()) } else { Err(zbus::fdo::Error::InvalidArgs(format!("no item {id}"))) }
     }
 
     /// The ids among `events` that do not exist.
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
         events.into_iter().filter(|(id, ev, _, _)| !self.click(*id, ev)).map(|(id, ..)| id).collect()
     }
 
@@ -350,15 +350,15 @@ async fn register(conn: &zbus::Connection, name: &str) {
 async fn run(view: TrayView, on_command: OnCommand, address: Option<String>, mut rx: UnboundedReceiver<Msg>) -> zbus::Result<()> {
     let state: State = Arc::new(Mutex::new(Shared { pixmaps: pixmaps(view.state), view, revision: 1 }));
     let builder = match &address {
-        Some(a) => zbus::connection::Builder::address(a.as_str())?,
-        None => zbus::connection::Builder::session()?,
+        Some(a) => zbus::connection::Builder::address(a.as_str()),
+        None => zbus::connection::Builder::session(),
     };
     // the name the spec asks for: unique per process and item
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     let conn = builder
-        .name(name.as_str())?
-        .serve_at(ITEM_PATH, Item { state: state.clone(), on_command: on_command.clone() })?
-        .serve_at(MENU_PATH, Menu { state: state.clone(), on_command })?
+        .name(name.as_str())
+        .serve_at(ITEM_PATH, Item { state: state.clone(), on_command: on_command.clone() })
+        .serve_at(MENU_PATH, Menu { state: state.clone(), on_command })
         .build()
         .await?;
     // listen before the first attempt, so a watcher starting in between is not missed

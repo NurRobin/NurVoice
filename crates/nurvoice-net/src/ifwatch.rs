@@ -114,7 +114,11 @@ enum Woke {
 
 /// Waits for the source or the stop socket; `timeout` None waits forever.
 #[cfg(target_os = "linux")]
-fn wait(source: std::os::fd::RawFd, stop: std::os::fd::RawFd, timeout: Option<Duration>) -> io::Result<Woke> {
+fn wait(
+    source: std::os::fd::RawFd,
+    stop: std::os::fd::RawFd,
+    timeout: Option<Duration>,
+) -> io::Result<Woke> {
     let mut fds = [
         libc::pollfd {
             fd: source,
@@ -264,7 +268,11 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         tx.write_all(b"x").unwrap();
         std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a later change is heard again");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a later change is heard again"
+        );
         drop(w);
     }
 
@@ -274,7 +282,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let before = switches("nv-aw-quiet").expect("the watch thread");
         std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(switches("nv-aw-quiet"), Some(before), "woke without a notification");
+        assert_eq!(
+            switches("nv-aw-quiet"),
+            Some(before),
+            "woke without a notification"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         drop(w);
         assert_eq!(switches("nv-aw-quiet"), None, "the thread ended");

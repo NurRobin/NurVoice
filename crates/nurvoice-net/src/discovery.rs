@@ -52,22 +52,36 @@ pub struct Announcement {
     pub fingerprint_short: Option<String>,
 }
 
+/// Longest mDNS instance label in bytes (mdns-sd rejects anything longer).
+const MAX_INSTANCE_BYTES: usize = 63;
+
+/// "<name> <short id>", at most 63 bytes. The display name is cut on a char
+/// boundary (and at 40 characters) so multi-byte names still fit.
+fn instance_name(name: &str, short: &str) -> String {
+    let budget = MAX_INSTANCE_BYTES - short.len() - 1;
+    let mut used = 0;
+    let label: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .take_while(|c| {
+            used += c.len_utf8();
+            used <= budget
+        })
+        .collect();
+    if label.is_empty() {
+        format!("NurVoice {short}")
+    } else {
+        format!("{label} {short}")
+    }
+}
+
 impl Announcement {
     /// The service record; addresses are filled in from the interfaces.
     pub fn service_info(&self) -> Result<ServiceInfo, NetError> {
         let id = self.device.to_string();
         let short = &id[..8];
-        let label: String = self
-            .name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(40)
-            .collect();
-        let instance = if label.is_empty() {
-            format!("NurVoice {short}")
-        } else {
-            format!("{label} {short}")
-        };
+        let instance = instance_name(&self.name, short);
         let host = format!("nurvoice-{short}.local.");
         let mut txt = vec![
             (TXT_DEVICE.to_string(), id.clone()),
@@ -96,9 +110,34 @@ impl Announcement {
 /// Interface name prefixes that never carry the home network: container
 /// and VM bridges, veth pairs, VPN and overlay tunnels.
 pub const VIRTUAL_PREFIXES: &[&str] = &[
-    "docker", "br-", "veth", "virbr", "vnet", "vmnet", "vboxnet", "tun", "tap", "wg", "wt",
-    "tailscale", "zt", "nb-", "incusbr", "lxdbr", "lxcbr", "podman", "cni", "flannel", "cali",
-    "vxlan", "utun", "awdl", "llw", "anpi", "ipsec", "ppp",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vnet",
+    "vmnet",
+    "vboxnet",
+    "tun",
+    "tap",
+    "wg",
+    "wt",
+    "tailscale",
+    "zt",
+    "nb-",
+    "incusbr",
+    "lxdbr",
+    "lxcbr",
+    "podman",
+    "cni",
+    "flannel",
+    "cali",
+    "vxlan",
+    "utun",
+    "awdl",
+    "llw",
+    "anpi",
+    "ipsec",
+    "ppp",
 ];
 
 /// Which interfaces a node announces itself on (`[node] bonjour_interfaces`
@@ -305,7 +344,12 @@ impl Announcer {
         let info = a.service_info()?;
         let on = chosen_addrs(&filter);
         let daemon = quiet_daemon(&on)?;
-        daemon.register(info.clone()).map_err(mdns_err)?;
+        if let Err(e) = daemon.register(info.clone()) {
+            // Do not leave the daemon thread running behind a failed start.
+            log::warn!("mDNS registration failed: {e}");
+            let _ = daemon.shutdown();
+            return Err(mdns_err(e));
+        }
         Ok(Announcer {
             daemon,
             info,
@@ -323,7 +367,11 @@ impl Announcer {
             return Ok(false);
         }
         let daemon = quiet_daemon(&now)?;
-        daemon.register(self.info.clone()).map_err(mdns_err)?;
+        if let Err(e) = daemon.register(self.info.clone()) {
+            log::warn!("mDNS re-registration failed: {e}");
+            let _ = daemon.shutdown();
+            return Err(mdns_err(e));
+        }
         let old = std::mem::replace(&mut self.daemon, daemon);
         let _ = old.unregister(self.info.get_fullname());
         let _ = old.shutdown();
@@ -366,7 +414,9 @@ impl Announcer {
         let watch = match watch {
             Ok(w) => Some(w),
             Err(e) => {
-                log::debug!("Bonjour: no address notifications ({e}); announcing on what is there now");
+                log::debug!(
+                    "Bonjour: no address notifications ({e}); announcing on what is there now"
+                );
                 None
             }
         };
@@ -601,6 +651,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_unicode_names_stay_within_63_bytes_and_register() {
+        let id = DeviceId::new();
+        let short = id.to_string()[..8].to_string();
+        let names = [
+            "中".repeat(40),
+            "Ünïcödé-Gerätename-mit-Umlauten-äöüß-und-mehr-Text".to_string(),
+            "🎙️".repeat(40),
+            "a".repeat(100),
+        ];
+        for name in names {
+            let a = Announcement {
+                device: id,
+                name,
+                roles: Roles::COLLECTION,
+                port: 7473,
+                fingerprint_short: None,
+            };
+            let instance = instance_name(&a.name, &short);
+            assert!(instance.len() <= 63, "{} bytes: {instance}", instance.len());
+            assert!(instance.ends_with(&format!(" {short}")));
+            let info = a.service_info().expect("service info within the limit");
+            let daemon = ServiceDaemon::new().unwrap();
+            let reg = daemon.register(info);
+            let _ = daemon.shutdown();
+            reg.expect("mdns-sd accepts the instance name");
+        }
+    }
+
+    #[test]
     fn announcement_round_trips_through_a_resolved_record() {
         let a = Announcement {
             device: DeviceId::new(),
@@ -697,7 +776,9 @@ mod tests {
             a.kind = IfaceKind::Unknown;
         }
         // without sysfs the own bridge passes by name; ignore takes it out
-        assert!(chosen(&InterfaceFilter::default(), &host).contains(&"lab0 10.246.0.1".to_string()));
+        assert!(
+            chosen(&InterfaceFilter::default(), &host).contains(&"lab0 10.246.0.1".to_string())
+        );
         let ignore = InterfaceFilter {
             only: vec![],
             ignore: vec!["lab*".into()],
@@ -710,10 +791,17 @@ mod tests {
         };
         assert_eq!(
             chosen(&only, &host),
-            vec!["wlan0 10.42.0.27", "wlan0 2001:db8:1::27", "docker0 172.17.0.1"]
+            vec![
+                "wlan0 10.42.0.27",
+                "wlan0 2001:db8:1::27",
+                "docker0 172.17.0.1"
+            ]
         );
         let lan_bridge = [addr("br0", "192.0.2.5", IfaceKind::LanBridge)];
-        assert_eq!(chosen(&InterfaceFilter::default(), &lan_bridge), vec!["br0 192.0.2.5"]);
+        assert_eq!(
+            chosen(&InterfaceFilter::default(), &lan_bridge),
+            vec!["br0 192.0.2.5"]
+        );
     }
 
     #[test]
