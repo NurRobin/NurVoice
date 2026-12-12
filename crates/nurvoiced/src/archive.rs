@@ -555,6 +555,32 @@ impl Archive {
         nurvoice_base::paths::data_root()
     }
 
+    /// Run once, before the daemon starts any writers. Only remove scratch
+    /// tracks matching audio/YYYY/MM/<recording>-<track>.opus.part.
+    pub(crate) fn remove_partial_tracks(&self) {
+        fn dirs(root: &Path, digits: usize) -> impl Iterator<Item = PathBuf> + use<> {
+            std::fs::read_dir(root).into_iter().flatten().flatten().filter_map(move |entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.len() == digits && name.bytes().all(|c| c.is_ascii_digit()) && entry.file_type().ok()?.is_dir())
+                    .then(|| entry.path())
+            })
+        }
+        for month in dirs(&self.root.join("audio"), 4).flat_map(|year| dirs(&year, 2)) {
+            for entry in std::fs::read_dir(month).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let Some((id, track)) = name.to_str().and_then(|n| n.strip_suffix(".opus.part")).and_then(|n| n.split_once('-')) else {
+                    continue;
+                };
+                if id.parse::<u64>().is_ok() && track.parse::<u32>().is_ok() && entry.file_type().is_ok_and(|t| t.is_file())
+                    && let Err(e) = std::fs::remove_file(entry.path())
+                {
+                    log::warn!("remove incomplete audio track: {e}");
+                }
+            }
+        }
+    }
+
     /// The folder this archive lives in (database and `audio`).
     pub fn root(&self) -> &Path {
         &self.root

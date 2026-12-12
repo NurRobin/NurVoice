@@ -7,7 +7,7 @@
 //! Every input is bounded before memory is taken for it: sample rates
 //! between [`MIN_RATE`] and [`MAX_RATE`], at most [`MAX_SECONDS`] of audio.
 
-use std::io::{Cursor, Read};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,6 +19,10 @@ pub const MIN_RATE: u32 = 8_000;
 pub const MAX_RATE: u32 = 192_000;
 /// Longest audio taken from one upload or file.
 pub const MAX_SECONDS: u64 = 6 * 3600;
+/// Local file jobs keep PCM for retries, the ASR child and optional archiving.
+/// Twenty minutes at 16 kHz mono uses at most 77 MB per copy.
+const FILE_SECONDS: u64 = 20 * 60;
+const FILE_BYTES: u64 = 64 << 20;
 
 /// What `decode` can say no to.
 #[derive(Debug)]
@@ -103,9 +107,9 @@ fn check_rate(rate: u32) -> Result<()> {
     }
 }
 
-fn check_duration(frames: u64, rate: u32) -> Result<()> {
-    if frames / rate as u64 > MAX_SECONDS {
-        bail!("audio longer than {} hours", MAX_SECONDS / 3600);
+fn check_limit(frames: u64, rate: u32, seconds: u64) -> Result<()> {
+    if frames > seconds * u64::from(rate) {
+        bail!("audio longer than {} minutes", seconds / 60);
     }
     Ok(())
 }
@@ -150,18 +154,50 @@ pub fn decode_declared(bytes: &[u8], content_type: Option<&str>) -> Result<Vec<f
 
 /// Bytes of a known format.
 pub fn decode_as(bytes: &[u8], f: Format) -> Result<Vec<f32>> {
+    decode_within(bytes, f, MAX_SECONDS)
+}
+
+fn decode_within(bytes: &[u8], f: Format, seconds: u64) -> Result<Vec<f32>> {
+    let max_out = seconds * u64::from(RATE);
     match f {
-        Format::Wav => wav(bytes),
-        Format::OggOpus => ogg_opus(bytes),
+        Format::Wav => wav(bytes, seconds),
+        Format::OggOpus => ogg_opus(Cursor::new(bytes), seconds),
         Format::Pcm16 { rate } => {
             check_rate(rate)?;
-            check_duration(bytes.len() as u64 / 2, rate)?;
+            check_limit(bytes.len() as u64 / 2, rate, seconds)?;
             Ok(resample(&pcm16(bytes), rate, RATE))
         }
-        Format::Mp4 => compressed(bytes, "m4a"),
-        Format::Aac => compressed(bytes, "aac"),
-        Format::Mp3 => compressed(bytes, "mp3"),
+        Format::Mp4 => compressed_within(bytes, "m4a", max_out),
+        Format::Aac => compressed_within(bytes, "aac", max_out),
+        Format::Mp3 => compressed_within(bytes, "mp3", max_out),
     }
+}
+
+/// A file named by a local IPC client. Bound the compressed input as well
+/// as the decoded duration, even if the file grows while it is being read.
+pub fn decode_file(path: &Path) -> Result<Vec<f32>> {
+    if !path.is_absolute() || !path.metadata()?.is_file() {
+        bail!("expected an absolute path to a regular audio file");
+    }
+    let mut file = BufReader::new(std::fs::File::open(path)?);
+    if file.get_ref().metadata()?.len() > FILE_BYTES {
+        bail!("audio file exceeds 64 MiB");
+    }
+    let format = Format::sniff(file.fill_buf()?).ok_or_else(|| Unsupported("unsupported audio; expected WAV, Ogg Opus, M4A/AAC or MP3".into()))?;
+    let samples = if format == Format::OggOpus {
+        ogg_opus(file, FILE_SECONDS)?
+    } else {
+        let mut bytes = Vec::new();
+        file.take(FILE_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > FILE_BYTES {
+            bail!("audio file exceeds 64 MiB");
+        }
+        decode_within(&bytes, format, FILE_SECONDS)?
+    };
+    if samples.is_empty() {
+        bail!("empty audio");
+    }
+    Ok(samples)
 }
 
 /// A track file of the archive: the archive's own Ogg Opus, or what a
@@ -183,7 +219,7 @@ pub fn pcm16(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f32 / 32768.0).collect()
 }
 
-fn wav(bytes: &[u8]) -> Result<Vec<f32>> {
+fn wav(bytes: &[u8], seconds: u64) -> Result<Vec<f32>> {
     let mut r = hound::WavReader::new(Cursor::new(bytes))?;
     let spec = r.spec();
     check_rate(spec.sample_rate)?;
@@ -196,7 +232,7 @@ fn wav(bytes: &[u8]) -> Result<Vec<f32>> {
     if total * spec.bits_per_sample.div_ceil(8) as u64 > bytes.len() as u64 {
         bail!("WAV header claims more samples than the body holds");
     }
-    check_duration(total / ch, spec.sample_rate)?;
+    check_limit(total / ch, spec.sample_rate, seconds)?;
     let raw: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>()?,
         hound::SampleFormat::Int => {
@@ -209,14 +245,8 @@ fn wav(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(resample(&mono, spec.sample_rate, RATE))
 }
 
-fn ogg_opus(bytes: &[u8]) -> Result<Vec<f32>> {
-    use std::io::Write;
-    // the Opus reader works on files: a private one (O_EXCL, 0600, random
-    // name), removed when dropped
-    let mut tmp = tempfile::Builder::new().prefix("nurvoice-upload-").suffix(".opus").tempfile()?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
-    let mut stream = crate::opusfile::Stream::open(tmp.path()).map_err(|e| anyhow!("Ogg Opus: {e:#}"))?;
+fn ogg_opus(reader: impl Read + Seek, seconds: u64) -> Result<Vec<f32>> {
+    let mut stream = crate::opusfile::Stream::from_reader(reader).map_err(|e| anyhow!("Ogg Opus: {e:#}"))?;
     let mut out = Vec::new();
     let mut buf = vec![0f32; 5760];
     loop {
@@ -224,14 +254,9 @@ fn ogg_opus(bytes: &[u8]) -> Result<Vec<f32>> {
         if n == 0 {
             return Ok(out);
         }
+        check_limit((out.len() + n) as u64, RATE, seconds)?;
         out.extend_from_slice(&buf[..n]);
-        check_duration(out.len() as u64, RATE)?;
     }
-}
-
-/// AAC and MP3 through symphonia; `ext` is the probe's hint.
-fn compressed(bytes: &[u8], ext: &str) -> Result<Vec<f32>> {
-    compressed_within(bytes, ext, MAX_SECONDS * RATE as u64)
 }
 
 /// The rate of a decoded packet: every packet must have the stream's rate.
@@ -249,7 +274,7 @@ fn packet_rate(stream: &mut Option<u32>, packet: u32) -> Result<u32> {
     }
 }
 
-/// [`compressed`] with at most `max_out` samples at [`RATE`]. Each packet
+/// AAC and MP3 through symphonia, with at most `max_out` samples at [`RATE`]. Each packet
 /// is resampled as it comes, so what is held is bounded by the output, not
 /// by a rate the stream declares.
 fn compressed_within(bytes: &[u8], ext: &str, max_out: u64) -> Result<Vec<f32>> {
@@ -314,10 +339,10 @@ fn compressed_within(bytes: &[u8], ext: &str, max_out: u64) -> Result<Vec<f32>> 
         mono.clear();
         mono.extend(b.samples().chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32));
         let r = out.get_or_insert_with(|| Resampler::new(packet_rate, RATE));
-        r.push(&mono);
-        if r.out.len() as u64 > max_out {
-            bail!("audio longer than {} hours", MAX_SECONDS / 3600);
+        if (r.taken + mono.len() as u64) * u64::from(RATE) > max_out * u64::from(packet_rate) {
+            bail!("audio longer than {} minutes", max_out / u64::from(RATE) / 60);
         }
+        r.push(&mono);
     }
     out.map(Resampler::finish).ok_or_else(|| anyhow!("{ext}: no audio"))
 }
@@ -489,25 +514,22 @@ mod tests {
 
     #[test]
     fn longer_than_the_limit_is_refused() {
-        assert!(check_duration(MAX_SECONDS * 8_000, 8_000).is_ok());
-        assert!(check_duration((MAX_SECONDS + 1) * 8_000, 8_000).is_err());
+        assert!(check_limit(MAX_SECONDS * 8_000, 8_000, MAX_SECONDS).is_ok());
+        assert!(check_limit(FILE_SECONDS * 8_000 + 1, 8_000, FILE_SECONDS).is_err());
     }
 
     #[test]
-    fn ogg_opus_goes_through_a_private_temporary_file() {
+    fn ogg_opus_decodes_from_memory_or_the_open_file() {
         let dir = std::env::temp_dir().join(format!("nurvoice-audio-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.opus");
         let tone: Vec<f32> = (0..16_000).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
         crate::opusfile::write(&path, &tone).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        // the old fixed name in the temp dir: a file planted there changes nothing
-        let planted = std::env::temp_dir().join(format!("nurvoice-upload-{}-0.opus", std::process::id()));
-        std::fs::write(&planted, b"planted").unwrap();
         let back = decode(&bytes, Some("audio/ogg")).unwrap();
         assert_eq!(back.len(), tone.len());
-        assert_eq!(std::fs::read(&planted).unwrap(), b"planted");
-        let _ = std::fs::remove_file(planted);
+        assert_eq!(decode_file(&path).unwrap(), back);
+        assert!(ogg_opus(Cursor::new(&bytes), 0).is_err());
         // a synced track file, whatever its format
         let m4a = dir.join("blob");
         std::fs::write(&m4a, M4A).unwrap();
