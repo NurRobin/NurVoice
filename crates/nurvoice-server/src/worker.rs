@@ -268,6 +268,8 @@ impl AsrWorker {
             );
         }
         let duration = samples.len() as f64 / decode::RATE as f64;
+        // a client's daily audio is counted before the model sees any of it
+        job.charge_audio(duration)?;
         let params = self.params(job);
         let language = params.language.clone();
 

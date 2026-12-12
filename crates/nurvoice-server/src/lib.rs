@@ -12,6 +12,10 @@
 //!
 //! All roles answer on the same API over every listener: loopback HTTP,
 //! HTTPS with a pinned self-signed certificate, the Unix socket and iroh.
+//!
+//! Besides the clients of its configuration a worker takes testers
+//! ([`testers`]): guests with a token and limits of their own, added and
+//! revoked while it runs.
 
 pub mod app;
 pub mod blobs;
@@ -20,7 +24,9 @@ pub mod collection;
 pub mod config;
 #[cfg(feature = "worker")]
 pub mod decode;
+pub mod qr;
 pub mod router;
+pub mod testers;
 pub mod tokens;
 pub mod upload;
 #[cfg(feature = "worker")]

@@ -1,0 +1,88 @@
+# Review worker with testers
+
+`compose.yaml` runs a NurVoice worker that a paired iPhone reaches without an open port: iroh through the Connect relay, and the Connect bridge for background uploads. It was set up for Apple's app review, with one client in `server.toml`. The same worker can serve friends and family who try the app from TestFlight and run no NurVoice on a PC. Each of them gets a token of their own and can be revoked alone.
+
+Setup of the worker is in the header of `compose.yaml`. The commands below need an image built from a revision that has `nurvoice-server tester`; after updating the image run `docker compose up -d` once.
+
+## Add a tester
+
+```sh
+./tester.sh add alex                 # writes ./alex.png
+./tester.sh add alex /path/alex.png
+```
+
+The name is yours to pick (`a-z`, `0-9`, `-`, `_`). It shows up in the server's log, so use a nickname if that matters.
+
+The command prints the pairing ticket as a link (`NURVOICE://PAIR/...`) and as a code (`NV1...`) and writes it as a QR picture. The ticket holds the token and is shown this once. The server keeps only the SHA-256 of the token, in `testers.toml` in its data volume; `server.toml` is not touched. The running server knows the tester from its next request on, without a restart.
+
+## Hand over the ticket
+
+1. Invite the person to the TestFlight build.
+2. Give them the ticket over a channel you trust, to them alone: the QR picture if they can scan it with the iPhone (your screen, a second device, a print), otherwise the code as text. Whoever has it can use the worker until you revoke it.
+3. In the app they open the pairing screen and scan the QR code, or tap "enter code" and paste the code. The app shows the node's name (`name` in `server.toml`) and "no certificate · iroh"; they confirm with "pair".
+4. Delete the picture and the message afterwards. One ticket per person and device.
+
+The link is what the QR code holds. Opened as a link on the iPhone it does not pair: the app refuses a link from outside that carries a ready token.
+
+## What testers are told
+
+Tell them before they pair, in your own words:
+
+- The node belongs to you. Recordings they send for transcription go to your machine and are turned into text there.
+- Nothing of it is kept on the node. The audio is in memory while the job runs. The text stays until the app fetched it, at most `keep_finished_secs` (15 minutes by default). Recordings and transcripts live on their phone.
+- You can see that they used the node, when, and how many minutes a day, under the name you gave them. Not what they said.
+- The limits below, and that you can end their access at any time.
+- It is a test setup: when the machine is off, nothing is transcribed.
+
+## Revoke a tester
+
+```sh
+./tester.sh revoke alex
+./tester.sh list
+```
+
+This removes that one tester; the other testers and the clients of `server.toml` are not touched. The token stops working with the next request. The script also sends the server SIGHUP, which ends the tester's jobs at once and forgets its results, push targets and the day's count. If the running container is older than the image, the script says so and skips the signal.
+
+The same name added again is a new client with a new token and inherits nothing.
+
+## Limits
+
+All testers share the limits of `[testers]` in `server.toml` (see `server.example.toml`); a change needs a restart. Without the section the defaults hold.
+
+| Setting | Default | Beyond it |
+| --- | --- | --- |
+| `max_active_jobs` | 2 | `503 busy`: the app shows "PC busy" and sends again by itself; a bridge upload waits. |
+| `max_upload_mb` | 50 | `413 payload_too_large`: the app marks the recording as failed and shows the limit. |
+| `max_audio_minutes_per_day` | 60 | The job ends as failed with `rate_limited` and a message; "Try again" works from 00:00 UTC. |
+| `keep_finished_secs` | 900 | Not a limit: a tester's result is forgotten this long after its job ended. |
+
+A tester's job never runs as urgent, whatever the app asks for. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
+
+## What the node keeps
+
+In memory: the audio of a job until it ends, and a tester's result for `keep_finished_secs` after that. An Ogg/Opus upload is unpacked through a temporary file in `/tmp`, a memory file system in `compose.yaml`, and removed right after.
+
+In the data volume, besides the node's keys:
+
+| File | Content |
+| --- | --- |
+| `testers.toml` | Name, token hash and time added per tester; revoked client ids for 30 days. |
+| `usage.json` | Milliseconds of audio per client for the current day. |
+| `push.json` | The push targets the paired apps registered. |
+| `bridge.done` | Job ids whose result went out over the bridge, for 30 days, so an upload does not run twice. |
+
+The log names jobs and clients by id, the stations of a job with their times, and errors. It holds no transcript text; `crates/nurvoice-server/tests/testers.rs` checks that for the server at the most talkative log level. From the audio itself the engine process logs one thing at the default level, and only with ONNX models: into how many pieces a long recording was cut and how many held speech. Leave `RUST_LOG` unset; raising it lets whisper.cpp add lines of its own, such as the detected language.
+
+A result that goes back over the bridge is put into the app's mailbox at the Connect server, encrypted for that app. How long it stays there is the gateway's matter.
+
+## Without Docker
+
+The script wraps the server's own command:
+
+```sh
+nurvoice-server --config server.toml tester add alex --qr alex.png
+nurvoice-server --config server.toml tester revoke alex
+nurvoice-server --config server.toml tester list
+```
+
+Run it as the user the server runs as: while the server cannot read `testers.toml` (written by another user, or broken by hand), no tester gets in. `systemctl reload nurvoice-server` (SIGHUP) makes a running server look at the table at once. Testers need a server whose one role is worker: a tester is paired as an own device, and next to an archive, a cache or a router that would reach further than its own transcriptions.

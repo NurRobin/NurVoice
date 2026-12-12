@@ -1,11 +1,20 @@
 //! `nurvoice-server [--config <file>] [--roles worker,router,cache,collection] [--check] [--ticket <client>]`
+//! `nurvoice-server [--config <file>] tester add <name> [--qr <file>|-] | revoke <name> | list`
 //!
 //! Without `--config` the file named by `NURVOICE_SERVER_CONFIG` is read,
 //! else `/etc/nurvoice-server/server.toml`. `--roles` overrides the roles
 //! of the file. `--check` validates the configuration; `--ticket` prints
 //! the pairing link for a client of `[[tokens]]`.
+//!
+//! `tester` edits the table of testers ([`nurvoice_server::testers`]) and
+//! needs no running server; a running one takes the change over with its
+//! next request, or at once on SIGHUP. `tester add` prints the pairing
+//! ticket of a fresh token, this once: the table keeps only its hash.
+//! `--qr <file>` also writes the ticket as a QR picture (PNG); `--qr -`
+//! sends the picture to stdout and the text to stderr.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use nurvoice_net::p2p::{P2p, P2pConfig};
@@ -13,18 +22,58 @@ use nurvoice_net::relay::RelayPolicy;
 use nurvoice_proto::pairing::IrohAddr;
 use nurvoice_server::app;
 use nurvoice_server::config::{Config, Relays, Role};
+use nurvoice_server::testers::{self, TesterTable};
 
-const USAGE: &str = "usage: nurvoice-server [--config <file>] [--roles worker,router,cache,collection] [--check] [--ticket <client>]";
+const USAGE: &str = "usage: nurvoice-server [--config <file>] [--roles worker,router,cache,collection] [--check] [--ticket <client>]\n       nurvoice-server [--config <file>] tester add <name> [--qr <file>|-] | revoke <name> | list";
+
+enum TesterCmd {
+    Add { name: String, qr: Option<PathBuf> },
+    Revoke { name: String },
+    List,
+}
+
+/// What follows the word `tester` on the command line.
+fn tester_cmd(mut args: impl Iterator<Item = String>) -> Result<TesterCmd> {
+    let cmd = match args.next().context(USAGE)?.as_str() {
+        "add" => {
+            let (mut name, mut qr) = (None, None);
+            while let Some(a) = args.next() {
+                match a.as_str() {
+                    "--qr" => qr = Some(PathBuf::from(args.next().context(USAGE)?)),
+                    _ if name.is_none() => name = Some(a),
+                    _ => bail!("unexpected argument {a:?}\n{USAGE}"),
+                }
+            }
+            return Ok(TesterCmd::Add {
+                name: name.context(USAGE)?,
+                qr,
+            });
+        }
+        "revoke" => TesterCmd::Revoke {
+            name: args.next().context(USAGE)?,
+        },
+        "list" => TesterCmd::List,
+        other => bail!("tester {other}: add, revoke or list\n{USAGE}"),
+    };
+    if let Some(a) = args.next() {
+        bail!("unexpected argument {a:?}\n{USAGE}");
+    }
+    Ok(cmd)
+}
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(nurvoice_base::logging::DEFAULT_FILTER)).init();
     let mut config_path = std::env::var_os("NURVOICE_SERVER_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/nurvoice-server/server.toml"));
-    let (mut roles, mut check, mut ticket) = (None, false, None);
+    let (mut roles, mut check, mut ticket, mut tester) = (None, false, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "tester" => {
+                tester = Some(tester_cmd(&mut args)?);
+                break;
+            }
             "--config" | "-c" => config_path = args.next().context(USAGE)?.into(),
             "--roles" => {
                 let list = args.next().context(USAGE)?;
@@ -54,6 +103,9 @@ fn main() -> Result<()> {
     if check {
         println!("configuration ok: roles {:?}", cfg.roles);
         return Ok(());
+    }
+    if let Some(cmd) = tester {
+        return run_tester(&cfg, cmd);
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
         // one transcription at a time, the rest is I/O: two threads are plenty
@@ -106,22 +158,148 @@ async fn bind_p2p(cfg: &Config) -> Result<Option<P2p>> {
     Ok(Some(P2p::bind(pc).await?))
 }
 
-async fn print_ticket(cfg: &Config, client: &str) -> Result<()> {
-    let iroh = if cfg.listen.iroh {
-        let key = nurvoice_net::keys::load_or_create_secret_key(&cfg.data_dir.join("iroh.key"))?;
-        let relays = match &cfg.listen.relays {
-            Relays::List(urls) => urls.clone(),
-            _ => Vec::new(),
-        };
-        Some(IrohAddr {
-            endpoint_id: *key.public().as_bytes(),
-            relays,
-        })
-    } else {
-        None
+/// The server's iroh address for a pairing ticket, when it listens there.
+fn iroh_addr(cfg: &Config) -> Result<Option<IrohAddr>> {
+    if !cfg.listen.iroh {
+        return Ok(None);
+    }
+    let key = nurvoice_net::keys::load_or_create_secret_key(&cfg.data_dir.join("iroh.key"))?;
+    let relays = match &cfg.listen.relays {
+        Relays::List(urls) => urls.clone(),
+        _ => Vec::new(),
     };
-    let t = app::ticket(cfg, client, iroh)?;
+    Ok(Some(IrohAddr {
+        endpoint_id: *key.public().as_bytes(),
+        relays,
+    }))
+}
+
+async fn print_ticket(cfg: &Config, client: &str) -> Result<()> {
+    let t = app::ticket(cfg, client, iroh_addr(cfg)?)?;
     println!("{}", t.to_uri());
+    Ok(())
+}
+
+/// The limits of `[testers]` in a line, for the operator.
+fn tester_limits(cfg: &Config) -> String {
+    let t = &cfg.testers;
+    format!(
+        "{} jobs at once, uploads up to {} MB, {} min of audio per day (UTC), results kept for {} s",
+        t.max_active_jobs, t.max_upload_mb, t.max_audio_minutes_per_day, t.keep_finished_secs
+    )
+}
+
+/// Writes the QR picture for the owner alone: it holds the token.
+fn write_qr(path: &Path, png: &[u8]) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .and_then(|mut f| f.write_all(png))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// The table is its owner's alone. Written as another user than the one
+/// the data directory belongs to, the server cannot read it, and then lets
+/// no tester in.
+fn warn_if_not_the_servers(table: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir = match table.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        if let (Ok(f), Ok(d)) = (std::fs::metadata(table), std::fs::metadata(dir))
+            && f.uid() != d.uid()
+        {
+            eprintln!(
+                "warning: {} now belongs to user {}, its directory to user {}. If the server \
+                 runs as that user it cannot read the table and lets no tester in: run this \
+                 command as the server's user, or hand the file over to it.",
+                table.display(),
+                f.uid(),
+                d.uid()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = table;
+}
+
+fn run_tester(cfg: &Config, cmd: TesterCmd) -> Result<()> {
+    if !app::takes_testers(cfg) {
+        bail!(
+            "testers need a server whose one role is worker: next to a collection, a cache \
+             or a router a tester would reach more than its own transcriptions"
+        );
+    }
+    let mut table = TesterTable::load(&cfg.testers_file())?;
+    let now = testers::unix_now();
+    match cmd {
+        TesterCmd::List => {
+            println!("limits: {}", tester_limits(cfg));
+            for t in table.testers() {
+                println!("{}\t{}\tadded {}", t.name, t.client_id(), testers::utc_date(t.added));
+            }
+            if table.testers().is_empty() {
+                println!("no testers in {}", table.path().display());
+            }
+        }
+        TesterCmd::Revoke { name } => {
+            let gone = table.revoke(&name, now)?;
+            table.save(now)?;
+            warn_if_not_the_servers(table.path());
+            println!(
+                "tester {name} revoked (client {}); a running server drops it with its next \
+                 request, or at once on SIGHUP",
+                gone.client_id()
+            );
+        }
+        TesterCmd::Add { name, qr } => {
+            let taken: Vec<&str> = cfg.tokens.iter().map(|t| t.client.as_str()).collect();
+            let token = table.add(&name, &taken, now)?;
+            let id = table.get(&name).expect("just added").client_id();
+            // everything that can fail comes before the table is written
+            let ticket = app::ticket_for_token(cfg, token, iroh_addr(cfg)?)?;
+            let to_stdout = qr.as_deref() == Some(Path::new("-"));
+            let picture = match &qr {
+                Some(_) => Some(nurvoice_server::qr::png(&ticket.to_uri())?),
+                None => None,
+            };
+            if let (Some(path), Some(png), false) = (&qr, &picture, to_stdout) {
+                write_qr(path, png)?;
+            }
+            table.save(now)?;
+            warn_if_not_the_servers(table.path());
+            // with the picture on stdout the text goes to stderr
+            let mut text: Box<dyn Write> = if to_stdout {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::stdout())
+            };
+            writeln!(text, "tester {name} added (client {id})")?;
+            writeln!(text, "limits: {}", tester_limits(cfg))?;
+            writeln!(text, "link: {}", ticket.to_uri())?;
+            writeln!(text, "code: {}", ticket.encode())?;
+            if let (Some(path), false) = (&qr, to_stdout) {
+                writeln!(text, "qr:   {}", path.display())?;
+            }
+            writeln!(
+                text,
+                "The ticket holds the token and is shown this once; the server keeps only its hash."
+            )?;
+            if let (Some(png), true) = (&picture, to_stdout) {
+                let mut out = std::io::stdout().lock();
+                out.write_all(png)?;
+                out.flush()?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -195,13 +373,30 @@ async fn run(cfg: Config) -> Result<()> {
         tokio::signal::ctrl_c().await?;
         Ok::<_, std::io::Error>(())
     };
-    tokio::select! {
-        r = stop => { r?; log::info!("stopping"); }
-        Some(r) = tasks.join_next() => {
-            match r {
-                Ok(Err(e)) => return Err(e).context("a listener failed"),
-                Err(e) => bail!("a listener panicked: {e}"),
-                Ok(Ok(())) => bail!("a listener stopped"),
+    tokio::pin!(stop);
+    // SIGHUP: look at the testers table now. Requests do that anyway; the
+    // signal ends a revoked tester's jobs without waiting for one.
+    #[cfg(unix)]
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    loop {
+        let reload = async {
+            #[cfg(unix)]
+            hup.recv().await;
+            #[cfg(not(unix))]
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            r = &mut stop => { r?; log::info!("stopping"); break; }
+            Some(r) = tasks.join_next() => {
+                match r {
+                    Ok(Err(e)) => return Err(e).context("a listener failed"),
+                    Err(e) => bail!("a listener panicked: {e}"),
+                    Ok(Ok(())) => bail!("a listener stopped"),
+                }
+            }
+            _ = reload => {
+                log::info!("SIGHUP: looking at the testers table");
+                server.tokens.refresh();
             }
         }
     }
