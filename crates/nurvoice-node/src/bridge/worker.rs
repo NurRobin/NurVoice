@@ -14,12 +14,14 @@
 //! ownership as its HTTP upload. An upload of an unknown, removed or
 //! mismatched client is deleted without running.
 
+use std::io::{BufReader, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Body, Incoming};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use nurvoice_proto::api::{ApiError, ErrorCode, Job, JobClass, JobState};
 use nurvoice_proto::connect::bridge_mailbox;
@@ -29,9 +31,10 @@ use nurvoice_proto::endpoints::{
 use nurvoice_proto::pairing::{fingerprint_hex, parse_hex32};
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
-use super::{BridgeUpload, KeyPair, client_of, open_upload, seal_result};
+use super::{BridgeUpload, KeyPair, client_of, open_upload_stream, seal_result};
 use crate::auth::{Caller, ClientInfo};
 use crate::backend::Audio;
 use crate::queue::{Submission, now_ms};
@@ -244,6 +247,25 @@ impl Connect {
             .map_err(|_| "body: timed out".to_string())?
             .map_err(|e| e.to_string())
     }
+}
+
+/// Schreibt den Chiffretext mit Größen- und Zeitlimit, ohne den Body zu sammeln.
+async fn copy_body<B>(body: B, limit: usize, out: &mut (impl AsyncWrite + Unpin)) -> Result<(), String>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    tokio::time::timeout(BODY_TIMEOUT, async {
+        let mut body = Limited::new(body, limit);
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.map_err(|e| e.to_string())?.into_data() {
+                out.write_all(&data).await.map_err(|e| e.to_string())?;
+            }
+        }
+        out.flush().await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "body: timed out".to_string())?
 }
 
 /// The headers that show the gateway the owner of a mailbox.
@@ -712,7 +734,13 @@ impl Shared {
             s => return Err(format!("download: {s}")),
         }
         let limit = usize::try_from(self.max_object).unwrap_or(usize::MAX);
-        let envelope = Connect::body(resp, limit).await?;
+        let file = tokio::task::spawn_blocking(tempfile::tempfile)
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("temporary bridge file: {e}"))?;
+        let mut envelope = tokio::fs::File::from_std(file);
+        copy_body(resp.into_body(), limit, &mut envelope).await?;
+        let envelope = envelope.into_std().await;
         // decrypting and hashing 512 MiB takes a while, the token lookup
         // may hit SQLite: off the event loop
         let (key, n, tokens) = (
@@ -721,14 +749,18 @@ impl Shared {
             self.node.tokens().clone(),
         );
         let opened = tokio::task::spawn_blocking(move || {
-            let upload = open_upload(&key, &n, &envelope)?;
-            let client = client_of(&*tokens, &upload)?;
-            Ok::<_, super::BridgeError>((upload, client))
+            let mut input = BufReader::new(envelope);
+            input.rewind().map_err(|e| format!("temporary bridge file: {e}"))?;
+            Ok::<_, String>(open_upload_stream(&key, &n, &mut input).and_then(|upload| {
+                let client = client_of(&*tokens, &upload)?;
+                Ok((upload, client))
+            }))
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())??;
         let (mut upload, client) = match opened {
             Ok(u) => u,
+            Err(e @ super::BridgeError::Io(_)) => return Err(e.to_string()),
             Err(e) => {
                 log::warn!("bridge: {name} dropped, not run: {e}");
                 return Ok(Outcome::Drop);
@@ -832,6 +864,35 @@ fn failed(upload: &BridgeUpload, class: JobClass, error: ApiError) -> Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bridge_download_checks_the_limit_before_writing_a_frame() {
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        let body = || {
+            StreamBody::new(futures_util::stream::iter([
+                Ok::<_, std::io::Error>(Frame::data(Bytes::from_static(b"abcd"))),
+                Ok(Frame::data(Bytes::from_static(b"efgh"))),
+            ]))
+        };
+        let mut out = Vec::new();
+        copy_body(body(), 8, &mut out).await.unwrap();
+        assert_eq!(out, b"abcdefgh");
+        out.clear();
+        assert!(copy_body(body(), 7, &mut out).await.is_err());
+        assert_eq!(out, b"abcd");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bridge_download_stops_waiting_for_a_stalled_body() {
+        let body = http_body_util::StreamBody::new(futures_util::stream::pending::<
+            Result<hyper::body::Frame<Bytes>, std::io::Error>,
+        >());
+        assert_eq!(
+            copy_body(body, 8, &mut Vec::new()).await.unwrap_err(),
+            "body: timed out"
+        );
+    }
 
     #[test]
     fn connect_urls() {
