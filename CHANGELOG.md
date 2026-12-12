@@ -4,16 +4,39 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+The last version under GPL-3.0-or-later; later versions move to AGPL-3.0-or-later.
+
 ### Added
 
+- **Desktop**: phone recordings and long memos are transcribed right away when the graphics card has been idle for a while. Games and other heavy GPU work are left alone. On a headless server, `gpu_wait = "never"` skips the waiting altogether.
+- **Desktop**: `nurvoicectl transcribe FILE` transcribes an audio file through the running service.
+- **Desktop**: `nurvoicectl timeline ID` shows what happened to one recording and when, and the log carries the same lines, which makes it easier to find out where a recording got stuck.
+- **Linux**: meeting recording can be started, stopped and queried over D-Bus.
 - **Server**: testers. A worker can take guests who each get a token of their own: `nurvoice-server tester add <name>` prints the pairing ticket once (link, code, QR picture) and stores only the token's hash, `tester revoke <name>` takes one tester out without touching anyone else, and the running server takes both over without a restart. Clients can be given limits (jobs at once, upload size, minutes of audio per day) and a short retention for their finished jobs; testers always have them. `deploy/review` has the script and the operator's steps.
+- **iPhone**: push registrations with NurVoice Connect are checked with App Attest. The display shows the stages of a recording, and the device has a more analog look.
+
+### Changed
+
+- **Linux**: dependencies updated, among them the D-Bus library (zbus 6).
+- **Desktop**: tests now cover the LED echo of the keyboard shortcuts.
 
 ### Fixed
 
+- **Desktop**: long Parakeet recordings no longer lose sentences; they are split at pauses in speech.
+- **Windows**: audio capture reconnects after the device changes or drops out.
 - **Desktop**: a long dictation is transcribed once; the queue no longer picked it up a second time in the moment between pasting the text and storing it, which cost a whole second transcription and left a second version.
 - **Desktop**: the speech model stays loaded while a dictation is held longer than the idle time (two minutes), instead of being unloaded and loaded again on release.
 - **Windows and Linux**: the log names the graphics card Whisper uses through Vulkan, and the ones it leaves out.
 - **Desktop**: logging out, shutting down or restarting the compositor no longer leaves a crash report of the app behind; it quits quietly when the window system goes away under it.
+- **iPhone**: the jog wheel has finer steps for recordings under 30 seconds, and the level bars of the spiral stay inside the rim.
+
+### Security
+
+- Downloads through the bridge are streamed and limited in size.
+- Releases are built from the commit of the release event, not from whatever a tag points to later.
+- Several dependencies were updated because of published advisories, among them curve25519-dalek (RUSTSEC-2026-0620).
 
 ## [0.1.0] - 2026-11-28
 
@@ -84,5 +107,6 @@ The first public version. Linux is the supported platform, Windows is experiment
 - macOS and Android are not supported.
 - The Linux packages need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, current Arch and Fedora).
 
-[Unreleased]: https://github.com/NurRobin/NurVoice/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/NurRobin/NurVoice/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/NurRobin/NurVoice/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/NurRobin/NurVoice/releases/tag/v0.1.0

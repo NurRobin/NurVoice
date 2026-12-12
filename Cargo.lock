@@ -5542,7 +5542,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-ai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "apple-native-keyring-store",
  "dbus-secret-service-keyring-store",
@@ -5557,7 +5557,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-asr"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "env_logger 0.11.12",
@@ -5575,7 +5575,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-base"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "evdev",
@@ -5589,7 +5589,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
@@ -5605,7 +5605,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-connect"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5638,7 +5638,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-diar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hound",
@@ -5652,7 +5652,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-gpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "log",
@@ -5665,7 +5665,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "interprocess",
  "libc",
@@ -5679,7 +5679,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-mobile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -5700,7 +5700,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-models"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fs4",
  "minisign-verify",
@@ -5716,7 +5716,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -5741,7 +5741,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5770,7 +5770,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5800,7 +5800,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5810,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5841,7 +5841,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nurvoice-proto",
  "proptest",
@@ -5853,7 +5853,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoice-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blocking",
  "embed-resource",
@@ -5876,7 +5876,7 @@ dependencies = [
 
 [[package]]
 name = "nurvoiced"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
