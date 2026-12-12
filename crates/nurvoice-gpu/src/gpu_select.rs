@@ -44,10 +44,15 @@ pub struct Adapter {
 /// Prefer the NVIDIA device selected by NVML. Otherwise use the hardware
 /// adapter with the most dedicated memory. Never combine different GPUs.
 pub fn pick_adapter(adapters: Vec<Adapter>, nvidia: Option<&str>) -> Option<Adapter> {
-    adapters
-        .into_iter()
-        .filter(|a| !a.name.is_empty() && nvidia.is_none_or(|name| a.name.eq_ignore_ascii_case(name)))
-        .max_by_key(|a| a.total_bytes)
+    let adapters = adapters.into_iter().filter(|a| !a.name.is_empty());
+    if let Some(name) = nvidia {
+        // A name alone cannot identify one of two identical boards. Let the
+        // caller query its NVML device directly instead of guessing a LUID.
+        let mut matches = adapters.filter(|a| a.name.eq_ignore_ascii_case(name));
+        let first = matches.next()?;
+        return matches.next().is_none().then_some(first);
+    }
+    adapters.max_by_key(|a| a.total_bytes)
 }
 
 impl Adapter {
@@ -142,6 +147,20 @@ mod tests {
             100
         );
         assert_eq!(discrete().utilization(&[]), 0, "no instances: nothing uses the GPU");
+    }
+
+    #[test]
+    fn identical_nvidia_names_fall_back_to_nvml_in_either_order() {
+        let a = discrete();
+        let b = Adapter {
+            luid: IGPU.into(),
+            total_bytes: a.total_bytes * 2,
+            ..a.clone()
+        };
+        for cards in [vec![a.clone(), b.clone()], vec![b, a.clone()]] {
+            assert_eq!(pick_adapter(cards, Some(&a.name)), None);
+        }
+        assert_eq!(pick_adapter(vec![a.clone()], Some(&a.name)), Some(a));
     }
 
     #[test]

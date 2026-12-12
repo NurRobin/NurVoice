@@ -36,6 +36,19 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    /// A memory shortage may pass, but a limit above capacity never will.
+    pub fn check_capacity(self, sample: GpuSample) -> anyhow::Result<()> {
+        let total = sample.mem_free_mb.saturating_add(sample.mem_used_mb);
+        anyhow::ensure!(
+            total >= self.min_free_mb,
+            "gpu_min_free_vram_mb is {} MiB, but the GPU only has {total} MiB",
+            self.min_free_mb
+        );
+        Ok(())
+    }
+}
+
 /// The polling deadline belongs to the queue. A busy observation belongs to
 /// the GPU and survives interruptions, empty queues and driver release.
 #[derive(Default, Debug)]
@@ -45,6 +58,7 @@ pub struct Gate {
     pub next: Option<Instant>,
     last_busy: Option<(Instant, u32)>,
     current_since: Option<Instant>,
+    counter_end: Option<Instant>,
 }
 
 impl Gate {
@@ -53,28 +67,40 @@ impl Gate {
         self.reason = None;
         self.idle = None;
         self.current_since = None;
+        self.counter_end = None;
     }
 
-    fn observe(&mut self, now: Instant, p: Policy, reading: &GpuReading) {
+    pub(crate) fn observe(&mut self, now: Instant, p: Policy, reading: &GpuReading) {
         // Keep PDH intervals below the one-minute staleness limit even for
         // large user-configured poll intervals.
         let poll = p.poll.min(Duration::from_secs(30));
+        // Allow ordinary wake-up jitter, not a missed observation. The
+        // polling deadline is independent of any previous busy sample.
+        let jitter = Duration::from_millis(250);
+        if self.next.is_some_and(|due| now.saturating_duration_since(due) > jitter)
+            || matches!(reading, GpuReading::Stale)
+        {
+            self.pause();
+        }
         self.next = Some(now + poll);
         let s = match reading {
             GpuReading::Unmetered => {
+                self.pause();
                 // Losing the device cannot revoke an already observed block.
                 if let Some((at, pct)) = self.last_busy
                     && now.duration_since(at) < p.window
                 {
+                    self.next = Some(now + poll);
                     self.reason = Some(format!(
                         "GPU busy: {pct} % in the last {} s",
                         p.window.as_secs_f64().ceil()
                     ));
                     return;
                 }
-                return self.pause();
+                return;
             }
-            GpuReading::Priming => {
+            GpuReading::Priming | GpuReading::Stale => {
+                self.current_since = None;
                 self.next = Some(now + Duration::from_secs(1));
                 self.reason = Some("Measuring GPU load".into());
                 return;
@@ -98,16 +124,30 @@ impl Gate {
             self.last_busy = Some((now, s.util_pct));
             self.idle = None;
             self.current_since = None;
+            self.counter_end = None;
             self.reason = Some(busy(s.util_pct));
             return;
         }
         let mut quiet = match reading {
             GpuReading::History(_, samples) => {
                 self.current_since = None;
+                self.counter_end = None;
                 coverage(samples)
             }
-            GpuReading::Counter(_, interval) => self.idle.unwrap_or_default().saturating_add(*interval),
-            GpuReading::Current(_) => now.duration_since(*self.current_since.get_or_insert(now)),
+            GpuReading::Counter(_, interval) => {
+                self.current_since = None;
+                let prior = self
+                    .counter_end
+                    .replace(now)
+                    .filter(|&end| now.saturating_duration_since(end).abs_diff(*interval) <= jitter)
+                    .and(self.idle)
+                    .unwrap_or_default();
+                prior.saturating_add(*interval)
+            }
+            GpuReading::Current(_) => {
+                self.counter_end = None;
+                now.duration_since(*self.current_since.get_or_insert(now))
+            }
             _ => unreachable!(),
         };
         self.reason = None;
@@ -136,7 +176,11 @@ impl Gate {
     }
 
     pub fn poll(&mut self, probe: &mut dyn GpuProbe, policy: Policy) -> anyhow::Result<Option<GpuSample>> {
-        let reading = probe.queue_sample()?;
+        let reading = probe.queue_sample().inspect_err(|_| self.pause())?;
+        let mut policy = policy;
+        if let Some(limit) = probe.poll_limit() {
+            policy.poll = policy.poll.min(limit);
+        }
         self.observe(Instant::now(), policy, &reading);
         Ok(match reading {
             GpuReading::Current(s) | GpuReading::History(s, _) | GpuReading::Counter(s, _) => Some(s),
@@ -261,14 +305,30 @@ mod tests {
         let p = Policy::default();
         g.observe(now, p, &GpuReading::Unmetered);
         assert!(g.next.is_none());
-        for n in [0, 59, 60] {
+        for n in (0..=60).step_by(10) {
             g.observe(now + secs(n), p, &GpuReading::Current(sample(10)));
             assert_eq!(g.next.is_none(), n == 60);
         }
     }
 
     #[test]
-    fn counters_credit_only_measured_intervals_and_survive_repriming() {
+    fn two_current_readings_75_seconds_apart_do_not_prove_a_minute() {
+        let now = Instant::now();
+        let p = Policy::default();
+        let mut g = Gate::default();
+        for n in [0, 75] {
+            g.observe(now + secs(n), p, &GpuReading::Current(sample(5)));
+            assert_eq!(g.idle, Some(Duration::ZERO));
+            assert!(g.next.is_some());
+        }
+        for n in (85..=135).step_by(10) {
+            g.observe(now + secs(n), p, &GpuReading::Current(sample(5)));
+            assert_eq!(g.next.is_none(), n == 135);
+        }
+    }
+
+    #[test]
+    fn stale_counters_do_not_join_50_and_10_seconds_across_an_80_second_gap() {
         let now = Instant::now();
         let p = Policy {
             poll: secs(120),
@@ -278,13 +338,29 @@ mod tests {
         g.observe(now, p, &GpuReading::Priming);
         g.observe(now + secs(1), p, &GpuReading::Counter(sample(10), secs(1)));
         assert_eq!(g.next, Some(now + secs(31)));
-        g.observe(now + secs(81), p, &GpuReading::Priming);
-        assert_eq!(g.idle, Some(secs(1)));
-        g.observe(now + secs(82), p, &GpuReading::Counter(sample(10), secs(1)));
-        assert_eq!(g.idle, Some(secs(2)));
-        g.observe(now + secs(112), p, &GpuReading::Counter(sample(10), secs(30)));
-        g.observe(now + secs(140), p, &GpuReading::Counter(sample(10), secs(28)));
-        assert!(g.next.is_none());
+        g.observe(now + secs(31), p, &GpuReading::Counter(sample(10), secs(30)));
+        g.observe(now + secs(50), p, &GpuReading::Counter(sample(10), secs(19)));
+        assert_eq!(g.idle, Some(secs(50)));
+        g.observe(now + secs(50), p, &GpuReading::Priming);
+        assert_eq!(g.idle, Some(secs(50)));
+        g.observe(now + secs(130), p, &GpuReading::Stale);
+        assert_eq!(g.idle, None);
+        g.observe(now + secs(140), p, &GpuReading::Counter(sample(10), secs(10)));
+        assert_eq!(g.idle, Some(secs(10)));
+        assert!(g.next.is_some());
+    }
+
+    #[test]
+    fn an_impossible_vram_limit_is_not_a_temporary_shortage() {
+        let p = Policy::default();
+        let mut s = GpuSample {
+            mem_free_mb: 1024,
+            mem_used_mb: 1024,
+            ..sample(0)
+        };
+        assert!(p.check_capacity(s).unwrap_err().to_string().contains("2048"));
+        s.mem_used_mb = 1536;
+        assert!(p.check_capacity(s).is_ok());
     }
 
     #[test]

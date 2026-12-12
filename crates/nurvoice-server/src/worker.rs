@@ -129,9 +129,7 @@ impl Admission {
             return Ok(None);
         }
         if let Some(sample) = self.gate.poll(&mut *self.probe, self.policy)? {
-            let total = sample.mem_free_mb.saturating_add(sample.mem_used_mb);
-            anyhow::ensure!(total >= self.policy.min_free_mb,
-                "worker.gpu_min_free_vram_mb is {} MiB, but the GPU only has {total} MiB", self.policy.min_free_mb);
+            self.policy.check_capacity(sample)?;
         }
         if let Some(next) = self.gate.next {
             return Ok(Some((next, self.gate.reason.clone().unwrap_or_default())));
@@ -216,7 +214,11 @@ impl AsrWorker {
     /// model lock free and do not hold the probe lock across an await.
     async fn wait_for_gpu(&self, job: &TranscribeJob, cancel: &CancelToken) -> Result<(), ApiError> {
         let Some(admission) = &self.admission else { return Ok(()) };
-        if job.class <= JobClass::Urgent {
+        if job.class == JobClass::Dictation {
+            admission.lock().unwrap_or_else(|e| e.into_inner()).admitted = None;
+            return Ok(());
+        }
+        if job.class == JobClass::Urgent {
             return Ok(());
         }
         let batch = job.batch;

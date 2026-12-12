@@ -223,6 +223,8 @@ pub enum GpuReading {
     History(GpuSample, Vec<(std::time::Duration, u32)>),
     /// A rate counter needs two collections, without blocking the control loop.
     Priming,
+    /// A counter baseline expired. Unlike ordinary priming this breaks continuity.
+    Stale,
     /// Only this interval was actually measured by the rate counter.
     Counter(GpuSample, std::time::Duration),
 }
@@ -233,6 +235,8 @@ pub trait GpuProbe: Send {
     fn sample(&mut self) -> Result<Option<GpuSample>>;
     /// Keep a bounded look-back only for ASR that actually uses the GPU.
     fn start_history(&mut self, _window: std::time::Duration) {}
+    /// If background sampling stops, queue polls must still overlap the driver buffer.
+    fn poll_limit(&self) -> Option<std::time::Duration> { None }
     fn queue_sample(&mut self) -> Result<GpuReading> {
         Ok(self.sample()?.map_or(GpuReading::Unmetered, GpuReading::Current))
     }

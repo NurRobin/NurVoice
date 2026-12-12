@@ -206,15 +206,15 @@ impl Pdh {
             .collect())
     }
 
-    fn sample(&mut self) -> Result<Option<(GpuSample, Duration)>> {
+    fn sample(&mut self) -> Result<GpuReading> {
         pdh(unsafe { PdhCollectQueryData(self.query) }, "collect")?;
         let now = Instant::now();
         let Some(last) = self.last.replace(now) else {
-            return Ok(None);
+            return Ok(GpuReading::Priming);
         };
         let interval = now.duration_since(last);
         if interval >= STALE {
-            return Ok(None);
+            return Ok(GpuReading::Stale);
         }
         let total = self.adapter.total_bytes;
         let used = match self.adapter.dedicated_used(&Self::values(self.memory)?) {
@@ -227,7 +227,7 @@ impl Pdh {
             mem_used_mb: used >> 20,
             mem_free_mb: gpu_select::free_mb(total, used),
         };
-        Ok(Some((sample, interval)))
+        Ok(GpuReading::Counter(sample, interval))
     }
 }
 
@@ -249,8 +249,8 @@ impl GpuProbe for WinGpu {
                     *p = Some(Pdh::open(None)?);
                 }
                 match p.as_mut().expect("opened above").sample()? {
-                    Some((s, _)) => Ok(Some(s)),
-                    None => bail!("GPU counters primed, load follows with the next poll"),
+                    GpuReading::Counter(s, _) => Ok(Some(s)),
+                    _ => bail!("GPU counters primed, load follows with the next poll"),
                 }
             }
             Backend::Unknown => unreachable!("backend() decides"),
@@ -270,8 +270,7 @@ impl GpuProbe for WinGpu {
                 return Ok(GpuReading::Priming);
             }
             match p.sample() {
-                Ok(None) => return Ok(GpuReading::Priming),
-                Ok(Some((s, interval))) => return Ok(GpuReading::Counter(s, interval)),
+                Ok(reading) => return Ok(reading),
                 Err(e) => log::warn!("GPU counters: {e}"),
             }
         }

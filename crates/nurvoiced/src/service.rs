@@ -1207,6 +1207,16 @@ fn dictation_active(short: Option<&Recording>, pending: usize) -> bool {
     short.is_some() || pending > 0
 }
 
+/// Admission is valid only for uninterrupted work. A game may have started
+/// while the user was dictating, even if the worker has not replied yet.
+fn yield_to_dictation(batch: &mut bool, short: Option<&Recording>, pending: usize) -> bool {
+    let active = dictation_active(short, pending);
+    if active {
+        *batch = false;
+    }
+    active
+}
+
 impl Service {
     /// Starts the worker, then the platform's hotkeys, whose events go to `hotkeys`.
     /// `hub` gets every change of status, archive and levels; its status is
@@ -2275,7 +2285,7 @@ impl Service {
     /// True only when the queue needs another GPU poll.
     fn schedule_queue(&mut self) -> bool {
         // dictations first: one may still be on its way through the store thread
-        if dictation_active(self.short.as_ref(), self.short_pending)
+        if yield_to_dictation(&mut self.batch, self.short.as_ref(), self.short_pending)
             || self.queued_running.is_some() || self.notes_running.is_some() || self.node_running.is_some()
         {
             return false;
@@ -2284,15 +2294,24 @@ impl Service {
         // same rule, and first: it belongs to a recording that was just transcribed
         if let Some(&id) = self.notes_queue.front() {
             let forced = self.force_all || self.notes_forced.contains(&id);
-            if self.can_start(forced) {
-                self.notes_queue.pop_front();
-                self.notes_forced.remove(&id);
-                self.notes_running = Some(id);
-                // the AI job starts only after the worker has dropped Whisper
-                let _ = self.jobs.send(Job::Unload { then: self.notes.clone().map(|n| (n, id)) });
+            let admission = self.can_start(forced);
+            if matches!(admission, Ok(false)) {
+                return true;
+            }
+            self.notes_queue.pop_front();
+            self.notes_forced.remove(&id);
+            if let Err(message) = admission {
+                let tid = self.archive.latest_transcript(id).ok().flatten().map(|(t, _)| t);
+                if let Err(e) = self.archive.set_ai_failed(id, tid, &message) {
+                    log::error!("AI notes for {id}: {e:#}");
+                }
+                let _ = self.events.send(Ev::NotesDone { id, result: Err(message) });
                 return false;
             }
-            return true;
+            self.notes_running = Some(id);
+            // the AI job starts only after the worker has dropped Whisper
+            let _ = self.jobs.send(Job::Unload { then: self.notes.clone().map(|n| (n, id)) });
+            return false;
         }
         // the user's own devices come before the recordings waiting here
         // (they were sent to be transcribed, maybe in a hurry), foreign
@@ -2320,16 +2339,24 @@ impl Service {
             return false;
         }
         let forced = self.force_all || self.forced.contains(&id);
-        if !self.asr_uses_gpu || self.can_start(forced) {
-            if !forced && self.asr_uses_gpu {
-                self.batch = true;
+        if self.asr_uses_gpu {
+            match self.can_start(forced) {
+                Ok(false) => return true,
+                Ok(true) => self.batch |= !forced,
+                Err(message) => {
+                    if let Err(e) = self.archive.set_status(id, Status::Failed) {
+                        log::error!("marking {id} failed: {e:#}");
+                    } else {
+                        let _ = self.events.send(Ev::JobDone { id, short: false, result: Err(message) });
+                    }
+                    return false;
+                }
             }
-            self.queued_running = Some(id);
-            let (params, child) = self.retranscribe.get(&id).cloned().unwrap_or_else(|| (self.cfg.asr_params(), None));
-            let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
-            return false;
         }
-        true
+        self.queued_running = Some(id);
+        let (params, child) = self.retranscribe.get(&id).cloned().unwrap_or_else(|| (self.cfg.asr_params(), None));
+        let _ = self.jobs.send(Job::Transcribe { id, samples: None, params, short: false, child });
+        false
     }
 
     /// The first node job to the worker under the GPU rule; an urgent one
@@ -2338,23 +2365,30 @@ impl Service {
         let Some(work) = self.node_jobs.front() else { return false };
         let forced = work.class <= JobClass::Urgent || self.force_all;
         let uses_gpu = work.child.as_ref().map_or(self.asr_uses_gpu, ChildSpec::on_gpu);
-        if !uses_gpu || self.can_start(forced) {
-            if !forced && uses_gpu {
-                self.batch = true;
+        let admission = if uses_gpu { self.can_start(forced) } else { Ok(true) };
+        if matches!(admission, Ok(false)) {
+            if let Some(w) = self.node_jobs.front() {
+                w.progress.set_gpu_wait(self.gate.reason.clone());
             }
-            let Some(w) = self.node_jobs.pop_front() else { return false };
-            w.progress.set_gpu_wait(None);
-            // Arm before dispatch: cancellation can beat the worker to the job.
-            let abort = AbortSignal::default();
-            abort.begin();
-            self.node_running = Some((w.id, abort.clone()));
-            let _ = self.jobs.send(Job::External(w, abort));
+            return true;
+        }
+        let Some(w) = self.node_jobs.pop_front() else { return false };
+        w.progress.set_gpu_wait(None);
+        if let Err(message) = admission {
+            if let Some(p) = w.phone {
+                self.phone_audio.remove(&p.hash);
+            }
+            let _ = w.reply.send(Err(NodeFailure::Failed(message)));
+            let _ = self.events.send(Ev::NodeDone(w.id));
             return false;
         }
-        if let Some(w) = self.node_jobs.front() {
-            w.progress.set_gpu_wait(self.gate.reason.clone());
-        }
-        true
+        self.batch |= !forced && uses_gpu;
+        // Arm before dispatch: cancellation can beat the worker to the job.
+        let abort = AbortSignal::default();
+        abort.begin();
+        self.node_running = Some((w.id, abort.clone()));
+        let _ = self.jobs.send(Job::External(w, abort));
+        false
     }
 
     fn next_queued(&self) -> Result<Option<i64>> {
@@ -2365,13 +2399,13 @@ impl Service {
         }
     }
 
-    fn can_start(&mut self, forced: bool) -> bool {
+    fn can_start(&mut self, forced: bool) -> Result<bool, String> {
         if self.cfg.gpu_wait.bypass(forced, self.batch) {
-            return true;
+            return Ok(true);
         }
         // Other events must not restart a PDH interval.
         if self.gate.next.is_some_and(|next| next > Instant::now()) {
-            return false;
+            return Ok(false);
         }
         let policy = self.cfg.gpu_policy();
         let sample = match self.gate.poll(&mut *self.gpu, policy) {
@@ -2381,16 +2415,20 @@ impl Service {
                 self.gate.pause();
                 self.gate.next = Some(Instant::now() + policy.poll);
                 self.gate.reason = Some("GPU measurement unavailable".into());
-                return false;
+                return Ok(false);
             }
         };
         if let Some(s) = sample {
+            if let Err(e) = policy.check_capacity(s) {
+                log::error!("GPU admission failed: {e}");
+                return Err(e.to_string());
+            }
             let mut st = self.status.lock().unwrap();
             st.last_gpu_util = Some(s.util_pct);
             st.last_vram_free_mb = Some(s.mem_free_mb);
             st.last_vram_total_mb = Some(s.mem_free_mb.saturating_add(s.mem_used_mb));
         }
-        self.gate.next.is_none()
+        Ok(self.gate.next.is_none())
     }
 
     /// Plays a feedback sound. Silent while a gespräch records: its desktop
@@ -2737,6 +2775,19 @@ mod tests {
         assert!(!copy_memo(Kind::Memo, true, true, true, &ok("text")), "re-transcribed in the app");
         assert!(!copy_memo(Kind::Memo, true, true, false, &ok(" ")), "nothing recognized");
         assert!(!copy_memo(Kind::Memo, true, true, false, &Err("aborted".into())));
+    }
+
+    #[test]
+    fn interrupted_batch_rechecks_gpu_before_resuming() {
+        for (held, pending) in [(Some(Recording::new(1)), 0), (None, 1)] {
+            let mut batch = true;
+            let wait = nurvoice_gpu::GpuWait::Idle;
+            assert!(wait.bypass(false, batch));
+            assert!(yield_to_dictation(&mut batch, held.as_ref(), pending));
+            assert!(!yield_to_dictation(&mut batch, None, 0));
+            assert!(!wait.bypass(false, batch), "resume must check for new load");
+            assert!(wait.bypass(true, batch), "explicit requests stay forced");
+        }
     }
 
     #[test]
