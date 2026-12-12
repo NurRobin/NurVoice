@@ -4,13 +4,11 @@ use nurvoice_base::asr_proto::Caps;
 use nurvoice_base::i18n::{tr, trf};
 use serde::{Deserialize, Serialize};
 
-/// Longest piece Parakeet gets at once. The model takes up to 24 min, but
-/// attention memory grows with the square of the length, and the child can
-/// only stop between pieces.
-pub const PARAKEET_MAX_SECS: u32 = 120;
+/// Longest piece an ONNX engine gets at once. Parakeet accepts much longer
+/// input but silently drops whole sentences in it (68 s lost 4 of 10);
 /// Canary and Cohere were trained on pieces of 30 to 40 s and decode at most
-/// a few hundred tokens per piece.
-pub const DECODER_MAX_SECS: u32 = 30;
+/// a few hundred tokens per piece. The child can only stop between pieces.
+const ONNX_MAX_SECS: u32 = 30;
 
 /// Parakeet TDT 0.6B v3 and Canary 1B v2 (the model cards on Hugging Face).
 const EUROPEAN_25: &[&str] = &[
@@ -92,9 +90,9 @@ impl Engine {
             // whisper.cpp slides its 30 s window over audio of any length
             Engine::Whisper => Some(Caps { language_select: true, prompt: true, beam: true, timestamps: true, translate: true, max_secs: None }),
             // the ONNX engines get audio cut at pauses into pieces of at most max_secs
-            Engine::Parakeet => Some(Caps { timestamps: true, max_secs: Some(PARAKEET_MAX_SECS), ..no }),
-            Engine::Canary => Some(Caps { language_select: true, translate: true, max_secs: Some(DECODER_MAX_SECS), ..no }),
-            Engine::Cohere => Some(Caps { language_select: true, max_secs: Some(DECODER_MAX_SECS), ..no }),
+            Engine::Parakeet => Some(Caps { timestamps: true, max_secs: Some(ONNX_MAX_SECS), ..no }),
+            Engine::Canary => Some(Caps { language_select: true, translate: true, max_secs: Some(ONNX_MAX_SECS), ..no }),
+            Engine::Cohere => Some(Caps { language_select: true, max_secs: Some(ONNX_MAX_SECS), ..no }),
             _ => None,
         }
     }

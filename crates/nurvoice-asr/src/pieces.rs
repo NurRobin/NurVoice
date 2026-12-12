@@ -208,23 +208,24 @@ mod tests {
 
     #[test]
     fn pieces_are_joined_with_absolute_times() {
-        let audio = vec![0.0f32; 70 * SEC];
-        let ranges = [0..30 * SEC, 30 * SEC..50 * SEC, 50 * SEC..70 * SEC];
-        // the middle piece is silence and must not reach the engine
-        let speech = scores(70.0, &[(30.0, 50.0)]);
+        let audio = vec![0.0f32; 90 * SEC];
+        let ranges = [0..30 * SEC, 30 * SEC..50 * SEC, 50 * SEC..70 * SEC, 70 * SEC..90 * SEC];
+        // the silent piece keeps its place on the time line but never reaches the engine
+        let speech = scores(90.0, &[(30.0, 50.0)]);
         let mut calls = vec![];
         let raw = transcribe_pieces(&audio, &ranges, Some(&speech), &AtomicBool::new(false), |p| {
             calls.push(p.len());
             Ok(match calls.len() {
                 1 => PieceText { text: " eins ".into(), segments: Some(vec![(1.0, 2.5, "eins".into())]) },
+                2 => PieceText { text: "zwei".into(), segments: Some(vec![(0.5, 1.25, "zwei".into())]) },
                 _ => PieceText { text: "drei".into(), segments: None },
             })
         })
         .unwrap();
-        assert_eq!(calls, vec![30 * SEC, 20 * SEC]);
-        assert_eq!(raw.text, "eins drei");
+        assert_eq!(calls, vec![30 * SEC, 20 * SEC, 20 * SEC]);
+        assert_eq!(raw.text, "eins zwei drei");
         let t: Vec<_> = raw.segments.iter().map(|s| (s.start_ms, s.end_ms, s.text.as_str())).collect();
-        assert_eq!(t, vec![(1000, 2500, "eins"), (50_000, 70_000, "drei")]);
+        assert_eq!(t, vec![(1000, 2500, "eins"), (50_500, 51_250, "zwei"), (70_000, 90_000, "drei")]);
     }
 
     #[test]
