@@ -205,10 +205,12 @@ nurvoicectl transcribe message.opus > message.txt
 nurvoicectl transcribe interview.m4a --lang en --model whisper-turbo-q8 --json --keep
 ```
 
-Der Befehl liest Ogg Opus (`.opus`, `.ogg`), M4A (AAC), MP3 und WAV (bis 512 MiB und sechs Stunden).
+Der Befehl liest Ogg Opus (`.opus`, `.ogg`), M4A (AAC), MP3 und WAV. Eine Datei darf höchstens 64 MiB groß und 20 Minuten lang sein.
 Auf stdout steht nur der Text. Mit `--json` bekommst du `text`, `language` (eingestellte Sprache oder `auto`), `model` und `segments` (`start_ms`, `end_ms`, `text`). Bei Fehlern geht die Meldung an stderr und der Exit-Code ist ungleich null.
 
-Für Dateien gelten dieselben Warteschlangenregeln wie für Notizen. `--lang` und `--model` ändern die Vorgaben nur für diese Datei. Nur mit `--keep` landen Ton und Transkript als Notiz im Archiv.
+Der Dienst verarbeitet lokale Dateien einzeln. Diktate haben Vorrang. Ab welcher Länge eine Datei auf eine freie Grafikkarte wartet, richtet sich nach der Einstellung für Notizen. `--lang` und `--model` gelten nur für diese Datei.
+
+Nur mit `--keep` landen Ton und Transkript als Notiz im Archiv. Wenn du KI-Zusammenfassungen aktiviert hast, bekommt dann auch der eingestellte Anbieter das Transkript.
 
 ## Was deinen Rechner verlässt
 

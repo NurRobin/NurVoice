@@ -874,6 +874,11 @@ impl std::error::Error for Error {}
 pub trait Handler: Send + Sync + 'static {
     fn handle(&self, req: Request) -> Result<Response, Error>;
 
+    /// Long-running socket requests can stop when their caller goes away.
+    fn handle_connected(&self, req: Request, _connected: &dyn Fn() -> bool) -> Result<Response, Error> {
+        self.handle(req)
+    }
+
     /// Events for one subscribed connection, until the receiver is dropped
     /// or the sender side gives up on it. The socket transport calls this for
     /// `Subscribe`; `handle` never sees that request.

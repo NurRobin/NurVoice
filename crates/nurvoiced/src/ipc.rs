@@ -20,7 +20,7 @@ use crate::archive::{Archive, Kind, Page, Status};
 use crate::asr::AsrParams;
 use crate::asr_process::{Accel, ChildSpec, Variant};
 use crate::events::Hub;
-use crate::node::NodeWork;
+use crate::node::{NodeFailure, NodeWork};
 use crate::service::{Ev, SharedStatus};
 
 /// Same provider kind, address (or program) and keyring entry as the saved config.
@@ -193,7 +193,11 @@ impl Daemon {
 
     /// Run on the socket thread: neither decoding nor filing blocks the
     /// control loop. A dictation can interrupt the worker and take its place.
-    fn transcribe_file(&self, path: &str, language: Option<String>, model: Option<String>, keep: bool) -> Result<Response, Error> {
+    fn transcribe_file(
+        &self, path: &str, language: Option<String>, model: Option<String>, keep: bool, connected: &dyn Fn() -> bool,
+    ) -> Result<Response, Error> {
+        const POLL: Duration = Duration::from_millis(100);
+        let disconnected = || Error::failed("transcription client disconnected");
         let child = self.model_override(model, None)?;
         let spec = child.as_ref().unwrap_or(&self.child);
         if !spec.model.exists() {
@@ -204,7 +208,16 @@ impl Daemon {
             params.language = language;
         }
         let params = spec.fit_language(&params);
-        let _slot = self.file_slot.lock().unwrap();
+        let _slot = loop {
+            if !connected() {
+                return Err(disconnected());
+            }
+            match self.file_slot.try_lock() {
+                Ok(slot) => break slot,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(POLL),
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            }
+        };
         let samples: Arc<[f32]> = crate::audio_in::decode_file(Path::new(path)).map_err(|e| Error::failed(format!("{path}: {e:#}")))?.into();
         let secs = samples.len() as f32 / nurvoice_base::audio::RATE as f32;
         let class = if secs <= self.memo_now_max_secs as f32 {
@@ -213,9 +226,13 @@ impl Daemon {
             nurvoice_proto::api::JobClass::Own
         };
         let mut transcript = loop {
-            let (reply, rx) = tokio::sync::oneshot::channel();
+            if !connected() {
+                return Err(disconnected());
+            }
+            let id = NodeWork::next_id();
+            let (reply, mut rx) = tokio::sync::oneshot::channel();
             self.send(Ev::NodeJob(NodeWork {
-                id: NodeWork::next_id(),
+                id,
                 samples: samples.clone(),
                 params: params.clone(),
                 class,
@@ -224,17 +241,31 @@ impl Daemon {
                 phone: None,
                 reply,
             }))?;
-            match rx.blocking_recv().map_err(|_| Error::failed("service stopped"))? {
+            let result = loop {
+                use tokio::sync::oneshot::error::TryRecvError;
+                if !connected() {
+                    rx.close();
+                    self.send(Ev::NodeCancel(id))?;
+                    return Err(disconnected());
+                }
+                match rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(TryRecvError::Empty) => std::thread::sleep(POLL),
+                    Err(TryRecvError::Closed) => return Err(Error::failed("service stopped")),
+                }
+            };
+            match result {
                 Ok(t) => break t,
-                Err(e) if e == "aborted" => continue,
-                Err(e) => return Err(Error::failed(e)),
+                Err(NodeFailure::Dictation) => continue,
+                Err(NodeFailure::Cancelled) => return Err(Error::failed("transcription cancelled")),
+                Err(NodeFailure::Failed(e)) => return Err(Error::failed(e)),
             }
         };
         transcript.text = transcript.text.trim().to_string();
         let model = spec.model_name();
         if keep {
             let id = self.keep_file(&samples, &model, &params, &transcript).map_err(|e| Error::failed(format!("save memo: {e:#}")))?;
-            self.send(Ev::NoteChanged(id))?;
+            self.send(Ev::FileKept { id, forced: class == nurvoice_proto::api::JobClass::Urgent })?;
         }
         Ok(Response::Transcription {
             text: transcript.text,
@@ -591,6 +622,10 @@ impl Daemon {
 
 impl Handler for Daemon {
     fn handle(&self, req: Request) -> Result<Response, Error> {
+        self.handle_connected(req, &|| true)
+    }
+
+    fn handle_connected(&self, req: Request, connected: &dyn Fn() -> bool) -> Result<Response, Error> {
         Ok(match req {
             Request::Ping => {
                 Response::Pong(Pong { protocol: VERSION, daemon: nurvoice_base::VERSION.into(), pid: std::process::id() })
@@ -600,7 +635,7 @@ impl Handler for Daemon {
                 let rows = self.archive.lock().unwrap().list_page(&page).map_err(Error::failed)?;
                 Response::Recordings(serde_json::to_value(rows).map_err(Error::failed)?)
             }
-            Request::TranscribeFile { path, language, model, keep } => self.transcribe_file(&path, language, model, keep)?,
+            Request::TranscribeFile { path, language, model, keep } => self.transcribe_file(&path, language, model, keep, connected)?,
             Request::TranscribeNow { id } => {
                 self.send(Ev::TranscribeNow(id.filter(|i| *i > 0)))?;
                 Response::Done
@@ -936,7 +971,7 @@ mod tests {
             let first = next();
             assert_eq!(first.class, class);
             assert!(first.phone.is_none() && first.child.is_none());
-            first.reply.send(Err("aborted".into())).unwrap();
+            first.reply.send(Err(NodeFailure::Dictation)).unwrap();
             let retry = next();
             assert_ne!(retry.id, first.id);
             assert!(Arc::ptr_eq(&first.samples, &retry.samples));
@@ -944,6 +979,33 @@ mod tests {
             assert_eq!(retry.class, class);
             retry.reply.send(Ok(crate::asr::Transcript { text: "hello".into(), segments: vec![], elapsed: Duration::ZERO })).unwrap();
             assert!(matches!(handle.join().unwrap().unwrap(), Response::Transcription { text, .. } if text == "hello"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_timeout_cancels_the_right_job_without_retry_and_releases_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("message.wav");
+        std::fs::write(&file, crate::audio_in::wav_bytes(&[0.1; 320]).unwrap()).unwrap();
+        let addr = dir.path().join("ctl.sock");
+        let addr = addr.to_str().unwrap();
+        let (tx, rx) = channel();
+        let mut d = Daemon::new(Archive::open(dir.path()).unwrap(), tx, Default::default(), AsrParams::default());
+        d.child.model = file.clone();
+        nurvoice_ipc::Server::bind(addr).unwrap().spawn(Arc::new(d)).unwrap();
+        let req = Request::TranscribeFile { path: file.to_str().unwrap().into(), language: None, model: None, keep: true };
+        for threaded in [false, true] {
+            let mut client = nurvoice_ipc::Client::connect_to(addr).unwrap();
+            if threaded {
+                client = client.with_read_thread();
+            }
+            assert!(matches!(client.call_timeout(&req, Duration::from_millis(300)), Err(nurvoice_ipc::ClientError::Io(_))));
+            let Ev::NodeJob(work) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!("expected a file job") };
+            let Ev::NodeCancel(id) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else { panic!("expected cancellation") };
+            assert_eq!(work.id, id);
+            assert!(work.reply.is_closed());
+            assert!(client.list(10).unwrap().as_array().unwrap().is_empty());
         }
     }
 

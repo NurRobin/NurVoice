@@ -440,6 +440,15 @@ fn new_token() -> String {
 
 // ------------------------------------------------------------------ engine
 
+/// Only a dictation interruption is retryable, never a client cancellation
+/// or a child error (even if its message happens to say "aborted").
+#[derive(Debug, PartialEq, Eq)]
+pub enum NodeFailure {
+    Dictation,
+    Cancelled,
+    Failed(String),
+}
+
 /// What the node asks of the daemon's control loop (service.rs).
 #[derive(Debug)]
 pub struct NodeWork {
@@ -456,7 +465,7 @@ pub struct NodeWork {
     /// The audio came from one of the user's own devices for its own
     /// recording: what the archive may hold already (`PhoneAudio`).
     pub phone: Option<PhoneAudio>,
-    pub reply: tokio::sync::oneshot::Sender<Result<Transcript, String>>,
+    pub reply: tokio::sync::oneshot::Sender<Result<Transcript, NodeFailure>>,
 }
 
 impl NodeWork {
@@ -626,9 +635,9 @@ impl Transcriber for DaemonEngine {
                         let lang = params.language.clone().unwrap_or_else(|| nurvoice_base::lang::AUTO.into());
                         return Ok(verbose(&t, &lang, duration, &self.model));
                     }
-                    Ok(Err(e)) if e == "aborted" && !cancel.is_cancelled() => continue,
-                    Ok(Err(e)) if e == "aborted" => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
-                    Ok(Err(e)) => return Err(api_error(ErrorCode::Internal, e)),
+                    Ok(Err(NodeFailure::Dictation)) if !cancel.is_cancelled() => continue,
+                    Ok(Err(NodeFailure::Dictation | NodeFailure::Cancelled)) => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
+                    Ok(Err(NodeFailure::Failed(e))) => return Err(api_error(ErrorCode::Internal, e)),
                     Err(_) => return Err(api_error(ErrorCode::Busy, "the daemon is shutting down")),
                 }
             }

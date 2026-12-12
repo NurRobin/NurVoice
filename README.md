@@ -205,10 +205,12 @@ nurvoicectl transcribe message.opus > message.txt
 nurvoicectl transcribe interview.m4a --lang en --model whisper-turbo-q8 --json --keep
 ```
 
-The command accepts Ogg Opus (`.opus`, `.ogg`), M4A (AAC), MP3 and WAV (up to 512 MiB and six hours).
+The command accepts Ogg Opus (`.opus`, `.ogg`), M4A (AAC), MP3 and WAV. Each file must be at most 64 MiB and 20 minutes long.
 It writes plain text to stdout. With `--json` you get `text`, `language` (the language setting or `auto`), `model` and `segments` (`start_ms`, `end_ms`, `text`). On failure the command writes to stderr and exits with a nonzero code.
 
-Files follow the same queue rules as memos. `--lang` and `--model` override the defaults for this file only. Nothing is archived unless you pass `--keep`, which saves the audio and transcript as a memo.
+The daemon processes one local file at a time. Dictations take priority. Longer files wait for an idle GPU at the same duration threshold as memos. `--lang` and `--model` apply only to this file.
+
+Nothing is archived by default. `--keep` saves the audio and transcript as a memo. If AI summaries are enabled, the configured provider also receives the transcript.
 
 ## What leaves your computer
 

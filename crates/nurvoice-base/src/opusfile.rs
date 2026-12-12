@@ -2,7 +2,7 @@
 //! always counted at 48 kHz, so every 16 kHz sample counts three.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -17,11 +17,18 @@ const SERIAL: u32 = 0x4e56_4f31; // "NVO1"
 /// Encode 16 kHz mono samples as Ogg/Opus (VOIP mode, 24 kbit/s VBR).
 pub fn write(path: &Path, samples: &[f32]) -> Result<()> {
     let tmp = path.with_extension("opus.part");
-    let mut w = Writer::create(&tmp)?;
-    w.push(samples)?;
-    w.finish()?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let write = || -> Result<()> {
+        let mut w = Writer::create(&tmp)?;
+        w.push(samples)?;
+        w.finish()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// An Ogg/Opus file written while the recording runs. Each second of audio
@@ -198,8 +205,8 @@ pub fn read(path: &Path) -> Result<Vec<f32>> {
 /// A file written by `write`, decoded packet by packet as the samples are
 /// asked for: playback of a long recording holds a few milliseconds of it,
 /// not the whole hour.
-pub struct Stream {
-    packets: PacketReader<BufReader<File>>,
+pub struct Stream<R: Read + Seek = BufReader<File>> {
+    packets: PacketReader<R>,
     dec: Decoder,
     /// the last decoded packet and how much of it is handed out
     buf: Vec<f32>,
@@ -217,16 +224,22 @@ pub struct Stream {
 impl Stream {
     /// Reads the headers; the audio follows with `fill`.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut packets =
-            PacketReader::new(BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?));
+        Self::from_reader(BufReader::new(File::open(path)?)).with_context(|| format!("open {}", path.display()))
+    }
+}
+
+impl<R: Read + Seek> Stream<R> {
+    /// Accept an already open file or an in-memory upload without staging it on disk.
+    pub fn from_reader(reader: R) -> Result<Self> {
+        let mut packets = PacketReader::new(reader);
         let head = packets.read_packet()?.context("missing OpusHead")?;
         if !head.data.starts_with(b"OpusHead") || head.data.len() < 19 {
-            bail!("{}: not an Opus stream", path.display());
+            bail!("not an Opus stream");
         }
         // Imported voice messages can be stereo. For mapping family 0 a
         // single Opus decoder handles both and mixes down to mono for us.
         if !matches!(head.data[9], 1 | 2) || head.data[18] != 0 {
-            bail!("{}: expected mono or stereo Opus (mapping family 0)", path.display());
+            bail!("expected mono or stereo Opus (mapping family 0)");
         }
         let skip = u16::from_le_bytes([head.data[10], head.data[11]]) as usize / 3;
         packets.read_packet()?.context("missing OpusTags")?;
@@ -295,6 +308,15 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_rename_removes_the_partial_file() {
+        let path = std::env::temp_dir().join(format!("nv-rename-{}.opus", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(write(&path, &[0.1; 320]).is_err());
+        assert!(!path.with_extension("opus.part").exists());
+        std::fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn roundtrip_keeps_length_and_signal() {
