@@ -37,6 +37,12 @@ pub fn pick(sessions: &[Session], exe: &str) -> Option<u32> {
     sessions.iter().filter(of_app).find(|s| s.active).or_else(|| sessions.iter().find(of_app)).map(|s| s.pid)
 }
 
+/// Keep the current process while its session exists; otherwise resolve the app again.
+pub fn resolve(sessions: &[Session], exe: &str, current: Option<u32>) -> Option<u32> {
+    current.filter(|pid| sessions.iter().any(|s| s.pid == *pid && s.exe.eq_ignore_ascii_case(exe)))
+        .or_else(|| pick(sessions, exe))
+}
+
 /// `PKEY_AudioEndpoint_FormFactor` of the default output as loudspeaker or
 /// not: Speakers (1) and LineLevel used as speakers are loudspeakers;
 /// Headphones (3), Headset (5) and Handset (6) are not; the rest is unknown.
@@ -70,6 +76,17 @@ mod tests {
         assert_eq!(pick(&all, "CHROME.EXE"), Some(12), "the playing one");
         assert_eq!(pick(&all, "discord.exe"), Some(11));
         assert_eq!(pick(&all, "zoom.exe"), None);
+    }
+
+    #[test]
+    fn reconnects_by_executable_and_keeps_current_session() {
+        let s = |pid, exe: &str, active| Session { pid, exe: exe.into(), active };
+        let sessions = [s(11, "call.exe", false), s(12, "CALL.EXE", true), s(13, "other.exe", true)];
+        assert_eq!(resolve(&sessions, "call.exe", Some(11)), Some(11));
+        assert_eq!(resolve(&sessions, "call.exe", Some(10)), Some(12));
+        assert_eq!(resolve(&[], "call.exe", Some(10)), None);
+        assert_eq!(resolve(&[s(10, "other.exe", true)], "call.exe", Some(10)), None);
+        assert_eq!(resolve(&[s(20, "CALL.EXE", true)], "call.exe", None), Some(20));
     }
 
     #[test]
