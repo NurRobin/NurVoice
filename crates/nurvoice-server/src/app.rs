@@ -386,6 +386,7 @@ fn worker(cfg: &Config) -> Result<Arc<dyn nurvoice_node::Transcriber>> {
         engine: w.engine.clone(),
         gpu: w.gpu,
         gpu_wait: w.gpu_wait,
+        gpu_min_free_vram_mb: w.gpu_min_free_vram_mb,
         model_name,
         unload_after: Duration::from_secs(w.unload_after_secs),
         ffmpeg: Some(w.ffmpeg.trim())

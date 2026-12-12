@@ -198,8 +198,10 @@ pub struct WorkerSection {
     pub engine: Option<String>,
     #[serde(default)]
     pub gpu: bool,
-    #[serde(default)]
+    #[serde(default = "default_gpu_wait")]
     pub gpu_wait: nurvoice_gpu::GpuWait,
+    #[serde(default = "default_min_free")]
+    pub gpu_min_free_vram_mb: u64,
     #[serde(default = "default_unload")]
     pub unload_after_secs: u64,
     /// For uploads that are neither WAV nor Ogg/Opus; `""` turns it off.
@@ -217,6 +219,13 @@ pub struct WorkerSection {
     pub max_upload_mb: usize,
 }
 
+fn default_gpu_wait() -> nurvoice_gpu::GpuWait {
+    // Existing servers have always started jobs immediately.
+    nurvoice_gpu::GpuWait::Never
+}
+fn default_min_free() -> u64 {
+    nurvoice_gpu::Policy::default().min_free_mb
+}
 fn default_unload() -> u64 {
     120
 }
@@ -382,10 +391,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_wait_defaults_to_idle_and_rejects_typos() {
+    fn gpu_wait_preserves_existing_servers_and_rejects_typos() {
         use nurvoice_gpu::GpuWait;
         let parse = |extra: &str| toml::from_str::<WorkerSection>(&format!("model = \"test.bin\"\n{extra}"));
-        assert_eq!(parse("").unwrap().gpu_wait, GpuWait::Idle);
+        assert_eq!(parse("gpu = true").unwrap().gpu_wait, GpuWait::Never);
+        let idle = parse("gpu_wait = \"idle\"\ngpu_min_free_vram_mb = 512").unwrap();
+        assert_eq!(idle.gpu_wait, GpuWait::Idle);
+        assert_eq!(idle.gpu_min_free_vram_mb, 512);
         assert_eq!(parse("gpu_wait = \"never\"").unwrap().gpu_wait, GpuWait::Never);
         assert!(parse("gpu_wait = \"sometimes\"").is_err());
     }

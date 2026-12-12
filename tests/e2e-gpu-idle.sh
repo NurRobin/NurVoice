@@ -66,6 +66,9 @@ D=$!
 PIDS+=("$D")
 for _ in $(seq 900); do grep -q "nurvoiced ready" "$WORK/daemon.log" && break; sleep 0.1; done
 grep -q "nurvoiced ready" "$WORK/daemon.log" || fail "daemon not ready"
+# A cold start has only the driver's partial history. Give the sampler a
+# full window before submitting the first job.
+if [ -e /proc/driver/nvidia/version ]; then sleep 61; fi
 sleep 0.5
 toggle() { kbd down ctrl; kbd down alt; kbd down shift; kbd down space; kbd up space; kbd up shift; kbd up alt; kbd up ctrl; }
 toggle; sleep 0.3
@@ -87,7 +90,7 @@ for _ in $(seq 50); do started && break; sleep 0.1; done
 started || fail "no immediate start on idle GPU: $("${BUS[@]}" Status)"
 if [ -e /proc/driver/nvidia/version ]; then
   "${BUS[@]}" Status | python3 -c 'import json,sys; s=json.loads(json.load(sys.stdin)["data"][0]); assert s.get("last_gpu_util") is not None and not s.get("gpu_wait_reason"), s'
-  ! grep -q libnvidia-ml "/proc/$D/maps" || fail "NVML still loaded after admission"
+  grep -qx gpu-history /proc/"$D"/task/*/comm || fail "history sampler not active"
 fi
 echo "PASS: long memo started without waiting 60 s"
 for _ in $(seq 60); do [ "$(note_status)" = done ] && break; sleep 1; done

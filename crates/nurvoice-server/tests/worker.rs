@@ -48,6 +48,7 @@ async fn worker_node(
         engine: None,
         gpu: false,
         gpu_wait: Default::default(),
+        gpu_min_free_vram_mb: 2560,
         model_name: "stub".into(),
         unload_after,
         ffmpeg: None,

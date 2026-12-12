@@ -36,118 +36,135 @@ impl Default for Policy {
     }
 }
 
-/// One admission attempt. No deadline means the job may start.
+/// The polling deadline belongs to the queue. A busy observation belongs to
+/// the GPU and survives interruptions, empty queues and driver release.
 #[derive(Default, Debug)]
 pub struct Gate {
-    pub idle_since: Option<Instant>,
+    pub idle: Option<Duration>,
     pub reason: Option<String>,
     pub next: Option<Instant>,
-    observed: bool,
+    last_busy: Option<(Instant, u32)>,
+    current_since: Option<Instant>,
 }
 
 impl Gate {
-    fn wait(next: Instant, reason: String) -> Self {
-        Self {
-            idle_since: None,
-            reason: Some(reason),
-            next: Some(next),
-            observed: true,
-        }
+    pub fn pause(&mut self) {
+        self.next = None;
+        self.reason = None;
+        self.idle = None;
+        self.current_since = None;
     }
 
-    /// Only the initial decision can take a shortcut. Never forget observed
-    /// load just because it fell out of a short driver ring.
-    fn decide(&self, now: Instant, policy: Policy, reading: &GpuReading) -> Self {
-        let seconds = policy.window.as_secs_f64().ceil() as u64;
-        let busy = |pct| format!("GPU busy: {pct} % in the last {seconds} s");
+    fn observe(&mut self, now: Instant, p: Policy, reading: &GpuReading) {
+        // Keep PDH intervals below the one-minute staleness limit even for
+        // large user-configured poll intervals.
+        let poll = p.poll.min(Duration::from_secs(30));
+        self.next = Some(now + poll);
         let s = match reading {
-            GpuReading::Unmetered => return Self::default(),
-            GpuReading::Priming => {
-                return Self {
-                    observed: self.observed,
-                    ..Self::wait(now + Duration::from_secs(1), "Measuring GPU load".into())
-                };
-            }
-            GpuReading::Current(s) | GpuReading::History(s, _) | GpuReading::Counter(s) => s,
-        };
-        if s.util_pct >= policy.threshold {
-            return Self::wait(now + policy.poll, busy(s.util_pct));
-        }
-        if s.mem_free_mb < policy.min_free_mb {
-            let reason = format!(
-                "GPU memory: {} MiB free, {} MiB needed",
-                s.mem_free_mb, policy.min_free_mb
-            );
-            return Self::wait(now + policy.poll, reason);
-        }
-
-        let mut since = self.idle_since.unwrap_or(now);
-        let mut reason = self.reason.as_ref().filter(|_| self.idle_since.is_some()).cloned();
-        match reading {
-            GpuReading::History(_, samples) => {
-                // Convert the age of the last busy sample into a monotonic
-                // deadline, rather than starting a fresh wait at each poll.
-                let latest = samples
-                    .iter()
-                    .filter(|(age, pct)| *age < policy.window && *pct >= policy.threshold)
-                    .min_by_key(|(age, _)| *age);
-                if let Some(&(age, pct)) = latest {
-                    let last_busy = now.checked_sub(age).unwrap_or(now);
-                    if !self.observed || last_busy > since {
-                        since = last_busy;
-                        reason = Some(busy(pct));
-                    }
-                } else if !self.observed && fresh_history(samples, policy.window) {
-                    return Self::default();
+            GpuReading::Unmetered => {
+                // Losing the device cannot revoke an already observed block.
+                if let Some((at, pct)) = self.last_busy
+                    && now.duration_since(at) < p.window
+                {
+                    self.reason = Some(format!(
+                        "GPU busy: {pct} % in the last {} s",
+                        p.window.as_secs_f64().ceil()
+                    ));
+                    return;
                 }
+                return self.pause();
             }
-            // PDH has no history; use the first short rate interval.
-            GpuReading::Counter(_) if !self.observed => return Self::default(),
-            _ => {}
+            GpuReading::Priming => {
+                self.next = Some(now + Duration::from_secs(1));
+                self.reason = Some("Measuring GPU load".into());
+                return;
+            }
+            GpuReading::Current(s) | GpuReading::History(s, _) | GpuReading::Counter(s, _) => s,
+        };
+        if let GpuReading::History(_, samples) = reading
+            && let Some(&(age, pct)) = samples
+                .iter()
+                .filter(|(age, pct)| *age < p.window && *pct >= p.threshold)
+                .min_by_key(|s| s.0)
+        {
+            let at = now.checked_sub(age).unwrap_or(now);
+            if self.last_busy.is_none_or(|(last, _)| at > last) {
+                self.last_busy = Some((at, pct));
+            }
         }
-        let left = policy.window.saturating_sub(now.duration_since(since));
-        if left.is_zero() {
-            return Self::default();
+        let seconds = p.window.as_secs_f64().ceil() as u64;
+        let busy = |pct| format!("GPU busy: {pct} % in the last {seconds} s");
+        if s.util_pct >= p.threshold {
+            self.last_busy = Some((now, s.util_pct));
+            self.idle = None;
+            self.current_since = None;
+            self.reason = Some(busy(s.util_pct));
+            return;
         }
-        let reason = reason.unwrap_or_else(|| format!("Checking GPU idle time ({seconds} s)"));
-        Self {
-            idle_since: Some(since),
-            ..Self::wait(now + policy.poll.min(left), reason)
+        let mut quiet = match reading {
+            GpuReading::History(_, samples) => {
+                self.current_since = None;
+                coverage(samples)
+            }
+            GpuReading::Counter(_, interval) => self.idle.unwrap_or_default().saturating_add(*interval),
+            GpuReading::Current(_) => now.duration_since(*self.current_since.get_or_insert(now)),
+            _ => unreachable!(),
+        };
+        self.reason = None;
+        if let Some((at, pct)) = self.last_busy {
+            let age = now.duration_since(at);
+            if age < p.window {
+                quiet = quiet.min(age);
+                self.reason = Some(busy(pct));
+            } else {
+                self.last_busy = None;
+            }
+        }
+        self.idle = Some(quiet);
+        if s.mem_free_mb < p.min_free_mb {
+            self.reason = Some(format!(
+                "GPU memory: {} MiB free, {} MiB needed",
+                s.mem_free_mb, p.min_free_mb
+            ));
+        } else if quiet >= p.window {
+            self.pause();
+        } else {
+            self.reason
+                .get_or_insert_with(|| format!("Checking GPU idle time ({seconds} s)"));
+            self.next = Some(now + poll.min((p.window - quiet).max(Duration::from_secs(1))));
         }
     }
 
-    pub fn poll(&mut self, probe: &mut dyn GpuProbe, policy: Policy) -> Option<GpuSample> {
-        match probe.queue_sample() {
-            Ok(reading) => {
-                *self = self.decide(Instant::now(), policy, &reading);
-                match reading {
-                    GpuReading::Current(s) | GpuReading::History(s, _) | GpuReading::Counter(s) => Some(s),
-                    _ => None,
-                }
-            }
-            Err(e) => {
-                log::warn!("GPU probe: {e}; treating GPU as busy");
-                *self = Self::wait(Instant::now() + policy.poll, "GPU measurement unavailable".into());
-                None
-            }
-        }
+    pub fn poll(&mut self, probe: &mut dyn GpuProbe, policy: Policy) -> anyhow::Result<Option<GpuSample>> {
+        let reading = probe.queue_sample()?;
+        self.observe(Instant::now(), policy, &reading);
+        Ok(match reading {
+            GpuReading::Current(s) | GpuReading::History(s, _) | GpuReading::Counter(s, _) => Some(s),
+            _ => None,
+        })
     }
 }
 
-/// Some drivers retain only a few seconds. Use that continuous tail, but
-/// never promote a single reading or a stale buffer to an idle interval.
-fn fresh_history(samples: &[(Duration, u32)], window: Duration) -> bool {
-    let mut ages: Vec<_> = samples
-        .iter()
-        .map(|&(age, _)| age)
-        .filter(|age| *age <= window)
-        .collect();
-    ages.sort_unstable();
-    let gap = Duration::from_secs(2);
-    let (Some(first), Some(last)) = (ages.first(), ages.last()) else {
-        return false;
-    };
-    *first <= gap && *last - *first >= Duration::from_secs(1) && ages.windows(2).all(|pair| pair[1] - pair[0] <= gap)
+/// Ages are ordered newest first. Only the uninterrupted tail counts. A
+/// delayed poll or suspend must not turn missing samples into quiet time.
+fn coverage(samples: &[(Duration, u32)]) -> Duration {
+    // Estimate cadence from the driver, not the age of the newest sample.
+    // Missing a 200 ms sample must also break coverage on fast cards.
+    let mut periods: Vec<_> = samples.windows(2).map(|w| w[1].0.saturating_sub(w[0].0)).collect();
+    if periods.is_empty() {
+        return Duration::ZERO;
+    }
+    let mid = periods.len() / 2;
+    let cadence = (*periods.select_nth_unstable(mid).1).min(Duration::from_secs(1));
+    let gap = cadence + cadence / 2;
+    let mut end = Duration::ZERO;
+    for &(age, _) in samples {
+        if age.saturating_sub(end) > gap {
+            break;
+        }
+        end = age;
+    }
+    end
 }
 
 #[cfg(test)]
@@ -157,7 +174,6 @@ mod tests {
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
     }
-
     fn sample(util_pct: u32) -> GpuSample {
         GpuSample {
             util_pct,
@@ -165,41 +181,62 @@ mod tests {
             mem_free_mb: 2560,
         }
     }
-
-    fn history() -> GpuReading {
-        GpuReading::History(sample(20), (0..=14).map(|age| (secs(age), 49)).collect())
+    fn history(seconds: u64) -> GpuReading {
+        GpuReading::History(sample(20), (0..=seconds).map(|age| (secs(age), 49)).collect())
     }
 
     #[test]
-    fn idle_driver_history_starts_now_and_ignores_old_spikes() {
-        let mut idle = history();
-        if let GpuReading::History(_, samples) = &mut idle {
-            samples.push((secs(61), 99));
-        }
-        assert!(
-            Gate::default()
-                .decide(Instant::now(), Policy::default(), &idle)
-                .next
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn last_busy_sample_sets_the_deadline_even_after_it_leaves_the_ring() {
+    fn cold_start_credits_only_the_continuous_tail() {
         let now = Instant::now();
-        let policy = Policy::default();
-        let load = GpuReading::History(sample(5), vec![(secs(12), 99), (secs(7), 72), (secs(0), 5)]);
-        let waiting = Gate::default().decide(now, policy, &load);
-        assert_eq!(waiting.reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
-        let waiting = waiting.decide(now + secs(52), policy, &history());
-        assert_eq!(waiting.next, Some(now + secs(53)));
-        assert!(waiting.decide(now + secs(53), policy, &history()).next.is_none());
-    }
-
-    #[test]
-    fn current_load_vram_and_new_spikes_override_idle_history() {
+        let mut g = Gate::default();
         let p = Policy::default();
+        for age in [14, 26, 38, 50, 59, 60] {
+            g.observe(now + secs(age), p, &history(age));
+            assert_eq!(g.next.is_none(), age == 60);
+            if age == 14 {
+                assert_eq!(g.idle, Some(secs(14)));
+            }
+        }
+        let mut gap = history(60);
+        if let GpuReading::History(_, samples) = &mut gap {
+            samples.remove(9);
+        }
+        g.observe(now, p, &gap);
+        assert_eq!(g.idle, Some(secs(8)));
+        assert_eq!(coverage(&[(secs(5), 1)]), Duration::ZERO);
+        assert_eq!(coverage(&[]), Duration::ZERO);
+        let fast: Vec<_> = (0..100)
+            .filter(|i| *i != 8)
+            .map(|i| (Duration::from_millis(i * 200), 0))
+            .collect();
+        assert_eq!(coverage(&fast), Duration::from_millis(1400));
+    }
+
+    #[test]
+    fn a_dictation_or_driver_release_does_not_forget_load() {
         let now = Instant::now();
+        let p = Policy::default();
+        let mut g = Gate::default();
+        let mut load = history(60);
+        if let GpuReading::History(_, samples) = &mut load {
+            samples[20].1 = 72;
+            samples[50].1 = 99;
+        }
+        g.observe(now, p, &load);
+        assert_eq!(g.reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
+        g.pause();
+        assert!(g.next.is_none());
+        g.observe(now + secs(39), p, &history(60));
+        assert_eq!(g.next, Some(now + secs(40)));
+        g.observe(now + secs(40), p, &history(60));
+        assert!(g.next.is_none());
+        let mut restarted = Gate::default();
+        restarted.observe(now + secs(20), p, &history(14));
+        assert!(restarted.next.is_some());
+    }
+
+    #[test]
+    fn current_load_and_vram_override_idle_history() {
         for s in [
             sample(50),
             GpuSample {
@@ -207,47 +244,47 @@ mod tests {
                 ..sample(5)
             },
         ] {
-            let denied = Gate::default().decide(now, p, &GpuReading::History(s, vec![(secs(0), 0), (secs(1), 0)]));
-            assert_eq!(denied.next, Some(now + p.poll));
-            let checking = denied.decide(now + secs(10), p, &history());
-            assert_eq!(checking.idle_since, Some(now + secs(10)));
-            let spike = GpuReading::History(sample(0), vec![(secs(2), 50)]);
-            assert_eq!(
-                checking.decide(now + secs(20), p, &spike).idle_since,
-                Some(now + secs(18))
-            );
+            let mut g = Gate::default();
+            let mut h = history(61);
+            if let GpuReading::History(current, _) = &mut h {
+                *current = s;
+            }
+            g.observe(Instant::now(), Policy::default(), &h);
+            assert!(g.next.is_some());
         }
     }
 
     #[test]
-    fn no_probe_is_free_but_missing_or_stale_history_uses_the_old_timer() {
+    fn without_history_only_current_observations_count() {
         let now = Instant::now();
+        let mut g = Gate::default();
         let p = Policy::default();
-        assert!(Gate::default().decide(now, p, &GpuReading::Unmetered).next.is_none());
-        for reading in [
-            GpuReading::Current(sample(10)),
-            GpuReading::History(sample(10), vec![]),
-            GpuReading::History(sample(10), vec![(secs(0), 0)]),
-            GpuReading::History(sample(10), vec![(secs(5), 1), (secs(6), 0)]),
-            GpuReading::History(sample(10), vec![(secs(0), 1), (secs(15), 0)]),
-        ] {
-            let checking = Gate::default().decide(now, p, &reading);
-            assert_eq!(checking.idle_since, Some(now));
-            assert!(checking.decide(now + secs(59), p, &reading).next.is_some());
-            assert!(checking.decide(now + secs(60), p, &reading).next.is_none());
+        g.observe(now, p, &GpuReading::Unmetered);
+        assert!(g.next.is_none());
+        for n in [0, 59, 60] {
+            g.observe(now + secs(n), p, &GpuReading::Current(sample(10)));
+            assert_eq!(g.next.is_none(), n == 60);
         }
     }
 
     #[test]
-    fn counters_prime_then_check_a_short_interval_but_do_not_forget_load() {
+    fn counters_credit_only_measured_intervals_and_survive_repriming() {
         let now = Instant::now();
-        let p = Policy::default();
-        let primed = Gate::default().decide(now, p, &GpuReading::Priming);
-        assert_eq!(primed.next, Some(now + secs(1)));
-        let idle = GpuReading::Counter(sample(10));
-        assert!(primed.decide(now + secs(1), p, &idle).next.is_none());
-        let busy = primed.decide(now + secs(1), p, &GpuReading::Counter(sample(50)));
-        assert!(busy.decide(now + secs(11), p, &idle).next.is_some());
+        let p = Policy {
+            poll: secs(120),
+            ..Policy::default()
+        };
+        let mut g = Gate::default();
+        g.observe(now, p, &GpuReading::Priming);
+        g.observe(now + secs(1), p, &GpuReading::Counter(sample(10), secs(1)));
+        assert_eq!(g.next, Some(now + secs(31)));
+        g.observe(now + secs(81), p, &GpuReading::Priming);
+        assert_eq!(g.idle, Some(secs(1)));
+        g.observe(now + secs(82), p, &GpuReading::Counter(sample(10), secs(1)));
+        assert_eq!(g.idle, Some(secs(2)));
+        g.observe(now + secs(112), p, &GpuReading::Counter(sample(10), secs(30)));
+        g.observe(now + secs(140), p, &GpuReading::Counter(sample(10), secs(28)));
+        assert!(g.next.is_none());
     }
 
     #[test]

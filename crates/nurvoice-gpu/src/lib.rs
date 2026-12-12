@@ -1,9 +1,7 @@
-//! On-demand GPU probes shared by the daemon and the headless worker.
+//! GPU probes and rolling history shared by the daemon and the headless worker.
 
 #[cfg(target_os = "linux")]
 pub mod drm;
-#[cfg(windows)]
-pub mod winreg;
 #[cfg(all(feature = "probe", target_os = "linux"))]
 pub mod linux;
 #[cfg(all(feature = "probe", windows))]
@@ -14,6 +12,12 @@ pub mod gpu_select;
 mod gate;
 #[cfg(feature = "probe")]
 pub use gate::*;
+
+/// The selected executable can be a CPU fallback despite GPU preferences.
+pub fn cpu_only(path: &std::path::Path) -> bool {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    target.file_stem().is_some_and(|s| s == "nurvoice-asr-cpu")
+}
 
 /// A lazy queue probe without any desktop dependencies.
 #[cfg(feature = "probe")]

@@ -16,8 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nurvoice_base::asr_proto::{self, AsrParams, Request, Response};
+use nurvoice_base::ports::GpuProbe;
+use nurvoice_gpu::{Gate, GpuWait, Policy};
 use nurvoice_node::{BackendStatus, BoxFuture, CancelToken, TranscribeJob, Transcriber};
-use nurvoice_proto::api::{ApiError, ErrorCode, ModelStatus, Segment, TranscriptionVerbose};
+use nurvoice_proto::api::{ApiError, ErrorCode, JobClass, ModelStatus, Segment, TranscriptionVerbose};
 
 use crate::decode;
 
@@ -29,7 +31,8 @@ pub struct WorkerConfig {
     /// Engine name (`whisper`, `parakeet`, ...); `None`: from the model.
     pub engine: Option<String>,
     pub gpu: bool,
-    pub gpu_wait: nurvoice_gpu::GpuWait,
+    pub gpu_wait: GpuWait,
+    pub gpu_min_free_vram_mb: u64,
     /// Shown in `/health` and in results.
     pub model_name: String,
     pub unload_after: Duration,
@@ -45,13 +48,15 @@ pub struct WorkerConfig {
 
 struct Proc {
     child: Child,
+    background: bool,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
 }
 
 impl Proc {
-    fn spawn(cfg: &WorkerConfig) -> std::io::Result<Self> {
+    fn spawn(cfg: &WorkerConfig, background: bool) -> std::io::Result<Self> {
         let mut cmd = Command::new(&cfg.asr_exe);
+        cmd.env(asr_proto::BACKGROUND_ENV, if background { "1" } else { "0" });
         cmd.arg("--model").arg(&cfg.model);
         if let Some(e) = &cfg.engine {
             cmd.arg("--engine").arg(e);
@@ -73,6 +78,7 @@ impl Proc {
         );
         Ok(Self {
             child,
+            background,
             stdin: Arc::new(Mutex::new(stdin)),
             stdout,
         })
@@ -93,8 +99,52 @@ impl Proc {
     }
 }
 
+/// One probe and admission decision per worker. Only the queue can extend
+/// the current batch, so an upload after an empty queue is checked anew.
+struct Admission {
+    probe: Box<dyn GpuProbe>,
+    policy: Policy,
+    gate: Gate,
+    admitted: Option<u64>,
+}
+
+impl Admission {
+    fn new(cfg: &WorkerConfig) -> Option<Self> {
+        if !cfg.gpu || cfg.gpu_wait == GpuWait::Never || nurvoice_gpu::cpu_only(&cfg.asr_exe) {
+            return None;
+        }
+        let policy = Policy { min_free_mb: cfg.gpu_min_free_vram_mb, ..Policy::default() };
+        let mut probe = nurvoice_gpu::probe()?;
+        probe.start_history(policy.window);
+        Some(Self { probe, policy, gate: Gate::default(), admitted: None })
+    }
+
+    fn pause(&mut self) {
+        self.gate.pause();
+        self.probe.release();
+    }
+
+    fn poll(&mut self, batch: u64) -> anyhow::Result<Option<(std::time::Instant, String)>> {
+        if self.admitted == Some(batch) {
+            return Ok(None);
+        }
+        if let Some(sample) = self.gate.poll(&mut *self.probe, self.policy)? {
+            let total = sample.mem_free_mb.saturating_add(sample.mem_used_mb);
+            anyhow::ensure!(total >= self.policy.min_free_mb,
+                "worker.gpu_min_free_vram_mb is {} MiB, but the GPU only has {total} MiB", self.policy.min_free_mb);
+        }
+        if let Some(next) = self.gate.next {
+            return Ok(Some((next, self.gate.reason.clone().unwrap_or_default())));
+        }
+        self.admitted = Some(batch);
+        self.pause();
+        Ok(None)
+    }
+}
+
 pub struct AsrWorker {
     cfg: WorkerConfig,
+    admission: Option<Arc<Mutex<Admission>>>,
     /// `None` while no model is loaded. Held for the whole job.
     proc: Arc<tokio::sync::Mutex<Option<Proc>>>,
     loaded: Arc<AtomicBool>,
@@ -105,6 +155,7 @@ pub struct AsrWorker {
 impl AsrWorker {
     pub fn new(cfg: WorkerConfig) -> Self {
         Self {
+            admission: Admission::new(&cfg).map(|a| Arc::new(Mutex::new(a))),
             cfg,
             proc: Arc::default(),
             loaded: Arc::default(),
@@ -161,26 +212,35 @@ impl AsrWorker {
         });
     }
 
-    /// Do not hold the model lock while waiting: its unload timer may be
-    /// exactly what frees enough VRAM. Dropping the probe releases NVML.
+    /// The unload timer may be exactly what frees enough VRAM. Keep the
+    /// model lock free and do not hold the probe lock across an await.
     async fn wait_for_gpu(&self, job: &TranscribeJob, cancel: &CancelToken) -> Result<(), ApiError> {
-        use nurvoice_proto::api::JobClass;
-        if !self.cfg.gpu || self.cfg.gpu_wait.bypass(job.class <= JobClass::Urgent, false) {
+        let Some(admission) = &self.admission else { return Ok(()) };
+        if job.class <= JobClass::Urgent {
             return Ok(());
         }
-        let Some(mut probe) = nurvoice_gpu::probe() else { return Ok(()) };
-        let mut gate = nurvoice_gpu::Gate::default();
+        let batch = job.batch;
         loop {
-            (probe, gate) = tokio::task::spawn_blocking(move || {
-                gate.poll(&mut *probe, nurvoice_gpu::Policy::default());
-                (probe, gate)
+            let shared = admission.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let mut a = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let result = a.poll(batch);
+                if result.is_err() { a.pause(); }
+                result
             })
             .await
-            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            job.progress.set_gpu_wait(gate.reason.clone());
-            let Some(next) = gate.next else { return Ok(()) };
+            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| ApiError::new(ErrorCode::ModelUnavailable, format!("GPU admission failed: {e}")))?;
+            let Some((next, reason)) = result else {
+                job.progress.set_gpu_wait(None);
+                return Ok(());
+            };
+            job.progress.set_gpu_wait(Some(reason));
             tokio::select! {
-                _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled, "cancelled")),
+                _ = cancel.cancelled() => {
+                    admission.lock().unwrap_or_else(|e| e.into_inner()).pause();
+                    return Err(ApiError::new(ErrorCode::Cancelled, "cancelled"));
+                }
                 _ = tokio::time::sleep_until(next.into()) => {}
             }
         }
@@ -213,11 +273,18 @@ impl AsrWorker {
         }
         let mut slot = self.proc.lock().await;
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let background = job.class != JobClass::Dictation;
+        if slot.as_ref().is_some_and(|p| p.background != background) {
+            self.loaded.store(false, Ordering::SeqCst);
+            let old = slot.take().expect("checked above");
+            tokio::task::spawn_blocking(move || old.end()).await
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+        }
         let proc = match slot.take() {
             Some(p) => p,
             None => {
                 let cfg = self.cfg.clone();
-                tokio::task::spawn_blocking(move || Proc::spawn(&cfg))
+                tokio::task::spawn_blocking(move || Proc::spawn(&cfg, background))
                     .await
                     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
                     .map_err(|e| {
@@ -347,5 +414,53 @@ impl Transcriber for AsrWorker {
             // Health requests must not wake the GPU or open a driver connection.
             vram: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nurvoice_base::ports::{GpuInfo, GpuSample};
+
+    struct Probe { total: u64, calls: u32 }
+
+    impl GpuProbe for Probe {
+        fn sample(&mut self) -> anyhow::Result<Option<GpuSample>> {
+            self.calls += 1;
+            anyhow::ensure!(self.total != 0, "driver unavailable");
+            Ok(Some(GpuSample {
+                util_pct: if self.calls == 1 { 0 } else { 90 },
+                mem_free_mb: self.total,
+                mem_used_mb: 0,
+            }))
+        }
+        fn info(&mut self) -> Option<GpuInfo> { None }
+    }
+
+    fn admission(total: u64) -> Admission {
+        Admission {
+            probe: Box::new(Probe { total, calls: 0 }),
+            policy: Policy { window: Duration::ZERO, ..Policy::default() },
+            admitted: None,
+            gate: Gate::default(),
+        }
+    }
+
+    #[test]
+    fn impossible_vram_and_driver_errors_do_not_leave_jobs_waiting() {
+        let mut small = admission(2048);
+        assert!(small.poll(1).unwrap_err().to_string().contains("gpu_min_free_vram_mb"));
+        let mut configured = admission(2048);
+        configured.policy.min_free_mb = 512;
+        assert!(configured.poll(1).unwrap().is_none());
+        assert!(admission(0).poll(1).is_err());
+    }
+
+    #[test]
+    fn only_a_continuous_batch_can_ignore_the_first_jobs_load() {
+        let mut a = admission(4096);
+        assert!(a.poll(1).unwrap().is_none());
+        assert!(a.poll(1).unwrap().is_none());
+        assert!(a.poll(2).unwrap().is_some());
     }
 }

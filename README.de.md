@@ -163,9 +163,9 @@ Tastendrücke werden weitergereicht und nie gespeichert; bei gesperrtem Bildschi
 
 **Grafikkarten.** Mit NVIDIA läuft Whisper in einem CUDA-Build schneller (CUDA 13). Die ONNX-Modelle bleiben auf dem Prozessor, außer ein Selbsttest findet die Grafikkarte schneller (braucht cuDNN 9: `NURVOICE_ONNX_GPU=1 scripts/install.sh`). Ein Modell braucht 0,5 bis 3 GB Platte und Speicher.
 
-**Warteschlange.** Mit `gpu_wait = "idle"` (Standard) prüft NurVoice vor langen Memos und Handy-Uploads, ob die GPU unter 50 % lag und jetzt mindestens 2560 MiB frei sind. Unter Linux mit NVIDIA zählt der verfügbare Treiberverlauf der letzten Minute. Manche Karten speichern weniger. Unter Windows misst NurVoice eine Sekunde lang. Bei Last wartet der Auftrag auf eine ruhige Minute. Ohne Verlauf zählt der Dienst ab der ersten freien Messung, ohne GPU-Sonde startet er sofort. Bei leerer Warteschlange fragt er die GPU nicht ab.
+**Warteschlange.** Mit `gpu_wait = "idle"` wartet NurVoice vor langen Memos und Handy-Uploads auf eine ruhige Minute (unter 50 % GPU-Last, mindestens 2560 MiB jetzt frei). Unter Linux mit NVIDIA ergänzt NurVoice den Treiberverlauf im Arbeitsspeicher. Dazu liest es auch bei leerer Warteschlange alle paar Sekunden die letzten Messwerte aus, sofern die Spracherkennung die GPU nutzt. Nach dem Start oder einer Messlücke wartet es nur die noch fehlende Zeit. Windows misst ab dem ersten Auftrag auf der ausgewählten Karte.
 
-Für einen Rechner, der sofort transkribieren soll, setze `gpu_wait = "never"` in `config.toml` vor dem ersten Abschnitt oder in `server.toml` unter `[worker]`. Das überspringt auch die Speicherprüfung. Die Spracherkennung läuft unter Linux und Windows mit niedriger CPU- und I/O-Priorität. Auf NVIDIA-Grafikkarten für Endkunden gibt es damit keine niedrigere GPU-Priorität.
+In `config.toml` gilt vor dem ersten Abschnitt standardmäßig `gpu_wait = "idle"`. Der Server startet wie bisher sofort (`gpu_wait = "never"` unter `[worker]`). `never` überspringt auch die Speicherprüfung. Bei `idle` kannst du `gpu_min_free_vram_mb` an deine Karte anpassen. Unter Linux und Windows laufen Hintergrundaufträge mit niedriger CPU- und I/O-Priorität, Diktate mit normaler Priorität. Auf NVIDIA-Grafikkarten für Endkunden sinkt die GPU-Priorität dadurch nicht.
 
 </details>
 

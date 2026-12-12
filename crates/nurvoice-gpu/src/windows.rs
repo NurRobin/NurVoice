@@ -14,16 +14,14 @@ use anyhow::{Result, anyhow, bail};
 use nurvoice_base::ports::{GpuInfo, GpuProbe, GpuReading, GpuSample, GpuVendor};
 use nvml_wrapper::Nvml;
 use windows_sys::Win32::System::Performance::{
-    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_VALID_DATA, PDH_NO_DATA,
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_NO_INSTANCE, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PDH_NO_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 
 use crate::gpu_select;
-use crate::winreg::{self, HKEY_LOCAL_MACHINE};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
 
-/// The display adapter device class.
-const ADAPTERS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 const ENGINE: &str = r"\GPU Engine(*)\Utilization Percentage";
 const MEMORY: &str = r"\GPU Adapter Memory(*)\Dedicated Usage";
 /// Older collections than this give a long average, not the current load.
@@ -43,7 +41,10 @@ pub struct WinGpu {
 
 impl Default for WinGpu {
     fn default() -> Self {
-        Self { backend: Backend::Unknown, queue: None }
+        Self {
+            backend: Backend::Unknown,
+            queue: None,
+        }
     }
 }
 
@@ -68,7 +69,9 @@ fn system_dir() -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buf = [0u16; 512];
     // SAFETY: the buffer and its length in characters; the call writes at most that many
-    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let n = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32)
+    } as usize;
     (n > 0 && n < buf.len()).then(|| std::ffi::OsString::from_wide(&buf[..n]).into())
 }
 
@@ -77,27 +80,39 @@ fn system_dir() -> Option<std::path::PathBuf> {
 /// directory and every folder of PATH on a machine without that driver, and
 /// load whatever someone put there into the service.
 fn nvml() -> Result<Nvml, String> {
-    let dll = system_dir().map(|d| d.join("nvml.dll")).filter(|p| p.is_file()).ok_or("no nvml.dll in the system folder")?;
-    Nvml::builder().lib_path(dll.as_os_str()).init().map_err(|e| e.to_string())
+    let dll = system_dir()
+        .map(|d| d.join("nvml.dll"))
+        .filter(|p| p.is_file())
+        .ok_or("no nvml.dll in the system folder")?;
+    Nvml::builder()
+        .lib_path(dll.as_os_str())
+        .init()
+        .map_err(|e| e.to_string())
 }
 
-/// `DriverDesc` and memory of the adapter with the most dedicated memory.
-fn registry_adapter() -> Option<(String, u64)> {
-    let list: Vec<(String, u64)> = winreg::subkeys(HKEY_LOCAL_MACHINE, ADAPTERS)
-        .into_iter()
-        .filter(|k| k.bytes().all(|b| b.is_ascii_digit()))
-        .filter_map(|k| {
-            let key = format!(r"{ADAPTERS}\{k}");
-            let name = winreg::read_string(HKEY_LOCAL_MACHINE, &key, "DriverDesc").ok()??;
-            let mem = winreg::read_u64(HKEY_LOCAL_MACHINE, &key, "HardwareInformation.qwMemorySize")
-                .ok()
-                .flatten()
-                .or_else(|| winreg::read_u64(HKEY_LOCAL_MACHINE, &key, "HardwareInformation.MemorySize").ok().flatten())
-                .unwrap_or(0);
-            Some((name, mem))
-        })
-        .collect();
-    gpu_select::pick_adapter(&list)
+fn adapter(nvidia: Option<&str>) -> Option<gpu_select::Adapter> {
+    // SAFETY: the windows crate owns the factory and adapter COM references;
+    // the descriptions are copied out before releasing them on this thread.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut list = Vec::new();
+    for index in 0.. {
+        let Ok(device) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let Ok(d) = (unsafe { device.GetDesc1() }) else {
+            continue;
+        };
+        if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(&d.Description);
+        list.push(gpu_select::Adapter {
+            name: name.trim_end_matches('\0').into(),
+            luid: format!("luid_0x{:08X}_0x{:08X}", d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
+            total_bytes: d.DedicatedVideoMemory as u64,
+        });
+    }
+    gpu_select::pick_adapter(list, nvidia)
 }
 
 struct Pdh {
@@ -105,7 +120,7 @@ struct Pdh {
     engine: PDH_HCOUNTER,
     memory: PDH_HCOUNTER,
     last: Option<Instant>,
-    total_bytes: u64,
+    adapter: gpu_select::Adapter,
 }
 
 // SAFETY: PDH handles are plain handles; only the control loop uses them.
@@ -122,19 +137,35 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn pdh(rc: u32, what: &str) -> Result<()> {
-    if rc == 0 { Ok(()) } else { Err(anyhow!("{what}: PDH error 0x{rc:08x}")) }
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(anyhow!("{what}: PDH error 0x{rc:08x}"))
+    }
 }
 
 impl Pdh {
-    fn open() -> Result<Self> {
+    fn open(nvidia: Option<&str>) -> Result<Self> {
+        let adapter = adapter(nvidia).ok_or_else(|| anyhow!("no matching DXGI adapter"))?;
         let mut query: PDH_HQUERY = null_mut();
         pdh(unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) }, "open query")?;
-        let mut this = Self { query, engine: null_mut(), memory: null_mut(), last: None, total_bytes: 0 };
+        let mut this = Self {
+            query,
+            engine: null_mut(),
+            memory: null_mut(),
+            last: None,
+            adapter,
+        };
         // English names: the localized ones differ on a German Windows
         let (e, m) = (wide(ENGINE), wide(MEMORY));
-        pdh(unsafe { PdhAddEnglishCounterW(query, e.as_ptr(), 0, &mut this.engine) }, "GPU Engine counter")?;
-        pdh(unsafe { PdhAddEnglishCounterW(query, m.as_ptr(), 0, &mut this.memory) }, "GPU Adapter Memory counter")?;
-        this.total_bytes = registry_adapter().map(|(_, m)| m).unwrap_or(0);
+        pdh(
+            unsafe { PdhAddEnglishCounterW(query, e.as_ptr(), 0, &mut this.engine) },
+            "GPU Engine counter",
+        )?;
+        pdh(
+            unsafe { PdhAddEnglishCounterW(query, m.as_ptr(), 0, &mut this.memory) },
+            "GPU Adapter Memory counter",
+        )?;
         Ok(this)
     }
 
@@ -152,11 +183,16 @@ impl Pdh {
         // u64 keeps the items aligned
         let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
         let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        pdh(unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items) }, "counter values")?;
+        pdh(
+            unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items) },
+            "counter values",
+        )?;
         let items = unsafe { std::slice::from_raw_parts(items, count as usize) };
         Ok(items
             .iter()
-            .filter(|it| matches!(it.FmtValue.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) && !it.szName.is_null())
+            .filter(|it| {
+                matches!(it.FmtValue.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) && !it.szName.is_null()
+            })
             .map(|it| {
                 let name = unsafe {
                     let mut n = 0;
@@ -170,19 +206,28 @@ impl Pdh {
             .collect())
     }
 
-    fn sample(&mut self) -> Result<Option<GpuSample>> {
-        let primed = self.last.is_some_and(|t| t.elapsed() < STALE);
+    fn sample(&mut self) -> Result<Option<(GpuSample, Duration)>> {
         pdh(unsafe { PdhCollectQueryData(self.query) }, "collect")?;
-        self.last = Some(Instant::now());
-        if !primed {
+        let now = Instant::now();
+        let Some(last) = self.last.replace(now) else {
+            return Ok(None);
+        };
+        let interval = now.duration_since(last);
+        if interval >= STALE {
             return Ok(None);
         }
-        let used = gpu_select::dedicated_used(&Self::values(self.memory)?);
-        Ok(Some(GpuSample {
-            util_pct: gpu_select::utilization(&Self::values(self.engine)?),
+        let total = self.adapter.total_bytes;
+        let used = match self.adapter.dedicated_used(&Self::values(self.memory)?) {
+            Some(used) => used,
+            None if total == 0 => 0,
+            None => bail!("no memory counter for the selected GPU"),
+        };
+        let sample = GpuSample {
+            util_pct: self.adapter.utilization(&Self::values(self.engine)?),
             mem_used_mb: used >> 20,
-            mem_free_mb: gpu_select::free_mb(self.total_bytes, used),
-        }))
+            mem_free_mb: gpu_select::free_mb(total, used),
+        };
+        Ok(Some((sample, interval)))
     }
 }
 
@@ -193,14 +238,18 @@ impl GpuProbe for WinGpu {
                 let dev = n.device_by_index(0)?;
                 let util = dev.utilization_rates()?;
                 let mem = dev.memory_info()?;
-                Ok(Some(GpuSample { util_pct: util.gpu, mem_used_mb: mem.used >> 20, mem_free_mb: mem.free >> 20 }))
+                Ok(Some(GpuSample {
+                    util_pct: util.gpu,
+                    mem_used_mb: mem.used >> 20,
+                    mem_free_mb: mem.free >> 20,
+                }))
             }
             Backend::Pdh(p) => {
                 if p.is_none() {
-                    *p = Some(Pdh::open()?);
+                    *p = Some(Pdh::open(None)?);
                 }
                 match p.as_mut().expect("opened above").sample()? {
-                    Some(s) => Ok(Some(s)),
+                    Some((s, _)) => Ok(Some(s)),
                     None => bail!("GPU counters primed, load follows with the next poll"),
                 }
             }
@@ -210,7 +259,11 @@ impl GpuProbe for WinGpu {
 
     fn queue_sample(&mut self) -> Result<GpuReading> {
         if self.queue.is_none() {
-            self.queue = Pdh::open().ok();
+            let name = match self.backend() {
+                Backend::Nvml(n) => Some(n.device_by_index(0)?.name()?),
+                _ => None,
+            };
+            self.queue = Pdh::open(name.as_deref()).ok();
         }
         if let Some(p) = &mut self.queue {
             if p.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -218,17 +271,7 @@ impl GpuProbe for WinGpu {
             }
             match p.sample() {
                 Ok(None) => return Ok(GpuReading::Priming),
-                Ok(Some(mut s)) => {
-                    // Keep the driver's VRAM check on NVIDIA, including on hybrid systems.
-                    if let Backend::Nvml(n) = self.backend() {
-                        let dev = n.device_by_index(0)?;
-                        let mem = dev.memory_info()?;
-                        s.mem_free_mb = mem.free >> 20;
-                        s.mem_used_mb = mem.used >> 20;
-                        s.util_pct = s.util_pct.max(dev.utilization_rates()?.gpu);
-                    }
-                    return Ok(GpuReading::Counter(s));
-                }
+                Ok(Some((s, interval))) => return Ok(GpuReading::Counter(s, interval)),
                 Err(e) => log::warn!("GPU counters: {e}"),
             }
         }
@@ -245,7 +288,11 @@ impl GpuProbe for WinGpu {
                     vendor: GpuVendor::Nvidia,
                 })
             }
-            Backend::Pdh(_) => registry_adapter().map(|(name, mem)| GpuInfo { vendor: GpuVendor::from_name(&name), name, vram_total_mb: mem >> 20 }),
+            Backend::Pdh(_) => adapter(None).map(|a| GpuInfo {
+                vendor: GpuVendor::from_name(&a.name),
+                name: a.name,
+                vram_total_mb: a.total_bytes >> 20,
+            }),
             Backend::Unknown => None,
         }
     }

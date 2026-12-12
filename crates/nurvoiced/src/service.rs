@@ -1,8 +1,8 @@
 //! Control loop and transcription worker.
 //!
 //! The control loop owns recording state and the queue policy. It blocks on its
-//! channel without a timeout unless something is queued, so an idle daemon
-//! does not wake up. The worker thread drives the Whisper child process
+//! channel without a timeout unless something is queued. GPU history is
+//! collected separately when enabled. The worker thread drives the Whisper child process
 //! (asr_process.rs), starts it on demand and ends it after `unload_after_secs`,
 //! so an idle daemon holds no VRAM.
 
@@ -527,6 +527,7 @@ struct Worker {
     replacer: Replacer,
     /// The running child and what it was started for.
     asr: Option<(ChildSpec, AsrProcess)>,
+    background: bool,
     events: Sender<Ev>,
     status: SharedStatus,
     hub: Arc<Hub>,
@@ -555,7 +556,7 @@ impl Worker {
         if self.asr.is_none() {
             self.status.lock().unwrap().asr_loading = true;
             self.hub.status_changed();
-            let loaded = AsrProcess::spawn(spec).and_then(|mut p| {
+            let loaded = AsrProcess::spawn_for(spec, self.background).and_then(|mut p| {
                 if let Some(t) = p.preload()? {
                     log::info!("model {} loaded in {t:.2?} (worker pid {}, {:?})", spec.model_name(), p.pid(), p.caps());
                 }
@@ -613,6 +614,20 @@ impl Worker {
                     Err(_) => return,
                 }
             };
+            // An unprivileged process cannot undo nice(10). Never hand a
+            // background child to a dictation, even for the same model.
+            let background = match &job {
+                Job::Transcribe { short, .. } => !short,
+                Job::External(work) => work.class != JobClass::Dictation,
+                Job::Preload | Job::Probe { .. } => false,
+                Job::Unload { .. } | Job::ShortFailed(_) => self.background,
+            };
+            if self.background != background {
+                if self.asr.is_some() {
+                    self.unload("for a priority change");
+                }
+                self.background = background;
+            }
             match job {
                 Job::Preload => {
                     if let Err(e) = self.asr() {
@@ -859,7 +874,7 @@ impl Worker {
         };
         let secs = samples.len() as f32 / RATE as f32;
         let t0 = Instant::now();
-        let mut child = match AsrProcess::spawn(&spec) {
+        let mut child = match AsrProcess::spawn_for(&spec, self.background) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("speaker separation of {what}: {e:#}");
@@ -1152,6 +1167,7 @@ pub struct Service {
     /// an aborted one resumes with them
     retranscribe: HashMap<i64, (AsrParams, Option<ChildSpec>)>,
     gpu: Box<dyn GpuProbe>,
+    asr_uses_gpu: bool,
     gate: nurvoice_gpu::Gate,
     /// The AI worker; None when AI notes are off.
     notes: Option<NotesHandle>,
@@ -1221,6 +1237,7 @@ impl Service {
             archive: open()?,
             replacer: Replacer::new(&cfg.replacements)?,
             asr: None,
+            background: false,
             events,
             status: status.clone(),
             hub: hub.clone(),
@@ -1244,6 +1261,11 @@ impl Service {
             log::error!("remembered names: {e:#}");
             NameMemory::default()
         });
+        let spec = cfg.asr_child();
+        let asr_uses_gpu = spec.on_gpu() && AsrProcess::child_path(&spec).is_ok_and(|path| !nurvoice_gpu::cpu_only(&path));
+        if cfg.gpu_wait == nurvoice_gpu::GpuWait::Idle && asr_uses_gpu {
+            platform.gpu.start_history(cfg.gpu_policy().window);
+        }
         platform.hotkeys.start(hotkeys)?;
         let sounds = Sounds::new(cfg.sounds, cfg.sound_volume, platform.sound);
         Ok(Self {
@@ -1282,6 +1304,7 @@ impl Service {
             forced: HashSet::new(),
             retranscribe: HashMap::new(),
             gpu: platform.gpu,
+            asr_uses_gpu,
             gate: Default::default(),
             notes: None,
             notes_queue: VecDeque::new(),
@@ -2228,8 +2251,8 @@ impl Service {
 
     fn schedule(&mut self) {
         if !self.schedule_queue() {
-            // No timer or driver connection while there is nothing to poll.
-            self.gate = Default::default();
+            // Only the queue poll stops; NVML history and known load survive.
+            self.gate.pause();
             self.gpu.release();
         }
     }
@@ -2280,8 +2303,8 @@ impl Service {
             return false;
         }
         let forced = self.force_all || self.forced.contains(&id);
-        if self.can_start(forced) {
-            if !forced {
+        if !self.asr_uses_gpu || self.can_start(forced) {
+            if !forced && self.asr_uses_gpu {
                 self.batch = true;
             }
             self.queued_running = Some(id);
@@ -2297,8 +2320,8 @@ impl Service {
     fn start_node_job(&mut self) -> bool {
         let Some(class) = self.node_jobs.front().map(|w| w.class) else { return false };
         let forced = class <= JobClass::Urgent || self.force_all;
-        if self.can_start(forced) {
-            if !forced {
+        if !self.asr_uses_gpu || self.can_start(forced) {
+            if !forced && self.asr_uses_gpu {
                 self.batch = true;
             }
             let Some(w) = self.node_jobs.pop_front() else { return false };
@@ -2329,13 +2352,18 @@ impl Service {
         if self.gate.next.is_some_and(|next| next > Instant::now()) {
             return false;
         }
-        let policy = nurvoice_gpu::Policy {
-            threshold: self.cfg.gpu_idle_threshold_pct,
-            min_free_mb: self.cfg.gpu_min_free_vram_mb,
-            window: Duration::try_from_secs_f64(self.cfg.gpu_idle_minutes.max(0.0) * 60.0).unwrap_or_default(),
-            poll: Duration::from_secs(self.cfg.gpu_poll_secs.max(1)),
+        let policy = self.cfg.gpu_policy();
+        let sample = match self.gate.poll(&mut *self.gpu, policy) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("GPU probe: {e}; treating GPU as busy");
+                self.gate.pause();
+                self.gate.next = Some(Instant::now() + policy.poll);
+                self.gate.reason = Some("GPU measurement unavailable".into());
+                return false;
+            }
         };
-        if let Some(s) = self.gate.poll(&mut *self.gpu, policy) {
+        if let Some(s) = sample {
             let mut st = self.status.lock().unwrap();
             st.last_gpu_util = Some(s.util_pct);
             st.last_vram_free_mb = Some(s.mem_free_mb);
@@ -2419,7 +2447,7 @@ impl Service {
         s.paused = self.paused;
         s.queued_job_running = self.queued_running;
         s.gpu_wait_reason.clone_from(&self.gate.reason);
-        s.gpu_idle_secs = self.gate.idle_since.map(|t| t.elapsed().as_secs());
+        s.gpu_idle_secs = self.gate.idle.map(|t| t.as_secs());
     }
 
     /// Save recordings in progress so a service stop loses nothing.

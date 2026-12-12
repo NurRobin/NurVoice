@@ -338,11 +338,20 @@ impl AsrProcess {
     }
 
     pub fn spawn(spec: &ChildSpec) -> Result<Self> {
-        Self::spawn_at(&Self::child_path(spec)?, spec)
+        Self::spawn_for(spec, false)
+    }
+
+    pub fn spawn_for(spec: &ChildSpec, background: bool) -> Result<Self> {
+        Self::spawn_child(&Self::child_path(spec)?, spec, background)
     }
 
     pub fn spawn_at(exe: &Path, spec: &ChildSpec) -> Result<Self> {
+        Self::spawn_child(exe, spec, false)
+    }
+
+    fn spawn_child(exe: &Path, spec: &ChildSpec, background: bool) -> Result<Self> {
         let mut cmd = Command::new(exe);
+        cmd.env(nurvoice_base::asr_proto::BACKGROUND_ENV, if background { "1" } else { "0" });
         cmd.arg("--model").arg(&spec.model);
         if let Some(e) = spec.engine.as_deref().filter(|e| !e.trim().is_empty()) {
             cmd.arg("--engine").arg(e);

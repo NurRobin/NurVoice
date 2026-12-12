@@ -1929,6 +1929,7 @@ mod tests {
         let wav = crate::audio_in::wav_bytes(&[0.1; 1600]).unwrap();
         TranscribeJob {
             id,
+            batch: 1,
             class: JobClass::Own,
             request: TranscriptionRequest { archive, recording, job_id: Some(id), ..Default::default() },
             audio: Audio::new(Bytes::from(wav), None, Some("audio/wav".into())),

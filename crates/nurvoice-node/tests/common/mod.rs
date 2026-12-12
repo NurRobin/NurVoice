@@ -23,6 +23,7 @@ pub const FOREIGN: &str = "foreign-token";
 #[derive(Default)]
 pub struct Fake {
     pub started: Mutex<Vec<String>>,
+    pub batches: Mutex<Vec<u64>>,
     pub gate: Option<Arc<Semaphore>>,
 }
 
@@ -32,6 +33,7 @@ impl Fake {
         (
             Arc::new(Self {
                 started: Mutex::default(),
+                batches: Mutex::default(),
                 gate: Some(gate.clone()),
             }),
             gate,
@@ -80,6 +82,7 @@ impl Transcriber for Fake {
     ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
         Box::pin(async move {
             let text = String::from_utf8_lossy(&job.audio.bytes).to_string();
+            self.batches.lock().unwrap().push(job.batch);
             self.started.lock().unwrap().push(text.clone());
             if let Some(gate) = &self.gate {
                 job.progress.set_gpu_wait(Some("GPU busy: 72 % in the last 60 s".into()));

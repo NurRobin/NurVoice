@@ -396,6 +396,12 @@ async fn classes_run_in_order() {
     // the local user sees all
     let all = call(&n, From::Local, get("/v1/jobs")).await.json();
     assert_eq!(all.as_array().unwrap().len(), 5);
+    let batches = fake.batches.lock().unwrap().clone();
+    assert!(batches.iter().all(|b| *b == batches[0]));
+    gate.add_permits(1);
+    let later = job(&submit(b"later", OWN, "normal").await);
+    n.wait(&later.id).await.unwrap();
+    assert_ne!(fake.batches.lock().unwrap().last(), Some(&batches[0]));
 }
 
 #[tokio::test]

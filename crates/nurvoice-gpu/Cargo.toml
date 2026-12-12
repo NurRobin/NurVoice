@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = ["probe"]
 # The UI only needs card discovery, not the driver or performance counters.
-probe = ["dep:nvml-wrapper", "dep:log"]
+probe = ["dep:nvml-wrapper", "dep:log", "dep:windows"]
 
 [dependencies]
 nurvoice-base = { path = "../nurvoice-base", default-features = false }
@@ -21,4 +21,5 @@ log = { version = "0.4", optional = true }
 nvml-wrapper = { version = "0.13", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_SystemInformation"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Performance", "Win32_System_SystemInformation"] }

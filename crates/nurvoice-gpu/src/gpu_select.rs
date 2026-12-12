@@ -10,10 +10,9 @@
 //!   all processes. While no process uses the GPU there are no instances.
 //! - `\GPU Adapter Memory(*)\Dedicated Usage`: bytes of dedicated memory in
 //!   use, one instance per adapter (`luid_0x…_0x…_phys_0`).
-//! - The total comes from the registry: `HardwareInformation.qwMemorySize`
-//!   below the display adapter class key, next to `DriverDesc` (the name).
+//! - DXGI supplies the name, LUID and dedicated memory of the same adapter.
 //!
-//! The LUID in instance names is upper-case hex; it is compared as written.
+//! Match hex digits case-insensitively.
 
 use std::collections::HashMap;
 
@@ -35,38 +34,60 @@ pub fn engine_type(instance: &str) -> Option<&str> {
     (!t.is_empty()).then_some(t)
 }
 
-/// Utilization in percent from `(instance, value)` pairs of `GPU Engine`:
-/// per adapter and engine type summed over processes, per adapter the
-/// busiest engine type, overall the busiest adapter, at most 100. No
-/// instances means an idle GPU.
-pub fn utilization(samples: &[(String, f64)]) -> u32 {
-    let mut per: HashMap<(&str, &str), f64> = HashMap::new();
-    for (name, v) in samples {
-        let (Some(l), Some(e)) = (luid(name), engine_type(name)) else { continue };
-        if v.is_finite() && *v > 0.0 {
-            *per.entry((l, e)).or_default() += v;
-        }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adapter {
+    pub name: String,
+    pub luid: String,
+    pub total_bytes: u64,
+}
+
+/// Prefer the NVIDIA device selected by NVML. Otherwise use the hardware
+/// adapter with the most dedicated memory. Never combine different GPUs.
+pub fn pick_adapter(adapters: Vec<Adapter>, nvidia: Option<&str>) -> Option<Adapter> {
+    adapters
+        .into_iter()
+        .filter(|a| !a.name.is_empty() && nvidia.is_none_or(|name| a.name.eq_ignore_ascii_case(name)))
+        .max_by_key(|a| a.total_bytes)
+}
+
+impl Adapter {
+    fn matches(&self, name: &str) -> bool {
+        luid(name).is_some_and(|id| id.eq_ignore_ascii_case(&self.luid))
     }
-    let busiest = per.values().fold(0.0_f64, |a, &b| a.max(b));
-    busiest.round().clamp(0.0, 100.0) as u32
-}
 
-/// Dedicated memory in use, in bytes, on the adapter that uses the most.
-pub fn dedicated_used(samples: &[(String, f64)]) -> u64 {
-    samples.iter().filter(|(_, v)| v.is_finite() && *v > 0.0).map(|(_, v)| *v as u64).max().unwrap_or(0)
-}
+    /// The busiest engine type, summed over processes on this adapter.
+    pub fn utilization(&self, samples: &[(String, f64)]) -> u32 {
+        let mut per: HashMap<&str, f64> = HashMap::new();
+        for (name, v) in samples {
+            if self.matches(name)
+                && v.is_finite()
+                && *v > 0.0
+                && let Some(e) = engine_type(name)
+            {
+                *per.entry(e).or_default() += v;
+            }
+        }
+        let busiest = per.values().fold(0.0_f64, |a, &b| a.max(b));
+        busiest.round().clamp(0.0, 100.0) as u32
+    }
 
-/// The adapter to report from the registry list (`DriverDesc`, memory
-/// size): the one with the most dedicated memory, which is the discrete
-/// card on a hybrid laptop and skips the basic render driver.
-pub fn pick_adapter(adapters: &[(String, u64)]) -> Option<(String, u64)> {
-    adapters.iter().filter(|(n, _)| !n.is_empty()).max_by_key(|(_, m)| *m).cloned()
+    pub fn dedicated_used(&self, samples: &[(String, f64)]) -> Option<u64> {
+        samples
+            .iter()
+            .filter(|(name, v)| self.matches(name) && v.is_finite() && *v >= 0.0)
+            .map(|(_, v)| *v as u64)
+            .max()
+    }
 }
 
 /// Free dedicated memory in MiB. Without dedicated memory (integrated
 /// graphics) the memory criterion does not apply: reported as unlimited.
 pub fn free_mb(total_bytes: u64, used_bytes: u64) -> u64 {
-    if total_bytes == 0 { u64::MAX } else { total_bytes.saturating_sub(used_bytes) >> 20 }
+    if total_bytes == 0 {
+        u64::MAX
+    } else {
+        total_bytes.saturating_sub(used_bytes) >> 20
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +96,14 @@ mod tests {
 
     const DGPU: &str = "luid_0x00000000_0x0000EFF1_phys_0";
     const IGPU: &str = "luid_0x00000000_0x0000A2B4_phys_0";
+
+    fn discrete() -> Adapter {
+        Adapter {
+            name: "NVIDIA".into(),
+            luid: luid(DGPU).unwrap().to_lowercase(),
+            total_bytes: 4 << 30,
+        }
+    }
 
     fn eng(pid: u32, l: &str, n: u32, t: &str, v: f64) -> (String, f64) {
         (format!("pid_{pid}_{l}_eng_{n}_engtype_{t}"), v)
@@ -85,8 +114,14 @@ mod tests {
         let n = "pid_1234_luid_0x00000000_0x0000EFF1_phys_0_eng_0_engtype_3D";
         assert_eq!(luid(n), Some("luid_0x00000000_0x0000EFF1"));
         assert_eq!(engine_type(n), Some("3D"));
-        assert_eq!(luid("luid_0x00000000_0x0000EFF1_phys_0"), Some("luid_0x00000000_0x0000EFF1"));
-        assert_eq!(engine_type("pid_1_luid_0x0_0x1_phys_0_eng_5_engtype_Compute_0"), Some("Compute_0"));
+        assert_eq!(
+            luid("luid_0x00000000_0x0000EFF1_phys_0"),
+            Some("luid_0x00000000_0x0000EFF1")
+        );
+        assert_eq!(
+            engine_type("pid_1_luid_0x0_0x1_phys_0_eng_5_engtype_Compute_0"),
+            Some("Compute_0")
+        );
         assert_eq!(luid("pid_1_engtype_3D"), None);
         assert_eq!(engine_type("pid_1_luid_0x0_0x1_phys_0_eng_0"), None);
     }
@@ -97,29 +132,33 @@ mod tests {
             eng(10, DGPU, 0, "3D", 30.0),
             eng(11, DGPU, 0, "3D", 25.0),
             eng(12, DGPU, 5, "Compute_0", 40.0),
-            eng(13, IGPU, 0, "3D", 20.0),
+            eng(13, IGPU, 0, "VideoDecode", 100.0),
             eng(14, DGPU, 2, "VideoDecode", f64::NAN),
             ("garbage".into(), 99.0),
         ];
-        assert_eq!(utilization(&s), 55);
-        assert_eq!(utilization(&[eng(1, DGPU, 0, "3D", 70.0), eng(2, DGPU, 0, "3D", 60.0)]), 100);
-        assert_eq!(utilization(&[]), 0, "no instances: nothing uses the GPU");
+        assert_eq!(discrete().utilization(&s), 55);
+        assert_eq!(
+            discrete().utilization(&[eng(1, DGPU, 0, "3D", 70.0), eng(2, DGPU, 0, "3D", 60.0)]),
+            100
+        );
+        assert_eq!(discrete().utilization(&[]), 0, "no instances: nothing uses the GPU");
     }
 
     #[test]
     fn memory() {
-        let mem = vec![(format!("{DGPU}_phys_0"), 2.5e9), (format!("{IGPU}_phys_0"), 3.0e8)];
-        assert_eq!(dedicated_used(&mem), 2_500_000_000);
+        let mem = vec![(format!("{DGPU}_phys_0"), 2.5e9), (format!("{IGPU}_phys_0"), 4.0e9)];
+        assert_eq!(discrete().dedicated_used(&mem), Some(2_500_000_000));
+        assert_eq!(discrete().dedicated_used(&mem[1..]), None);
         assert_eq!(free_mb(8 << 30, 2 << 30), 6 << 10);
         assert_eq!(free_mb(0, 123), u64::MAX);
         assert_eq!(free_mb(1 << 30, 2 << 30), 0);
-        let adapters = vec![
-            ("Intel(R) UHD Graphics".to_string(), 128 << 20),
-            ("NVIDIA RTX A1000 Laptop GPU".to_string(), 4 << 30),
-            ("Microsoft Basic Render Driver".to_string(), 0),
-            (String::new(), 1 << 40),
-        ];
-        assert_eq!(pick_adapter(&adapters), Some(("NVIDIA RTX A1000 Laptop GPU".to_string(), 4 << 30)));
-        assert_eq!(pick_adapter(&[]), None);
+        let integrated = Adapter {
+            name: "Intel".into(),
+            luid: IGPU.into(),
+            total_bytes: 128 << 20,
+        };
+        let adapters = vec![integrated, discrete()];
+        assert_eq!(pick_adapter(adapters.clone(), None), Some(discrete()));
+        assert_eq!(pick_adapter(adapters, Some("missing")), None);
     }
 }

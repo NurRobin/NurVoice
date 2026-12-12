@@ -100,6 +100,7 @@ struct State {
     /// The daemon reports a hotkey dictation outside the queue.
     dictation_hold: bool,
     seq: u64,
+    batch: u64,
     /// Final jobs in the order they ended, for pruning.
     finished: VecDeque<JobId>,
 }
@@ -203,6 +204,9 @@ impl Queue {
             }
             st.seq += 1;
             let seq = st.seq;
+            if st.running == 0 && st.pending.is_empty() {
+                st.batch = seq;
+            }
             let source = sub
                 .request
                 .source
@@ -228,6 +232,7 @@ impl Queue {
             };
             let work = TranscribeJob {
                 id,
+                batch: st.batch,
                 class: sub.class,
                 request: TranscriptionRequest {
                     job_id: Some(id),

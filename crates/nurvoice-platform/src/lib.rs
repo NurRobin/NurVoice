@@ -18,9 +18,9 @@ pub use nurvoice_gpu::drm;
 pub mod logfile;
 pub mod proxy;
 pub mod service;
-/// Registry access for autostart and the GPU name (Windows).
+/// Registry access for autostart and OS version checks (Windows).
 #[cfg(windows)]
-pub use nurvoice_gpu::winreg;
+pub mod winreg;
 
 /// Restricts where this process loads DLLs from at run time to its own
 /// folder and System32: a DLL someone put into the working directory or a

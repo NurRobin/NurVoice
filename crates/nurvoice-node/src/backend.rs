@@ -147,6 +147,9 @@ impl Progress {
 pub struct TranscribeJob {
     pub id: JobId,
     pub class: JobClass,
+    /// A new sequence starts when a submission finds the queue empty.
+    /// Internal only: clients cannot opt themselves into an admitted batch.
+    pub batch: u64,
     pub request: TranscriptionRequest,
     pub audio: Audio,
     /// `request.source`, or the client id when the request named none; a

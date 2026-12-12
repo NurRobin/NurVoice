@@ -15,8 +15,17 @@ fn main() -> Result<()> {
     // nurvoiced blocks SIGTERM/SIGINT in all its threads, and the mask is inherited across exec
     #[cfg(unix)]
     nix::sys::signal::SigSet::all().thread_unblock()?;
-    // background work: on the processor builds the engine takes every core
-    // it gets, and the daemon's capture must still start at once on a keypress
+    if std::env::var(nurvoice_base::asr_proto::BACKGROUND_ENV).as_deref() == Ok("1") {
+        lower_priority();
+    }
+    let args = Args::parse(std::env::args_os().skip(1))?;
+    log::info!("nurvoice-asr {} build, {}", nurvoice_asr::VARIANT, if args.use_gpu { "gpu allowed" } else { "cpu only" });
+    nurvoice_base::asr_proto::serve(std::io::stdin(), std::io::stdout().lock(), || {
+        EngineKind::resolve(&args.model, args.engine.as_deref())?.load_with(&args.model, args.use_gpu, args.require_gpu)
+    })
+}
+
+fn lower_priority() {
     #[cfg(unix)]
     unsafe {
         if libc::setpriority(libc::PRIO_PROCESS, 0, 10) != 0 {
@@ -40,9 +49,4 @@ fn main() -> Result<()> {
             log::warn!("setting background mode: {}", std::io::Error::last_os_error());
         }
     }
-    let args = Args::parse(std::env::args_os().skip(1))?;
-    log::info!("nurvoice-asr {} build, {}", nurvoice_asr::VARIANT, if args.use_gpu { "gpu allowed" } else { "cpu only" });
-    nurvoice_base::asr_proto::serve(std::io::stdin(), std::io::stdout().lock(), || {
-        EngineKind::resolve(&args.model, args.engine.as_deref())?.load_with(&args.model, args.use_gpu, args.require_gpu)
-    })
 }

@@ -422,6 +422,16 @@ impl Config {
         })
     }
 
+    pub fn gpu_policy(&self) -> nurvoice_gpu::Policy {
+        use std::time::Duration;
+        nurvoice_gpu::Policy {
+            threshold: self.gpu_idle_threshold_pct,
+            min_free_mb: self.gpu_min_free_vram_mb,
+            window: Duration::try_from_secs_f64(self.gpu_idle_minutes.max(0.0) * 60.0).unwrap_or_default(),
+            poll: Duration::from_secs(self.gpu_poll_secs.clamp(1, 30)),
+        }
+    }
+
     pub fn asr_child(&self) -> crate::asr_process::ChildSpec {
         use crate::asr_process::Accel;
         crate::asr_process::ChildSpec {
