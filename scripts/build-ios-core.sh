@@ -43,14 +43,14 @@ rustup target add "${targets[@]}" aarch64-apple-darwin
 
 for t in "${targets[@]}"; do
     echo "== $t"
-    cargo build -p nurvoice-mobile --lib --target "$t" ${flag[@]+"${flag[@]}"}
+    cargo build --locked -p nurvoice-mobile --lib --target "$t" ${flag[@]+"${flag[@]}"}
 done
 
 # Bindings from the host library's metadata (library mode): the same
 # crate, so the same interface as the iOS libraries.
 echo "== bindings"
-cargo build -p nurvoice-mobile --lib --target aarch64-apple-darwin ${flag[@]+"${flag[@]}"}
-cargo run -q -p nurvoice-mobile --features bindgen --bin uniffi-bindgen -- \
+cargo build --locked -p nurvoice-mobile --lib --target aarch64-apple-darwin ${flag[@]+"${flag[@]}"}
+cargo run --locked -q -p nurvoice-mobile --features bindgen --bin uniffi-bindgen -- \
     generate --library "target/aarch64-apple-darwin/$dir/libnurvoice_mobile.dylib" \
     --language swift --out-dir "$out"
 

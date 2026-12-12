@@ -54,7 +54,7 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.TAG }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Tag and Cargo.toml agree
         id: v

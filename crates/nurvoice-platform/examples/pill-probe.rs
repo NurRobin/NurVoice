@@ -96,9 +96,7 @@ mod linux {
             let (buffer, canvas) =
                 self.pool.create_buffer(w as i32, h as i32, (w * 4) as i32, wl_shm::Format::Argb8888)?;
             // a light grey-blue page, so the dark pill stands out in screenshots
-            for px in canvas.chunks_exact_mut(4) {
-                px.copy_from_slice(&[0xd8, 0xc8, 0xb0, 0xff]);
-            }
+            canvas.as_chunks_mut::<4>().0.fill([0xd8, 0xc8, 0xb0, 0xff]);
             let surface = self.window.wl_surface();
             buffer.attach_to(surface)?;
             surface.damage_buffer(0, 0, w as i32, h as i32);

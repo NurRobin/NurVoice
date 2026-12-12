@@ -1,8 +1,9 @@
 # iOS app to TestFlight, built on a self-hosted Mac that holds the signing
 # material (App Store Connect key, build keychain).
 #
-# Runs for every merge to main that touches the app or the Rust code, for
-# version tags (like release.yml) and by hand.
+# Pull requests build without signing or secrets on a GitHub-hosted Mac.
+# TestFlight runs on relevant pushes to main, for version tags and by hand,
+# never for pull requests.
 #
 # No runner is registered at this repository: a pull request could name it
 # in a workflow of its own. A broker on the Mac (macmini repo,
@@ -25,6 +26,15 @@ on:
     paths:
       - 'apps/**'
       - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/build-ios-core.sh'
+      - '.github/workflows/ios.yml'
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/build-ios-core.sh'
       - '.github/workflows/ios.yml'
@@ -36,14 +46,38 @@ on:
         default: true
 
 concurrency:
-  group: ios-testflight
-  cancel-in-progress: false
+  group: ios-${{ github.event_name == 'pull_request' && github.ref || 'testflight' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Rust core
+        env:
+          PROFILE: dev
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: scripts/build-ios-core.sh
+      - name: Build app without signing
+        working-directory: apps/ios
+        run: |
+          xcodegen generate --quiet
+          xcodebuild build -project NurVoice.xcodeproj -scheme NurVoice \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+
   testflight:
+    if: github.event_name != 'pull_request'
     environment: testflight
     # dwl is the account that holds the team key and its development
     # certificate (Apple keeps one per key and Mac); nv-run-<id> is the

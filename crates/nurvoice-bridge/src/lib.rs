@@ -340,9 +340,13 @@ pub fn open_stream(
     out: &mut impl Write,
 ) -> Result<u64, BridgeError> {
     let mut header = [0u8; BridgeEnvelope::HEADER_LEN];
-    input
-        .read_exact(&mut header)
-        .map_err(|_| BridgeError::Format("short header".into()))?;
+    input.read_exact(&mut header).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            BridgeError::Format("short header".into())
+        } else {
+            BridgeError::from(e)
+        }
+    })?;
     let (env, _) =
         BridgeEnvelope::parse_header(&header).map_err(|e| BridgeError::Format(e.to_string()))?;
     // the header picks the read buffer: no more than a sender ever uses
@@ -695,11 +699,22 @@ pub fn open_upload(
     job_id: &str,
     envelope: &[u8],
 ) -> Result<(UploadHeader, Vec<u8>), BridgeError> {
-    let mut plain = open(
+    open_upload_stream(node, job_id, &mut &envelope[..])
+}
+
+/// Wie [`open_upload`], zieht den Chiffretext aber stückweise aus `input`.
+pub fn open_upload_stream(
+    node: &KeyPair,
+    job_id: &str,
+    input: &mut impl Read,
+) -> Result<(UploadHeader, Vec<u8>), BridgeError> {
+    let mut plain = Vec::new();
+    open_stream(
         node,
         None,
         &Binding::object(job_id, BridgeObjectKind::Upload),
-        envelope,
+        input,
+        &mut plain,
     )?;
     let (header, audio) = read_upload_payload(&plain)?;
     if upload_job(&header)? != job_id {
