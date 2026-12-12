@@ -20,13 +20,27 @@ relay_fallback = true
 client = "review"
 token = "replace-with-a-random-token"
 
+# Testers: friends and family who try the app on this worker, each with a
+# token of their own (./tester.sh add NAME, see README.md). Their table
+# with the token hashes lives in the data volume, not in this file. Every
+# tester is held to these limits; the client above is not.
+[testers]
+# jobs queued or running at once, per tester
+max_active_jobs = 2
+max_upload_mb = 50
+# audio per tester and day (UTC)
+max_audio_minutes_per_day = 60
+# a tester's result is forgotten this long after its job ended
+keep_finished_secs = 900
+
 [worker]
 model = "/models/ggml-large-v3-turbo-q8_0.bin"
 gpu = true
 # no language: whisper detects it
 unload_after_secs = 300
 ffmpeg = "ffmpeg"
-max_queued = 4
+# waiting jobs of all clients together; one runs at a time
+max_queued = 8
 max_upload_mb = 100
 
 [notify]

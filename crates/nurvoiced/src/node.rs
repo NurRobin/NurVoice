@@ -1974,6 +1974,7 @@ mod tests {
             source: Some("phone".into()),
             progress: Progress::default(),
             client,
+            meter: None,
         }
     }
 

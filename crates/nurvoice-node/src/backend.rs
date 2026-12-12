@@ -193,9 +193,43 @@ pub struct TranscribeJob {
     /// ([`crate::auth::restrict_request`]); an archive hook that stores more
     /// than the request says checks it again by this.
     pub client: Option<ClientInfo>,
+    /// The job's share of its client's daily audio; `None` for a client
+    /// without that limit. Engines use [`TranscribeJob::charge_audio`].
+    pub meter: Option<crate::usage::AudioMeter>,
 }
 
 impl TranscribeJob {
+    /// Counts `secs` of audio against the client's daily limit
+    /// ([`crate::ClientLimits::max_audio_secs_per_day`]). An engine calls
+    /// it once it knows how long the audio is and before it transcribes;
+    /// on `Err` the job ends with that error and the audio is not counted.
+    /// Counted audio stays counted however the job ends. Without the call
+    /// a job is counted afterwards, by the duration of its result, which
+    /// lets one job go beyond the limit.
+    pub fn charge_audio(&self, secs: f64) -> Result<(), ApiError> {
+        match &self.meter {
+            Some(m) => m.charge(secs, crate::queue::now_ms()),
+            None => Ok(()),
+        }
+    }
+
+    /// How much audio the client may still send today, in milliseconds;
+    /// `None` for a client without a daily limit. An engine decodes no
+    /// further than this: a small upload can hold hours of audio, and
+    /// decoded they fill the memory long before [`Self::charge_audio`]
+    /// would refuse them. When the audio turns out longer, the job ends
+    /// with [`Self::audio_refused`].
+    pub fn audio_left_ms(&self) -> Option<u64> {
+        self.meter.as_ref()?.left_ms(crate::queue::now_ms())
+    }
+
+    /// The audio is longer than [`Self::audio_left_ms`]: counts the refused
+    /// attempt and returns the error the job ends with. `None` for a
+    /// client without a daily limit.
+    pub fn audio_refused(&self) -> Option<ApiError> {
+        Some(self.meter.as_ref()?.refuse(crate::queue::now_ms()))
+    }
+
     /// The submitting client if it is not one of the user's own devices.
     pub fn foreign_client(&self) -> Option<&ClientInfo> {
         self.client.as_ref().filter(|c| !c.own)

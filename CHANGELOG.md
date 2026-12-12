@@ -4,6 +4,10 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+### Added
+
+- **Server**: testers. A worker can take guests who each get a token of their own: `nurvoice-server tester add <name>` prints the pairing ticket once (link, code, QR picture) and stores only the token's hash, `tester revoke <name>` takes one tester out without touching anyone else, and the running server takes both over without a restart. Clients can be given limits (jobs at once, upload size, minutes of audio per day) and a short retention for their finished jobs; testers always have them. `deploy/review` has the script and the operator's steps.
+
 ### Fixed
 
 - **Desktop**: a long dictation is transcribed once; the queue no longer picked it up a second time in the moment between pasting the text and storing it, which cost a whole second transcription and left a second version.

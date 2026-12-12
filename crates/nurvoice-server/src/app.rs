@@ -89,6 +89,16 @@ fn host_name() -> String {
         .unwrap_or_else(|| "nurvoice-server".into())
 }
 
+/// A server takes testers only when the worker role is its one role. A
+/// tester is an own client (so its app gets pushes): next to a collection
+/// or a cache it could sync the owner's archive, and a router would hand
+/// its jobs to other nodes without the limits of this server's queue.
+pub fn takes_testers(cfg: &Config) -> bool {
+    cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
+}
+
+/// The clients of `[[tokens]]`, and the testers table where the server
+/// takes testers ([`takes_testers`]).
 pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
     let mut t = ConfigTokens::new();
     for c in &cfg.tokens {
@@ -101,6 +111,7 @@ pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
         let info = ClientInfo {
             device,
             own: c.own,
+            limits: c.limits(),
             ..ClientInfo::own(&c.client)
         };
         match (&c.token, &c.token_sha256) {
@@ -116,6 +127,9 @@ pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
         if c.admin {
             t.set_admin(&c.client);
         }
+    }
+    if takes_testers(cfg) {
+        t = t.with_testers(&cfg.testers_file(), cfg.testers.limits());
     }
     Ok(t)
 }
@@ -276,10 +290,13 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         nurvoice_node::Notifier::new(notify_config(&cfg.notify)?, device)?
             .on_target_gone(move |t| book.forget(t))
     };
+    // seconds per client and day, nothing of the audio
+    let usage = Arc::new(nurvoice_node::AudioUsage::open(&cfg.data_dir.join("usage.json")));
     let mut b = Node::builder(nc)
         .tokens(tokens.clone())
         .notifier(notifier)
-        .push_book(push);
+        .push_book(push)
+        .usage(usage);
 
     if cfg.has(Role::Worker) {
         b = b.transcriber(worker(cfg)?);
@@ -338,6 +355,11 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         cache = Some(c);
     }
     let node = b.build();
+    // a tester taken out of the table leaves nothing behind: its jobs end,
+    // its results, push targets and the day's count go
+    let forget = node.client_forgetter();
+    tokens.on_tester_gone(move |id| forget(id, true));
+    tokens.refresh();
     let gate = Gate {
         tokens: tokens.clone(),
         local_without_token: cfg.local_without_token,
@@ -698,8 +720,7 @@ impl HttpBody for OnEnd {
 }
 
 /// A pairing ticket for `client` (its token must be in the configuration
-/// as plain text). Addresses: `listen.public_urls`; TLS pin and iroh id
-/// from the files in the data directory.
+/// as plain text), see [`ticket_for_token`].
 pub fn ticket(cfg: &Config, client: &str, iroh: Option<IrohAddr>) -> Result<PairingTicket> {
     let t = cfg
         .tokens
@@ -709,6 +730,17 @@ pub fn ticket(cfg: &Config, client: &str, iroh: Option<IrohAddr>) -> Result<Pair
     let token = t.token.clone().ok_or_else(|| {
         anyhow::anyhow!("client {client:?} has only token_sha256; the ticket needs the token")
     })?;
+    ticket_for_token(cfg, token, iroh)
+}
+
+/// A pairing ticket of this server that carries `token`. Addresses:
+/// `listen.public_urls`; TLS pin, iroh id and bridge key from the files in
+/// the data directory.
+pub fn ticket_for_token(
+    cfg: &Config,
+    token: String,
+    iroh: Option<IrohAddr>,
+) -> Result<PairingTicket> {
     let tls_sha256 = match cfg.listen.https {
         Some(_) => Some(
             nurvoice_net::tls::NodeCert::load_or_create(&cfg.data_dir, &cfg.listen.tls_names)?

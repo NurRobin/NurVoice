@@ -150,3 +150,73 @@ async fn unknown_formats_without_ffmpeg_are_refused() {
     assert_eq!(r.json()["error"]["code"], "unsupported_media");
     server.abort();
 }
+
+/// A few megabytes can hold hours of audio, and hours decoded are more
+/// memory than the server may take. For a client with a daily limit the
+/// decoder stops at what is left of its day. The stand-in for ffmpeg here
+/// never stops writing samples: without that stop the upload would be
+/// read up to the six hours any upload may hold (1.4 GB) and refused as
+/// too large, not as beyond the day.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_with_a_daily_limit_is_decoded_no_further_than_its_rest() {
+    use nurvoice_node::{ClientInfo, ClientLimits, StaticTokens};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let endless = dir.path().join("ffmpeg");
+    std::fs::write(&endless, "#!/bin/sh\nexec cat /dev/zero\n").unwrap();
+    std::fs::set_permissions(&endless, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let w = Arc::new(AsrWorker::new(WorkerConfig {
+        asr_exe: env!("CARGO_BIN_EXE_server-asr-stub").into(),
+        model: "/nowhere/model.bin".into(),
+        engine: None,
+        gpu: false,
+        gpu_wait: Default::default(),
+        gpu_min_free_vram_mb: 2560,
+        model_name: "stub".into(),
+        unload_after: Duration::from_secs(60),
+        ffmpeg: Some(endless),
+        beam_size: 1,
+        threads: 0,
+        vad_model: None,
+        language: None,
+    }));
+    let guest = ClientInfo {
+        limits: ClientLimits {
+            // two minutes a day
+            max_audio_secs_per_day: Some(120),
+            ..Default::default()
+        },
+        ..ClientInfo::own("guest")
+    };
+    let cfg = NodeConfig::new(DeviceId::from_bytes([4; 16]), "worker", Roles::COMPUTE);
+    let node = Node::builder(cfg)
+        .tokens(Arc::new(StaticTokens::new().with("guest-token", guest)))
+        .transcriber(w.clone())
+        .build();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let route = TcpRoute::parse(&format!("http://{}", l.local_addr().unwrap()), None).unwrap();
+    let server = tokio::spawn(nurvoice_net::server::serve_tcp(l, node.net_handler()));
+
+    // neither WAV nor Ogg: it goes to "ffmpeg"
+    let claims_hours = b"\x00\x00\x00\x20ftypM4A stand-in";
+    let r = upload(&route, Some("guest-token"), &[], claims_hours).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    assert_eq!(r.json()["error"]["code"], "rate_limited");
+    assert!(
+        r.json()["error"]["message"].as_str().unwrap().contains("2 min per day"),
+        "{}",
+        r.text()
+    );
+    assert!(!w.status().model.unwrap().loaded, "the model never saw it");
+    // the attempt counted as a minute, so a second one uses the day up,
+    // and from then on uploads end on arrival, without any decoding
+    let r = upload(&route, Some("guest-token"), &[], claims_hours).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    let r = upload(&route, Some("guest-token"), &[("async", "true")], &wav(0.1)).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let refused: Job = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(refused.state, JobState::Failed);
+    server.abort();
+}
