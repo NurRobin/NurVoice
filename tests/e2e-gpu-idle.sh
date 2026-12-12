@@ -58,12 +58,14 @@ PIDS+=("$KBD_PID")
 read -r _ <&"${KBD[0]}"
 kbd() { echo "$*" >&"${KBD[1]}"; }
 headless_check || exit 1
+: >"$WORK/daemon.log"
 NURVOICE_DATA_DIR="$WORK/data" NURVOICE_CONFIG="$WORK/config.toml" NURVOICE_DEVICE_FILTER="NurVoice selftest kbd $TAG" \
   NURVOICE_PASTE_NAME="NurVoice selftest paste $TAG" \
   "$BIN/nurvoiced" >"$WORK/daemon.log" 2>&1 &
 D=$!
 PIDS+=("$D")
-for _ in $(seq 300); do grep -q "nurvoiced ready" "$WORK/daemon.log" && break; sleep 0.1; done
+for _ in $(seq 900); do grep -q "nurvoiced ready" "$WORK/daemon.log" && break; sleep 0.1; done
+grep -q "nurvoiced ready" "$WORK/daemon.log" || fail "daemon not ready"
 sleep 0.5
 toggle() { kbd down ctrl; kbd down alt; kbd down shift; kbd down space; kbd up space; kbd up shift; kbd up alt; kbd up ctrl; }
 toggle; sleep 0.3
@@ -71,6 +73,11 @@ pw-play --target "$SINK" "$ST/wav/s09.wav"
 sleep 0.3
 toggle
 t0=$(date +%s)
+# The store thread may still be writing the memo. Only measure the GPU
+# decision once the control loop has actually received the queued job.
+queued() { grep -q 'Memo .* saved .* queued' "$WORK/daemon.log"; }
+for _ in $(seq 900); do queued && break; sleep 0.1; done
+queued || fail "memo did not reach the queue"
 # Check admission, not model load time. A fast child may already be done.
 started() {
   "${BUS[@]}" Status | python3 -c 'import json,sys; s=json.loads(json.load(sys.stdin)["data"][0]); sys.exit(s.get("queued_job_running") is None)' ||
