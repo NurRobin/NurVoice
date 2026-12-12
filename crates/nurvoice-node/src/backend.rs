@@ -203,8 +203,9 @@ impl TranscribeJob {
     /// ([`crate::ClientLimits::max_audio_secs_per_day`]). An engine calls
     /// it once it knows how long the audio is and before it transcribes;
     /// on `Err` the job ends with that error and the audio is not counted.
-    /// Without the call a job is counted afterwards, by the duration of its
-    /// result, which lets one job go beyond the limit.
+    /// Counted audio stays counted however the job ends. Without the call
+    /// a job is counted afterwards, by the duration of its result, which
+    /// lets one job go beyond the limit.
     pub fn charge_audio(&self, secs: f64) -> Result<(), ApiError> {
         match &self.meter {
             Some(m) => m.charge(secs, crate::queue::now_ms()),

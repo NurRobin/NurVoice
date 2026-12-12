@@ -756,6 +756,8 @@ async fn transcriptions(
         req.job_id = Some(key);
     }
     caller.restrict(&mut req)?;
+    // the upload took its time: a pairing removed meanwhile gets no job
+    s.still_paired(&caller, &headers)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
     let (job, _) = s.queue.submit(sub)?;
     if req.r#async {

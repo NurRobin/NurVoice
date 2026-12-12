@@ -56,7 +56,7 @@ All testers share the limits of `[testers]` in `server.toml` (see `server.exampl
 | `max_audio_minutes_per_day` | 60 | The job ends as failed with `rate_limited` and a message; "Try again" works from 00:00 UTC. |
 | `keep_finished_secs` | 900 | Not a limit: a tester's result is forgotten this long after its job ended. |
 
-A tester's job never runs as urgent, whatever the app asks for. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
+A job counts toward the day once its audio is decoded, however it ends; a job cancelled before it started does not. A tester's job never runs as urgent, whatever the app asks for. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
 
 ## What the node keeps
 

@@ -227,17 +227,53 @@ async fn an_engine_that_knows_the_length_refuses_before_it_transcribes() {
         call(&n, From::Net(Some(ALEX)), upload(fields, a))
     };
     assert_eq!(send(&[], b"123456").await.status, StatusCode::OK);
-    // six of ten seconds are used: five more do not fit, four do
+    // six of ten seconds are used: five more do not fit and count nothing
     let r = send(&[], b"12345").await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text());
     assert_eq!(r.json()["error"]["code"], "rate_limited");
-    // a job that fails gives its audio back
-    let r = send(&[("prompt", "break")], b"1234").await;
+    assert_eq!(send(&[], b"12").await.status, StatusCode::OK);
+    // counted audio stays counted when the job fails afterwards: ending a
+    // job late is no way around the limit
+    let r = send(&[("prompt", "break")], b"12").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
-    assert_eq!(send(&[], b"1234").await.status, StatusCode::OK);
     // now the day is used up: the next job does not reach the engine
     let r = send(&[("async", "true")], b"1").await;
-    assert_eq!(job(&r).state, JobState::Failed);
+    let refused = job(&r);
+    assert_eq!(refused.state, JobState::Failed);
+    assert_eq!(refused.error.unwrap().code, ErrorCode::RateLimited);
+}
+
+/// Uploads that keep coming after the day is used up are answered, but
+/// they take no place among the finished jobs the clients share, and only
+/// a few of them are kept.
+#[tokio::test]
+async fn refused_jobs_cost_the_other_clients_nothing() {
+    let mut cfg = config();
+    cfg.keep_finished = 3;
+    let n = Node::builder(cfg)
+        .tokens(guests(ClientLimits {
+            max_audio_secs_per_day: Some(1),
+            ..Default::default()
+        }))
+        .transcriber(Arc::new(Fake::default()))
+        .build();
+    let send = |who: &'static str| {
+        call(&n, From::Net(Some(who)), upload(&[("async", "true")], b"memo"))
+    };
+    let own = job(&send(OWN).await);
+    n.wait(&own.id).await.unwrap();
+    let first = job(&send(ALEX).await);
+    n.wait(&first.id).await.unwrap();
+    for _ in 0..10 {
+        let r = send(ALEX).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        assert_eq!(job(&r).state, JobState::Failed);
+    }
+    assert_eq!(n.job(&own.id).unwrap().state, JobState::Done, "not pushed out");
+    let mine: Vec<Job> =
+        serde_json::from_slice(&call(&n, From::Net(Some(ALEX)), get("/v1/jobs")).await.body).unwrap();
+    let failed = mine.iter().filter(|j| j.state == JobState::Failed).count();
+    assert_eq!((mine.len(), failed), (5, 4), "the done one and the last four refused");
 }
 
 #[tokio::test(start_paused = true)]

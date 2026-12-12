@@ -1,12 +1,16 @@
 //! Audio per client and day, for
 //! [`ClientLimits::max_audio_secs_per_day`](crate::ClientLimits).
 //!
-//! A day is a UTC day. A job is counted when its engine knows how long the
-//! audio is ([`TranscribeJob::charge_audio`](crate::TranscribeJob::charge_audio)),
-//! before it transcribes; a job that does not end as done gives its audio
-//! back. A job whose engine never reports a length is counted with the
-//! duration of its result. Once the day's audio is used up, further jobs of
-//! the client end as failed with `rate_limited` right when they arrive.
+//! A day is a UTC day. A job is counted once, when its engine knows how
+//! long the audio is
+//! ([`TranscribeJob::charge_audio`](crate::TranscribeJob::charge_audio)),
+//! before it transcribes. It stays counted however the job ends: a client
+//! that cancels its jobs late would otherwise use the engine for nothing.
+//! A job that the node puts back in the queue for a dictation is not
+//! counted again. A job whose engine never reports a length is counted
+//! with the duration of its result. Once the day's audio is used up,
+//! further jobs of the client end as failed with `rate_limited` right when
+//! they arrive.
 //!
 //! The ledger holds client ids and milliseconds, nothing of the audio. With
 //! a path it survives a restart; days that are over are dropped on the next
@@ -66,15 +70,15 @@ impl AudioUsage {
             .map_or(0, |s| s.ms)
     }
 
-    /// Counts `ms` for `client` unless that goes beyond `limit_ms`; returns
-    /// the day it was counted on. `None` as the limit counts in any case.
+    /// Counts `ms` for `client` unless that goes beyond `limit_ms`. `None`
+    /// as the limit counts in any case.
     pub(crate) fn charge(
         &self,
         client: &str,
         ms: u64,
         limit_ms: Option<u64>,
         now_ms: u64,
-    ) -> Result<u64, ApiError> {
+    ) -> Result<(), ApiError> {
         let day = now_ms / DAY_MS;
         let mut m = self.map();
         let used = m.get(client).filter(|s| s.day == day).map_or(0, |s| s.ms);
@@ -91,16 +95,7 @@ impl AudioUsage {
             },
         );
         self.save(&mut m, day);
-        Ok(day)
-    }
-
-    /// Takes back what [`Self::charge`] counted on `day`.
-    pub(crate) fn refund(&self, client: &str, ms: u64, day: u64) {
-        let mut m = self.map();
-        if let Some(s) = m.get_mut(client).filter(|s| s.day == day) {
-            s.ms = s.ms.saturating_sub(ms);
-            self.save(&mut m, day);
-        }
+        Ok(())
     }
 
     /// Forgets what is kept under the name of `client`.
@@ -149,8 +144,8 @@ pub struct AudioMeter {
     usage: Arc<AudioUsage>,
     client: String,
     limit_ms: u64,
-    /// What this job counted so far: (day, milliseconds).
-    charged: Mutex<Option<(u64, u64)>>,
+    /// The job was counted; a second run of it is not counted again.
+    charged: Mutex<bool>,
 }
 
 impl std::fmt::Debug for AudioMeter {
@@ -168,11 +163,11 @@ impl AudioMeter {
             usage,
             client: client.to_string(),
             limit_ms: limit_secs.saturating_mul(1000),
-            charged: Mutex::new(None),
+            charged: Mutex::new(false),
         }
     }
 
-    fn charged(&self) -> MutexGuard<'_, Option<(u64, u64)>> {
+    fn charged(&self) -> MutexGuard<'_, bool> {
         self.charged.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -182,34 +177,25 @@ impl AudioMeter {
             .then(|| limit_reached(self.limit_ms, now_ms))
     }
 
-    /// Counts the job's audio once; a second call changes nothing.
+    /// Counts the job's audio once; a second call (the job runs again
+    /// after it made way for a dictation) changes nothing.
     pub(crate) fn charge(&self, secs: f64, now_ms: u64) -> Result<(), ApiError> {
         let mut charged = self.charged();
-        if charged.is_some() {
+        if *charged {
             return Ok(());
         }
-        let ms = millis(secs);
-        let day = self
-            .usage
-            .charge(&self.client, ms, Some(self.limit_ms), now_ms)?;
-        *charged = Some((day, ms));
+        self.usage
+            .charge(&self.client, millis(secs), Some(self.limit_ms), now_ms)?;
+        *charged = true;
         Ok(())
     }
 
-    /// At the end of a run: `done` is the duration of the result, `None`
-    /// for a job that failed, was cancelled or goes back to the queue.
-    pub(crate) fn settle(&self, done: Option<f64>, now_ms: u64) {
+    /// The job ended as done with `secs` of audio: counts it now if its
+    /// engine never said how long the audio is.
+    pub(crate) fn done(&self, secs: f64, now_ms: u64) {
         let mut charged = self.charged();
-        match (done, charged.take()) {
-            (Some(_), Some(c)) => *charged = Some(c),
-            // the engine never said how long the audio is
-            (Some(secs), None) => {
-                if let Ok(day) = self.usage.charge(&self.client, millis(secs), None, now_ms) {
-                    *charged = Some((day, millis(secs)));
-                }
-            }
-            (None, Some((day, ms))) => self.usage.refund(&self.client, ms, day),
-            (None, None) => {}
+        if !*charged && self.usage.charge(&self.client, millis(secs), None, now_ms).is_ok() {
+            *charged = true;
         }
     }
 }
@@ -247,31 +233,28 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_does_not_end_as_done_gives_its_audio_back() {
+    fn a_job_is_counted_once_however_often_it_runs() {
         let u = Arc::new(AudioUsage::in_memory());
         let m = AudioMeter::new(u.clone(), "alex", 60);
         m.charge(45.0, NOON).unwrap();
+        // it made way for a dictation and runs again, then ends as done
         m.charge(45.0, NOON).unwrap();
-        assert_eq!(u.used_ms("alex", NOON), 45_000, "counted once");
-        // preempted: back to the queue, counted again by the next run
-        m.settle(None, NOON);
-        assert_eq!(u.used_ms("alex", NOON), 0);
-        m.charge(45.0, NOON).unwrap();
-        m.settle(Some(45.0), NOON);
+        m.done(45.0, NOON);
         assert_eq!(u.used_ms("alex", NOON), 45_000);
         assert!(m.used_up(NOON).is_none());
 
         let next = AudioMeter::new(u.clone(), "alex", 60);
         assert_eq!(next.charge(30.0, NOON).unwrap_err().code, ErrorCode::RateLimited);
-        next.settle(None, NOON);
-        assert_eq!(u.used_ms("alex", NOON), 45_000, "a refused job takes nothing back");
+        assert_eq!(u.used_ms("alex", NOON), 45_000, "a refused job counts nothing");
+        next.charge(15.0, NOON).unwrap();
+        assert!(next.used_up(NOON).is_some());
     }
 
     #[test]
     fn an_engine_that_names_no_length_is_counted_by_its_result() {
         let u = Arc::new(AudioUsage::in_memory());
         let m = AudioMeter::new(u.clone(), "alex", 60);
-        m.settle(Some(90.0), NOON);
+        m.done(90.0, NOON);
         assert_eq!(u.used_ms("alex", NOON), 90_000);
         let e = AudioMeter::new(u.clone(), "alex", 60).used_up(NOON).unwrap();
         assert_eq!(e.code, ErrorCode::RateLimited);

@@ -344,8 +344,9 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
     let done = job_of(route, &sam, &waiting.id.to_string(), 10).await.json();
     assert_eq!(done["state"], "done", "{done}");
 
-    // audio per day: one minute. Alex has 1.25 s so far; cancelled jobs
-    // do not count.
+    // audio per day: one minute. Alex has 1.35 s so far: the job that
+    // was cancelled while it ran counts, the one cancelled in the queue
+    // never reached the engine.
     let half = wav(30.0);
     assert!(half.len() < 1 << 20);
     assert_eq!(upload(route, Some(&alex), TEXT, &half).await.status, 200);
@@ -376,7 +377,7 @@ async fn two_testers_transcribe_side_by_side_within_their_limits() {
     let usage = usage.as_object().unwrap();
     assert_eq!(usage.len(), 2, "{usage:?}");
     let alex_id = usage.keys().find(|k| k.starts_with("alex.")).unwrap();
-    assert_eq!(usage[alex_id]["ms"], 51_250);
+    assert_eq!(usage[alex_id]["ms"], 51_350);
 
     // retention: a tester's results go soon after the job ended (here 1 s)
     let last: Job = serde_json::from_slice(&upload(route, Some(&sam), ASYNC, &short).await.body).unwrap();

@@ -95,7 +95,17 @@ struct Entry {
     user_cancelled: bool,
     tx: watch::Sender<JobState>,
     client: Option<ClientInfo>,
+    /// Ended as failed when it arrived (the client's day was used up).
+    /// Such a job never takes one of the places of [`State::finished`].
+    refused: bool,
 }
+
+/// A job refused on arrival is kept this long, for a client that asks for
+/// it once more; the answer to its upload already said how it ended.
+const REFUSED_KEEP: Duration = Duration::from_secs(60);
+/// Refused jobs kept per client: uploads that keep coming after the day
+/// is used up leave no pile behind.
+const REFUSED_KEPT: usize = 4;
 
 #[derive(Default)]
 struct State {
@@ -227,7 +237,7 @@ impl Queue {
             Some(id) => id,
             None => JobId::new(),
         };
-        let (job, refused) = {
+        let job = {
             let mut st = self.lock();
             self.prune(&mut st);
             let progress = Progress::for_job(id);
@@ -272,7 +282,10 @@ impl Queue {
             });
             // The day's audio is used up: the job ends as failed at once.
             // Not an HTTP error: the app shows a failed job with its
-            // message, while "429" only reads as "the node is busy".
+            // message, while "429" only reads as "the node is busy". Such
+            // a job costs the others nothing: it is not among the finished
+            // jobs they share, starts no notification, and only a few are
+            // kept per client, for a short time.
             let used_up = meter.as_ref().and_then(|m| m.used_up(now_ms()));
             progress.mark(Reason::Arrived);
             if used_up.is_none() {
@@ -331,8 +344,9 @@ impl Queue {
                 user_cancelled: false,
                 tx,
                 client: sub.client,
+                refused: used_up.is_some(),
             };
-            let refused = match used_up {
+            match used_up {
                 Some(error) => {
                     entry.job.state = JobState::Failed;
                     entry.job.finished_ms = Some(now_ms());
@@ -340,30 +354,31 @@ impl Queue {
                     entry.mark(Reason::Failed);
                     entry.work = None;
                     entry.tx.send_replace(JobState::Failed);
-                    st.finished.push_back(id);
-                    Some((entry.job.clone(), entry.client.clone()))
+                    let mut earlier: Vec<(u64, JobId)> = st
+                        .jobs
+                        .iter()
+                        .filter(|(_, e)| e.refused && e.owner == entry.owner)
+                        .map(|(id, e)| (e.seq, *id))
+                        .collect();
+                    earlier.sort_unstable();
+                    let drop = (earlier.len() + 1).saturating_sub(REFUSED_KEPT);
+                    for (_, old) in earlier.into_iter().take(drop) {
+                        st.jobs.remove(&old);
+                    }
+                    st.jobs.insert(id, entry);
+                    self.expire_after(id, seq, REFUSED_KEEP);
                 }
                 None => {
                     st.pending.insert((sub.class, seq, id));
-                    None
+                    st.jobs.insert(id, entry);
+                    if sub.class == JobClass::Dictation {
+                        self.preempt(&mut st);
+                    }
                 }
-            };
-            st.jobs.insert(id, entry);
-            if refused.is_some() {
-                self.expire_later(&st.jobs[&id]);
-            } else if sub.class == JobClass::Dictation {
-                self.preempt(&mut st);
             }
-            (self.view(&st, &st.jobs[&id], own), refused)
+            self.view(&st, &st.jobs[&id], own)
         };
-        match refused {
-            Some((ended, client)) => {
-                if let Some(n) = &self.notifier {
-                    n.job_finished(&ended, client.as_ref());
-                }
-            }
-            None => self.pump(),
-        }
+        self.pump();
         Ok((job, true))
     }
 
@@ -649,10 +664,15 @@ impl Queue {
     /// client has a retention of its own
     /// ([`crate::ClientLimits::keep_finished`]). No timer runs otherwise.
     fn expire_later(self: &Arc<Self>, e: &Entry) {
-        let Some(after) = e.client.as_ref().and_then(|c| c.limits.keep_finished) else {
-            return;
-        };
-        let (weak, id, seq) = (Arc::downgrade(self), e.job.id, e.seq);
+        if let Some(after) = e.client.as_ref().and_then(|c| c.limits.keep_finished) {
+            self.expire_after(e.job.id, e.seq, after);
+        }
+    }
+
+    /// Forgets the final job `id` after `after`, unless the id belongs to
+    /// another submission (`seq`) by then.
+    fn expire_after(self: &Arc<Self>, id: JobId, seq: u64, after: Duration) {
+        let weak = Arc::downgrade(self);
         self.rt.spawn(async move {
             tokio::time::sleep(after).await;
             let Some(q) = weak.upgrade() else { return };
@@ -750,10 +770,9 @@ impl Queue {
         cancel: &CancelToken,
         res: Result<TranscriptionVerbose, ApiError>,
     ) {
-        // before anything can return early: a run that did not end as done
-        // gives its audio back, also when the job goes back to the queue
-        if let Some(m) = &work.meter {
-            m.settle(res.as_ref().ok().map(|r| r.duration), now_ms());
+        // a job whose engine never said how long its audio is counts now
+        if let (Some(m), Ok(r)) = (&work.meter, &res) {
+            m.done(r.duration, now_ms());
         }
         let ended = {
             let mut st = self.lock();
