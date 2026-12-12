@@ -37,6 +37,7 @@ mod rechte;
 mod settings;
 mod sound;
 mod update;
+mod verlauf;
 #[cfg(test)]
 mod uebersetzung;
 

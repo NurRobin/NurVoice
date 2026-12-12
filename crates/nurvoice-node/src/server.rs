@@ -288,10 +288,16 @@ impl NodeBuilder {
             &self.cfg,
             identity.clone(),
             transcriber,
-            self.archive,
+            self.archive.clone(),
             notifier,
             rt,
         ));
+        if let Some(archive) = self.archive {
+            let weak = Arc::downgrade(&queue);
+            archive.on_purge(Arc::new(move |uid, blobs| {
+                if let Some(queue) = weak.upgrade() { queue.forget_recording(uid, blobs); }
+            }));
+        }
         let shared = Arc::new(Shared {
             identity,
             tokens: self.tokens.unwrap_or_else(|| Arc::new(StaticTokens::new())),
@@ -359,7 +365,11 @@ impl Node {
 
     /// Waits until the job is final (as the local user).
     pub async fn wait(&self, id: &JobId) -> Result<Job, ApiError> {
-        self.shared.queue.wait(id, &Caller::Local, None).await
+        self.wait_for(id, &Caller::Local).await
+    }
+
+    pub(crate) async fn wait_for(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        self.shared.queue.wait(id, caller, None).await
     }
 
     /// Forgets the push targets and the jobs kept under the name of a

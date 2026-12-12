@@ -25,12 +25,16 @@ export global Feedback {
     // the folder of the last saved report or bundle; "" none
     in property <string> ordner;
 
+    in-out property <bool> mit-verlauf;
+    in property <string> verlauf;
+    callback laden();
     callback senden();
     callback speichern();
     callback ordner-oeffnen();
 }
 
 export component FeedbackSeite inherits VerticalLayout {
+    init => { Feedback.laden(); }
     Abschnitt {
         titel: @tr("YOUR MESSAGE");
         erster: true;
@@ -94,6 +98,19 @@ export component FeedbackSeite inherits VerticalLayout {
             }
         }
 
+        if Feedback.art == 0 && Feedback.verlauf != "": EZeile {
+            titel: @tr("last recording timeline");
+            Schalter {
+                an: Feedback.mit-verlauf;
+                umschalten => { Feedback.mit-verlauf = !Feedback.mit-verlauf; }
+            }
+        }
+        if Feedback.art == 0 && Feedback.mit-verlauf: Text {
+            text: Feedback.verlauf;
+            font-size: T.s-fein;
+            color: T.ink;
+            wrap: word-wrap;
+        }
         if Feedback.art == 0: EZeile {
             titel: @tr("attach the diagnostics bundle");
             hinweis: Feedback.dienst ? @tr("version, system, settings without keys, the last log lines. no audio, no transcripts.") : @tr("needs the service; start it in the top bar.");

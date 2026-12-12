@@ -94,6 +94,9 @@ const MIGRATIONS: &[&str] = &[
     // 2
     "ALTER TABLE m_queue ADD COLUMN node_confirmed INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE m_queue ADD COLUMN failure_origin TEXT;",
+    "ALTER TABLE m_recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE m_queue ADD COLUMN timing TEXT;",
+    "ALTER TABLE m_recordings ADD COLUMN timeline_sent_to TEXT;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {

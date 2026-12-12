@@ -44,6 +44,10 @@ struct FakeDaemon {
 
 impl Daemon for FakeDaemon {
     fn transcribe(&self, work: NodeWork) {
+        use nurvoice_proto::timeline::Reason;
+        work.progress.mark(Reason::WaitingGpu);
+        work.progress.mark(Reason::Loading);
+        work.progress.mark(Reason::Transcribing);
         self.samples.lock().unwrap().push(work.samples.len());
         let _ = work.reply.send(Ok(Transcript { text: HEARD.into(), segments: vec![], elapsed: Duration::ZERO }));
     }
@@ -162,6 +166,14 @@ async fn fields_both_ways(core: &Arc<NurVoiceCore>, root: &Path, rec: &str) -> i
     assert_eq!(rep.blobs_uploaded, 1, "the node asked for the audio: {rep:?}");
     let a = Archive::open(root).unwrap();
     let row = by_uid(&a, rec).expect("the memo is in the node's archive");
+    use nurvoice_proto::timeline::Reason;
+    let history = a.timeline(row.id).unwrap();
+    let reasons = history.events().iter().map(|s| s.reason).collect::<Vec<_>>();
+    for reason in [Reason::Recording, Reason::Saved, Reason::Upload, Reason::Uploaded, Reason::WaitingGpu,
+                   Reason::Loading, Reason::Transcribing, Reason::Done, Reason::Delivered] {
+        assert_eq!(reasons.iter().filter(|&&s| s == reason).count(), 1, "{reasons:?}");
+    }
+    assert!(!serde_json::to_string(&history).unwrap().contains(HEARD));
     assert_eq!(row.notes.title.as_deref(), Some("Einkauf"));
     assert_eq!(row.tags, ["liste"]);
     assert_eq!(row.text.as_deref().map(str::trim), Some(HEARD));
@@ -172,6 +184,7 @@ async fn fields_both_ways(core: &Arc<NurVoiceCore>, root: &Path, rec: &str) -> i
     a.set_user_title(row.id, Some("Einkauf (am PC)")).unwrap();
     let rep = core.clone().sync_now().await.unwrap();
     assert!(rep.received_ops > 0, "{rep:?}");
+    assert_eq!(a.timeline(row.id).unwrap(), history, "another round must not duplicate stations");
     let d = core.recording(rec.into()).unwrap().unwrap();
     assert_eq!(d.summary.title.as_deref(), Some("Einkauf (am PC)"));
     row.id
@@ -421,6 +434,7 @@ async fn through_relay(relay: &RelayUrl) {
     .await;
     assert_eq!(b_row.text.as_deref().map(str::trim), Some(HEARD));
     assert_eq!(b_row.tags, ["liste"]);
+    assert!(Archive::open(rb.path()).unwrap().timeline(b_row.id).unwrap().is_empty(), "no onward replication");
     let n = until("the audio on the laptop", 30, || {
         let n = Archive::open(rb.path()).unwrap().load_audio(b_row.id).ok()?.len();
         (n > 0).then_some(n)

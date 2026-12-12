@@ -256,6 +256,10 @@ impl Client {
         expect!(self.call(&Request::list(limit))?, Response::Recordings(v) => v)
     }
 
+    pub fn timeline(&mut self, id: i64) -> Result<Value> {
+        expect!(self.call(&Request::Timeline { id })?, Response::Timeline(v) => v)
+    }
+
     pub fn transcripts(&mut self, id: i64) -> Result<Value> {
         expect!(self.call(&Request::Transcripts { id })?, Response::Transcripts(v) => v)
     }

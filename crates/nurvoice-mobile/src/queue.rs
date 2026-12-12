@@ -208,6 +208,10 @@ pub fn apply_job(item: &mut QueueItem, job: &Job) -> QueueStage {
     item.blocked = None;
     let stage = match job.state {
         JobState::Queued => QueueStage::Waiting,
+        JobState::Running if job.timeline.events().last().is_some_and(|s| {
+            use nurvoice_proto::timeline::Reason;
+            matches!(s.reason, Reason::WaitingGpu | Reason::Queued)
+        }) => QueueStage::Waiting,
         JobState::Running => QueueStage::Transcribing,
         JobState::Done => QueueStage::Transcribed,
         JobState::Failed => QueueStage::Failed,

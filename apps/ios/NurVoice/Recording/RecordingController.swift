@@ -68,6 +68,16 @@ final class RecordingController: RecordingCommandHandler {
         self.store = store
         self.box = box
         self.ergebnisDatei = ergebnisDatei
+        vorschau.station = { recording, outcome in
+            let step: PreviewStep = switch outcome {
+            case nil: .started
+            case .saved: .saved
+            case .notNeeded: .skipped
+            case .failed: .failed
+            case .cancelled: .cancelled
+            }
+            box.core?.previewStation(recording: recording, step: step)
+        }
         vorschau.changed = { [weak self] in
             guard let self else { return }
             laufendeVorschauen = vorschau.running

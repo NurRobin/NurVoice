@@ -452,6 +452,7 @@ pub enum NodeFailure {
 /// What the node asks of the daemon's control loop (service.rs).
 #[derive(Debug)]
 pub struct NodeWork {
+    pub progress: nurvoice_node::Progress,
     pub id: u64,
     /// Shared with the job: a retry after a dictation sends it again as is.
     pub samples: Arc<[f32]>,
@@ -622,7 +623,7 @@ impl Transcriber for DaemonEngine {
             loop {
                 let id = NodeWork::next_id();
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, child: None, by_voice, phone, reply: tx });
+                self.daemon.transcribe(NodeWork { progress: job.progress.clone(), id, samples: samples.clone(), params: params.clone(), class: job.class, child: None, by_voice, phone, reply: tx });
                 let result = tokio::select! {
                     r = rx => r,
                     _ = cancel.cancelled() => {
@@ -635,7 +636,11 @@ impl Transcriber for DaemonEngine {
                         let lang = params.language.clone().unwrap_or_else(|| nurvoice_base::lang::AUTO.into());
                         return Ok(verbose(&t, &lang, duration, &self.model));
                     }
-                    Ok(Err(NodeFailure::Dictation)) if !cancel.is_cancelled() => continue,
+                    Ok(Err(NodeFailure::Dictation)) if !cancel.is_cancelled() => {
+                        job.progress.mark(nurvoice_proto::timeline::Reason::Retry);
+                        job.progress.mark(nurvoice_proto::timeline::Reason::Queued);
+                        continue;
+                    }
                     Ok(Err(NodeFailure::Dictation | NodeFailure::Cancelled)) => return Err(api_error(ErrorCode::Cancelled, "cancelled")),
                     Ok(Err(NodeFailure::Failed(e))) => return Err(api_error(ErrorCode::Internal, e)),
                     Err(_) => return Err(api_error(ErrorCode::Busy, "the daemon is shutting down")),
@@ -673,6 +678,7 @@ struct StoreInner {
 
 /// What of a finished job goes into the archive.
 struct Filing {
+    timeline: nurvoice_proto::timeline::Timeline,
     /// The job's id: the uids of what it files derive from it.
     job: Uid,
     /// Put before the labels of those uids: empty for the user's own jobs,
@@ -747,6 +753,9 @@ impl StoreInner {
                 id
             }
         };
+        let mut timeline = f.timeline;
+        timeline.mark(nurvoice_proto::timeline::Reason::Done);
+        a.stations(id, timeline.events());
         let uid = a.row(id, true)?.and_then(|r| r.uid).and_then(|u| Uid::parse(&u).ok());
         drop(a);
         if let Some(d) = &self.daemon {
@@ -757,6 +766,16 @@ impl StoreInner {
 }
 
 impl ArchiveHook for ArchiveStore {
+    fn on_purge(&self, forget: nurvoice_node::RecordingForgetter) {
+        let a = self.inner.archive.lock().unwrap_or_else(|p| p.into_inner());
+        *a.replica.on_purge.lock().unwrap_or_else(|p| p.into_inner()) = Some(forget);
+    }
+
+    fn destination(&self, job: &TranscribeJob) -> Option<Uid> {
+        let id = Uid::from_bytes(*job.id.as_bytes());
+        Some(crate::sync::job_uid(id, &format!("{}recording", job.uid_scope())))
+    }
+
     fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>> {
         let foreign = item.job.foreign_client();
         if foreign.is_some() && item.job.request.recording.is_some() {
@@ -765,6 +784,7 @@ impl ArchiveHook for ArchiveStore {
             });
         }
         let filing = Filing {
+            timeline: item.job.progress.timeline(),
             job: Uid::from_bytes(*item.job.id.as_bytes()),
             scope: item.job.uid_scope(),
             recording: item.job.request.recording,
@@ -1958,6 +1978,40 @@ mod tests {
     fn said(text: &str) -> TranscriptionVerbose {
         let t = Transcript { text: text.into(), segments: vec![], elapsed: Duration::ZERO };
         verbose(&t, "de", 0.1, "fake")
+    }
+
+    #[tokio::test]
+    async fn both_purge_paths_invalidate_the_live_job_cache() {
+        use nurvoice_node::{Caller, Submission};
+        struct Engine;
+        impl Transcriber for Engine {
+            fn transcribe<'a>(&'a self, _: &'a TranscribeJob, _: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+                Box::pin(async { Ok(said("sample")) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open(dir.path()).unwrap();
+        let node = Node::builder(NodeConfig::new(a.device(), "test", Roles::COMPUTE))
+            .archive(Arc::new(ArchiveStore::new(a.reopen().unwrap(), None)))
+            .transcriber(Arc::new(Engine)).build();
+        for remote in [false, true] {
+            let j = job(JobId::new(), None, true, None);
+            let (queued, _) = node.submit(Submission::from_caller(&Caller::Local, j.request, j.audio)).unwrap();
+            let done = node.wait(&queued.id).await.unwrap();
+            let uid = done.recording.unwrap();
+            assert!(!node.job(&done.id).unwrap().timeline.is_empty());
+            if remote {
+                let mut peer = nurvoice_sync::Replica::open(nurvoice_sync::MemoryStore::new()).unwrap();
+                peer.purge(uid, nurvoice_sync::now_ms()).unwrap();
+                let (ops, _) = peer.ops_since(&a.version_vector().unwrap(), None).unwrap();
+                let changed = crate::sync::lock(&a.replica).receive(ops, nurvoice_sync::now_ms()).unwrap().changed;
+                a.apply_remote(changed).unwrap();
+            } else {
+                Archive::open(dir.path()).unwrap().purge(a.id_of(uid).unwrap().unwrap()).unwrap();
+            }
+            assert!(a.id_of(uid).unwrap().is_none());
+            assert_eq!(node.job(&done.id).unwrap_err().code, ErrorCode::NotFound);
+        }
     }
 
     #[tokio::test]

@@ -186,13 +186,22 @@ fn hinweis(ui: &AppWindow, text: String, fehler: bool) {
     f.set_fehler(fehler);
 }
 
+fn nachricht(ui: &AppWindow, beilage: Option<&Path>) -> String {
+    let f = ui.global::<Feedback>();
+    let mut body = inhalt(&f.get_text(), &system(), beilage);
+    if Art::von(f.get_art()) == Art::Problem && f.get_mit_verlauf() {
+        body.push_str(&f.get_verlauf());
+    }
+    body
+}
+
 fn senden(ui: &AppWindow) {
     mit_beilage(ui, |ui, beilage, fehler| {
         let f = ui.global::<Feedback>();
         let art = Art::von(f.get_art());
         let text = f.get_text().to_string();
         let b = betreff(art, &text);
-        let i = inhalt(&text, &system(), beilage.as_deref());
+        let i = nachricht(ui, beilage.as_deref());
         let angehaengt = mail_oeffnen(&b, &i, beilage.as_deref());
         match (beilage, fehler) {
             (Some(p), _) if !angehaengt => {
@@ -215,7 +224,7 @@ fn speichern(ui: &AppWindow) {
         let art = Art::von(f.get_art());
         let text = f.get_text().to_string();
         let b = betreff(art, &text);
-        let i = inhalt(&text, &system(), beilage.as_deref());
+        let i = nachricht(ui, beilage.as_deref());
         let dir = ordner();
         match speichern_in(&dir, &b, &i, beilage.as_deref()) {
             Ok(datei) => {
@@ -236,6 +245,24 @@ fn speichern(ui: &AppWindow) {
 pub fn verbinden(ui: &AppWindow) {
     zeichnen(ui);
     let f = ui.global::<Feedback>();
+    {
+        let w = ui.as_weak();
+        f.on_laden(move || {
+            let Some(ui) = w.upgrade() else { return };
+            ui.global::<Feedback>().set_mit_verlauf(false);
+            ui.global::<Feedback>().set_verlauf("".into());
+            let w = ui.as_weak();
+            std::thread::spawn(move || {
+                let Ok(rows) = DIENST.seite(1, None, None) else { return };
+                let Some(row) = rows.first() else { return };
+                let Ok(timeline) = DIENST.verlauf(row.id) else { return };
+                let text = crate::verlauf::feedback(&timeline);
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() { ui.global::<Feedback>().set_verlauf(text.into()); }
+                });
+            });
+        });
+    }
     {
         let w = ui.as_weak();
         f.on_senden(move || {

@@ -35,6 +35,8 @@ const META: &str = "meta.json";
 /// What `meta.json` says, for filing the recording after a crash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Meta {
+    #[serde(default)]
+    started_ms: Option<u64>,
     kind: Kind,
     /// per track, in order
     sources: Vec<Source>,
@@ -44,6 +46,9 @@ struct Meta {
 /// A recording on disk that waits to be filed into the archive.
 #[derive(Debug)]
 pub struct Spooled {
+    pub started_ms: u64,
+    pub stopped_ms: u64,
+    pub recovered: bool,
     pub kind: Kind,
     pub dir: PathBuf,
     pub tracks: Vec<(Source, PathBuf)>,
@@ -72,12 +77,12 @@ pub struct Key(u64);
 enum Cmd {
     /// tracks with the samples of silence before each (the other side of a
     /// gespräch starts a moment after the microphone)
-    Begin { key: Key, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo> },
+    Begin { key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo> },
     /// A new capture for `track` from sample `at` on; the old one is stopped.
     Switch { key: Key, track: usize, source: Source, rec: Recording, at: usize },
     Meeting { key: Key, info: MeetingInfo },
     /// The captures are stopped: write the rest, close the files, hand it on.
-    Finish { key: Key },
+    Finish { key: Key, stopped_ms: u64 },
     /// Forget it: the folder goes, the capture keeps its samples.
     Discard { key: Key },
 }
@@ -111,7 +116,7 @@ impl Spool {
     pub fn begin(&mut self, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Key {
         self.next += 1;
         let key = Key(self.next);
-        self.send(Cmd::Begin { key, kind, tracks, meeting });
+        self.send(Cmd::Begin { key, started_ms: nurvoice_sync::now_ms(), kind, tracks, meeting });
         key
     }
 
@@ -124,7 +129,7 @@ impl Spool {
     }
 
     pub fn finish(&self, key: Key) {
-        self.send(Cmd::Finish { key });
+        self.send(Cmd::Finish { key, stopped_ms: nurvoice_sync::now_ms() });
     }
 
     pub fn discard(&self, key: Key) {
@@ -197,6 +202,7 @@ impl Track {
 }
 
 struct Running {
+    started_ms: u64,
     kind: Kind,
     dir: PathBuf,
     tracks: Vec<Track>,
@@ -206,7 +212,7 @@ struct Running {
 
 impl Running {
     fn meta(&self) -> Meta {
-        Meta { kind: self.kind, sources: self.tracks.iter().map(|t| t.source.clone()).collect(), meeting: self.meeting.clone() }
+        Meta { started_ms: Some(self.started_ms), kind: self.kind, sources: self.tracks.iter().map(|t| t.source.clone()).collect(), meeting: self.meeting.clone() }
     }
 
     fn write_meta(&self) {
@@ -223,7 +229,7 @@ impl Running {
         }
     }
 
-    fn finish(mut self) -> Result<Spooled> {
+    fn finish(mut self, stopped_ms: u64) -> Result<Spooled> {
         for t in &mut self.tracks {
             t.pump();
         }
@@ -244,7 +250,7 @@ impl Running {
             tracks.push((t.source.clone(), t.path.clone()));
             t.close()?;
         }
-        Ok(Spooled { kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting })
+        Ok(Spooled { started_ms: self.started_ms, stopped_ms, recovered: false, kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting })
     }
 }
 
@@ -259,9 +265,9 @@ fn track_path(dir: &Path, i: usize) -> PathBuf {
     dir.join(format!("{i}.opus"))
 }
 
-fn begin(spool: &Path, key: Key, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Running {
+fn begin(spool: &Path, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Running {
     let dir = spool.join(key.0.to_string());
-    let mut run = Running { kind, dir, tracks: Vec::new(), meeting, begun: Instant::now() };
+    let mut run = Running { started_ms, kind, dir, tracks: Vec::new(), meeting, begun: Instant::now() };
     let made = std::fs::create_dir_all(&run.dir);
     for (i, (source, rec, before)) in tracks.into_iter().enumerate() {
         let path = track_path(&run.dir, i);
@@ -300,8 +306,8 @@ fn run(spool: &Path, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Sp
             }
         };
         match cmd {
-            Some(Cmd::Begin { key, kind, tracks, meeting }) => {
-                running.insert(key, begin(spool, key, kind, tracks, meeting));
+            Some(Cmd::Begin { key, started_ms, kind, tracks, meeting }) => {
+                running.insert(key, begin(spool, key, started_ms, kind, tracks, meeting));
             }
             Some(Cmd::Switch { key, track, source, rec, at }) => {
                 if let Some(r) = running.get_mut(&key)
@@ -325,10 +331,10 @@ fn run(spool: &Path, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Sp
                     r.write_meta();
                 }
             }
-            Some(Cmd::Finish { key }) => {
+            Some(Cmd::Finish { key, stopped_ms }) => {
                 if let Some(r) = running.remove(&key) {
                     let dir = r.dir.clone();
-                    match r.finish() {
+                    match r.finish(stopped_ms) {
                         Ok(s) => done(s),
                         Err(e) => log::error!("spool {}: {e:#}; it is filed at the next start", dir.display()),
                     }
@@ -388,7 +394,9 @@ pub fn recover(dir: &Path) -> Option<Spooled> {
         let _ = std::fs::remove_dir_all(dir);
         return None;
     }
-    Some(Spooled { kind: meta.kind, dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting })
+    let duration = samples as u64 * 1000 / RATE as u64;
+    let started_ms = meta.started_ms.unwrap_or_else(|| nurvoice_sync::now_ms().saturating_sub(duration));
+    Some(Spooled { started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true, kind: meta.kind, dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting })
 }
 
 #[cfg(test)]

@@ -907,6 +907,8 @@ struct LizenzenView: View {
 // MARK: - 10 feedback
 
 private struct RueckmeldungSeite: View {
+    @State private var attach = false
+    @State private var preview = ""
     @Environment(AppModel.self) private var model
     @State private var kopiert = false
 
@@ -925,13 +927,24 @@ private struct RueckmeldungSeite: View {
             EZeile("nurvoice") { Wert("\(SettingsView.version) (\(build))") }
             EZeile("ios") { Wert(UIDevice.current.systemVersion) }
             EZeile(String(localized: "device id")) { Wert(String(model.core?.deviceId().prefix(8) ?? "–"), mono: true) }
+            if !preview.isEmpty {
+                EZeile(String(localized: "Last recording timeline")) {
+                    Schalter(String(localized: "Last recording timeline"), an: $attach)
+                }
+                if attach { Text(preview).font(.footnote.monospacedDigit()).frame(maxWidth: .infinity, alignment: .leading) }
+            }
             Taste(kopiert ? String(localized: "copied") : String(localized: "copy info"), led: kopiert ? Led(.gruen) : nil, breit: true,
                   quittiert: kopiert) {
-                UIPasteboard.general.string = infos
+                UIPasteboard.general.string = infos + (attach ? "\n\n" + preview : "")
                 kopiert = true
             }
             .padding(.top, 18)
             .haptik(.erfolg, trigger: kopiert)
+        }
+        .onChange(of: attach) { kopiert = false }
+        .task(id: model.revision) {
+            let new = RecordingStages.History(try? model.core?.recordingTimeline(recording: nil)).feedback
+            if new != preview { attach = false; preview = new }
         }
     }
 }

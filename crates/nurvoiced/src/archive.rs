@@ -16,6 +16,7 @@ use nurvoice_base::meeting::{MeetingInfo, NameMemory, SpeakerSegment};
 use crate::opusfile;
 use nurvoice_proto::sync::{BlobHash, Field, Uid};
 use nurvoice_sync::Store as _;
+use nurvoice_proto::timeline::{Reason, Station, Timeline};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -328,6 +329,8 @@ const MIGRATIONS: &[&str] = &[
          expires_at INTEGER NOT NULL,
          created_at INTEGER NOT NULL
      );",
+    "ALTER TABLE recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE recordings ADD COLUMN phone_offset_ms INTEGER;",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an
@@ -510,11 +513,16 @@ impl Archive {
              UPDATE recordings SET kind = 'memo' WHERE kind = 'note';",
         )?;
         // a crash mid-transcription leaves rows in 'transcribing'
-        db.execute("UPDATE recordings SET status = 'queued' WHERE status = 'transcribing'", [])?;
+        let interrupted = db.prepare("SELECT id FROM recordings WHERE status = 'transcribing'")?
+            .query_map([], |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         // ...and AI notes in 'running'
         db.execute("UPDATE recordings SET ai_status = 'queued' WHERE ai_status = 'running'", [])?;
         let replica = crate::sync::replica_for(&root.join("nurvoice.db"))?;
         let a = Self { db, root: root.to_path_buf(), watch: None, replica };
+        for id in interrupted {
+            a.stations(id, &[Station::now(Reason::Recovered), Station::now(Reason::Queued)]);
+            a.set_status(id, Status::Queued)?;
+        }
         // ops a crash or an error left out of the sync log
         a.flush_outbox(&mut crate::sync::lock(&a.replica));
         Ok(a)
@@ -602,17 +610,23 @@ impl Archive {
     }
 
     fn reserve(&self, kind: Kind, project_id: i64, samples: usize) -> Result<Reserved> {
-        self.reserve_as(crate::sync::new_uid(), kind, project_id, samples)
+        self.reserve_as(crate::sync::new_uid(), kind, project_id, samples, &[])
     }
 
-    fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize) -> Result<Reserved> {
+    pub(crate) fn reserve_dictation(&self, samples: usize, stopped_ms: u64) -> Result<(Reserved, [Station; 3])> {
+        let start = stopped_ms.saturating_sub(samples as u64 * 1000 / RATE as u64);
+        let events = [Station::at(Reason::Held, start), Station::at(Reason::Stopped, stopped_ms), Station::now(Reason::Queued)];
+        Ok((self.reserve_as(crate::sync::new_uid(), Kind::Snippet, 1, samples, &events)?, events))
+    }
+
+    fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station]) -> Result<Reserved> {
         let created = now();
         let duration_ms = samples as i64 * 1000 / RATE as i64;
         let id = self.synced_insert(uid, |a| {
             a.db.execute(
-                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1)",
-                params![kind.as_str(), project_id, created, duration_ms, uid.to_string()],
+                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6)",
+                params![kind.as_str(), project_id, created, duration_ms, uid.to_string(), serde_json::to_string(events)?],
             )?;
             Ok(a.db.last_insert_rowid())
         }, |rep, now_ms, _| crate::sync::op_created(rep, uid, kind, created, duration_ms, now_ms))?;
@@ -692,7 +706,7 @@ impl Archive {
             return Ok((id, true));
         }
         let samples = tracks.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
-        let r = self.reserve_as(uid, kind, project_id, samples)?;
+        let r = self.reserve_as(uid, kind, project_id, samples, &[])?;
         let uids: Vec<Uid> = (0..tracks.len()).map(|i| crate::sync::job_uid(job, &format!("{scope}track{i}"))).collect();
         self.add_tracks_as(&r, tracks, Some(&uids))?;
         Ok((r.id, false))
@@ -786,6 +800,71 @@ impl Archive {
 
     pub fn set_name_memory(&self, names: &NameMemory) -> Result<()> {
         self.set_meta(NAMES_KEY, &serde_json::to_string(names)?)
+    }
+
+    pub fn timeline(&self, id: i64) -> Result<Timeline> {
+        let json: String = self.db.query_row("SELECT timeline FROM recordings WHERE id = ?1", [id], |r| r.get(0))?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    pub(crate) fn log_station(id: i64, s: &Station) {
+        let source = if s.phone && s.pc_clock_reliable.is_none() { "phone" } else { "pc" };
+        log::info!("timeline rec={id} station={s} at_ms={} source={source}", s.at_ms);
+    }
+
+    pub(crate) fn stations(&self, id: i64, events: &[Station]) {
+        if let Err(e) = self.write_stations(id, events, None) {
+            log::warn!("recording {id} timeline: {e}");
+        }
+    }
+
+    pub(crate) fn phone_stations(&self, snapshot: &nurvoice_proto::sync::PhoneTimeline) -> Result<()> {
+        // Never create a recording (or bring a purged one back) for diagnostics.
+        if let Some(id) = self.id_of(snapshot.recording)? {
+            self.write_stations(id, snapshot.events.events(), Some(snapshot.offset_ms))?;
+        }
+        Ok(())
+    }
+
+    /// Separate writers file audio and transcribe it concurrently. The
+    /// first phone clock estimate stays fixed so retries are idempotent.
+    fn write_stations(&self, id: i64, events: &[Station], offset: Option<i64>) -> Result<()> {
+        if events.is_empty() { return Ok(()); }
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let before = self.timeline(id)?;
+        let mut timeline = before.clone();
+        if let Some(estimate) = offset {
+            let known: Option<i64> = tx.query_row("SELECT phone_offset_ms FROM recordings WHERE id=?1", [id], |r| r.get(0))?;
+            let skew = known.unwrap_or(estimate);
+            let native = before.events().iter().any(|s| !s.phone && s.reason == Reason::Arrived);
+            let mut rows = Vec::new();
+            for mut event in events.iter().copied() {
+                // Prefer the local worker clock when this PC already filed the job.
+                if native && event.pc_clock_reliable.is_some() { continue; }
+                event.phone = true;
+                event.at_ms = event.at_ms.saturating_add_signed(skew);
+                rows.push(event);
+            }
+            timeline.merge(&rows.into());
+        } else {
+            if events.iter().any(|e| e.reason == Reason::Arrived) {
+                // The phone's result poll may have beaten the local archive hook.
+                let local: Vec<_> = before.events().iter().copied()
+                    .filter(|s| !s.phone || s.pc_clock_reliable.is_none()).collect();
+                timeline = local.into();
+            }
+            for &event in events { timeline.push(event); }
+        }
+        if timeline == before { return Ok(()); }
+        tx.execute("UPDATE recordings SET timeline = ?2, phone_offset_ms = coalesce(phone_offset_ms, ?3) WHERE id = ?1",
+            params![id, serde_json::to_string(&timeline)?, offset])?;
+        tx.commit()?;
+        for event in timeline.events() {
+            if !before.events().iter().any(|s| (s.at_ms, s.reason, s.phone) == (event.at_ms, event.reason, event.phone)) {
+                Self::log_station(id, event);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_status(&self, recording_id: i64, status: Status) -> Result<()> {
@@ -1238,6 +1317,7 @@ impl Archive {
         if let Some(uid) = uid {
             crate::sync::ops_fail_in_test()?;
             rep.purge(uid, nurvoice_sync::now_ms())?;
+            self.replica.purged(uid, &files);
         }
         match self.db.execute("DELETE FROM recordings WHERE id = ?1", [id]) {
             Ok(1) => {}
@@ -1688,6 +1768,30 @@ mod tests {
     use crate::sync::lock;
     use nurvoice_proto::sync::Uid;
     use std::time::Duration;
+
+    #[test]
+    fn local_stations_survive_restart_and_go_with_the_recording() {
+        let dir = std::env::temp_dir().join(format!("nurvoice-timeline-{}", std::process::id()));
+        let a = Archive::open(&dir).unwrap();
+        let id = recording(&a, Kind::Memo, 42, None);
+        a.stations(id, &[Station::at(Reason::Queued, 1), Station::at(Reason::WaitingGpu, 2)]);
+        let mut sample = Station::at(Reason::WaitingGpu, 3);
+        sample.gpu_pct = Some(72);
+        a.stations(id, &[sample, Station::at(Reason::Transcribing, 4)]);
+        a.set_status(id, Status::Transcribing).unwrap();
+        drop(a);
+        let a = Archive::open(&dir).unwrap();
+        let t = a.timeline(id).unwrap();
+        assert_eq!(t.events()[1].at_ms, 2);
+        assert_eq!(t.events()[1].gpu_pct, Some(72));
+        assert_eq!(t.events().iter().map(|s| s.reason).collect::<Vec<_>>(),
+            [Reason::Queued, Reason::WaitingGpu, Reason::Transcribing, Reason::Recovered, Reason::Queued]);
+        a.delete(id).unwrap();
+        a.purge(id).unwrap();
+        assert!(a.timeline(id).is_err());
+        drop(a);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn store_list_and_retranscribe() {
