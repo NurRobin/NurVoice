@@ -292,13 +292,12 @@ impl P2p {
                     Ok(a) => a,
                     Err(e) => return log::debug!("iroh: incoming connection failed: {e}"),
                 };
-                let conn = match tokio::time::timeout(crate::server::HANDSHAKE_TIMEOUT, accepting)
-                    .await
-                {
-                    Ok(Ok(c)) => c,
-                    Ok(Err(e)) => return log::debug!("iroh: handshake failed: {e}"),
-                    Err(_) => return log::debug!("iroh: handshake timed out"),
-                };
+                let conn =
+                    match tokio::time::timeout(crate::server::HANDSHAKE_TIMEOUT, accepting).await {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => return log::debug!("iroh: handshake failed: {e}"),
+                        Err(_) => return log::debug!("iroh: handshake timed out"),
+                    };
                 if conn.alpn() != IROH_ALPN {
                     conn.close(0u32.into(), b"unsupported ALPN");
                     return;
