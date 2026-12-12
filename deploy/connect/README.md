@@ -5,12 +5,12 @@ Copy `connect.example.toml` to `connect.toml` alongside `docker-compose.yml` and
 ## App Attest for push registrations
 
 1. Release the iOS app first. It sends a proof with the APNs token, but still works with a gateway in `off` mode.
-2. Then update the gateway. Edit the existing section in `connect.toml`. Replace `TEAMID` with the App ID prefix and `org.nurvoice.NurVoice` with the exact, case-sensitive bundle ID of the distributed app. The complete value must match the signed app's `application-identifier` entitlement:
+2. Then update the gateway. Edit the existing section in `connect.toml`. Replace `TEAMID` with the App ID prefix and `bundle.id` with the exact, case-sensitive bundle ID of the distributed app. The complete value must match the signed app's `application-identifier` entitlement:
 
    ```toml
    [attest]
    mode = "log"
-   app_ids = ["TEAMID.org.nurvoice.NurVoice"]
+   app_ids = ["TEAMID.bundle.id"]
    allow_development = false
    ```
 

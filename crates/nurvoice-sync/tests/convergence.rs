@@ -444,10 +444,10 @@ fn check<S: Store>(n: usize, offsets: Vec<i64>, steps: &[Step], seed: u64, mk: i
     assert_eq!(observe(b, w.time), states);
 
     // blobs: a blob is missing exactly where it is referenced and was not made
-    for i in 0..n {
-        let missing = w.replicas[i].missing_blobs().unwrap();
+    for replica in &w.replicas {
+        let missing = replica.missing_blobs().unwrap();
         for blob in &missing {
-            assert!(w.replicas[i].blob_state(&blob.hash).unwrap().is_none());
+            assert!(replica.blob_state(&blob.hash).unwrap().is_none());
             assert!(
                 states
                     .values()
@@ -456,7 +456,7 @@ fn check<S: Store>(n: usize, offsets: Vec<i64>, steps: &[Step], seed: u64, mk: i
         }
         for s in states.values() {
             for b in s.blobs() {
-                let have = w.replicas[i].blob_state(&b.hash).unwrap().is_some();
+                let have = replica.blob_state(&b.hash).unwrap().is_some();
                 assert!(have || missing.iter().any(|m| m.hash == b.hash));
             }
         }
