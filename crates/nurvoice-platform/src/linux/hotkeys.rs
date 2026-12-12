@@ -6,7 +6,7 @@
 //! The grab follows the user's session (`session`): while it is locked or
 //! another user's is in front, every keyboard is let go and none is taken.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -228,7 +228,7 @@ fn run_device(path: &Path, tx: &Sender<HotkeyEvent>, filter: &Filter, bindings: 
     // the kernel just told us its buffer overflowed (SYN_DROPPED)
     let mut down: HashSet<u16> = HashSet::new();
     let mut dropped = false;
-    let mut led_state: std::collections::HashMap<u16, i32> = Default::default();
+    let mut led_forwarder = LedForwarder::default();
     let result = (|| -> Result<()> {
         loop {
             let (dev_ready, mirror_ready) = {
@@ -253,8 +253,7 @@ fn run_device(path: &Path, tx: &Sender<HotkeyEvent>, filter: &Filter, bindings: 
             }
             if mirror_ready {
                 // only real changes go down: the compositor may repeat a state
-                let mut leds = mirror.read_leds()?;
-                leds.retain(|l| led_state.insert(l.code(), l.value()) != Some(l.value()));
+                let leds = led_forwarder.changed(&mirror.read_leds()?);
                 if !leds.is_empty() {
                     dev.send_events(&leds)?;
                 }
@@ -314,11 +313,9 @@ fn run_device(path: &Path, tx: &Sender<HotkeyEvent>, filter: &Filter, bindings: 
                             frame.push(ev);
                         }
                     }
-                    // LED events on the grabbed device are the echo of what we just sent
-                    // down from the mirror; passing them up again closes a loop that
-                    // floods the keyboard with LED reports when the grabbed device is
-                    // itself a remapper's virtual keyboard that forwards LEDs to the real one
-                    EventType::LED => {}
+                    // LED-Ereignisse des gegriffenen Geräts sind Echos der Spiegel-Tastatur.
+                    // Sie zurückzuschreiben würde die Rückkopplungsschleife schließen.
+                    _ if !forward_grabbed_event(ev) => {}
                     // A dropped key leaves its MSC_SCAN orphaned in the frame; harmless.
                     _ => frame.push(ev),
                 }
@@ -333,6 +330,30 @@ fn run_device(path: &Path, tx: &Sender<HotkeyEvent>, filter: &Filter, bindings: 
     });
     log::info!("released {} ({name}): {result:?}", path.display());
     result
+}
+
+/// Leitet nur geänderte LED-Zustände der Spiegel-Tastatur an das gegriffene Gerät weiter.
+#[derive(Default)]
+struct LedForwarder {
+    last_state: HashMap<u16, i32>,
+}
+
+impl LedForwarder {
+    fn changed(&mut self, events: &[InputEvent]) -> Vec<InputEvent> {
+        events
+            .iter()
+            .filter_map(|event| {
+                let changed = self.last_state.insert(event.code(), event.value()) != Some(event.value());
+                changed.then(|| InputEvent::new(event.event_type().0, event.code(), event.value()))
+            })
+            .collect()
+    }
+}
+
+/// Das gegriffene Gerät meldet gesetzte LEDs zurück. Diese Echos dürfen nicht
+/// erneut an die Spiegel-Tastatur gehen.
+fn forward_grabbed_event(event: InputEvent) -> bool {
+    event.event_type() != EventType::LED
 }
 
 /// The keys of `seen_down` the keyboard no longer holds, in a fixed order.
@@ -527,6 +548,44 @@ mod tests {
     fn readable(p: &Presence) -> bool {
         let mut fds = [PollFd::new(p.wake.as_fd(), PollFlags::POLLIN)];
         poll(&mut fds, PollTimeout::ZERO).unwrap() > 0
+    }
+
+    #[test]
+    fn grabbed_led_reports_are_never_forwarded_to_the_mirror() {
+        let led = InputEvent::new(EventType::LED.0, 0, 1);
+        let key = InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.0, 1);
+
+        assert!(!forward_grabbed_event(led));
+        assert!(forward_grabbed_event(key));
+    }
+
+    #[test]
+    fn the_same_mirror_led_state_is_forwarded_only_once() {
+        let mut forwarder = LedForwarder::default();
+        let caps_lock_on = InputEvent::new(EventType::LED.0, 0, 1);
+
+        assert_eq!(forwarder.changed(&[caps_lock_on]).len(), 1);
+        assert!(forwarder.changed(&[caps_lock_on]).is_empty());
+    }
+
+    #[test]
+    fn alternating_led_states_and_grabbed_echoes_have_bounded_writes() {
+        let mut forwarder = LedForwarder::default();
+        let states = [1, 1, 0, 0, 1, 1, 0, 0];
+        let mut writes = 0;
+
+        for state in states {
+            let mirror_event = InputEvent::new(EventType::LED.0, 0, state);
+            let forwarded = forwarder.changed(&[mirror_event]);
+            writes += forwarded.len();
+
+            // Jeder Schreibvorgang kann vom gegriffenen Gerät zurückgemeldet werden.
+            // Das Echo darf aber kein weiteres Ereignis für den Spiegel auslösen.
+            assert!(forwarded.into_iter().all(|event| !forward_grabbed_event(event)));
+        }
+
+        assert_eq!(writes, 4);
+        assert!(writes <= states.len());
     }
 
     /// The device threads sleep in poll on their keyboard; being away has to
