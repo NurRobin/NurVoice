@@ -7,9 +7,10 @@
 # sources: crates come from crates.io only, never from a git repository or
 # another registry.
 #
-# licenses: every license here can be combined with GPL-3.0-or-later in one binary.
-# Slint is GPL-3.0-only OR its own licenses; we take the GPL branch, so a
-# release binary as a whole is GPL-3.0.
+# licenses: every license here can be combined with AGPL-3.0-or-later in one binary.
+# Slint is GPL-3.0-only OR its own licenses; we take the GPL branch. Section 13
+# of both GPLv3 and AGPLv3 permits combining GPLv3 code with AGPLv3 code, so the
+# GPL-3.0-only entry below stays allowed.
 
 [graph]
 all-features = true

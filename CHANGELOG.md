@@ -2,7 +2,11 @@
 
 All notable changes to NurVoice. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] (unreleased)
+
+### Changed
+
+- **License**: changed from GPL-3.0-or-later to AGPL-3.0-or-later; contributions now require the [CLA](CLA.md). Version 0.1.0 is the last version under GPL-3.0-or-later and remains available under it.
 
 ### Fixed
 
@@ -80,5 +84,5 @@ The first public version. Linux is the supported platform, Windows is experiment
 - macOS and Android are not supported.
 - The Linux packages need glibc 2.39 or newer (Ubuntu 24.04, Debian 13, current Arch and Fedora).
 
-[Unreleased]: https://github.com/NurRobin/NurVoice/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/NurRobin/NurVoice/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/NurRobin/NurVoice/releases/tag/v0.1.0

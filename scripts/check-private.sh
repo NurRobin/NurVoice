@@ -33,6 +33,9 @@ case "${1:-}" in
 esac
 # THIRD-PARTY-LICENSES.md is generated and names the authors of other projects
 exclude=(-- . ':!scripts/check-private.sh' ':!Cargo.lock' ':!**/Cargo.lock' ':!THIRD-PARTY-LICENSES.md')
+# CLA.md has to name the legal entity the contributor grants rights to, so only
+# the word list skips it; the address, path and tracker-key checks still apply
+word_exclude=("${exclude[@]}" ':!CLA.md')
 
 # generic, safe to publish: private IPv4 range of home routers, the shared
 # range overlay networks hand out (100.64.0.0/10), home paths other than the
@@ -65,7 +68,7 @@ if [ -n "$words" ]; then
   # a CI log is public: there only the files are named, not the lines with the word
   word_args=("${args[@]}")
   [ -n "${GITHUB_ACTIONS:-}" ] && word_args+=(-l)
-  if git grep "${word_args[@]}" -i -E "$words" "${rev[@]}" "${exclude[@]}"; then hits=1; fi
+  if git grep "${word_args[@]}" -i -E "$words" "${rev[@]}" "${word_exclude[@]}"; then hits=1; fi
 else
   echo "check-private: no private word list (PRIVATE_WORDS, NURVOICE_PRIVATE_WORDS or .git/info/private-words); generic checks only" >&2
 fi

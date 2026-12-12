@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn the_shipped_list_has_only_licenses_deny_allows() {
         // scripts/licenses.sh checks the same with cargo deny; this keeps the
-        // embedded list from drifting into something GPL-incompatible
+        // embedded list from drifting into something AGPL-incompatible
         let deny = include_str!("../../../deny.toml");
         let erlaubt = |id: &str| deny.contains(&format!("\"{id}\""));
         for (lizenz, _) in BIBLIOTHEKEN.lines().filter_map(|l| l.split_once('\t')) {

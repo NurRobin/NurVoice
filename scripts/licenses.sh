@@ -5,7 +5,7 @@
 #   crates/nurvoice-ui/lizenzen/bibliotheken.tsv  license<TAB>crate names, the list on
 #                                                 the settings page "licenses"
 # and `cargo deny check licenses`, which fails on any license deny.toml does
-# not allow (all of them can be combined with GPL-3.0-or-later).
+# not allow (all of them can be combined with AGPL-3.0-or-later).
 #
 # Usage: scripts/licenses.sh           write both files, then check
 #        scripts/licenses.sh --check   only compare them with a fresh run (CI)

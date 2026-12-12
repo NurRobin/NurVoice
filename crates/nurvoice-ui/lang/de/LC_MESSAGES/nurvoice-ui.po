@@ -1040,8 +1040,8 @@ msgstr "NURVOICE"
 msgid "nurvoice {}"
 msgstr "nurvoice {}"
 
-msgid "free software: you may use, change and pass it on under the GNU General Public License, version 3 or later. it comes without any warranty. source code: github.com/NurRobin/NurVoice"
-msgstr "freie software: du darfst sie nach der GNU General Public License, version 3 oder später, benutzen, ändern und weitergeben. sie kommt ohne jede gewährleistung. quelltext: github.com/NurRobin/NurVoice"
+msgid "free software: you may use, change and pass it on under the GNU Affero General Public License, version 3 or later. it comes without any warranty. source code: github.com/NurRobin/NurVoice"
+msgstr "freie software: du darfst sie nach der GNU Affero General Public License, version 3 oder später, benutzen, ändern und weitergeben. sie kommt ohne jede gewährleistung. quelltext: github.com/NurRobin/NurVoice"
 
 msgid "SPEECH MODELS"
 msgstr "SPRACHMODELLE"
