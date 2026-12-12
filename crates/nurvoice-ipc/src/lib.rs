@@ -132,6 +132,8 @@ pub fn default_timeout(req: &Request) -> Duration {
         Request::MicTestStop => 70,
         // starts a child and loads a Whisper model; Vulkan compiles its shaders on first use
         Request::AccelTest { .. } => 300,
+        // Waiting for an idle GPU, then up to six hours of audio on a slow CPU.
+        Request::TranscribeFile { .. } => 24 * 60 * 60,
         // finds and reaches the other node, over a relay if need be
         Request::PairPeer { .. } => 100,
         r if r.is_slow() => 15,

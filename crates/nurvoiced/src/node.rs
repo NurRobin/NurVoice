@@ -448,6 +448,8 @@ pub struct NodeWork {
     pub samples: Arc<[f32]>,
     pub params: AsrParams,
     pub class: nurvoice_proto::api::JobClass,
+    /// Model override for this job only; otherwise the daemon's default.
+    pub child: Option<crate::asr_process::ChildSpec>,
     /// A gespräch from a phone: one track with every voice on it, told
     /// apart when the speaker model is here (segments carry `speaker`).
     pub by_voice: bool,
@@ -455,6 +457,14 @@ pub struct NodeWork {
     /// recording: what the archive may hold already (`PhoneAudio`).
     pub phone: Option<PhoneAudio>,
     pub reply: tokio::sync::oneshot::Sender<Result<Transcript, String>>,
+}
+
+impl NodeWork {
+    /// Cancellation and completion share one id space across the node and local IPC.
+    pub(crate) fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// The audio of a job from one of the user's own devices that the archive
@@ -509,12 +519,11 @@ pub struct DaemonEngine {
     /// `Config::speaker_model`, looked at per `/health`: a download in the
     /// app shows up without a restart.
     speaker_model: std::path::PathBuf,
-    next: std::sync::atomic::AtomicU64,
 }
 
 impl DaemonEngine {
     pub fn new(daemon: Arc<dyn Daemon>, params: AsrParams, model: String, speaker_model: std::path::PathBuf) -> Self {
-        Self { daemon, params, model, speaker_model, next: 1.into() }
+        Self { daemon, params, model, speaker_model }
     }
 }
 
@@ -602,9 +611,9 @@ impl Transcriber for DaemonEngine {
             };
             // a dictation takes the worker in between; the job then starts over
             loop {
-                let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let id = NodeWork::next_id();
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, by_voice, phone, reply: tx });
+                self.daemon.transcribe(NodeWork { id, samples: samples.clone(), params: params.clone(), class: job.class, child: None, by_voice, phone, reply: tx });
                 let result = tokio::select! {
                     r = rx => r,
                     _ = cancel.cancelled() => {

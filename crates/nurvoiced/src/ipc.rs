@@ -16,10 +16,11 @@ use nurvoice_base::ipc::{
 };
 use nurvoice_base::i18n::{tr, trf};
 
-use crate::archive::{Archive, Page};
+use crate::archive::{Archive, Kind, Page, Status};
 use crate::asr::AsrParams;
 use crate::asr_process::{Accel, ChildSpec, Variant};
 use crate::events::Hub;
+use crate::node::NodeWork;
 use crate::service::{Ev, SharedStatus};
 
 /// Same provider kind, address (or program) and keyring entry as the saved config.
@@ -37,6 +38,9 @@ pub struct Daemon {
     /// Status, gespräch levels and the event subscribers.
     pub hub: Arc<Hub>,
     pub defaults: AsrParams,
+    /// Keep only one decoded local file in memory while waiting for the GPU.
+    file_slot: Mutex<()>,
+    memo_now_max_secs: u64,
     /// Live level of a running microphone test.
     pub mic_level: Mutex<Option<Arc<AtomicU32>>>,
     /// Counts `CaptureHotkey` calls; the newest one owns `chord::CAPTURE`.
@@ -72,17 +76,20 @@ const KEEP_TIMEOUT: Duration = Duration::from_secs(50);
 impl Daemon {
     /// A daemon whose hub knows only `status`; `with_hub` gives it the real one.
     pub fn new(archive: Archive, events: Sender<Ev>, status: SharedStatus, defaults: AsrParams) -> Self {
+        let cfg = crate::config::Config::default();
         Self {
             archive: Mutex::new(archive),
             events: Mutex::new(events),
             hub: Hub::new(status, Default::default(), Default::default(), None),
             defaults,
+            file_slot: Mutex::new(()),
             mic_level: Mutex::new(None),
             capture_turn: Mutex::new(0),
             mic_test_wait: MIC_TEST_WAIT,
             ai: AiConfig::default(),
             prompt: PromptContext::default(),
-            child: crate::config::Config::default().asr_child(),
+            child: cfg.asr_child(),
+            memo_now_max_secs: cfg.memo_now_max_secs,
             node: None,
         }
     }
@@ -126,8 +133,9 @@ impl Daemon {
         crate::diagnose::write(&dir, &crate::diagnose::files(&inputs)).map_err(|e| Error::failed(format!("{e:#}")))
     }
 
-    pub fn with_child(mut self, child: ChildSpec) -> Self {
-        self.child = child;
+    pub fn with_asr_config(mut self, cfg: &crate::config::Config) -> Self {
+        self.child = cfg.asr_child();
+        self.memo_now_max_secs = cfg.memo_now_max_secs;
         self
     }
 
@@ -158,7 +166,11 @@ impl Daemon {
         };
         let (model, engine) = (text(model, "model")?, text(engine, "engine")?);
         let params = self.params(overrides)?;
-        let child = match model {
+        Ok((params, self.model_override(model, engine)?))
+    }
+
+    fn model_override(&self, model: Option<String>, engine: Option<String>) -> Result<Option<ChildSpec>, Error> {
+        Ok(match model {
             None if engine.is_some() => return Err(Error::invalid("engine only together with model")),
             None => None,
             // the model of the config, wherever the user keeps it
@@ -176,8 +188,76 @@ impl Daemon {
                 .map_err(Error::invalid)?;
                 Some(ChildSpec { onnx_gpu: self.child.onnx_gpu, ..spec })
             }
+        })
+    }
+
+    /// Run on the socket thread: neither decoding nor filing blocks the
+    /// control loop. A dictation can interrupt the worker and take its place.
+    fn transcribe_file(&self, path: &str, language: Option<String>, model: Option<String>, keep: bool) -> Result<Response, Error> {
+        let child = self.model_override(model, None)?;
+        let spec = child.as_ref().unwrap_or(&self.child);
+        if !spec.model.exists() {
+            return Err(Error::failed(format!("no speech model installed at {}; download a model in NurVoice", spec.model.display())));
+        }
+        let mut params = self.defaults.clone();
+        if language.is_some() {
+            params.language = language;
+        }
+        let params = spec.fit_language(&params);
+        let _slot = self.file_slot.lock().unwrap();
+        let samples: Arc<[f32]> = crate::audio_in::decode_file(Path::new(path)).map_err(|e| Error::failed(format!("{path}: {e:#}")))?.into();
+        let secs = samples.len() as f32 / nurvoice_base::audio::RATE as f32;
+        let class = if secs <= self.memo_now_max_secs as f32 {
+            nurvoice_proto::api::JobClass::Urgent
+        } else {
+            nurvoice_proto::api::JobClass::Own
         };
-        Ok((params, child))
+        let mut transcript = loop {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            self.send(Ev::NodeJob(NodeWork {
+                id: NodeWork::next_id(),
+                samples: samples.clone(),
+                params: params.clone(),
+                class,
+                child: child.clone(),
+                by_voice: false,
+                phone: None,
+                reply,
+            }))?;
+            match rx.blocking_recv().map_err(|_| Error::failed("service stopped"))? {
+                Ok(t) => break t,
+                Err(e) if e == "aborted" => continue,
+                Err(e) => return Err(Error::failed(e)),
+            }
+        };
+        transcript.text = transcript.text.trim().to_string();
+        let model = spec.model_name();
+        if keep {
+            let id = self.keep_file(&samples, &model, &params, &transcript).map_err(|e| Error::failed(format!("save memo: {e:#}")))?;
+            self.send(Ev::NoteChanged(id))?;
+        }
+        Ok(Response::Transcription {
+            text: transcript.text,
+            language: params.language.unwrap_or_else(|| nurvoice_base::lang::AUTO.into()),
+            model,
+            segments: transcript.segments,
+        })
+    }
+
+    fn keep_file(&self, samples: &[f32], model: &str, params: &AsrParams, transcript: &crate::asr::Transcript) -> anyhow::Result<i64> {
+        let archive = self.archive.lock().unwrap().another()?.watched(Some(self.hub.archive_watch()));
+        let tracks = [(Source::Mic { target: None }, samples.to_vec())];
+        let memo = archive.reserve_recording(Kind::Memo, 1, &tracks)?;
+        // Once the track exists, a queued memo would be transcribed a second time.
+        archive.set_status(memo.id, Status::Transcribing)?;
+        let saved = archive.add_tracks(&memo, &tracks).and_then(|()| {
+            archive.add_transcript(memo.id, model, params, transcript, &transcript.text)
+        });
+        if let Err(e) = saved {
+            let _ = archive.set_status(memo.id, Status::Failed);
+            return Err(e);
+        }
+        Ok(memo.id)
     }
 
     /// `AccelTest`: the test sentence through exactly the child build `variant`.
@@ -520,6 +600,7 @@ impl Handler for Daemon {
                 let rows = self.archive.lock().unwrap().list_page(&page).map_err(Error::failed)?;
                 Response::Recordings(serde_json::to_value(rows).map_err(Error::failed)?)
             }
+            Request::TranscribeFile { path, language, model, keep } => self.transcribe_file(&path, language, model, keep)?,
             Request::TranscribeNow { id } => {
                 self.send(Ev::TranscribeNow(id.filter(|i| *i > 0)))?;
                 Response::Done
@@ -828,6 +909,41 @@ mod tests {
         while nurvoice_base::chord::CAPTURE.lock().unwrap().is_some() != filled {
             assert!(t.elapsed() < Duration::from_secs(5), "capture slot never became {filled}");
             thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn file_jobs_follow_the_memo_threshold_and_retry_after_dictation() {
+        use nurvoice_proto::api::JobClass;
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("ggml-test.bin");
+        std::fs::write(&model, b"model").unwrap();
+        let cfg = crate::config::Config { model, memo_now_max_secs: 1, ..Default::default() };
+        let (tx, rx) = channel();
+        let d = Arc::new(Daemon::new(Archive::open(dir.path()).unwrap(), tx, Default::default(), cfg.asr_params()).with_asr_config(&cfg));
+        let file = dir.path().join("input.wav");
+        let next = || match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Ev::NodeJob(w) => w,
+            e => panic!("{e:?}"),
+        };
+        for (len, class) in [(16000, JobClass::Urgent), (16001, JobClass::Own)] {
+            std::fs::write(&file, crate::audio_in::wav_bytes(&vec![0.1; len]).unwrap()).unwrap();
+            let req = Request::TranscribeFile {
+                path: file.to_str().unwrap().into(), language: Some("de".into()), model: None, keep: false,
+            };
+            let daemon = d.clone();
+            let handle = thread::spawn(move || daemon.handle(req));
+            let first = next();
+            assert_eq!(first.class, class);
+            assert!(first.phone.is_none() && first.child.is_none());
+            first.reply.send(Err("aborted".into())).unwrap();
+            let retry = next();
+            assert_ne!(retry.id, first.id);
+            assert!(Arc::ptr_eq(&first.samples, &retry.samples));
+            assert_eq!(retry.params.language.as_deref(), Some("de"));
+            assert_eq!(retry.class, class);
+            retry.reply.send(Ok(crate::asr::Transcript { text: "hello".into(), segments: vec![], elapsed: Duration::ZERO })).unwrap();
+            assert!(matches!(handle.join().unwrap().unwrap(), Response::Transcription { text, .. } if text == "hello"));
         }
     }
 

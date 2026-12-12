@@ -679,7 +679,7 @@ impl Worker {
                 Job::External(work) => {
                     let id = work.id;
                     self.long_job.begin();
-                    let spec = self.cfg.asr_child();
+                    let spec = work.child.unwrap_or_else(|| self.cfg.asr_child());
                     let params = spec.fit_language(&work.params);
                     let abort = self.long_job.clone();
                     let voiced = match work.by_voice {
@@ -688,7 +688,7 @@ impl Worker {
                     };
                     let result = match voiced {
                         Ok(Some(t)) => Ok(t),
-                        Ok(None) => self.asr().and_then(|asr| asr.transcribe(&work.samples, &params, Some(&abort))),
+                        Ok(None) => self.asr_for(&spec).and_then(|asr| asr.transcribe(&work.samples, &params, Some(&abort))),
                         Err(e) => Err(e),
                     };
                     self.long_job.end();

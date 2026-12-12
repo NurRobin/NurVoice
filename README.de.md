@@ -196,6 +196,20 @@ NurVoice öffnen; der Einrichtungsassistent wählt das Mikrofon und lädt ein Mo
 
 Die Kürzel lassen sich in den Einstellungen ändern. Andere nur mit ihrem Einverständnis aufnehmen.
 
+## Eine Datei per Skript oder Agent transkribieren
+
+Wenn `nurvoiced` läuft und ein Sprachmodell installiert ist, geht das über den lokalen Socket ohne Kopplung:
+
+```sh
+nurvoicectl transcribe message.opus > message.txt
+nurvoicectl transcribe interview.m4a --lang en --model whisper-turbo-q8 --json --keep
+```
+
+Der Befehl liest Ogg Opus (`.opus`, `.ogg`), M4A (AAC), MP3 und WAV (bis 512 MiB und sechs Stunden).
+Auf stdout steht nur der Text. Mit `--json` bekommst du `text`, `language` (eingestellte Sprache oder `auto`), `model` und `segments` (`start_ms`, `end_ms`, `text`). Bei Fehlern geht die Meldung an stderr und der Exit-Code ist ungleich null.
+
+Für Dateien gelten dieselben Warteschlangenregeln wie für Notizen. `--lang` und `--model` ändern die Vorgaben nur für diese Datei. Nur mit `--keep` landen Ton und Transkript als Notiz im Archiv.
+
 ## Was deinen Rechner verlässt
 
 | Was | Wann |

@@ -223,8 +223,10 @@ impl Stream {
         if !head.data.starts_with(b"OpusHead") || head.data.len() < 19 {
             bail!("{}: not an Opus stream", path.display());
         }
-        if head.data[9] != 1 {
-            bail!("{}: only mono is supported", path.display());
+        // Imported voice messages can be stereo. For mapping family 0 a
+        // single Opus decoder handles both and mixes down to mono for us.
+        if !matches!(head.data[9], 1 | 2) || head.data[18] != 0 {
+            bail!("{}: expected mono or stereo Opus (mapping family 0)", path.display());
         }
         let skip = u16::from_le_bytes([head.data[10], head.data[11]]) as usize / 3;
         packets.read_packet()?.context("missing OpusTags")?;

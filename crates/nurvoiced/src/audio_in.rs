@@ -164,6 +164,29 @@ pub fn decode_as(bytes: &[u8], f: Format) -> Result<Vec<f32>> {
     }
 }
 
+/// A file named by a local IPC client. Bound the compressed input as well
+/// as the decoded duration, even if the file grows while it is being read.
+pub fn decode_file(path: &Path) -> Result<Vec<f32>> {
+    const LIMIT: u64 = 512 << 20;
+    if !path.is_absolute() || !path.metadata()?.is_file() {
+        bail!("expected an absolute path to a regular audio file");
+    }
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > LIMIT {
+        bail!("audio file exceeds 512 MiB");
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        bail!("audio file exceeds 512 MiB");
+    }
+    let samples = decode(&bytes, None)?;
+    if samples.is_empty() {
+        bail!("empty audio");
+    }
+    Ok(samples)
+}
+
 /// A track file of the archive: the archive's own Ogg Opus, or what a
 /// device sent by sync (an M4A from the iPhone, for one).
 pub fn read_file(path: &Path) -> Result<Vec<f32>> {

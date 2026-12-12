@@ -60,6 +60,17 @@ pub enum Request {
     },
     /// Bypass the GPU-idle wait: one recording, or every queued one.
     TranscribeNow { id: Option<i64> },
+    /// Transcribe a local file without recording or pasting. Only `keep`
+    /// adds a memo to the archive. `path` is absolute on the daemon host.
+    TranscribeFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep: bool,
+    },
     /// New transcript version; `params` overrides the configured ASR parameters,
     /// e.g. `{"language":"en","beam_size":1}`.
     Retranscribe {
@@ -348,6 +359,7 @@ impl Request {
         matches!(
             self,
             Request::CaptureHotkey { .. }
+                | Request::TranscribeFile { .. }
                 | Request::MicTestStart { .. }
                 | Request::MicTestStop
                 | Request::ListMicrophones
@@ -383,6 +395,13 @@ pub enum Response {
     Done,
     /// Rows of `List` as the archive stores them.
     Recordings(Value),
+    Transcription {
+        text: String,
+        /// Effective language setting, "auto" for detection.
+        language: String,
+        model: String,
+        segments: Vec<crate::asr_proto::Segment>,
+    },
     /// Rows of `Transcripts`.
     Transcripts(Value),
     /// Captured chord, "" on Escape or timeout.
@@ -963,6 +982,8 @@ mod tests {
             Request::Subscribe { levels: true },
             Request::TranscribeNow { id: None },
             Request::TranscribeNow { id: Some(7) },
+            Request::TranscribeFile { path: "/tmp/a b.opus".into(), language: Some("de".into()), model: Some("tiny".into()), keep: true },
+            Request::TranscribeFile { path: "/tmp/a.wav".into(), language: None, model: None, keep: false },
             Request::Retranscribe { id: 7, params: json!({"beam_size": 1}) },
             Request::Transcripts { id: 7 },
             Request::CaptureHotkey { timeout_secs: 15 },
@@ -1103,6 +1124,10 @@ mod tests {
             Response::Done,
             Response::Recordings(json!([{"id": 1, "kind": "snippet"}])),
             Response::Transcripts(json!([])),
+            Response::Transcription {
+                text: "hello".into(), language: "en".into(), model: "tiny".into(),
+                segments: vec![crate::asr_proto::Segment::new(0, 750, "hello")],
+            },
             Response::Hotkey("ctrl+a".into()),
             Response::Level(0.25),
             Response::MicTest(MicTestResult { stats: stats.clone(), text: Some("hallo".into()), error: None }),
