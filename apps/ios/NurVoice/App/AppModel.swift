@@ -90,8 +90,6 @@ final class AppModel {
     /// False when the settings file exists but could not be read (phone
     /// not unlocked since boot): then nothing is written back over it.
     @ObservationIgnored private var settingsReadable = true
-    /// The settings file still carried the push handle (an older build).
-    @ObservationIgnored private var pushSecretsFromFile = false
     @ObservationIgnored private(set) var transfers: TransferService!
     @ObservationIgnored private(set) var network: NetworkWatcher!
     let recorder: RecordingController
@@ -148,9 +146,7 @@ final class AppModel {
         watch = WatchReceiver(inbox: AppGroup.inboxDirectory,
                               received: AppGroup.stateDirectory.appendingPathComponent(ReceivedTakes.fileName))
         if let s = settingsStore.load() {
-            let (mine, fromFile) = Self.withPushSecrets(s)
-            settings = mine.mitStandardServer()
-            pushSecretsFromFile = fromFile
+            settings = s.mitStandardServer()
             Clock.style = settings.clock
         } else {
             settingsReadable = false
@@ -171,6 +167,8 @@ final class AppModel {
             await AppModel.shared.pushZumPC(handle: handle, gateway: gateway)
         }
         push.onStand = { AppModel.shared.pushStand = $0 }
+        push.activeNode = { AppModel.shared.nodes.first(where: \.active)?.device }
+        push.pairedGateways = { AppModel.shared.nodes.compactMap(\.connectUrl) }
         recorder.settings = { AppModel.shared.settings }
         recorder.onQueued = { rec, urgent in AppModel.shared.recordingQueued(rec, urgent: urgent) }
         lock.enabled = { AppModel.shared.settings.appLock }
@@ -252,13 +250,8 @@ final class AppModel {
         #endif
         if !settingsReadable, let s = settingsStore.load() {
             settingsReadable = true
-            // the assignment saves the file, now without the handle
-            settings = Self.withPushSecrets(s).0.mitStandardServer()
-        } else if pushSecretsFromFile, settingsReadable {
-            // rewrite the file without the handle an older build kept in it
-            try? settingsStore.save(settings)
+            settings = s.mitStandardServer()
         }
-        pushSecretsFromFile = false
         do {
             box.set(try CoreHost.open(dataDir: AppGroup.coreDirectory, settings: settings, secrets: secrets))
         } catch {
@@ -279,6 +272,7 @@ final class AppModel {
         // the result card of the last run, if its recording is still there
         if let core { recorder.stelleErgebnisWiederHer { Self.recordingIsValid($0, in: core) } }
         reloadAll()
+        if settingsReadable { Task { await push.resume() } }
         observeRecorder()
         Task {
             await recorder.recoverPending()
@@ -693,16 +687,21 @@ final class AppModel {
     }
 
     /// Hands the push handle to the active PC and keeps how it answered.
-    private func pushZumPC(handle: String?, gateway: String?) async {
-        guard let core else { return }
+    private func pushZumPC(handle: String?, gateway: String?) async -> Bool {
+        guard let core else { return false }
+        func stillActive() -> Bool {
+            handle != nil && settings.pushActive && settings.currentPushHandle == handle
+        }
         do {
             try await core.setPushHandle(handle: handle, gateway: gateway)
-            if handle != nil { pushStand = .angemeldet }
+            if stillActive() { pushStand = .angemeldet }
+            return true
         } catch MobileError.Http(let status, let message) where (400..<500).contains(status) && status != 401 {
-            pushStand = .abgelehnt(message)
+            if stillActive() { pushStand = .abgelehnt(message) }
         } catch {
-            pushStand = .pcOffen
+            if stillActive() { pushStand = .pcOffen }
         }
+        return false
     }
 
     func transcribe(_ recording: String, urgent: Bool) {
@@ -769,21 +768,6 @@ final class AppModel {
         }
         if route == nil { await connect() }
         try await core.sendToClipboard(text: text)
-    }
-
-    /// The settings with the push handle from the keychain; one still in
-    /// the file (older builds) moves there first. The flag says the file
-    /// has to be written again without it.
-    private static func withPushSecrets(_ loaded: AppSettings) -> (AppSettings, Bool) {
-        var s = loaded
-        var fromFile = false
-        if s.pushHandle != nil {
-            fromFile = PushSecrets.save(handle: s.pushHandle, token: s.pushToken)
-        } else if let kept = PushSecrets.load() {
-            s.pushHandle = kept.handle
-            s.pushToken = kept.token
-        }
-        return (s, fromFile)
     }
 
     // MARK: - Pairing
@@ -963,10 +947,9 @@ final class AppModel {
 
     private func settingsChanged(from old: AppSettings) {
         Clock.style = settings.clock
-        if old.pushHandle != settings.pushHandle || old.pushToken != settings.pushToken {
-            PushSecrets.save(handle: settings.pushHandle, token: settings.pushToken)
-        }
-        if settingsReadable {
+        // Keep a legacy settings file intact until PushSecrets has durably
+        // moved its unscoped handle into the keychain for cleanup.
+        if settingsReadable && (settings.pushHandle == nil || settings.pushGateway != nil) {
             do {
                 try settingsStore.save(settings)
             } catch {
@@ -990,7 +973,7 @@ final class AppModel {
         } else {
             try? CoreHost.applyLive(settings, to: core)
         }
-        if old.pushActive != settings.pushActive || old.effectiveConnectURL != settings.effectiveConnectURL {
+        if old.pushViaConnect != settings.pushViaConnect || old.effectiveConnectURL != settings.effectiveConnectURL {
             if settings.pushActive {
                 // Connect's alerts need the permission; silent pushes do not
                 Task {

@@ -101,7 +101,11 @@ impl PushService {
             topic: req.topic,
         };
         let handle = self.store.register(&reg, req.previous.as_ref(), attested)?;
-        tracing::info!(handle = log_tag(&handle_key(&handle)), "registered");
+        tracing::info!(
+            handle = log_tag(&handle_key(&handle)),
+            attested,
+            "registered"
+        );
         Ok(PushRegistered {
             handle,
             limit_per_hour: self.limit_per_hour,
@@ -221,6 +225,44 @@ impl PushService {
         }
     }
 
+    /// Old clients kept a handle but not its issuer. Only its gateway knows
+    /// the second half of SHA-256(handle); the first half locates the row.
+    /// A database key alone must not authorize deletion: check the preimage.
+    pub(crate) fn unregister_legacy(&self, sealed: &str) -> HttpResult<String> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use ring::{aead, hmac};
+
+        let packet = STANDARD.decode(sealed).map_err(|_| handle_not_found())?;
+        if packet.len() != 16 + 12 + crate::store::HANDLE_LEN + 16 {
+            return Err(handle_not_found().into());
+        }
+        let prefix = packet[..16].try_into().unwrap();
+        // Also authenticate unknown prefixes so a miss doesn't skip AES-GCM.
+        let found = self.store.legacy_key(prefix)?;
+        let key = found.unwrap_or_default();
+        let cipher = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_128_GCM, &key[16..]).expect("16-byte key"),
+        );
+        let mut ciphertext = packet[28..].to_vec();
+        let plaintext = cipher
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(packet[16..28].try_into().unwrap()),
+                aead::Aad::from(b"NurVoice legacy unregister v1"),
+                &mut ciphertext,
+            )
+            .ok()
+            .filter(|_| found.is_some())
+            .ok_or_else(handle_not_found)?;
+        let handle =
+            PushHandle(String::from_utf8(plaintext.to_vec()).map_err(|_| handle_not_found())?);
+        if !valid_handle(&handle) || handle_key(&handle) != key || !self.store.remove(&key)? {
+            return Err(handle_not_found().into());
+        }
+        let receipt = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), &packet);
+        Ok(STANDARD.encode(receipt.as_ref()))
+    }
+
     fn known_key(&self, handle: &PushHandle) -> HttpResult<HandleKey> {
         if valid_handle(handle) {
             Ok(handle_key(handle))
@@ -261,6 +303,51 @@ pub fn valid_topic(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_attestation_modes() {
+        use crate::apns::DisabledSender;
+        use crate::attest::AppAttest;
+        use crate::attest::testkit::{FakeApple, Options};
+
+        let apple = FakeApple::new();
+        let options = Options::default();
+        let verifier =
+            AppAttest::new(apple.root_pem.as_bytes(), &[options.app_id.into()], false).unwrap();
+        let mut push = PushService::new(
+            &PushConfig::default(),
+            Store::open_in_memory().unwrap(),
+            Box::new(DisabledSender),
+            AttestMode::Log,
+            Some(Box::new(verifier)),
+            10,
+        );
+        let ip = IpKey::from(std::net::IpAddr::from([127, 0, 0, 1]));
+        let token = "cd".repeat(32);
+        let topic = "app.example.voice";
+        let proof = apple.attest(&token, topic, &options);
+        let body = |token: &str, proof: Option<&str>| {
+            Bytes::from(
+                serde_json::json!({
+                    "platform": "apns", "channel": "device", "token": token,
+                    "topic": topic, "attestation": proof,
+                })
+                .to_string(),
+            )
+        };
+        let valid = body(&token.to_uppercase(), Some(&proof));
+        let missing = body(&token, None);
+        let wrong = body(&"ab".repeat(32), Some(&proof));
+        push.register(ip, &missing).unwrap();
+        assert!(push.check_attestation(Some(&proof), &token, topic).unwrap());
+        push.register(ip, &valid).unwrap();
+        push.attest_mode = AttestMode::Require;
+        for rejected in [missing, wrong] {
+            let error = push.register(ip, &rejected).unwrap_err();
+            assert_eq!(error.0.code, ErrorCode::Forbidden);
+        }
+        push.register(ip, &valid).unwrap();
+    }
 
     #[test]
     fn tokens() {
