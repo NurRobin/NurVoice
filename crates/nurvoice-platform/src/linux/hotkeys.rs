@@ -313,8 +313,10 @@ fn run_device(path: &Path, tx: &Sender<HotkeyEvent>, filter: &Filter, bindings: 
                             frame.push(ev);
                         }
                     }
-                    // LED-Ereignisse des gegriffenen Geräts sind Echos der Spiegel-Tastatur.
-                    // Sie zurückzuschreiben würde die Rückkopplungsschleife schließen.
+                    // LED events on the grabbed device are the echo of what we just sent
+                    // down from the mirror; passing them up again closes a loop that
+                    // floods the keyboard with LED reports when the grabbed device is
+                    // itself a remapper's virtual keyboard that forwards LEDs to the real one
                     _ if !forward_grabbed_event(ev) => {}
                     // A dropped key leaves its MSC_SCAN orphaned in the frame; harmless.
                     _ => frame.push(ev),
@@ -332,7 +334,7 @@ fn run_device(path: &Path, tx: &Sender<HotkeyEvent>, filter: &Filter, bindings: 
     result
 }
 
-/// Leitet nur geänderte LED-Zustände der Spiegel-Tastatur an das gegriffene Gerät weiter.
+/// Passes only the mirror's LED states that changed down to the grabbed device.
 #[derive(Default)]
 struct LedForwarder {
     last_state: HashMap<u16, i32>,
@@ -350,8 +352,8 @@ impl LedForwarder {
     }
 }
 
-/// Das gegriffene Gerät meldet gesetzte LEDs zurück. Diese Echos dürfen nicht
-/// erneut an die Spiegel-Tastatur gehen.
+/// The grabbed device reports the LEDs we set; those echoes must never go
+/// up to the mirror again.
 fn forward_grabbed_event(event: InputEvent) -> bool {
     event.event_type() != EventType::LED
 }
@@ -579,8 +581,8 @@ mod tests {
             let forwarded = forwarder.changed(&[mirror_event]);
             writes += forwarded.len();
 
-            // Jeder Schreibvorgang kann vom gegriffenen Gerät zurückgemeldet werden.
-            // Das Echo darf aber kein weiteres Ereignis für den Spiegel auslösen.
+            // every write may come back from the grabbed device as an echo;
+            // that echo must not produce another event for the mirror
             assert!(forwarded.into_iter().all(|event| !forward_grabbed_event(event)));
         }
 
