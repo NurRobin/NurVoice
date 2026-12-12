@@ -51,6 +51,15 @@ own = false
 # asr = "/usr/lib/nurvoice/nurvoice-asr-cpu"
 model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
 gpu = false
+# "never" (default) starts immediately. With gpu = true, "idle" waits for
+# a quiet minute (< 50% load) and checks free memory. Linux/NVIDIA keeps
+# a rolling history; Windows measures the selected adapter while queued.
+# Set the limit below the card's capacity. An impossible limit or a failed
+# probe returns an error instead of leaving the upload waiting indefinitely.
+# Background jobs run at low CPU and I/O priority on Linux and Windows.
+# This does not lower GPU priority on consumer NVIDIA cards.
+gpu_wait = "never"
+gpu_min_free_vram_mb = 2560
 # The model leaves memory this long after the last job.
 unload_after_secs = 120
 # For m4a, mp3, webm and video uploads; "" if there is no ffmpeg.

@@ -19,6 +19,7 @@ opus = ["worker", "nurvoice-base/opus", "dep:tempfile"]
 apns = ["nurvoice-node/apns"]
 
 [dependencies]
+nurvoice-gpu = { path = "../nurvoice-gpu" }
 nurvoice-proto = { path = "../nurvoice-proto" }
 nurvoice-node = { path = "../nurvoice-node" }
 nurvoice-net = { path = "../nurvoice-net" }

@@ -163,6 +163,10 @@ Key presses are passed on and never stored; the service lets go of the keyboards
 
 **Graphics cards.** With NVIDIA, a CUDA build runs Whisper faster (CUDA 13). The ONNX models stay on the processor unless a self-test finds the graphics card faster (needs cuDNN 9: `NURVOICE_ONNX_GPU=1 scripts/install.sh`). A model needs 0.5 to 3 GB of disk and memory.
 
+**Queue.** With `gpu_wait = "idle"`, long memos and phone uploads wait for a quiet minute (GPU load below 50%, at least 2560 MiB free now). On Linux with NVIDIA, NurVoice keeps a rolling history in memory. When transcription uses the GPU, it reads the driver buffer every few seconds even with an empty queue. After startup or a gap, it waits only for the missing time. Windows starts measuring the selected adapter when a job arrives.
+
+The default in `config.toml` is `gpu_wait = "idle"` before the first section. The server still starts immediately by default (`gpu_wait = "never"` under `[worker]`). `never` also skips the memory check. With `idle`, adjust `gpu_min_free_vram_mb` to fit your card. On Linux and Windows, background jobs run at low CPU and I/O priority, dictations at normal priority. This does not lower GPU priority on consumer NVIDIA cards.
+
 </details>
 
 <details>

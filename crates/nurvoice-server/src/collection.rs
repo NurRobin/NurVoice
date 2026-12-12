@@ -197,6 +197,7 @@ mod tests {
     fn job(id: JobId, client: Option<ClientInfo>, recording: Option<Uid>) -> TranscribeJob {
         TranscribeJob {
             id,
+            batch: 1,
             class: JobClass::Own,
             request: TranscriptionRequest {
                 archive: recording.is_none(),

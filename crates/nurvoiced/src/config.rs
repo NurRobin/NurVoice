@@ -61,8 +61,9 @@ pub struct Config {
     pub threads: u32,
     /// Unload Whisper after this many seconds without a job (frees VRAM).
     pub unload_after_secs: u64,
-    /// Queued recordings wait until GPU utilisation stayed below this percentage
-    /// (a running game, not the desktop) and at least `gpu_min_free_vram_mb` were free...
+    /// Skip the GPU check entirely with "never".
+    pub gpu_wait: nurvoice_gpu::GpuWait,
+    /// Queued recordings wait until GPU utilisation stayed below this percentage...
     pub gpu_idle_threshold_pct: u32,
     /// ...for this many minutes.
     pub gpu_idle_minutes: f64,
@@ -311,6 +312,7 @@ pub struct PeerSettings {
 impl Default for Config {
     fn default() -> Self {
         let models = nurvoice_base::paths::models_dir();
+        let gpu = nurvoice_gpu::Policy::default();
         Self {
             model: nurvoice_base::paths::default_model(),
             engine: None,
@@ -324,10 +326,11 @@ impl Default for Config {
             beam_size: 5,
             threads: 0,
             unload_after_secs: 120,
-            gpu_idle_threshold_pct: 50,
-            gpu_idle_minutes: 1.0,
-            gpu_min_free_vram_mb: 2560,
-            gpu_poll_secs: 10,
+            gpu_wait: Default::default(),
+            gpu_idle_threshold_pct: gpu.threshold,
+            gpu_idle_minutes: gpu.window.as_secs_f64() / 60.0,
+            gpu_min_free_vram_mb: gpu.min_free_mb,
+            gpu_poll_secs: gpu.poll.as_secs(),
             memo_now_max_secs: 180,
             min_snippet_ms: 300,
             notify: true,
@@ -419,6 +422,16 @@ impl Config {
         })
     }
 
+    pub fn gpu_policy(&self) -> nurvoice_gpu::Policy {
+        use std::time::Duration;
+        nurvoice_gpu::Policy {
+            threshold: self.gpu_idle_threshold_pct,
+            min_free_mb: self.gpu_min_free_vram_mb,
+            window: Duration::try_from_secs_f64(self.gpu_idle_minutes.max(0.0) * 60.0).unwrap_or_default(),
+            poll: Duration::from_secs(self.gpu_poll_secs.clamp(1, 30)),
+        }
+    }
+
     pub fn asr_child(&self) -> crate::asr_process::ChildSpec {
         use crate::asr_process::Accel;
         crate::asr_process::ChildSpec {
@@ -493,6 +506,14 @@ mod tests {
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn gpu_wait_defaults_to_idle_and_rejects_typos() {
+        use nurvoice_gpu::GpuWait;
+        assert_eq!(parse("").gpu_wait, GpuWait::Idle);
+        assert_eq!(parse("gpu_wait = \"never\"").gpu_wait, GpuWait::Never);
+        assert!(toml::from_str::<Config>("gpu_wait = \"sometimes\"").is_err());
     }
 
     #[test]

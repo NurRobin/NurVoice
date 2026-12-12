@@ -102,6 +102,7 @@ struct State {
     /// The daemon reports a hotkey dictation outside the queue.
     dictation_hold: bool,
     seq: u64,
+    batch: u64,
     /// Final jobs in the order they ended, for pruning.
     finished: VecDeque<JobId>,
 }
@@ -235,6 +236,9 @@ impl Queue {
             }
             st.seq += 1;
             let seq = st.seq;
+            if st.running == 0 && st.pending.is_empty() {
+                st.batch = seq;
+            }
             let source = sub
                 .request
                 .source
@@ -249,6 +253,7 @@ impl Queue {
                 class: sub.class,
                 position: None,
                 progress: None,
+                gpu_wait_reason: None,
                 created_ms: now_ms(),
                 started_ms: None,
                 finished_ms: None,
@@ -262,6 +267,7 @@ impl Queue {
             };
             let work = TranscribeJob {
                 id,
+                batch: st.batch,
                 class: sub.class,
                 request: TranscriptionRequest {
                     job_id: Some(id),
@@ -529,7 +535,12 @@ impl Queue {
                 j.retry_after_s = Some(self.poll_hint_s);
             }
             JobState::Running => {
-                j.progress = e.work.as_ref().and_then(|w| w.progress.get());
+                if let Some(w) = &e.work {
+                    j.progress = w.progress.get();
+                    if own && e.client.as_ref().is_none_or(|c| c.own) {
+                        j.gpu_wait_reason = w.progress.gpu_wait_reason();
+                    }
+                }
                 j.retry_after_s = Some(self.poll_hint_s);
             }
             _ => {}
@@ -676,6 +687,7 @@ impl Queue {
                 e.job.state = JobState::Queued;
                 e.job.started_ms = None;
                 work.progress.set(0.0);
+                work.progress.set_gpu_wait(None);
                 work.progress.mark(Reason::Retry);
                 work.progress.mark(Reason::Queued);
                 e.job.timeline = work.progress.timeline();

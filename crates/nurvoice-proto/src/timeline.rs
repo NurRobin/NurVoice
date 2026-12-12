@@ -127,6 +127,13 @@ impl Station {
             phone: false,
         }
     }
+    pub fn gpu_wait(busy_pct: Option<u32>, window: std::time::Duration) -> Self {
+        let mut event = Self::now(Reason::WaitingGpu);
+        event.gpu_pct = busy_pct.map(|pct| pct.min(100) as u8);
+        event.window_s = Some(window.as_secs_f64().ceil() as u32);
+        event
+    }
+
     pub fn now(reason: Reason) -> Self {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nurvoice-base", "crates/nurvoice-platform", "crates/nurvoice-asr", "crates/nurvoice-ipc", "crates/nurvoice-ai", "crates/nurvoiced", "crates/nurvoice-models", "crates/nurvoice-ui", "crates/nurvoice-diar", "crates/nurvoice-proto", "crates/nurvoice-bridge", "crates/nurvoice-sync", "crates/nurvoice-net", "crates/nurvoice-node", "crates/nurvoice-connect", "crates/nurvoice-server", "crates/nurvoice-mobile"]
+members = ["crates/nurvoice-base", "crates/nurvoice-platform", "crates/nurvoice-gpu", "crates/nurvoice-asr", "crates/nurvoice-ipc", "crates/nurvoice-ai", "crates/nurvoiced", "crates/nurvoice-models", "crates/nurvoice-ui", "crates/nurvoice-diar", "crates/nurvoice-proto", "crates/nurvoice-bridge", "crates/nurvoice-sync", "crates/nurvoice-net", "crates/nurvoice-node", "crates/nurvoice-connect", "crates/nurvoice-server", "crates/nurvoice-mobile"]
 exclude = ["spikes"]
 
 [workspace.package]

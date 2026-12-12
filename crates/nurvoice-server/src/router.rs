@@ -267,13 +267,13 @@ struct RJob {
 impl RJob {
     fn view(&self) -> Job {
         let mut job = self.job.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if self.sender.foreign { job.timeline = Default::default(); }
+        if self.sender.foreign { job.timeline = Default::default(); job.gpu_wait_reason = None; }
         job
     }
 
     fn for_caller(&self, caller: &Caller) -> Job {
         let mut job = self.view();
-        if !caller.own() { job.timeline = Default::default(); }
+        if !caller.own() { job.timeline = Default::default(); job.gpu_wait_reason = None; }
         job
     }
 
@@ -308,6 +308,7 @@ impl RJob {
             }
             j.state = state;
             j.finished_ms = Some(nurvoice_sync::now_ms());
+            j.gpu_wait_reason = None;
             j.position = None;
             j.retry_after_s = None;
             if state == JobState::Done {
@@ -910,6 +911,7 @@ impl Router {
                     j.state = nj.state;
                     j.position = nj.position;
                     j.progress = nj.progress;
+                    j.gpu_wait_reason = nj.gpu_wait_reason;
                     if nj.state == JobState::Running && j.started_ms.is_none() {
                         j.started_ms = nj.started_ms.or(Some(nurvoice_sync::now_ms()));
                     }
@@ -989,6 +991,7 @@ impl Router {
                     log::info!("job {id} on {}", self.name(pl.pick));
                     job.update(|j| {
                         j.node = pl.node;
+                        j.gpu_wait_reason = None;
                         j.state = JobState::Queued;
                     });
                     match self.follow(&job, id, &pl).await {
@@ -1070,6 +1073,7 @@ impl Router {
             class: JobClass::for_request(req.priority, caller.own()),
             position: None,
             progress: None,
+            gpu_wait_reason: None,
             created_ms: nurvoice_sync::now_ms(),
             started_ms: None,
             finished_ms: None,
@@ -1526,7 +1530,7 @@ async fn get_job(
         .min(MAX_WAIT_SECS);
     let j = r.visible(&id, &caller)?;
     let mut job = r.wait(&j, Some(Duration::from_secs(wait.into()))).await;
-    if !caller.own() { job.timeline = Default::default(); }
+    if !caller.own() { job.timeline = Default::default(); job.gpu_wait_reason = None; }
     let retry = job.retry_after_s;
     let mut resp = Json(job).into_response();
     if let Some(s) = retry {

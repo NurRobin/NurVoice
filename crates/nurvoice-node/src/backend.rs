@@ -107,11 +107,12 @@ impl CancelToken {
 /// Where an engine reports how far it is (0.0..=1.0); shown as
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
-pub struct Progress(
-    Arc<AtomicU32>,
-    Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
-    Option<JobId>,
-);
+pub struct Progress {
+    timeline: Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
+    job: Option<JobId>,
+    fraction: Arc<AtomicU32>,
+    gpu_wait: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl Default for Progress {
     fn default() -> Self {
@@ -123,22 +124,24 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self(
-            Arc::new(AtomicU32::new(Self::UNSET)),
-            Default::default(),
-            None,
-        )
+        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default(), timeline: Arc::default(), job: None }
+    }
+    pub fn set_gpu_wait(&self, reason: Option<String>) {
+        *self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+    }
+    pub fn gpu_wait_reason(&self) -> Option<String> {
+        self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn for_job(id: JobId) -> Self {
         let mut progress = Self::new();
-        progress.2 = Some(id);
+        progress.job = Some(id);
         progress
     }
     pub fn timeline(&self) -> nurvoice_proto::timeline::Timeline {
-        self.1.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.timeline.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn station(&self, station: nurvoice_proto::timeline::Station) {
-        let mut timeline = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let mut timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
         let refresh = station.reason == nurvoice_proto::timeline::Reason::WaitingGpu
             && timeline
                 .events()
@@ -146,7 +149,7 @@ impl Progress {
                 .is_some_and(|last| last.reason == station.reason);
         timeline.push(station);
         drop(timeline);
-        if !refresh && let Some(id) = self.2 {
+        if !refresh && let Some(id) = self.job {
             log::info!(
                 "timeline job={id} station={station} at_ms={}",
                 station.at_ms
@@ -157,14 +160,14 @@ impl Progress {
         self.station(nurvoice_proto::timeline::Station::now(reason));
     }
     pub(crate) fn resume(&self, previous: nurvoice_proto::timeline::Timeline) {
-        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+        *self.timeline.lock().unwrap_or_else(|e| e.into_inner()) = previous;
     }
     pub fn set(&self, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
-        self.0.store(f.to_bits(), Ordering::Relaxed);
+        self.fraction.store(f.to_bits(), Ordering::Relaxed);
     }
     pub fn get(&self) -> Option<f32> {
-        match self.0.load(Ordering::Relaxed) {
+        match self.fraction.load(Ordering::Relaxed) {
             Self::UNSET => None,
             bits => Some(f32::from_bits(bits)),
         }
@@ -176,6 +179,9 @@ impl Progress {
 pub struct TranscribeJob {
     pub id: JobId,
     pub class: JobClass,
+    /// A new sequence starts when a submission finds the queue empty.
+    /// Internal only: clients cannot opt themselves into an admitted batch.
+    pub batch: u64,
     pub request: TranscriptionRequest,
     pub audio: Audio,
     /// `request.source`, or the client id when the request named none; a
