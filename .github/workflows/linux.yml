@@ -42,7 +42,7 @@ jobs:
 
   licenses:
     # every crate's license is allowed by deny.toml (all combine with
-    # GPL-3.0-or-later) and THIRD-PARTY-LICENSES.md plus the app's list are current
+    # AGPL-3.0-or-later) and THIRD-PARTY-LICENSES.md plus the app's list are current
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
