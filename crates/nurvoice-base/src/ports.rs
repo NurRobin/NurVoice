@@ -213,16 +213,37 @@ pub trait Notifier: Send {
     fn notify(&self, summary: &str, body: &str);
 }
 
+/// Evidence available only when deciding whether to start a queued job.
+#[derive(Debug)]
+pub enum GpuReading {
+    Unmetered,
+    /// A current reading, but no driver history. Observe from now on.
+    Current(GpuSample),
+    /// Utilization samples from the driver, each with its age.
+    History(GpuSample, Vec<(std::time::Duration, u32)>),
+    /// A rate counter needs two collections, without blocking the control loop.
+    Priming,
+    /// A counter baseline expired. Unlike ordinary priming this breaks continuity.
+    Stale,
+    /// Only this interval was actually measured by the rate counter.
+    Counter(GpuSample, std::time::Duration),
+}
+
 pub trait GpuProbe: Send {
     /// Current load. `Ok(None)` where nothing can be measured: the queue treats
     /// the GPU as free. An error counts as busy.
     fn sample(&mut self) -> Result<Option<GpuSample>>;
-    /// Name and memory of the GPU. `&mut` because backends connect lazily, so
-    /// an idle daemon never touches the driver.
+    /// Keep a bounded look-back only for ASR that actually uses the GPU.
+    fn start_history(&mut self, _window: std::time::Duration) {}
+    /// If background sampling stops, queue polls must still overlap the driver buffer.
+    fn poll_limit(&self) -> Option<std::time::Duration> { None }
+    fn queue_sample(&mut self) -> Result<GpuReading> {
+        Ok(self.sample()?.map_or(GpuReading::Unmetered, GpuReading::Current))
+    }
+    /// Name and memory of the GPU. Backends connect lazily.
     fn info(&mut self) -> Option<GpuInfo>;
-    /// Lets go of the driver connection until the next call; the daemon
-    /// calls it whenever no queue poll is due, so an idle daemon does not
-    /// keep the driver library and its memory loaded.
+    /// Release the queue connection when no poll is due. A rolling history
+    /// sampler has its own connection and lifetime.
     fn release(&mut self) {}
 }
 

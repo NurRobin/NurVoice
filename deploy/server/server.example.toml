@@ -45,12 +45,43 @@ admin = true
 client = "n8n"
 token_sha256 = "2222222222222222222222222222222222222222222222222222222222222222"
 own = false
+# Limits of one client, all optional. They hold in this server's own queue
+# (role worker), not for jobs a router hands to other nodes.
+# max_active_jobs = 2              # queued or running at once
+# max_upload_mb = 50
+# max_audio_minutes_per_day = 60   # per day (UTC)
+# keep_finished_secs = 900         # its results are forgotten after this
+
+# Testers: guests with a token of their own each, added and revoked while
+# the server runs. Only for a server whose one role is worker: a tester is
+# an own client, and has nothing but its transcriptions to reach there.
+#   nurvoice-server --config server.toml tester add alex --qr alex.png
+#   nurvoice-server --config server.toml tester revoke alex
+#   nurvoice-server --config server.toml tester list
+# `add` prints the pairing ticket once; the table (testers.toml in
+# data_dir, or `file`) keeps only the hash of each token. The limits here
+# hold for every tester; these are the defaults.
+# [testers]
+# file = "/var/lib/nurvoice-server/testers.toml"
+# max_active_jobs = 2
+# max_upload_mb = 50
+# max_audio_minutes_per_day = 60
+# keep_finished_secs = 900
 
 [worker]
 # Default: nurvoice-asr-cuda, -vulkan, -cpu next to nurvoice-server.
 # asr = "/usr/lib/nurvoice/nurvoice-asr-cpu"
 model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
 gpu = false
+# "never" (default) starts immediately. With gpu = true, "idle" waits for
+# a quiet minute (< 50% load) and checks free memory. Linux/NVIDIA keeps
+# a rolling history; Windows measures the selected adapter while queued.
+# Set the limit below the card's capacity. An impossible limit or a failed
+# probe returns an error instead of leaving the upload waiting indefinitely.
+# Background jobs run at low CPU and I/O priority on Linux and Windows.
+# This does not lower GPU priority on consumer NVIDIA cards.
+gpu_wait = "never"
+gpu_min_free_vram_mb = 2560
 # The model leaves memory this long after the last job.
 unload_after_secs = 120
 # For m4a, mp3, webm and video uploads; "" if there is no ffmpeg.

@@ -10,6 +10,8 @@
 #   docker compose up -d
 #   docker compose run --rm server --config /etc/nurvoice-server/server.toml --ticket review
 #
+# Testers with a token and limits of their own: ./tester.sh, see README.md.
+#
 # The image: docker build -f deploy/server/Dockerfile --build-arg ASR=cuda
 #   -t nurvoice-server:cuda .   (from the repository root)
 # The host needs the NVIDIA driver and nvidia-container-toolkit.

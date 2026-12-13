@@ -33,6 +33,7 @@ pub mod push;
 mod queue;
 pub mod replica;
 mod server;
+pub mod usage;
 
 #[cfg(feature = "apns")]
 pub mod apns;
@@ -44,12 +45,12 @@ pub mod replica_sync;
 pub mod tls;
 
 pub use auth::{
-    Caller, ClientInfo, LocalAccess, Owner, Peer, StaticTokens, TokenStore, authenticate,
-    authenticate_with, restrict_request,
+    Caller, ClientInfo, ClientLimits, LocalAccess, Owner, Peer, StaticTokens, TokenStore,
+    authenticate, authenticate_with, restrict_request,
 };
 pub use backend::{
     ArchiveHook, ArchiveItem, Audio, BackendStatus, BoxFuture, CancelToken, Progress,
-    TranscribeJob, Transcriber,
+    RecordingForgetter, TranscribeJob, Transcriber,
 };
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
@@ -58,6 +59,7 @@ pub use push::PushBook;
 pub use queue::{QueueStats, Submission};
 pub use replica::{BlobStat, BlobStore, MemoryBlobs, SyncCaller, SyncStore};
 pub use server::{Node, NodeBuilder, StreamListener};
+pub use usage::AudioUsage;
 
 #[cfg(feature = "net")]
 pub use net::NetHandler;

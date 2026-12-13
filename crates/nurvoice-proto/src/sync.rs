@@ -505,6 +505,16 @@ impl VersionVector {
 
 // --- sync exchange ----------------------------------------------------------
 
+/// A one-way diagnostics snapshot, never part of an op or a sync reply.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct PhoneTimeline {
+    pub recording: Uid,
+    pub events: crate::timeline::Timeline,
+    pub offset_ms: i64,
+}
+
+pub const TIMELINE_BATCH: usize = 16;
+
 /// Body of `POST /v1/sync`. A round:
 /// 1. The client sends its vector (`have`) and, if it knows the server's
 ///    vector from an earlier round, the ops the server lacks.
@@ -515,6 +525,8 @@ impl VersionVector {
 ///    the ops, and repeats while `more` or while it has ops the server lacks.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct SyncRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<PhoneTimeline>,
     pub device: DeviceId,
     pub have: VersionVector,
     #[serde(default)]
@@ -550,6 +562,10 @@ pub struct OpTip {
 /// Answer of `POST /v1/sync`.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct SyncResponse {
+    /// Only a paired, own-device desktop sync accepts phone diagnostics.
+    /// Its clock lets the phone align its snapshot on the same connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_clock_ms: Option<u64>,
     pub device: DeviceId,
     /// The server's vector after applying the request's ops.
     pub have: VersionVector,

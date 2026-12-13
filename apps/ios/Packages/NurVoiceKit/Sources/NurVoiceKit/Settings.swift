@@ -68,6 +68,13 @@ public struct AppSettings: Codable, Sendable, Equatable {
     /// registration); read from an older file once and moved to the keychain.
     public var pushHandle: String?
     public var pushToken: String?
+    public var pushGateway: String?
+
+    /// A handle is a bearer credential. Never send it to a different gateway.
+    public var currentPushHandle: String? {
+        guard let pushGateway, pushGateway == effectiveConnectURL else { return nil }
+        return pushHandle
+    }
 
     enum CodingKeys: String, CodingKey {
         case connectURL, pushViaConnect, relay, customRelayURL

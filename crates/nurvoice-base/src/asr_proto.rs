@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+/// Only background children lower CPU and I/O priority before model load.
+pub const BACKGROUND_ENV: &str = "NURVOICE_ASR_BACKGROUND";
+
 /// Parameters of one transcription run. Stored with every transcript version so a
 /// re-transcription can be compared with the original.
 #[derive(Debug, Clone, Serialize, Deserialize)]

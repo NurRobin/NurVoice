@@ -3,8 +3,10 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use nurvoice_node::ClientLimits;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -51,6 +53,8 @@ pub struct Config {
     pub listen: Listen,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+    #[serde(default)]
+    pub testers: TestersSection,
     pub worker: Option<WorkerSection>,
     #[serde(default)]
     pub router: RouterSection,
@@ -186,6 +190,115 @@ pub struct TokenConfig {
     /// May remove devices from the swarm.
     #[serde(default)]
     pub admin: bool,
+    /// Limits of this client in the worker's queue; unset: none of its
+    /// own. Jobs queued or running at once (and uploads in flight).
+    pub max_active_jobs: Option<usize>,
+    /// Largest upload.
+    pub max_upload_mb: Option<usize>,
+    /// Audio per day (UTC).
+    pub max_audio_minutes_per_day: Option<u64>,
+    /// Its finished jobs are forgotten this long after their end.
+    pub keep_finished_secs: Option<u64>,
+}
+
+impl TokenConfig {
+    pub fn limits(&self) -> ClientLimits {
+        ClientLimits {
+            max_active_jobs: self.max_active_jobs,
+            max_upload_bytes: self.max_upload_mb.map(|m| m << 20),
+            max_audio_secs_per_day: self.max_audio_minutes_per_day.map(|m| m * 60),
+            keep_finished: self.keep_finished_secs.map(Duration::from_secs),
+            no_urgent: false,
+        }
+    }
+}
+
+/// `[testers]`: guests of this node. Each has a token of its own, added and
+/// revoked with `nurvoice-server tester add|revoke <name>`; the table those
+/// commands write (names and token hashes) is `file`. All testers share
+/// the limits set here. A tester is an own client, so its app gets pushes;
+/// what keeps it in bounds are these limits, and that a server takes
+/// testers only when the worker role is its one role: there is no archive,
+/// cache or other node an own client could reach.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestersSection {
+    /// Default: `testers.toml` in `data_dir`. The running server reads it
+    /// again whenever it changed.
+    pub file: Option<PathBuf>,
+    /// Jobs queued or running at once (and uploads in flight) per tester.
+    #[serde(default = "default_tester_jobs")]
+    pub max_active_jobs: usize,
+    #[serde(default = "default_tester_upload_mb")]
+    pub max_upload_mb: usize,
+    /// Audio per tester and day (UTC).
+    #[serde(default = "default_tester_minutes")]
+    pub max_audio_minutes_per_day: u64,
+    /// A tester's finished job, with its text, is forgotten this long
+    /// after its end.
+    #[serde(default = "default_tester_keep")]
+    pub keep_finished_secs: u64,
+}
+
+fn default_tester_jobs() -> usize {
+    2
+}
+fn default_tester_upload_mb() -> usize {
+    50
+}
+fn default_tester_minutes() -> u64 {
+    60
+}
+fn default_tester_keep() -> u64 {
+    900
+}
+
+impl Default for TestersSection {
+    fn default() -> Self {
+        TestersSection {
+            file: None,
+            max_active_jobs: default_tester_jobs(),
+            max_upload_mb: default_tester_upload_mb(),
+            max_audio_minutes_per_day: default_tester_minutes(),
+            keep_finished_secs: default_tester_keep(),
+        }
+    }
+}
+
+impl TestersSection {
+    pub fn limits(&self) -> ClientLimits {
+        ClientLimits {
+            max_active_jobs: Some(self.max_active_jobs),
+            max_upload_bytes: Some(self.max_upload_mb << 20),
+            max_audio_secs_per_day: Some(self.max_audio_minutes_per_day * 60),
+            keep_finished: Some(Duration::from_secs(self.keep_finished_secs)),
+            // a tester's "urgent" does not get ahead of the other clients
+            no_urgent: true,
+        }
+    }
+}
+
+/// A job is fetched after it ended (long poll, bridge): a retention below
+/// this would drop results before the app has them.
+const MIN_KEEP_FINISHED_SECS: u64 = 60;
+
+fn check_limits(who: &str, l: &ClientLimits) -> Result<()> {
+    if l.max_active_jobs == Some(0) {
+        bail!("{who}: max_active_jobs must be at least 1");
+    }
+    if l.max_upload_bytes == Some(0) {
+        bail!("{who}: max_upload_mb must be at least 1");
+    }
+    if l.max_audio_secs_per_day == Some(0) {
+        bail!("{who}: max_audio_minutes_per_day must be at least 1");
+    }
+    if l
+        .keep_finished
+        .is_some_and(|k| k.as_secs() < MIN_KEEP_FINISHED_SECS)
+    {
+        bail!("{who}: keep_finished_secs must be at least {MIN_KEEP_FINISHED_SECS}");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -198,6 +311,10 @@ pub struct WorkerSection {
     pub engine: Option<String>,
     #[serde(default)]
     pub gpu: bool,
+    #[serde(default = "default_gpu_wait")]
+    pub gpu_wait: nurvoice_gpu::GpuWait,
+    #[serde(default = "default_min_free")]
+    pub gpu_min_free_vram_mb: u64,
     #[serde(default = "default_unload")]
     pub unload_after_secs: u64,
     /// For uploads that are neither WAV nor Ogg/Opus; `""` turns it off.
@@ -215,6 +332,13 @@ pub struct WorkerSection {
     pub max_upload_mb: usize,
 }
 
+fn default_gpu_wait() -> nurvoice_gpu::GpuWait {
+    // Existing servers have always started jobs immediately.
+    nurvoice_gpu::GpuWait::Never
+}
+fn default_min_free() -> u64 {
+    nurvoice_gpu::Policy::default().min_free_mb
+}
 fn default_unload() -> u64 {
     120
 }
@@ -301,6 +425,7 @@ impl Config {
             local_without_token: true,
             listen: Listen::default(),
             tokens: Vec::new(),
+            testers: TestersSection::default(),
             worker: None,
             router: RouterSection::default(),
             cache: CacheSection::default(),
@@ -328,6 +453,14 @@ impl Config {
         self.data_dir.join("bridge.key")
     }
 
+    /// The table of `nurvoice-server tester`.
+    pub fn testers_file(&self) -> PathBuf {
+        self.testers
+            .file
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("testers.toml"))
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.roles.is_empty() {
             bail!("roles: at least one of worker, router, cache, collection");
@@ -348,6 +481,13 @@ impl Config {
                     t.client
                 );
             }
+            check_limits(&format!("client {:?}", t.client), &t.limits())?;
+        }
+        check_limits("[testers]", &self.testers.limits())?;
+        if self.has(Role::Router) && self.tokens.iter().any(|t| !t.limits().is_unlimited()) {
+            log::warn!(
+                "client limits hold in this server's own queue (role worker);                  the router does not apply them to jobs it hands to other nodes"
+            );
         }
         if let Relays::Word(w) = &self.listen.relays
             && w != "default"
@@ -378,6 +518,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_wait_preserves_existing_servers_and_rejects_typos() {
+        use nurvoice_gpu::GpuWait;
+        let parse = |extra: &str| toml::from_str::<WorkerSection>(&format!("model = \"test.bin\"\n{extra}"));
+        assert_eq!(parse("gpu = true").unwrap().gpu_wait, GpuWait::Never);
+        let idle = parse("gpu_wait = \"idle\"\ngpu_min_free_vram_mb = 512").unwrap();
+        assert_eq!(idle.gpu_wait, GpuWait::Idle);
+        assert_eq!(idle.gpu_min_free_vram_mb, 512);
+        assert_eq!(parse("gpu_wait = \"never\"").unwrap().gpu_wait, GpuWait::Never);
+        assert!(parse("gpu_wait = \"sometimes\"").is_err());
+    }
 
     #[test]
     fn example_parses() {
@@ -415,6 +567,46 @@ mod tests {
         assert!(with("127.0.0.1:7472", "0.0.0.0:7473").is_ok());
         assert!(with("127.0.0.1:7473", "192.0.2.1:7473").is_ok());
         assert!(with("127.0.0.1:0", "0.0.0.0:0").is_ok());
+    }
+
+    #[test]
+    fn client_limits_are_read_and_checked() {
+        let with = |extra: &str| {
+            let text = format!(
+                "roles = [\"cache\"]\n[[tokens]]\nclient = \"guest\"\ntoken_sha256 = \"{}\"\n{extra}\n",
+                "0".repeat(64)
+            );
+            let cfg: Config = toml::from_str(&text)?;
+            cfg.check()?;
+            anyhow::Ok(cfg)
+        };
+        let plain = with("").unwrap();
+        assert!(plain.tokens[0].limits().is_unlimited());
+        let l = with("max_active_jobs = 2\nmax_upload_mb = 30\nmax_audio_minutes_per_day = 45\nkeep_finished_secs = 600")
+            .unwrap()
+            .tokens[0]
+            .limits();
+        assert_eq!(l.max_active_jobs, Some(2));
+        assert_eq!(l.max_upload_bytes, Some(30 << 20));
+        assert_eq!(l.max_audio_secs_per_day, Some(45 * 60));
+        assert_eq!(l.keep_finished, Some(Duration::from_secs(600)));
+        assert!(with("max_active_jobs = 0").is_err());
+        assert!(with("max_upload_mb = 0").is_err());
+        assert!(with("keep_finished_secs = 5").is_err(), "gone before the app fetched it");
+        assert!(with("max_jobs = 2").is_err(), "a typo is no limit");
+
+        // testers are limited even when the section is left out
+        let t = plain.testers.limits();
+        assert_eq!(t.max_active_jobs, Some(2));
+        assert_eq!(t.max_upload_bytes, Some(50 << 20));
+        assert_eq!(t.max_audio_secs_per_day, Some(3600));
+        assert_eq!(t.keep_finished, Some(Duration::from_secs(900)));
+        assert!(t.no_urgent && !l.no_urgent);
+        assert_eq!(plain.testers_file(), plain.data_dir.join("testers.toml"));
+        let cfg = with("[testers]\nfile = \"/etc/nurvoice-server/guests.toml\"\nmax_audio_minutes_per_day = 20").unwrap();
+        assert_eq!(cfg.testers.limits().max_audio_secs_per_day, Some(1200));
+        assert_eq!(cfg.testers_file(), PathBuf::from("/etc/nurvoice-server/guests.toml"));
+        assert!(with("[testers]\nkeep_finished_secs = 0").is_err());
     }
 
     #[test]

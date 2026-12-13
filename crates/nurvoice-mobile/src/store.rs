@@ -94,6 +94,27 @@ const MIGRATIONS: &[&str] = &[
     // 2
     "ALTER TABLE m_queue ADD COLUMN node_confirmed INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE m_queue ADD COLUMN failure_origin TEXT;",
+    "ALTER TABLE m_recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
+    "ALTER TABLE m_queue ADD COLUMN timing TEXT;",
+    "ALTER TABLE m_recordings ADD COLUMN timeline_sent_to TEXT;",
+    // Each paired desktop independently acknowledges the current snapshot.
+    "CREATE TABLE m_timeline_sent (
+         recording TEXT NOT NULL, device TEXT NOT NULL,
+         PRIMARY KEY(recording, device)
+     ) WITHOUT ROWID;
+     INSERT INTO m_timeline_sent SELECT uid, timeline_sent_to FROM m_recordings
+         WHERE timeline_sent_to IS NOT NULL;
+     ALTER TABLE m_recordings DROP COLUMN timeline_sent_to;
+     CREATE TRIGGER timeline_changed AFTER UPDATE OF timeline ON m_recordings
+         WHEN NEW.timeline != OLD.timeline BEGIN
+         DELETE FROM m_timeline_sent WHERE recording = OLD.uid;
+     END;
+     CREATE TRIGGER timeline_purged AFTER DELETE ON m_recordings BEGIN
+         DELETE FROM m_timeline_sent WHERE recording = OLD.uid;
+     END;
+     CREATE TRIGGER timeline_unpaired AFTER DELETE ON m_nodes BEGIN
+         DELETE FROM m_timeline_sent WHERE device = OLD.device;
+     END;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {

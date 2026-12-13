@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
@@ -102,6 +103,38 @@ pub struct ClientInfo {
     /// (`archive=true`). The user sets it per client; off by default. Own
     /// devices always may.
     pub archive: bool,
+    /// What this client may use of the node; default: no limit of its own.
+    pub limits: ClientLimits,
+}
+
+/// What one client may use of the node, from its token entry. A field left
+/// unset means the node's own limit alone. The limits hold for own and
+/// foreign clients alike: a guest paired as an own device (so that it gets
+/// pushes) is held to them as well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientLimits {
+    /// Jobs queued or running at once, and uploads in flight at once. One
+    /// more gets `503 busy` before its body is read.
+    pub max_active_jobs: Option<usize>,
+    /// Largest upload; a larger one gets `413 payload_too_large`.
+    pub max_upload_bytes: Option<usize>,
+    /// Audio per day (UTC), in seconds. A job that would go beyond it ends
+    /// as failed with `rate_limited`, see [`crate::usage::AudioUsage`].
+    pub max_audio_secs_per_day: Option<u64>,
+    /// A finished job (and its text) is forgotten this long after its end,
+    /// by a one-shot timer, instead of with the next pruning
+    /// ([`crate::NodeConfig::keep_finished_ms`]).
+    pub keep_finished: Option<Duration>,
+    /// The client's jobs never run in the urgent class, whatever a request
+    /// asks for: a guest paired as an own device does not get ahead of the
+    /// owner's work and of the other guests.
+    pub no_urgent: bool,
+}
+
+impl ClientLimits {
+    pub fn is_unlimited(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl ClientInfo {
@@ -112,6 +145,7 @@ impl ClientInfo {
             device: None,
             push: Vec::new(),
             archive: false,
+            limits: ClientLimits::default(),
         }
     }
     pub fn foreign(id: impl Into<String>) -> Self {
@@ -238,6 +272,9 @@ pub fn restrict_request(client: Option<&ClientInfo>, req: &mut TranscriptionRequ
     let Some(c) = client.filter(|c| !c.own) else {
         return Ok(());
     };
+    // A foreign token can submit audio but cannot bind a cache entry to
+    // a recording in the owner's collection.
+    req.phone_recording = None;
     if req.recording.is_some() {
         return Err(ApiError::new(ErrorCode::Forbidden, "only the user's own devices may add to a recording")
             .with_param(form::RECORDING));

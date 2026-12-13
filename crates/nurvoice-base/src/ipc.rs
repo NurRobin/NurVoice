@@ -80,6 +80,8 @@ pub enum Request {
     },
     /// Transcript versions of one recording.
     Transcripts { id: i64 },
+    /// Local, content-free station history, in Unix milliseconds.
+    Timeline { id: i64 },
     /// Waits for the next chord on the grabbed keyboards and returns it instead
     /// of acting on it ("ctrl+alt+space"); Escape or the timeout give "".
     CaptureHotkey { timeout_secs: u32 },
@@ -404,6 +406,7 @@ pub enum Response {
     },
     /// Rows of `Transcripts`.
     Transcripts(Value),
+    Timeline(Value),
     /// Captured chord, "" on Escape or timeout.
     Hotkey(String),
     Level(f64),
@@ -526,6 +529,9 @@ pub struct StatusInfo {
     pub mic_test: bool,
     pub queued_job_running: Option<i64>,
     pub gpu_idle_secs: Option<u64>,
+    /// Why the next queued job is waiting, cleared when it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait_reason: Option<String>,
     pub last_gpu_util: Option<u32>,
     pub last_vram_free_mb: Option<u64>,
     /// The GPU's memory at that sample (used plus free).
@@ -991,6 +997,7 @@ mod tests {
             Request::TranscribeFile { path: "/tmp/a.wav".into(), language: None, model: None, keep: false },
             Request::Retranscribe { id: 7, params: json!({"beam_size": 1}) },
             Request::Transcripts { id: 7 },
+            Request::Timeline { id: 7 },
             Request::CaptureHotkey { timeout_secs: 15 },
             Request::MicTestStart { mic: String::new(), gain_db: 6.0, denoise: true },
             Request::MicTestLevel,
@@ -1129,6 +1136,7 @@ mod tests {
             Response::Done,
             Response::Recordings(json!([{"id": 1, "kind": "snippet"}])),
             Response::Transcripts(json!([])),
+            Response::Timeline(json!([])),
             Response::Transcription {
                 text: "hello".into(), language: "en".into(), model: "tiny".into(),
                 segments: vec![crate::asr_proto::Segment::new(0, 750, "hello")],

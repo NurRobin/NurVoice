@@ -148,6 +148,11 @@ impl Dienst {
         self.eigene()?.subscribe(pegel)
     }
 
+    pub fn verlauf(&self, id: i64) -> Result<nurvoice_proto::timeline::Timeline> {
+        let v = self.mit(true, |c| c.timeline(id))?;
+        serde_json::from_value(v).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+
     /// Every transcription run of one recording, oldest first.
     pub fn transkripte(&self, id: i64) -> Result<Vec<Transkript>> {
         let v = self.mit(true, |c| c.transcripts(id))?;
@@ -509,6 +514,7 @@ mod tests {
                      "ai_status": "done", "ai_error": null},
                     {"id": 6, "kind": "meeting", "project_id": 1, "created_at": 1_699_999_000, "duration_ms": 60000, "status": "queued", "text": null}
                 ])),
+                Request::Timeline { .. } => Response::Timeline(json!([{"reason":"saved", "at_ms":5}])),
                 Request::Transcripts { id } => Response::Transcripts(json!([
                     {"id": 1, "created_at": 1, "model": "/m/ggml-large-v3-turbo.bin", "params": {"beam_size": 5}, "text": format!("t{id}"), "segments": [], "elapsed_ms": 900}
                 ])),

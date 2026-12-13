@@ -396,6 +396,12 @@ async fn classes_run_in_order() {
     // the local user sees all
     let all = call(&n, From::Local, get("/v1/jobs")).await.json();
     assert_eq!(all.as_array().unwrap().len(), 5);
+    let batches = fake.batches.lock().unwrap().clone();
+    assert!(batches.iter().all(|b| *b == batches[0]));
+    gate.add_permits(1);
+    let later = job(&submit(b"later", OWN, "normal").await);
+    n.wait(&later.id).await.unwrap();
+    assert_ne!(fake.batches.lock().unwrap().last(), Some(&batches[0]));
 }
 
 #[tokio::test]
@@ -483,6 +489,7 @@ async fn long_poll_waits_for_the_result() {
     assert!(t0.elapsed() >= Duration::from_millis(900));
     assert_eq!(job(&r).state, JobState::Running);
     assert_eq!(job(&r).retry_after_s, Some(0));
+    assert_eq!(job(&r).gpu_wait_reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
 
     // the result arrives while the client waits
     let g = gate.clone();
@@ -495,6 +502,7 @@ async fn long_poll_waits_for_the_result() {
     assert!(t0.elapsed() < Duration::from_secs(5));
     let done = job(&r);
     assert_eq!(done.state, JobState::Done);
+    assert!(done.gpu_wait_reason.is_none());
     assert_eq!(done.result.unwrap().text, "lang");
     assert!(done.retry_after_s.is_none());
     assert!(r.headers.get("retry-after").is_none());
@@ -615,6 +623,29 @@ async fn a_foreign_client_gets_only_its_share() {
 /// When a pairing ends, its jobs go with it: whoever is paired under the
 /// name next finds none of them, and a running one frees the engine.
 #[tokio::test]
+async fn only_own_devices_receive_stations_including_on_the_bridge() {
+    let n = node(Arc::new(Fake::default()));
+    for (token, visible) in [(FOREIGN, false), (OWN, true)] {
+        let send = || call(&n, From::Net(Some(token)), upload(&[("async", "true")], b"sample"));
+        let submitted = send().await;
+        let id = job(&submitted).id;
+        assert_eq!(submitted.json().get("timeline").is_some(), visible);
+        // Even an in-process wait must not expose diagnostics of a foreign job.
+        let waited = n.wait(&id).await.unwrap();
+        assert_eq!(!waited.timeline.is_empty(), visible);
+        let path = format!("/v1/jobs/{id}");
+        for url in [path.clone(), format!("{path}/result")] {
+            let response = call(&n, From::Net(Some(token)), get(&url)).await;
+            assert_eq!(response.json().get("timeline").is_some(), visible);
+        }
+        let list = call(&n, From::Net(Some(token)), get("/v1/jobs")).await.json();
+        assert_eq!(list[0].get("timeline").is_some(), visible);
+        let replay = call(&n, From::Net(Some(token)), upload(&[("async", "true"), ("job_id", &id.to_string())], b"sample")).await;
+        assert_eq!(replay.json().get("timeline").is_some(), visible);
+    }
+}
+
+#[tokio::test]
 async fn a_forgotten_client_leaves_no_jobs() {
     let (fake, _gate) = Fake::gated();
     let n = Node::builder(config())
@@ -624,6 +655,8 @@ async fn a_forgotten_client_leaves_no_jobs() {
     let send = |who: From, a: &'static [u8]| call(&n, who, upload(&[("async", "true")], a));
     let running = job(&send(From::Net(Some(FOREIGN)), b"running").await);
     wait_until(|| fake.started().len() == 1).await;
+    let view = call(&n, From::Net(Some(FOREIGN)), get(&format!("/v1/jobs/{}", running.id))).await.json();
+    assert!(view.get("gpu_wait_reason").is_none() && view.get("timeline").is_none());
     let queued = job(&send(From::Net(Some(FOREIGN)), b"queued").await);
     let other = job(&send(From::Net(Some(OWN)), b"other").await);
 
@@ -935,6 +968,9 @@ async fn a_retry_after_failure_or_cancel_runs_again() {
     assert_eq!(job(&again).id, j.id);
     let done = n.wait(&j.id).await.unwrap();
     assert_eq!(done.state, JobState::Done);
+    use nurvoice_proto::timeline::Reason::*;
+    assert_eq!(done.timeline.events().iter().map(|s| s.reason).collect::<Vec<_>>(),
+        [Arrived, Queued, Failed, Retry, Arrived, Queued, Done, Delivered]);
     assert_eq!(done.result.unwrap().text, "nochmal");
     assert_eq!(flaky.0.load(Ordering::SeqCst), 2);
     // a done job still answers from its result
@@ -946,7 +982,9 @@ async fn a_retry_after_failure_or_cancel_runs_again() {
     let j = job(&send(&n, req(b"abbruch")).await);
     wait_until(|| fake.started().len() == 1).await;
     n.cancel(&j.id).unwrap();
-    assert_eq!(n.wait(&j.id).await.unwrap().state, JobState::Cancelled);
+    let cancelled = n.wait(&j.id).await.unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.timeline.events().last().unwrap().reason, Cancelled);
     assert_eq!(send(&n, req(b"abbruch")).await.status, StatusCode::ACCEPTED);
     wait_until(|| fake.started().len() == 2).await;
     gate.add_permits(1);

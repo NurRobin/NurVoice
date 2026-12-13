@@ -2,7 +2,7 @@
 //! as JSON. The address is `NURVOICE_SOCKET` or the default of the platform.
 //!
 //!   nurvoicectl ping | status | mics | gpu | shutdown | level | stop
-//!   nurvoicectl list [N] | brief [N] | transcripts ID | now [ID] | capture [SECS]
+//!   nurvoicectl list [N] | brief [N] | transcripts ID | timeline ID | now [ID] | capture [SECS]
 //!   nurvoicectl events [levels]   (one JSON line per event until the daemon ends the stream)
 //!   nurvoicectl mictest MIC GAIN_DB DENOISE   (starts the test of one microphone; level, stop)
 //!   nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]
@@ -36,7 +36,7 @@ use nurvoice_ipc::{Client, default_addr};
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: nurvoicectl --version | ping|status|mics|gpu|shutdown|level|stop|list [N]|brief [N]|transcripts ID|now [ID]|capture [SECS]\n\
+        "usage: nurvoicectl --version | ping|status|mics|gpu|shutdown|level|stop|list [N]|brief [N]|transcripts ID|timeline ID|now [ID]|capture [SECS]\n\
          \x20      nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]\n\
          \x20      nurvoicectl events [levels]\n\
          \x20      nurvoicectl mictest MIC GAIN_DB DENOISE | retranscribe ID JSON | resummarize ID | ai-cancel ID | raw REQUEST_LINE\n\
@@ -163,6 +163,7 @@ fn parse(args: &[String]) -> Option<Request> {
         "stop" => Request::MicTestStop,
         "list" => Request::list(num(1).unwrap_or(20) as u32),
         "brief" => Request::List { limit: num(1).unwrap_or(20) as u32, brief: true, before: None, query: None },
+        "timeline" => Request::Timeline { id: num(1)? },
         "transcripts" => Request::Transcripts { id: num(1)? },
         "transcribe" => transcribe(&args[1..])?,
         "now" => Request::TranscribeNow { id: num(1).filter(|i| *i > 0) },
@@ -388,7 +389,7 @@ fn main() -> ExitCode {
                     print_peer(&p);
                     return ExitCode::SUCCESS;
                 }
-                Response::Recordings(v) | Response::Transcripts(v) => v,
+                Response::Recordings(v) | Response::Transcripts(v) | Response::Timeline(v) => v,
                 other => serde_json::to_value(&other).map(|v| v["data"].clone()).unwrap_or_default(),
             };
             println!("{out}");

@@ -449,6 +449,7 @@ impl Cache {
             })
             .collect();
         Ok(SyncResponse {
+            timeline_clock_ms: None,
             device: self.device,
             have: vector(st),
             ops,

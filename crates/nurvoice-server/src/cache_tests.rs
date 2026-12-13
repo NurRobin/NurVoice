@@ -38,6 +38,7 @@ fn push(c: &Cache, r: &Replica<MemoryStore>, now: u64) -> SyncResponse {
 
 fn empty(d: DeviceId) -> SyncRequest {
     SyncRequest {
+        timelines: Vec::new(),
         device: d,
         have: VersionVector::default(),
         ops: Vec::new(),

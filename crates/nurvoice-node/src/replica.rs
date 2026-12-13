@@ -236,6 +236,9 @@ pub(crate) async fn post_sync(
     })?;
     let req: SyncRequest = serde_json::from_slice(&body)
         .map_err(|e| bad_request(format!("invalid sync request: {e}")))?;
+    if req.timelines.len() > nurvoice_proto::sync::TIMELINE_BATCH {
+        return Err(bad_request("too many recording histories"));
+    }
     let device = device_header(&headers)?;
     if device.is_some_and(|d| d != req.device) {
         return Err(bad_request(format!(

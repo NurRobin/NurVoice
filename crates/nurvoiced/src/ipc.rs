@@ -225,13 +225,21 @@ impl Daemon {
         } else {
             nurvoice_proto::api::JobClass::Own
         };
+        use nurvoice_proto::timeline::Reason;
+        let progress = if keep {
+            nurvoice_node::Progress::new()
+        } else {
+            nurvoice_node::Progress::for_job(nurvoice_proto::api::JobId::new())
+        };
         let mut transcript = loop {
+            progress.mark(Reason::Queued);
             if !connected() {
                 return Err(disconnected());
             }
             let id = NodeWork::next_id();
             let (reply, mut rx) = tokio::sync::oneshot::channel();
             self.send(Ev::NodeJob(NodeWork {
+                progress: progress.clone(),
                 id,
                 samples: samples.clone(),
                 params: params.clone(),
@@ -256,15 +264,16 @@ impl Daemon {
             };
             match result {
                 Ok(t) => break t,
-                Err(NodeFailure::Dictation) => continue,
+                Err(NodeFailure::Dictation) => { progress.mark(Reason::Retry); continue; }
                 Err(NodeFailure::Cancelled) => return Err(Error::failed("transcription cancelled")),
                 Err(NodeFailure::Failed(e)) => return Err(Error::failed(e)),
             }
         };
         transcript.text = transcript.text.trim().to_string();
         let model = spec.model_name();
+        progress.mark(Reason::Done);
         if keep {
-            let id = self.keep_file(&samples, &model, &params, &transcript).map_err(|e| Error::failed(format!("save memo: {e:#}")))?;
+            let id = self.keep_file(&samples, &model, &params, &transcript, &progress).map_err(|e| Error::failed(format!("save memo: {e:#}")))?;
             self.send(Ev::FileKept { id, forced: class == nurvoice_proto::api::JobClass::Urgent })?;
         }
         Ok(Response::Transcription {
@@ -275,7 +284,7 @@ impl Daemon {
         })
     }
 
-    fn keep_file(&self, samples: &[f32], model: &str, params: &AsrParams, transcript: &crate::asr::Transcript) -> anyhow::Result<i64> {
+    fn keep_file(&self, samples: &[f32], model: &str, params: &AsrParams, transcript: &crate::asr::Transcript, progress: &nurvoice_node::Progress) -> anyhow::Result<i64> {
         let archive = self.archive.lock().unwrap().another()?.watched(Some(self.hub.archive_watch()));
         let tracks = [(Source::Mic { target: None }, samples.to_vec())];
         let memo = archive.reserve_recording(Kind::Memo, 1, &tracks)?;
@@ -288,6 +297,8 @@ impl Daemon {
             let _ = archive.set_status(memo.id, Status::Failed);
             return Err(e);
         }
+        progress.mark(nurvoice_proto::timeline::Reason::Saved);
+        archive.stations(memo.id, progress.timeline().events());
         Ok(memo.id)
     }
 
@@ -644,6 +655,10 @@ impl Handler for Daemon {
                 let (params, child) = self.rerun(params)?;
                 self.send(Ev::Retranscribe(id, params, child))?;
                 Response::Done
+            }
+            Request::Timeline { id } => {
+                let timeline = self.archive.lock().unwrap().timeline(id).map_err(Error::failed)?;
+                Response::Timeline(serde_json::to_value(timeline).map_err(Error::failed)?)
             }
             Request::Transcripts { id } => {
                 let rows = self.archive.lock().unwrap().transcripts(id).map_err(Error::failed)?;

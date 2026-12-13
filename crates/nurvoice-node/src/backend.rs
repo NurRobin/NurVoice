@@ -107,7 +107,12 @@ impl CancelToken {
 /// Where an engine reports how far it is (0.0..=1.0); shown as
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
-pub struct Progress(Arc<AtomicU32>);
+pub struct Progress {
+    timeline: Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
+    job: Option<JobId>,
+    fraction: Arc<AtomicU32>,
+    gpu_wait: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl Default for Progress {
     fn default() -> Self {
@@ -119,14 +124,50 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self(Arc::new(AtomicU32::new(Self::UNSET)))
+        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default(), timeline: Arc::default(), job: None }
+    }
+    pub fn set_gpu_wait(&self, reason: Option<String>) {
+        *self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+    }
+    pub fn gpu_wait_reason(&self) -> Option<String> {
+        self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+    pub fn for_job(id: JobId) -> Self {
+        let mut progress = Self::new();
+        progress.job = Some(id);
+        progress
+    }
+    pub fn timeline(&self) -> nurvoice_proto::timeline::Timeline {
+        self.timeline.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn station(&self, station: nurvoice_proto::timeline::Station) {
+        let mut timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
+        let refresh = station.reason == nurvoice_proto::timeline::Reason::WaitingGpu
+            && timeline
+                .events()
+                .last()
+                .is_some_and(|last| last.reason == station.reason);
+        timeline.push(station);
+        drop(timeline);
+        if !refresh && let Some(id) = self.job {
+            log::info!(
+                "timeline job={id} station={station} at_ms={}",
+                station.at_ms
+            );
+        }
+    }
+    pub fn mark(&self, reason: nurvoice_proto::timeline::Reason) {
+        self.station(nurvoice_proto::timeline::Station::now(reason));
+    }
+    pub(crate) fn resume(&self, previous: nurvoice_proto::timeline::Timeline) {
+        *self.timeline.lock().unwrap_or_else(|e| e.into_inner()) = previous;
     }
     pub fn set(&self, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
-        self.0.store(f.to_bits(), Ordering::Relaxed);
+        self.fraction.store(f.to_bits(), Ordering::Relaxed);
     }
     pub fn get(&self) -> Option<f32> {
-        match self.0.load(Ordering::Relaxed) {
+        match self.fraction.load(Ordering::Relaxed) {
             Self::UNSET => None,
             bits => Some(f32::from_bits(bits)),
         }
@@ -138,6 +179,9 @@ impl Progress {
 pub struct TranscribeJob {
     pub id: JobId,
     pub class: JobClass,
+    /// A new sequence starts when a submission finds the queue empty.
+    /// Internal only: clients cannot opt themselves into an admitted batch.
+    pub batch: u64,
     pub request: TranscriptionRequest,
     pub audio: Audio,
     /// `request.source`, or the client id when the request named none; a
@@ -149,9 +193,43 @@ pub struct TranscribeJob {
     /// ([`crate::auth::restrict_request`]); an archive hook that stores more
     /// than the request says checks it again by this.
     pub client: Option<ClientInfo>,
+    /// The job's share of its client's daily audio; `None` for a client
+    /// without that limit. Engines use [`TranscribeJob::charge_audio`].
+    pub meter: Option<crate::usage::AudioMeter>,
 }
 
 impl TranscribeJob {
+    /// Counts `secs` of audio against the client's daily limit
+    /// ([`crate::ClientLimits::max_audio_secs_per_day`]). An engine calls
+    /// it once it knows how long the audio is and before it transcribes;
+    /// on `Err` the job ends with that error and the audio is not counted.
+    /// Counted audio stays counted however the job ends. Without the call
+    /// a job is counted afterwards, by the duration of its result, which
+    /// lets one job go beyond the limit.
+    pub fn charge_audio(&self, secs: f64) -> Result<(), ApiError> {
+        match &self.meter {
+            Some(m) => m.charge(secs, crate::queue::now_ms()),
+            None => Ok(()),
+        }
+    }
+
+    /// How much audio the client may still send today, in milliseconds;
+    /// `None` for a client without a daily limit. An engine decodes no
+    /// further than this: a small upload can hold hours of audio, and
+    /// decoded they fill the memory long before [`Self::charge_audio`]
+    /// would refuse them. When the audio turns out longer, the job ends
+    /// with [`Self::audio_refused`].
+    pub fn audio_left_ms(&self) -> Option<u64> {
+        self.meter.as_ref()?.left_ms(crate::queue::now_ms())
+    }
+
+    /// The audio is longer than [`Self::audio_left_ms`]: counts the refused
+    /// attempt and returns the error the job ends with. `None` for a
+    /// client without a daily limit.
+    pub fn audio_refused(&self) -> Option<ApiError> {
+        Some(self.meter.as_ref()?.refuse(crate::queue::now_ms()))
+    }
+
     /// The submitting client if it is not one of the user's own devices.
     pub fn foreign_client(&self) -> Option<&ClientInfo> {
         self.client.as_ref().filter(|c| !c.own)
@@ -164,7 +242,9 @@ impl TranscribeJob {
     /// a recording of the user. Every kind of node files the same job under
     /// the same uids.
     pub fn uid_scope(&self) -> String {
-        self.foreign_client().map(|c| format!("{}/", c.id)).unwrap_or_default()
+        self.foreign_client()
+            .map(|c| format!("{}/", c.id))
+            .unwrap_or_default()
     }
 }
 
@@ -202,6 +282,9 @@ pub struct ArchiveItem<'a> {
     pub result: &'a TranscriptionVerbose,
 }
 
+/// A weak subscription: the archive must not keep its node alive.
+pub type RecordingForgetter = Arc<dyn Fn(Uid) + Send + Sync>;
+
 /// Stores a finished job in the collection. Called only when the request
 /// asked for it (`archive=true`: audio and transcript as a new recording,
 /// tagged with the job's source; `recording=<uid>`: the transcript as a
@@ -211,6 +294,14 @@ pub struct ArchiveItem<'a> {
 /// A failing hook does not fail the job: the client still gets its text,
 /// with `recording` unset, and the error is logged.
 pub trait ArchiveHook: Send + Sync + 'static {
+    fn on_purge(&self, _forget: RecordingForgetter) {}
+
+    /// Deterministic destination of a new recording, before the worker starts.
+    /// Called under the queue lock: no I/O or callbacks.
+    fn destination(&self, _job: &TranscribeJob) -> Option<Uid> {
+        None
+    }
+
     fn store<'a>(&'a self, item: ArchiveItem<'a>) -> BoxFuture<'a, Result<Option<Uid>, ApiError>>;
 }
 

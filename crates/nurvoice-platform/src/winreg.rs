@@ -1,5 +1,5 @@
 //! The few registry calls NurVoice needs on Windows: the Run value for
-//! autostart (HKCU) and the display adapter's name and memory size (HKLM).
+//! autostart (HKCU) and the OS version for process loopback (HKLM).
 
 // `root` is HKEY_CURRENT_USER or HKEY_LOCAL_MACHINE, which only the registry
 // API looks at; clippy takes the handle type for a pointer the functions read.

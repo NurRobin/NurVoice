@@ -44,6 +44,10 @@ struct FakeDaemon {
 
 impl Daemon for FakeDaemon {
     fn transcribe(&self, work: NodeWork) {
+        use nurvoice_proto::timeline::Reason;
+        work.progress.mark(Reason::WaitingGpu);
+        work.progress.mark(Reason::Loading);
+        work.progress.mark(Reason::Transcribing);
         self.samples.lock().unwrap().push(work.samples.len());
         let _ = work.reply.send(Ok(Transcript { text: HEARD.into(), segments: vec![], elapsed: Duration::ZERO }));
     }
@@ -162,6 +166,14 @@ async fn fields_both_ways(core: &Arc<NurVoiceCore>, root: &Path, rec: &str) -> i
     assert_eq!(rep.blobs_uploaded, 1, "the node asked for the audio: {rep:?}");
     let a = Archive::open(root).unwrap();
     let row = by_uid(&a, rec).expect("the memo is in the node's archive");
+    use nurvoice_proto::timeline::Reason;
+    let history = a.timeline(row.id).unwrap();
+    let reasons = history.events().iter().map(|s| s.reason).collect::<Vec<_>>();
+    for reason in [Reason::Recording, Reason::Saved, Reason::Upload, Reason::Uploaded, Reason::WaitingGpu,
+                   Reason::Loading, Reason::Transcribing, Reason::Done, Reason::Delivered] {
+        assert_eq!(reasons.iter().filter(|&&s| s == reason).count(), 1, "{reasons:?}");
+    }
+    assert!(!serde_json::to_string(&history).unwrap().contains(HEARD));
     assert_eq!(row.notes.title.as_deref(), Some("Einkauf"));
     assert_eq!(row.tags, ["liste"]);
     assert_eq!(row.text.as_deref().map(str::trim), Some(HEARD));
@@ -172,6 +184,7 @@ async fn fields_both_ways(core: &Arc<NurVoiceCore>, root: &Path, rec: &str) -> i
     a.set_user_title(row.id, Some("Einkauf (am PC)")).unwrap();
     let rep = core.clone().sync_now().await.unwrap();
     assert!(rep.received_ops > 0, "{rep:?}");
+    assert_eq!(a.timeline(row.id).unwrap(), history, "another round must not duplicate stations");
     let d = core.recording(rec.into()).unwrap().unwrap();
     assert_eq!(d.summary.title.as_deref(), Some("Einkauf (am PC)"));
     row.id
@@ -264,7 +277,29 @@ async fn the_phone_takes_the_home_network_first() {
     assert!(core.iroh_paths().await.is_none(), "nothing went over iroh");
 
     let rec = memo_transcribed(&core, inbox.path(), &daemon).await;
-    fields_both_ways(&core, root.path(), &rec).await;
+    let row = fields_both_ways(&core, root.path(), &rec).await;
+    // Three identical uploads under different recording UIDs. Keep one
+    // in the cache while purging its siblings by two different paths.
+    let pending = memo_transcribed(&core, inbox.path(), &daemon).await;
+    let survivor = memo_transcribed(&core, inbox.path(), &daemon).await;
+    let job = |key: &str| {
+        let item = core.queue(true).unwrap().into_iter().find(|it| it.recording == key).unwrap();
+        nurvoice_proto::api::JobId::parse(&item.job).unwrap()
+    };
+    let (first, unsynced, other) = (job(&rec), job(&pending), job(&survivor));
+    let archive = Archive::open(root.path()).unwrap();
+    let cached = |id| host.node().job(&id).is_ok_and(|j| j.result.is_some() && !j.timeline.is_empty());
+    assert!(cached(first) && cached(unsynced) && cached(other));
+    archive.delete_audio(row).unwrap();
+    archive.purge(row).unwrap();
+    assert!(host.node().job(&first).is_err());
+    assert!(cached(unsynced) && cached(other));
+    assert!(by_uid(&archive, &pending).is_none());
+    core.delete_recording(pending.clone()).unwrap();
+    core.purge_recording(pending).unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(host.node().job(&unsynced).is_err());
+    assert!(cached(other));
     assert_eq!(core.route().unwrap().path, PathKind::HomeNetwork, "the whole exchange stayed on the home network");
 
     // A browse that found nothing this time (cut short, in the background)
@@ -421,6 +456,7 @@ async fn through_relay(relay: &RelayUrl) {
     .await;
     assert_eq!(b_row.text.as_deref().map(str::trim), Some(HEARD));
     assert_eq!(b_row.tags, ["liste"]);
+    assert!(Archive::open(rb.path()).unwrap().timeline(b_row.id).unwrap().is_empty(), "no onward replication");
     let n = until("the audio on the laptop", 30, || {
         let n = Archive::open(rb.path()).unwrap().load_audio(b_row.id).ok()?.len();
         (n > 0).then_some(n)

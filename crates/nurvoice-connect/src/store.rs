@@ -215,6 +215,19 @@ impl Store {
         }))
     }
 
+    /// One primary-key seek, not a scan of all handles for each migration.
+    pub(crate) fn legacy_key(&self, prefix: &[u8; 16]) -> anyhow::Result<Option<HandleKey>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let key: Option<HandleKey> = conn
+            .query_row(
+                "SELECT key FROM handles WHERE key >= ?1 ORDER BY key LIMIT 1",
+                params![prefix.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(key.filter(|k| k.starts_with(prefix)))
+    }
+
     pub fn remove(&self, key: &HandleKey) -> anyhow::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn.execute(

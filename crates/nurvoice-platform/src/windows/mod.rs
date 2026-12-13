@@ -27,7 +27,7 @@ pub mod overlay;
 pub mod paste;
 
 #[cfg(windows)]
-pub mod gpu;
+pub use nurvoice_gpu::windows as gpu;
 /// One app and the echo-cancelled microphone for a gespräch (WASAPI).
 #[cfg(windows)]
 pub mod meeting_audio;
