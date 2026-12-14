@@ -23,6 +23,7 @@ pub const KEY_FILE: &str = "tls-key.der";
 
 /// The ring crypto provider every config here is built with (iroh uses the
 /// same one through its `tls-ring` feature).
+#[allow(deprecated)] // see the ring note in nurvoice-connect/src/lib.rs
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
