@@ -315,6 +315,9 @@ impl ApnsSender {
 
 /// HTTP/2-only client with the Mozilla roots built in (the image has no CA
 /// store) and ring as the crypto provider.
+// rustls deprecates the ring provider for lacking post-quantum key exchange; that
+// needs aws-lc-rs, which pulls in a C toolchain, so ring stays on purpose.
+#[allow(deprecated)]
 fn http2_client() -> anyhow::Result<reqwest::Client> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
