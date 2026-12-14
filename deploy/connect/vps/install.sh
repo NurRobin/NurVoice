@@ -21,7 +21,8 @@ receive_snapshot() {
 }
 
 # Sets domain, cert_file, key_file, subnet, proxy and the APNs key (apns_file,
-# apns_key_id, apns_team_id, apns_topic) from the NVC_ lines of
+# apns_key_id, apns_team_id, apns_topic) and the App Attest app id
+# (attest_app_id) from the NVC_ lines of
 # <site> (base64 of site.env); what it does not name keeps the example value.
 # Nothing of it is evaluated: every value is matched against what it may be.
 read_site() {
@@ -35,6 +36,7 @@ read_site() {
     apns_key_id=
     apns_team_id=
     apns_topic=
+    attest_app_id=
     while IFS= read -r line; do
         [[ -z $line ]] && continue
         if ! [[ $line =~ ^(NVC_[A-Z_]+)=([A-Za-z0-9._:/@-]*)$ ]]; then
@@ -52,6 +54,7 @@ read_site() {
             NVC_APNS_KEY_ID) apns_key_id=$value ;;
             NVC_APNS_TEAM_ID) apns_team_id=$value ;;
             NVC_APNS_TOPIC) apns_topic=$value ;;
+            NVC_ATTEST_APP_ID) attest_app_id=$value ;;
             *) echo "site: unknown name $name" >&2; return 1 ;;
         esac
     done < <(base64 -d <<<"${1:-}" 2>/dev/null)
@@ -71,6 +74,10 @@ read_site() {
     fi
     [[ -z $apns_topic || $apns_topic =~ ^[A-Za-z0-9.-]+$ ]] || {
         echo "site: NVC_APNS_TOPIC is a bundle id" >&2
+        return 1
+    }
+    [[ -z $attest_app_id || $attest_app_id =~ ^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$ ]] || {
+        echo "site: NVC_ATTEST_APP_ID is the team id, a dot and the bundle id" >&2
         return 1
     }
 }
@@ -131,6 +138,9 @@ install_snapshot() {
     if [[ -n $apns_topic ]]; then
         printf 'NVC_APNS_TOPIC=%s\n' "$apns_topic" >>"$work/site.env"
     fi
+    if [[ -n $attest_app_id ]]; then
+        printf 'NVC_ATTEST_APP_ID=%s\n' "$attest_app_id" >>"$work/site.env"
+    fi
     sudo install -m 0644 "$work/site.env" "$base/site.env"
     sudo install -m 0644 "$work/site.env" "$base/.env.new"
     # only the gateway of the container's subnet is a trusted proxy
@@ -138,6 +148,12 @@ install_snapshot() {
     if [[ -n $apns_topic ]]; then
         # the key signs for every app of its team: only this one is served
         sudo sed -i "s|^topics = \[\]|topics = [\"$apns_topic\"]|" "$work/connect.toml"
+    fi
+    if [[ -n $attest_app_id ]]; then
+        # App Attest in log mode for this app only: proofs are checked and
+        # logged, registrations without a valid one are still accepted
+        sed -i -e 's|^mode = "off"|mode = "log"|' \
+            -e "s|^app_ids = \[\]|app_ids = [\"$attest_app_id\"]|" "$work/connect.toml"
     fi
     if [[ -n $apns_file ]]; then
         # a copy the container's user may read, like the relay's certificate;

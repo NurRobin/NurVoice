@@ -107,6 +107,9 @@ impl AccessControl for RelayGate {
     }
 }
 
+// rustls deprecates the ring provider for lacking post-quantum key exchange; that
+// needs aws-lc-rs, which pulls in a C toolchain, so ring stays on purpose.
+#[allow(deprecated)]
 fn server_config_builder()
 -> anyhow::Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>> {
     Ok(rustls::ServerConfig::builder_with_provider(Arc::new(

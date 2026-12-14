@@ -205,3 +205,36 @@ fn deploy_streams_the_checked_snapshot() {
         "REVISION is the deployed commit:\n{log}"
     );
 }
+
+/// Runs `read_site` from install.sh on a site.env text and prints `attest_app_id`.
+fn read_site_attest(site: &str) -> std::process::Output {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(site);
+    Command::new("bash")
+        .arg("-c")
+        .arg("source \"$1\"; read_site \"$2\" && echo \"$attest_app_id\"")
+        .arg("bash")
+        .arg(script("install.sh"))
+        .arg(b64)
+        .env("NVC_INSTALL_SOURCE_ONLY", "1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_attest_app_id_comes_from_site_env_and_is_checked() {
+    let out = read_site_attest("NVC_ATTEST_APP_ID=ABCDE12345.org.example.App\n");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ABCDE12345.org.example.App");
+
+    // without a line there is no app id: [attest] stays as the file has it
+    let out = read_site_attest("NVC_DOMAIN=connect.example.org\n");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "");
+
+    // the team id part is ten characters; anything else is refused
+    for bad in ["org.example.App", "abcde12345.org.example.App", "ABCDE12345.", "ABCDE12345"] {
+        let out = read_site_attest(&format!("NVC_ATTEST_APP_ID={bad}\n"));
+        assert!(!out.status.success(), "{bad}");
+    }
+}

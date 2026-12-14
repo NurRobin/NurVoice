@@ -1,11 +1,11 @@
 # Maintainer: NurVoice <nurvoice@users.noreply.github.com>
 pkgname=nurvoice
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Local speech to text with global shortcuts: dictation, memos and meetings, transcribed on your machine'
 arch=('x86_64')
 url='https://github.com/NurRobin/NurVoice'
-license=('GPL-3.0-or-later')
+license=('AGPL-3.0-or-later')
 depends=('glibc' 'gcc-libs' 'pipewire' 'dbus' 'libxkbcommon' 'fontconfig' 'freetype2' 'acl' 'systemd')
 makedepends=('cargo' 'clang' 'cmake' 'git' 'patchelf')
 optdepends=(
