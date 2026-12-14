@@ -19,7 +19,7 @@ hash = ["nurvoice-proto/hash"]
 nurvoice-proto = { path = "../nurvoice-proto", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 proptest = "1"

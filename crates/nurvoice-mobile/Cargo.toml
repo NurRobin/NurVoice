@@ -28,7 +28,7 @@ nurvoice-sync = { path = "../nurvoice-sync" }
 nurvoice-net = { path = "../nurvoice-net" }
 nurvoice-bridge = { path = "../nurvoice-bridge" }
 uniffi = "0.32"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 hyper = { version = "1", features = ["http1", "client"] }
 http-body-util = "0.1"

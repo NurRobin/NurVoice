@@ -5059,7 +5059,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: libsqlite3-sys 0.39.1, rusqlite 0.41.1
+Used by: libsqlite3-sys 0.40.0, rusqlite 0.43.0
 
 ```
 Copyright (c) 2014 The rusqlite developers
