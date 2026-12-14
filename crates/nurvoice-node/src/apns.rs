@@ -102,6 +102,7 @@ impl ApnsClient {
             &rng,
         )
         .map_err(|e| io_err(format!("APNs key is not a P-256 key: {e}")))?;
+        #[allow(deprecated)] // see the ring note in nurvoice-connect/src/lib.rs
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = {
             use rustls_platform_verifier::BuilderVerifierExt;

@@ -1,6 +1,6 @@
 name: release
 
-# A tag v0.1.0-rc1 (or v0.1.0) builds every package and puts them on a
+# A tag v0.2.0-rc1 (or v0.2.0) builds every package and puts them on a
 # release DRAFT: .deb, AppImage, the source archive with its PKGBUILD, the
 # Arch package built from that PKGBUILD, the Windows setup and zip
 # (marked experimental), SHA256SUMS and its signature. Nothing is published: a person reads the draft
@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'existing tag to build the draft for (v0.1.0-rc1)'
+        description: 'existing tag to build the draft for (v0.2.0-rc1)'
         required: true
         type: string
 

@@ -45,6 +45,9 @@ const PUSH_BODY_LIMIT: usize = 16 * 1024;
 
 /// Makes ring the process-wide rustls provider (iroh-relay and reqwest
 /// look it up).
+// rustls deprecates the ring provider for lacking post-quantum key exchange; that
+// needs aws-lc-rs, which pulls in a C toolchain, so ring stays on purpose.
+#[allow(deprecated)]
 pub fn install_crypto() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

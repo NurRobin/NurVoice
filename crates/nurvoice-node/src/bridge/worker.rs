@@ -34,8 +34,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
-use super::{BridgeUpload, KeyPair, client_of, open_upload_stream, seal_result};
-use crate::auth::{Caller, ClientInfo};
+use super::{BridgeUpload, KeyPair, Proven, open_upload_stream, proven_client, seal_result};
+use crate::auth::Caller;
 use crate::backend::Audio;
 use crate::queue::{Submission, now_ms};
 use crate::server::Node;
@@ -766,7 +766,7 @@ impl Shared {
             let mut input = BufReader::new(envelope);
             input.rewind().map_err(|e| format!("temporary bridge file: {e}"))?;
             Ok::<_, String>(open_upload_stream(&key, &n, &mut input).and_then(|upload| {
-                let client = client_of(&*tokens, &upload)?;
+                let client = proven_client(&*tokens, &upload)?;
                 Ok((upload, client))
             }))
         })
@@ -781,8 +781,12 @@ impl Shared {
             }
         };
         let job = match self.run_job(&mut upload, client).await {
-            Some(job) => job,
-            None => return Ok(Outcome::Later),
+            Ran::Ended(job) => *job,
+            Ran::Later => return Ok(Outcome::Later),
+            Ran::Unpaired => {
+                log::warn!("bridge: {name} dropped: its client was removed meanwhile");
+                return Ok(Outcome::Drop);
+            }
         };
         log::info!("bridge: job {} ended as {:?}", job.id, job.state);
         let (key, up) = (self.key.clone(), upload);
@@ -799,9 +803,9 @@ impl Shared {
         }
     }
 
-    /// Queues the upload as a job and waits for its end. `None` when the
-    /// queue is full: the upload waits in the mailbox meanwhile.
-    async fn run_job(&self, upload: &mut BridgeUpload, client: ClientInfo) -> Option<Job> {
+    /// Queues the upload as a job and waits for its end.
+    async fn run_job(&self, upload: &mut BridgeUpload, proven: Proven) -> Ran {
+        let client = proven.client.clone();
         let mut request = upload.header.request.clone();
         request.job_id = Some(upload.job);
         let class = JobClass::for_request(request.priority, client.own);
@@ -817,17 +821,34 @@ impl Shared {
         // as an HTTP upload of this client: restrict_request runs in submit
         let sub = Submission::from_caller(&caller, request, audio);
         match self.node.submit(sub) {
-            Ok((job, _)) => Some(
-                self.node
-                    .wait_for(&job.id, &caller)
-                    .await
-                    .unwrap_or_else(|e| failed(upload, class, e)),
-            ),
+            Ok((job, new)) => {
+                // The pairing may have been removed since the proof was
+                // checked. Asked once more with the job in the queue: a
+                // removal before this moment is found here, one after it
+                // finds the job and ends it. The lookup may hit SQLite.
+                let (tokens, header) = (self.node.tokens().clone(), upload.header.clone());
+                let paired =
+                    tokio::task::spawn_blocking(move || proven.still_paired(&*tokens, &header))
+                        .await
+                        .unwrap_or(false);
+                if !paired {
+                    if new {
+                        self.node.drop_job(&job.id);
+                    }
+                    return Ran::Unpaired;
+                }
+                Ran::Ended(Box::new(
+                    self.node
+                        .wait_for(&job.id, &caller)
+                        .await
+                        .unwrap_or_else(|e| failed(upload, class, e)),
+                ))
+            }
             Err(e) if e.code == ErrorCode::Busy => {
                 log::info!("bridge: queue full, {} waits in the mailbox", upload.job);
-                None
+                Ran::Later
             }
-            Err(e) => Some(failed(upload, class, e)),
+            Err(e) => Ran::Ended(Box::new(failed(upload, class, e))),
         }
     }
 
@@ -851,6 +872,15 @@ impl Shared {
         let body = Connect::body(resp, 64 * 1024).await.unwrap_or_default();
         Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
     }
+}
+
+/// What became of an upload handed to the queue.
+enum Ran {
+    Ended(Box<Job>),
+    /// The queue is full: the upload waits in the mailbox meanwhile.
+    Later,
+    /// Its client is no longer paired: no job, no result.
+    Unpaired,
 }
 
 /// The job as the app learns of an upload the queue refused.
