@@ -90,9 +90,9 @@ fn host_name() -> String {
 }
 
 /// A server takes testers only when the worker role is its one role. A
-/// tester is an own client (so its app gets pushes): next to a collection
-/// or a cache it could sync the owner's archive, and a router would hand
-/// its jobs to other nodes without the limits of this server's queue.
+/// tester is a foreign client, but a router would hand its jobs to other
+/// nodes without the limits of this server's queue, and next to a
+/// collection or a cache a guest has no business at all.
 pub fn takes_testers(cfg: &Config) -> bool {
     cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
 }
@@ -111,6 +111,7 @@ pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
         let info = ClientInfo {
             device,
             own: c.own,
+            register_push: c.register_push,
             limits: c.limits(),
             ..ClientInfo::own(&c.client)
         };

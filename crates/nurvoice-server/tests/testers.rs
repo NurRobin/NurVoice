@@ -16,7 +16,7 @@ use common::*;
 use http_body_util::Full;
 use nurvoice_net::client::TcpRoute;
 use nurvoice_node::NetHandler;
-use nurvoice_proto::api::{ErrorCode, Job, JobState};
+use nurvoice_proto::api::{ErrorCode, Job, JobClass, JobState};
 use nurvoice_proto::pairing::PairingTicket;
 use nurvoice_proto::sync::BlobHash;
 use nurvoice_server::app::{self, Server};
@@ -25,6 +25,8 @@ use tokio::net::TcpListener;
 
 /// The one client the review deployment has besides its testers.
 const REVIEW: &str = "review-token-of-the-app-review";
+/// One of the operator's own devices, to see that it keeps its rights.
+const DESK: &str = "desk-token-of-the-operator";
 
 /// Every log record of this test process, at the most talkative level.
 struct Capture(Mutex<Vec<String>>);
@@ -129,6 +131,12 @@ http = "127.0.0.1:0"
 [[tokens]]
 client = "appreview"
 token_sha256 = "{review}"
+own = false
+register_push = true
+
+[[tokens]]
+client = "desk"
+token_sha256 = "{desk}"
 
 [testers]
 max_active_jobs = 2
@@ -144,6 +152,7 @@ unload_after_secs = 60
 "#,
             data = dir.path().join("data").display(),
             review = BlobHash::of(REVIEW.as_bytes()),
+            desk = BlobHash::of(DESK.as_bytes()),
             asr = env!("CARGO_BIN_EXE_server-asr-stub"),
         );
         std::fs::write(&config, text).unwrap();
@@ -491,6 +500,95 @@ async fn a_revoked_tester_is_out_and_the_others_stay() {
     assert_logs_hold_no_content(&[&alex, &alex2, &sam, REVIEW]);
 }
 
+async fn put_push(route: &TcpRoute, token: &str) -> Reply {
+    let body = serde_json::json!({"targets": [{"via": "connect", "handle": "HANDLE"}]});
+    send(
+        route,
+        request("PUT", nurvoice_proto::endpoints::PUSH, Some(token))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap(),
+    )
+    .await
+}
+
+async fn post_sync(route: &TcpRoute, token: &str) -> Reply {
+    send(
+        route,
+        request("POST", nurvoice_proto::endpoints::SYNC, Some(token))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap(),
+    )
+    .await
+}
+
+/// Testers and Apple's reviewer are strangers to the operator: foreign
+/// clients. What the app needs works (transcription, push registration),
+/// what belongs to the owner's devices does not, and an own client of
+/// `[[tokens]]` keeps all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn testers_and_the_reviewer_are_foreign_clients() {
+    let r = Review::start().await;
+    let route = &r.route;
+    let alex = r.add("alex").token;
+    let short = wav(0.1);
+
+    // the app registers where its pushes go
+    for token in [alex.as_str(), REVIEW, DESK] {
+        let p = put_push(route, token).await;
+        assert_eq!(p.status, 204, "{token}: {}", p.text());
+    }
+    let book = std::fs::read_to_string(r.data().join("push.json")).unwrap();
+    assert!(book.contains("\"alex.") && book.contains("appreview"), "{book}");
+
+    // what the app sends: urgent, its own source tag. A guest's job runs in
+    // the lowest class under its client id, and shows no timeline.
+    let fields: &[(&str, &str)] = &[("async", "true"), ("priority", "urgent"), ("source", "ios")];
+    let mut ids = Vec::new();
+    for token in [alex.as_str(), REVIEW, DESK] {
+        let a = upload(route, Some(token), fields, &short).await;
+        assert_eq!(a.status, 202, "{token}: {}", a.text());
+        let job: Job = serde_json::from_slice(&a.body).unwrap();
+        let done: Job =
+            serde_json::from_slice(&job_of(route, token, &job.id.to_string(), 10).await.body).unwrap();
+        assert_eq!(done.state, JobState::Done, "{token}");
+        ids.push(done);
+    }
+    let (a, review, desk) = (&ids[0], &ids[1], &ids[2]);
+    assert_eq!(a.class, JobClass::Foreign);
+    assert!(a.source.as_deref().is_some_and(|s| s.starts_with("alex.")), "{:?}", a.source);
+    assert!(a.timeline.is_empty(), "a guest sees no timeline");
+    assert!(a.gpu_wait_reason.is_none());
+    assert_eq!(review.class, JobClass::Foreign);
+    assert_eq!(review.source.as_deref(), Some("appreview"));
+    assert!(review.timeline.is_empty());
+    // the owner's device: unchanged
+    assert_eq!(desk.class, JobClass::Urgent);
+    assert_eq!(desk.source.as_deref(), Some("ios"));
+    assert!(!desk.timeline.is_empty(), "the owner sees the stations");
+
+    // what only the owner's devices may: sync, blobs, a transcript on a
+    // recording of the archive, archiving
+    let uid = "0190a5a8-0000-7000-8000-000000000001";
+    for token in [alex.as_str(), REVIEW] {
+        let s = post_sync(route, token).await;
+        assert_eq!(s.status, 403, "{token}: {}", s.text());
+        let hash = BlobHash::of(b"some audio");
+        let b = get(route, &nurvoice_proto::endpoints::blob_path(&hash), Some(token)).await;
+        assert_eq!(b.status, 403, "{token}: {}", b.text());
+        let rec = upload(route, Some(token), &[("recording", uid)], &short).await;
+        assert_eq!(rec.status, 403, "{token}: {}", rec.text());
+        assert_eq!(rec.json()["error"]["param"], "recording");
+        let arc = upload(route, Some(token), &[("archive", "true")], &short).await;
+        assert_eq!(arc.status, 403, "{token}: {}", arc.text());
+        assert_eq!(arc.json()["error"]["param"], "archive");
+    }
+    // the owner's device is not refused for being foreign: this worker has
+    // no archive, so sync is simply not here
+    assert_eq!(post_sync(route, DESK).await.status, 404);
+}
+
 /// Two commands at once each read the table, change it and write it. With
 /// the lock none of them writes over what another just wrote: no `add` is
 /// lost, and no `add` brings back whom a `revoke` took out meanwhile.
@@ -527,9 +625,10 @@ async fn commands_at_once_do_not_undo_each_other() {
     assert_eq!(table.revoked().len(), 1);
 }
 
-/// A tester is an own client. Next to an archive, a cache or a router it
-/// would reach more than its own transcriptions, so such a server takes
-/// none: not by the command, and not from a table that is there anyway.
+/// A router would hand a tester's jobs to other nodes without this
+/// server's limits, and a guest has no business next to an archive or a
+/// cache, so such a server takes none: not by the command, and not from a
+/// table that is there anyway.
 #[tokio::test]
 async fn only_a_server_that_is_a_worker_and_nothing_else_takes_testers() {
     let dir = tempfile::tempdir().unwrap();

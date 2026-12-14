@@ -103,14 +103,18 @@ pub struct ClientInfo {
     /// (`archive=true`). The user sets it per client; off by default. Own
     /// devices always may.
     pub archive: bool,
+    /// A foreign client may register where its pushes go (`PUT /v1/push`).
+    /// The push carries no content, only that one of its jobs ended. For a
+    /// guest that uses the app (a tester, an app reviewer) without getting
+    /// the rights of the user's own devices. Own devices always may.
+    pub register_push: bool,
     /// What this client may use of the node; default: no limit of its own.
     pub limits: ClientLimits,
 }
 
 /// What one client may use of the node, from its token entry. A field left
 /// unset means the node's own limit alone. The limits hold for own and
-/// foreign clients alike: a guest paired as an own device (so that it gets
-/// pushes) is held to them as well.
+/// foreign clients alike.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientLimits {
     /// Jobs queued or running at once, and uploads in flight at once. One
@@ -126,8 +130,9 @@ pub struct ClientLimits {
     /// ([`crate::NodeConfig::keep_finished_ms`]).
     pub keep_finished: Option<Duration>,
     /// The client's jobs never run in the urgent class, whatever a request
-    /// asks for: a guest paired as an own device does not get ahead of the
-    /// owner's work and of the other guests.
+    /// asks for: an own client held to limits does not get ahead of the
+    /// owner's work and of the other clients. A foreign client's jobs run
+    /// in the lowest class anyway.
     pub no_urgent: bool,
 }
 
@@ -138,6 +143,11 @@ impl ClientLimits {
 }
 
 impl ClientInfo {
+    /// May register its push targets with `PUT /v1/push`, see
+    /// [`Self::register_push`].
+    pub fn may_register_push(&self) -> bool {
+        self.own || self.register_push
+    }
     pub fn own(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -145,6 +155,7 @@ impl ClientInfo {
             device: None,
             push: Vec::new(),
             archive: false,
+            register_push: false,
             limits: ClientLimits::default(),
         }
     }

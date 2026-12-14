@@ -19,6 +19,11 @@ relay_fallback = true
 [[tokens]]
 client = "review"
 token = "replace-with-a-random-token"
+# Apple's reviewers are not the owner's devices: no sync, no archive, their
+# jobs in the lowest class. They may still register for pushes, so the app
+# hears that a transcript is ready.
+own = false
+register_push = true
 
 # Testers: friends and family who try the app on this worker, each with a
 # token of their own (./tester.sh add NAME, see README.md). Their table

@@ -228,8 +228,8 @@ fn warn_if_not_the_servers(table: &Path) {
 fn run_tester(cfg: &Config, cmd: TesterCmd) -> Result<()> {
     if !app::takes_testers(cfg) {
         bail!(
-            "testers need a server whose one role is worker: next to a collection, a cache \
-             or a router a tester would reach more than its own transcriptions"
+            "testers need a server whose one role is worker: a router would hand their jobs \
+             to other nodes without their limits, and an archive or a cache is no place for guests"
         );
     }
     // from reading the table to writing it: a second command waits
