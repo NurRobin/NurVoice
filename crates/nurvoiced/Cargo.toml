@@ -28,7 +28,7 @@ time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 toml = "1.2"
 # folder events for the vault: inotify, ReadDirectoryChangesW, FSEvents (no polling)
-notify = "8.2.2"
+notify = "9.0.0"
 # sync, node API and transport (protocol v1)
 nurvoice-proto = { path = "../nurvoice-proto" }
 nurvoice-sync = { path = "../nurvoice-sync" }

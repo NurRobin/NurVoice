@@ -5,10 +5,10 @@ MPL-2.0	symphonia symphonia-bundle-mp3 symphonia-codec-aac symphonia-core sympho
 BSD-3-Clause	aws-lc-sys curve25519-dalek ed25519-dalek encoding_rs matchit nnnoiseless ogg opusic-sys sha1_smol subtle tiny-skia tiny-skia-path x25519-dalek
 GPL-3.0-only	i-slint-backend-selector i-slint-backend-winit i-slint-common i-slint-compiler i-slint-core i-slint-core-macros i-slint-renderer-femtovg i-slint-renderer-software slint slint-macros
 ISC	aws-lc-rs aws-lc-sys inotify inotify-sys libloading ring rustls-webpki untrusted
+BSL-1.0	clipboard-win error-code xxhash-rust
 Unlicense	ksni whisper-rs whisper-rs-sys
 0BSD	doctest-file recvmsg
 BSD-2-Clause	arrayref spez
-BSL-1.0	clipboard-win error-code
 Zlib	foldhash slotmap
 CC0-1.0	notify
 CDLA-Permissive-2.0	webpki-roots

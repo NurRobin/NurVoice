@@ -32,10 +32,10 @@ and shows it under Einstellungen › Über › Lizenzen.
 - Unicode License v3 (Unicode-3.0): 26
 - Mozilla Public License 2.0 (MPL-2.0): 15
 - GNU General Public License v3.0 only (GPL-3.0-only): 10
+- Boost Software License 1.0 (BSL-1.0): 3
 - The Unlicense (Unlicense): 3
 - BSD Zero Clause License (0BSD): 2
 - BSD 2-Clause &quot;Simplified&quot; License (BSD-2-Clause): 2
-- Boost Software License 1.0 (BSL-1.0): 2
 - zlib License (Zlib): 2
 - Creative Commons Zero v1.0 Universal (CC0-1.0): 1
 - Community Data License Agreement Permissive 2.0 (CDLA-Permissive-2.0): 1
@@ -3255,7 +3255,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### Boost Software License 1.0 (BSL-1.0)
 
-Used by: error-code 3.4.0
+Used by: error-code 3.4.0, xxhash-rust 0.8.21
 
 ```
 Boost Software License - Version 1.0 - August 17th, 2003
@@ -3301,7 +3301,7 @@ THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRES
 
 ### Creative Commons Zero v1.0 Universal (CC0-1.0)
 
-Used by: notify 8.2.2
+Used by: notify 9.0.0
 
 ```
 Creative Commons CC0 1.0 Universal
@@ -9364,7 +9364,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: notify-types 2.3.0
+Used by: notify-types 2.3.1
 
 ```
 Copyright (c) 2023 Notify Contributors
