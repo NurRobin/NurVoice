@@ -185,6 +185,11 @@ pub struct TokenConfig {
     /// One of the user's own devices (sync, own priority classes).
     #[serde(default = "yes")]
     pub own: bool,
+    /// A client that is not own may register its push targets, so the app
+    /// hears that a job ended (an app reviewer, a guest). Own clients
+    /// always may.
+    #[serde(default)]
+    pub register_push: bool,
     /// The paired replica's device id; makes it a swarm member of the cache.
     pub device: Option<String>,
     /// May remove devices from the swarm.
@@ -216,10 +221,10 @@ impl TokenConfig {
 /// `[testers]`: guests of this node. Each has a token of its own, added and
 /// revoked with `nurvoice-server tester add|revoke <name>`; the table those
 /// commands write (names and token hashes) is `file`. All testers share
-/// the limits set here. A tester is an own client, so its app gets pushes;
-/// what keeps it in bounds are these limits, and that a server takes
-/// testers only when the worker role is its one role: there is no archive,
-/// cache or other node an own client could reach.
+/// the limits set here. A tester is a foreign client that may register
+/// push targets: no sync, no recordings, its jobs in the lowest class,
+/// tagged with its client id. A server takes testers only when the worker
+/// role is its one role, see [`crate::app::takes_testers`].
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestersSection {

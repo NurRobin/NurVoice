@@ -117,7 +117,8 @@ impl Testers {
             }
             let info = ClientInfo {
                 limits: self.limits.clone(),
-                ..ClientInfo::own(id)
+                register_push: true,
+                ..ClientInfo::foreign(id)
             };
             by_hash.insert(t.hash(), info);
         }
@@ -305,10 +306,16 @@ mod tests {
         let alex = edit(dir.path(), |tb| tb.add("alex", &["appreview"], 1).unwrap());
         let sam = edit(dir.path(), |tb| tb.add("sam", &["appreview"], 2).unwrap());
         let a = t.authenticate(&alex).expect("known from the next request on");
-        assert!(a.id.starts_with("alex.") && a.own && a.device.is_none());
+        assert!(a.id.starts_with("alex.") && a.device.is_none());
+        // a stranger to the operator: foreign, whose app may still be told
+        // that a job ended
+        assert!(!a.own, "a tester is never one of the owner's devices");
+        assert!(a.register_push && !a.archive && a.push.is_empty());
         assert_eq!(a.limits, limits(), "held to the limits of [testers]");
         let s = t.authenticate(&sam).unwrap();
-        assert!(t.authenticate("review-token").unwrap().limits.is_unlimited());
+        assert!(!s.own);
+        let review = t.authenticate("review-token").unwrap();
+        assert!(review.own && review.limits.is_unlimited(), "a client of [[tokens]] keeps its entry");
         // a bridge upload proves the token by its hash
         let hash = BlobHash::of(sam.as_bytes());
         assert_eq!(t.find_by_token_hash(&mut |h| *h == hash.0).unwrap().id, s.id);

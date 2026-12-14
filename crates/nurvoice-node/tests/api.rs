@@ -863,7 +863,7 @@ async fn engine_errors_reach_the_client() {
 }
 
 #[tokio::test]
-async fn own_clients_register_their_push_targets() {
+async fn own_clients_and_allowed_guests_register_their_push_targets() {
     use nurvoice_node::{Notifier, NotifyConfig, PushBook};
     use nurvoice_proto::connect::{PushHandle, PushTarget, PushTargets};
     let book = Arc::new(PushBook::in_memory());
@@ -876,8 +876,16 @@ async fn own_clients_register_their_push_targets() {
         config().device,
     )
     .unwrap();
+    // a guest: foreign, but its token entry lets it register push targets
+    const GUEST: &str = "guest-token";
+    let guest = nurvoice_node::ClientInfo {
+        register_push: true,
+        ..nurvoice_node::ClientInfo::foreign("guest")
+    };
+    let mut store = (*tokens()).clone();
+    store.insert(GUEST, guest);
     let n = Node::builder(config())
-        .tokens(tokens())
+        .tokens(Arc::new(store))
         .transcriber(Arc::new(Fake::default()))
         .notifier(notifier)
         .push_book(book.clone())
@@ -897,6 +905,12 @@ async fn own_clients_register_their_push_targets() {
     assert_eq!(call(&n, From::Net(Some(FOREIGN)), put(&targets)).await.status, StatusCode::FORBIDDEN);
     assert_eq!(call(&n, From::Net(None), put(&targets)).await.status, StatusCode::UNAUTHORIZED);
     assert!(book.get("n8n").is_empty());
+    assert_eq!(call(&n, From::Net(Some(GUEST)), put(&targets)).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(book.get("guest"), targets.targets);
+    // the same gateway rules as for an own device
+    let r = call(&n, From::Net(Some(GUEST)), put(&connect(Some("https://evil.example")))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(book.get("guest"), targets.targets);
     // a listed gateway in another spelling is stored as the operator's URL
     let r = call(&n, From::Net(Some(OWN)), put(&connect(Some("https://PUSH.example/base")))).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);

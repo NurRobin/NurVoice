@@ -218,9 +218,9 @@ pub(crate) async fn put_push(
         return Err(crate::error::not_found("push registration"));
     };
     let client = match &caller {
-        Caller::Client(c) if c.own => c.id.clone(),
+        Caller::Client(c) if c.may_register_push() => c.id.clone(),
         Caller::Client(_) => {
-            return Err(Failure::new(ErrorCode::Forbidden, "only the user's own devices get pushes"));
+            return Err(Failure::new(ErrorCode::Forbidden, "this client may not register push targets"));
         }
         Caller::Local => {
             return Err(Failure::new(ErrorCode::BadRequest, "push targets belong to a paired client"));

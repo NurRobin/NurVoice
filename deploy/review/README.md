@@ -91,4 +91,4 @@ nurvoice-server --config server.toml tester revoke alex
 nurvoice-server --config server.toml tester list
 ```
 
-Run it as the user the server runs as: while the server cannot read `testers.toml` (written by another user, or broken by hand), no tester gets in. `systemctl reload nurvoice-server` (SIGHUP) makes a running server look at the table at once. Testers need a server whose one role is worker: a tester is paired as an own device, and next to an archive, a cache or a router that would reach further than its own transcriptions.
+Run it as the user the server runs as: while the server cannot read `testers.toml` (written by another user, or broken by hand), no tester gets in. `systemctl reload nurvoice-server` (SIGHUP) makes a running server look at the table at once. Testers need a server whose one role is worker. A tester is a foreign client: it transcribes and gets pushes, but cannot sync, add to recordings or archive, and its jobs run in the lowest class under its client id. A router would hand its jobs to other nodes without these limits.
