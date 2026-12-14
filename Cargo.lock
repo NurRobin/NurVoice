@@ -5802,7 +5802,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "socket2",
  "tokio",
  "tokio-rustls",
@@ -5873,7 +5873,7 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "uuid",
 ]
 
