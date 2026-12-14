@@ -18,6 +18,9 @@ updates:
       # Lift once transcribe-rs supports them.
       - dependency-name: "ort"
         versions: [">=2.0.0-rc.13"]
+      # wasapi 0.27 and 0.28 pin windows ^0.62, so a newer windows can't resolve.
+      # Lift once wasapi moves past windows 0.62.
+      - dependency-name: "windows"
   - package-ecosystem: github-actions
     directory: /
     schedule:
