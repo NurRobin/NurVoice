@@ -121,13 +121,17 @@ still carries them is rewritten without them.
 
 For recording Live Activities the phone sends the activity token, job IDs,
 handle and matching device token to the same gateway over HTTPS
-(`POST /connect/v1/push/activity`). Connect keeps this binding in memory
-for at most eight hours and recent completions for two minutes to handle
-late tokens. The node's normal completion alert also triggers a separate
-ActivityKit end without an alert. Older gateways, a gateway restart, or a
+(`POST /connect/v1/push/activity`). Bindings are valid for eight hours from the
+first bind, even if the token rotates. Completions stay valid for two
+minutes to handle late tokens. Connect prunes expired entries from memory
+on the next request and removes them when the handle is deleted. The node's
+normal completion alert also triggers a separate ActivityKit end without
+an alert. Older gateways, a gateway restart, or a
 missing token leave the app's local activity updates in place. The app and
 notification extension use the job UUID as the notification identifier
-and keep the last 200 ready receipts in the App Group without any text.
+and keep separate local and remote receipts for the last 200 ready jobs
+in the App Group without any text. A push after a local fallback replaces
+it silently.
 
 Copied transcripts go to the general pasteboard, Universal Clipboard
 included, and stay there like any copied text (`Zwischenablage`): copy on

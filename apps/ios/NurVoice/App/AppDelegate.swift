@@ -9,7 +9,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         BackgroundScheduler.register()
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.setNotificationCategories([UNNotificationCategory(identifier: NoticeKeys.fallbackCategory,
+            actions: [], intentIdentifiers: [], options: .customDismissAction)])
         MainActor.assumeIsolated { AppModel.shared.start() }
         return true
     }
@@ -53,14 +56,27 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
         async -> UNNotificationPresentationOptions {
         let payload = PushPayload(userInfo: notification.request.content.userInfo)
-        if payload.alert == .transcriptReady, let job = payload.job { TranscriptReceipts.record(job) }
+        if payload.alert == .transcriptReady, let job = TranscriptNotice.identifier(payload.job) {
+            let remote = notification.request.trigger is UNPushNotificationTrigger
+            guard TranscriptNotice.shouldPresent(remote: remote,
+                    localDelivered: TranscriptReceipts.contains(job, .local),
+                    remoteReceived: TranscriptReceipts.contains(job, .remote),
+                    alreadyPresented: notification.request.content.userInfo[NoticeKeys.quietReplacement] as? Bool == true),
+                  TranscriptReceipts.record(job, .presented) else { return [] }
+            TranscriptReceipts.record(job, remote ? .remote : .local)
+        }
         return [.banner, .sound]
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
         let payload = PushPayload(userInfo: info)
-        if payload.alert == .transcriptReady, let job = payload.job { TranscriptReceipts.record(job) }
+        if payload.alert == .transcriptReady, let job = payload.job {
+            let remote = response.notification.request.trigger is UNPushNotificationTrigger
+            TranscriptReceipts.record(job, remote ? .remote : .local)
+            TranscriptReceipts.record(job, .presented)
+        }
+        guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
         guard let id = info[NoticeKeys.recording] as? String else { return }
         await MainActor.run { AppModel.shared.showRecording(id) }
     }

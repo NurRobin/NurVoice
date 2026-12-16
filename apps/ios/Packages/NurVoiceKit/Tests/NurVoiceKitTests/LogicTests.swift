@@ -225,6 +225,29 @@ import FoundationNetworking
         #expect(back == Connect.Registered(handle: "h1", limitPerHour: 60))
     }
 
+    @Test func activityRetriesUntilBoundOrUnsupported() throws {
+        var policy = ActivityBinding()
+        let url = try #require(URL(string: "https://connect.example/activity"))
+        for status in [200, 204, 299] {
+            #expect(policy.response(endpoint: url, status: status, retryAfter: nil, attempt: 0) == .bound)
+        }
+        for status in [nil, 300, 400, 408, 429, 500, 503] {
+            #expect(policy.response(endpoint: url, status: status, retryAfter: nil, attempt: 1) == .retry(4))
+        }
+        #expect(policy.response(endpoint: url, status: 429, retryAfter: "90", attempt: 0) == .retry(90))
+        #expect(policy.response(endpoint: url, status: 503, retryAfter: "Thu, 01 Jan 1970 00:01:30 GMT",
+                               attempt: 0, now: Date(timeIntervalSince1970: 0)) == .retry(90))
+        #expect(policy.response(endpoint: url, status: 404, unknownHandle: true, retryAfter: nil, attempt: 8) == .retry(60))
+        #expect(policy.supports(url))
+        #expect(policy.response(endpoint: url, status: 404, retryAfter: nil, attempt: 0) == .unsupported)
+        #expect(!policy.supports(url))
+        #expect(policy.supports(URL(string: "https://other.example/activity")!))
+        #expect(ActivityBinding.action(stages: [.waiting, .transcribed]) == .bind)
+        #expect(ActivityBinding.action(stages: [.transcribed]) == .done)
+        #expect(ActivityBinding.action(stages: [.waiting, .failed]) == .failed)
+        #expect(ActivityBinding.action(stages: [.cancelled]) == .dismiss)
+    }
+
     @Test func activityUsesOnlyTheRegisteredDeviceAndGateway() throws {
         var s = AppSettings()
         s.pushViaConnect = true

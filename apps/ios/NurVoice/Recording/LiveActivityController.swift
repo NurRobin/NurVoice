@@ -17,7 +17,8 @@ final class LiveActivityController {
     var recording: String?
     private var tokens: Task<Void, Never>?
     private var binding: Task<Void, Never>?
-    private var request: URLRequest?
+    private static var gateways = ActivityBinding()
+    private var desired: URLRequest?
     private var token: Data?
     private var jobs: [String] = []
     private var settings: AppSettings?
@@ -33,21 +34,35 @@ final class LiveActivityController {
     private func sendBinding() {
         guard let settings, let token = token ?? activity?.pushToken else { return }
         let next = Connect.activityRequest(settings: settings, token: token, jobs: jobs)
-        guard next != request || next?.httpBody != request?.httpBody else { return }
+        guard next != desired || next?.httpBody != desired?.httpBody else { return }
         binding?.cancel()
-        request = next
-        guard let next else { return }
-        let background = HintergrundAufgabe()
-        background.beginne(name: "activity")
+        desired = next
+        guard let next, let endpoint = next.url, Self.gateways.supports(endpoint) else { return }
         binding = Task { [weak self] in
-            defer { background.beende() }
-            for attempt in 0...1 {
-                if attempt > 0 { try? await Task.sleep(for: .seconds(2)) }
+            var attempt = 0
+            let deadline = ContinuousClock.now + .seconds(8 * 3600)
+            while !Task.isCancelled, self != nil, Self.gateways.supports(endpoint), ContinuousClock.now < deadline {
+                let background = HintergrundAufgabe()
+                background.beginne(name: "activity")
+                let result = try? await URLSession.shared.data(for: next, delegate: NoRedirect())
+                background.beende()
                 guard !Task.isCancelled else { return }
-                if let (_, response) = try? await URLSession.shared.data(for: next, delegate: NoRedirect()),
-                   let http = response as? HTTPURLResponse, http.statusCode < 500 { return }
+                let http = result?.1 as? HTTPURLResponse
+                let unknownHandle = http?.statusCode == 404 && result.flatMap { APIErrorBody.parse($0.0) }?.param == "handle"
+                switch Self.gateways.response(endpoint: endpoint, status: http?.statusCode, unknownHandle: unknownHandle,
+                                              retryAfter: http?.value(forHTTPHeaderField: "Retry-After"), attempt: attempt) {
+                case .bound:
+                    self?.binding = nil
+                    return
+                case .unsupported:
+                    self?.binding = nil
+                    self?.desired = nil
+                    return
+                case .retry(let delay):
+                    attempt += 1
+                    try? await Task.sleep(until: min(deadline, .now + .seconds(delay)), clock: .continuous)
+                }
             }
-            if !Task.isCancelled { self?.request = nil }
         }
     }
 
@@ -106,7 +121,7 @@ final class LiveActivityController {
         tokens = nil
         binding?.cancel()
         binding = nil
-        request = nil
+        desired = nil
         token = nil
         settings = nil
         jobs = []

@@ -151,6 +151,17 @@ public enum TranscriptNotice {
         job.flatMap(UUID.init(uuidString:))?.uuidString.lowercased()
     }
 
+    /// The extension receives the push before willPresent. Receipt of that
+    /// same push is not evidence that a banner was shown.
+    public static func shouldPresent(remote: Bool, localDelivered: Bool, remoteReceived: Bool,
+                                     alreadyPresented: Bool) -> Bool {
+        !alreadyPresented && !localDelivered && (remote || !remoteReceived)
+    }
+
+    public static func quietReplacement(localDelivered: Bool, previousPush: Bool) -> Bool {
+        localDelivered || previousPush
+    }
+
     public static func shouldPost(job: String?, received: Bool, delivered: [PushPayload]) -> Bool {
         guard let id = identifier(job) else { return true }
         return !received && !delivered.contains {

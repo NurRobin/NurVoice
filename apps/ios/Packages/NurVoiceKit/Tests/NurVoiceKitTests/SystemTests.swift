@@ -100,6 +100,22 @@ private func waitTime(_ d: ActivationPacer.Decision) -> Double? {
         #expect(TranscriptNotice.identifier("../unknown") == nil)
     }
 
+    @Test func onlyTheFirstReadyBannerIsPresented() {
+        for remote in [false, true] {
+            #expect(TranscriptNotice.shouldPresent(remote: remote, localDelivered: false,
+                                                 remoteReceived: remote, alreadyPresented: false))
+            #expect(!TranscriptNotice.shouldPresent(remote: remote, localDelivered: true,
+                                                  remoteReceived: true, alreadyPresented: false))
+            #expect(!TranscriptNotice.shouldPresent(remote: remote, localDelivered: false,
+                                                  remoteReceived: true, alreadyPresented: true))
+        }
+        #expect(!TranscriptNotice.shouldPresent(remote: false, localDelivered: false,
+                                              remoteReceived: true, alreadyPresented: false))
+        #expect(!TranscriptNotice.quietReplacement(localDelivered: false, previousPush: false))
+        #expect(TranscriptNotice.quietReplacement(localDelivered: true, previousPush: false))
+        #expect(TranscriptNotice.quietReplacement(localDelivered: false, previousPush: true))
+    }
+
     @Test func noticeIndexIsCapped() throws {
         var i = NoticeIndex()
         for n in 0..<(NoticeIndex.limit + 5) {

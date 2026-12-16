@@ -602,13 +602,13 @@ final class AppModel {
         let activity = recorder.activity
         guard let recording = activity.recording else { return }
         let items = queue.filter { $0.recording == recording }
-        guard !items.isEmpty else { return }
-        if items.contains(where: { $0.stage == .failed }) {
-            activity.end(state: .init(state: "failed"))
-        } else if items.contains(where: { $0.stage.key.isOpen }) {
+        switch ActivityBinding.action(stages: items.map(\.stage.key)) {
+        case .wait: break
+        case .failed: activity.end(state: .init(state: "failed"))
+        case .bind:
             activity.bind(jobs: items.filter { $0.stage.key.isOpen }.map(\.job).sorted(), settings: settings)
-        } else {
-            activity.end(state: items.allSatisfy { $0.stage == .cancelled } ? nil : .init(state: "done"))
+        case .done: activity.end(state: .init(state: "done"))
+        case .dismiss: activity.end(state: nil)
         }
     }
 
