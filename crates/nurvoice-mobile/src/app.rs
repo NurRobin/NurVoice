@@ -274,7 +274,7 @@ impl NurVoiceCore {
 
     /// The iroh key: from the secret store, else the key file of earlier
     /// versions (moved into the store and deleted), else a new one.
-    fn iroh_secret(&self) -> Result<nurvoice_net::iroh::SecretKey, MobileError> {
+    pub(crate) fn iroh_secret(&self) -> Result<nurvoice_net::iroh::SecretKey, MobileError> {
         use nurvoice_net::iroh::SecretKey;
         let file = self.dirs.root.join(IROH_KEY_FILE);
         if let Some(b) = self.secrets.get(secrets::IROH_KEY.into())? {

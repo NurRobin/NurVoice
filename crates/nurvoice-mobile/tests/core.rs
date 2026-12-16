@@ -2112,3 +2112,364 @@ async fn cancelling_an_item_cancels_its_job_on_the_node() {
     assert_eq!(state, "cancelled");
     srv.task.abort();
 }
+
+// --- the cloud as a target ------------------------------------------------
+
+mod cloud {
+    use super::*;
+    use nurvoice_proto::grant::{
+        self, AnchorKind, GRANT_VERSION, Grant, GrantClass, GrantRequest, SigningKey,
+    };
+
+    /// The phone's device key: its iroh key.
+    const DEVICE: [u8; 32] = [5; 32];
+    const CONNECT: &str = "https://connect.example";
+
+    fn now_s() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn gate() -> SigningKey {
+        SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn token(device: [u8; 32], gate: &SigningKey, expires_in: i64) -> String {
+        Grant {
+            v: GRANT_VERSION,
+            anchor: AnchorKind::Apple,
+            bucket: "ab".repeat(32),
+            class: GrantClass::Beta,
+            processor: "media".into(),
+            device_key: fingerprint_hex(&SigningKey::from_bytes(&device).verifying_key().to_bytes()),
+            issued_at: now_s() - 10,
+            expires_at: now_s() + expires_in,
+            receipt_hash: None,
+        }
+        .sign(gate)
+        .to_token()
+    }
+
+    fn grant_answer(token: &str, expires_in: i64) -> Vec<u8> {
+        serde_json::json!({"grant": token, "expires_at": now_s() + expires_in, "class": "beta"})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn cloud_core(dir: &std::path::Path, secrets: Arc<MemorySecrets>, node: &KeyPair) -> Arc<NurVoiceCore> {
+        secrets.set(IROH_KEY.into(), DEVICE.to_vec()).unwrap();
+        let core = NurVoiceCore::open_with_secrets(
+            CoreConfig {
+                connect_url: Some(CONNECT.into()),
+                ..config(dir)
+            },
+            secrets,
+        )
+        .unwrap();
+        core.set_cloud_target(Some(CloudTarget {
+            bridge_key: fingerprint_hex(&node.public()),
+            gate_key: fingerprint_hex(&gate().verifying_key().to_bytes()),
+        }))
+        .unwrap();
+        core
+    }
+
+    fn header<'a>(t: &'a TransferRequest, name: &str) -> Option<&'a str> {
+        t.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
+    }
+
+    #[test]
+    fn a_grant_is_asked_for_checked_stored_and_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), secrets.clone(), &node);
+        let dev = SigningKey::from_bytes(&DEVICE).verifying_key().to_bytes();
+
+        // off until the first tap, then on without a grant
+        assert!(!core.cloud_enabled());
+        assert_eq!(core.cloud_state().unwrap(), CloudState::Off);
+        core.set_cloud_enabled(true).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert_eq!(core.cloud_support_label(), None);
+
+        // what App Attest signs, and the request that carries the proof
+        let data = core
+            .cloud_grant_client_data("AAAAAAAA-0000-4000-8000-000000000001".into(), "jws".into(), 100)
+            .unwrap();
+        assert_eq!(
+            data,
+            grant::client_data(&dev, "jws", 100, "AAAAAAAA-0000-4000-8000-000000000001")
+        );
+        let req = core
+            .cloud_grant_request(
+                "key".into(),
+                AppAttestProof::Attestation { data: vec![1, 2, 3] },
+                "jws".into(),
+                "AAAAAAAA-0000-4000-8000-000000000001".into(),
+                100,
+            )
+            .unwrap();
+        assert_eq!((req.method.as_str(), req.url.as_str()), ("POST", "https://connect.example/connect/v1/grant"));
+        let body: GrantRequest = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body.device_key, fingerprint_hex(&dev));
+        assert_eq!(body.attestation.as_deref(), Some("AQID"));
+        assert_eq!(body.assertion, None);
+        assert_eq!((body.key_id.as_str(), body.timestamp), ("key", 100));
+
+        // a grant for another device key, or by another gate, is not stored
+        let other_device = token([6; 32], &gate(), 30 * 86400);
+        assert!(core.cloud_grant_answer(200, grant_answer(&other_device, 30 * 86400), None).is_err());
+        let other_gate = token(DEVICE, &SigningKey::from_bytes(&[8; 32]), 30 * 86400);
+        assert!(core.cloud_grant_answer(200, grant_answer(&other_gate, 30 * 86400), None).is_err());
+        assert!(core.cloud_grant_answer(200, b"nonsense".to_vec(), None).is_err());
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert!(!secrets.keys().contains(&"cloud-grant".to_string()));
+
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        assert!(matches!(&state, CloudState::Valid { class, .. } if class == "beta"), "{state:?}");
+        assert!(secrets.keys().contains(&"cloud-grant".to_string()));
+        assert_eq!(core.cloud_support_label().as_deref(), Some("apple:abababab"));
+
+        // the next run finds it in the secret store; the switch still holds
+        drop(core);
+        let core = cloud_core(dir.path(), secrets.clone(), &node);
+        assert!(core.cloud_enabled());
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+        core.set_cloud_enabled(false).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::Off);
+
+        // four days left: renew
+        core.set_cloud_enabled(true).unwrap();
+        let soon = token(DEVICE, &gate(), 4 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&soon, 4 * 86400), None).unwrap();
+        assert!(matches!(state, CloudState::ExpiresSoon { .. }), "{state:?}");
+
+        // an ended grant is no grant, but still names its bucket
+        let ended = token(DEVICE, &gate(), -1);
+        secrets.set("cloud-grant".into(), ended.into_bytes()).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert_eq!(core.cloud_support_label().as_deref(), Some("apple:abababab"));
+        core.cloud_forget_grant().unwrap();
+        assert_eq!(core.cloud_support_label(), None);
+
+        // no target, no Connect URL: not configured
+        core.set_cloud_target(None).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NotConfigured);
+    }
+
+    #[test]
+    fn refusals_are_states_with_a_code_and_a_new_grant_ends_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        core.set_cloud_enabled(true).unwrap();
+
+        // 401 with nothing stored: attest anew
+        assert_eq!(core.cloud_grant_answer(401, vec![], None).unwrap(), CloudState::NoGrant);
+        // 429: later, as the gate says
+        let CloudState::Refused { reason, status, retry_at_ms } =
+            core.cloud_grant_answer(429, vec![], Some(120)).unwrap()
+        else {
+            panic!("429 is a refusal")
+        };
+        assert_eq!((reason, status), (CloudRefusal::Later, 429));
+        assert!(retry_at_ms.unwrap() > 100_000);
+        // 403: blocked, with no end of its own
+        let blocked = core.cloud_grant_answer(403, vec![], None).unwrap();
+        assert!(matches!(blocked, CloudState::Refused { reason: CloudRefusal::Blocked, status: 403, .. }));
+        // a grant clears it
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        assert!(matches!(state, CloudState::Valid { .. }), "{state:?}");
+        // a valid grant the cloud no longer takes (401): attest anew
+        let state = core.cloud_grant_answer(401, vec![], None).unwrap();
+        assert!(matches!(state, CloudState::Refused { reason: CloudRefusal::Reattest, .. }), "{state:?}");
+    }
+
+    fn queued(core: &Arc<NurVoiceCore>, inbox: &std::path::Path) -> QueueItem {
+        one_take(core, inbox, "geheim")
+    }
+
+    /// No node paired, the cloud on and a grant: the job goes to the cloud
+    /// mailbox with a version 3 header and the signed headers Connect
+    /// checks; its result comes back through the same mailbox.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_node_the_job_goes_to_the_cloud_and_its_result_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        let it = queued(&core, inbox.path());
+
+        // switch off: nothing leaves, the job waits
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        let waiting = &core.queue(false).unwrap()[0];
+        assert_eq!(waiting.blocked, Some(BlockReason::NotPaired));
+        assert_eq!(waiting.origin, None);
+        // on, no grant: waits for one
+        core.set_cloud_enabled(true).unwrap();
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        assert_eq!(core.queue(false).unwrap()[0].blocked, Some(BlockReason::CloudNeedsGrant));
+        // a grant: it runs by itself
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        let t = &plan[0];
+        assert_eq!(t.purpose, TransferPurpose::BridgeUpload);
+        let mailbox = nurvoice_proto::connect::bridge_mailbox(&node.public());
+        let object = format!("{}.upload", it.job);
+        assert_eq!(t.url, format!("{CONNECT}/connect/v1/bridge/{mailbox}/{object}"));
+        assert!(t.pinned_sha256.is_none());
+        let item = &core.queue(false).unwrap()[0];
+        assert_eq!((item.origin.as_deref(), item.via, item.blocked), (Some("cloud"), Some(Via::Bridge), None));
+
+        // the headers Connect checks: the grant and the device key's
+        // signature over this very put
+        assert_eq!(header(t, "authorization"), Some(format!("Grant {good}").as_str()));
+        let time: i64 = header(t, grant::HEADER_DEVICE_TIME).unwrap().parse().unwrap();
+        assert!((time - now_s()).abs() < 60);
+        let sig = grant::parse_sig_hex(header(t, grant::HEADER_DEVICE_SIG).unwrap()).unwrap();
+        let dev = SigningKey::from_bytes(&DEVICE).verifying_key().to_bytes();
+        assert!(grant::verify_message(&dev, &grant::put_message(&mailbox, &object, time, &good), &sig));
+        assert!(!grant::verify_message(&dev, &grant::put_message(&mailbox, &object, time + 1, &good), &sig));
+
+        // the node's side: a version 3 upload, proven by the grant and the
+        // device key, with the audio only it can read
+        let sealed = std::fs::read(t.body_file.as_ref().unwrap()).unwrap();
+        assert!(!sealed.windows(6).any(|w| w == b"geheim"));
+        let upload = nurvoice_node::bridge::open_upload(&node, &object, &sealed).unwrap();
+        assert_eq!(upload.header.version, bridge::UPLOAD_VERSION_CLOUD);
+        assert_eq!(upload.audio, b"geheim");
+        assert_eq!(upload.header.reply_key, core.bridge_reply_key());
+        let cloud = nurvoice_node::Cloud::new(nurvoice_node::CloudConfig::new(vec![gate().verifying_key()]));
+        let proven = nurvoice_node::bridge::proven_upload(
+            &StaticTokens::new(),
+            Some(&cloud),
+            &upload,
+            now_s(),
+        )
+        .unwrap();
+        assert!(proven.client.cloud.is_some());
+
+        // delivered: the item waits for the result on the app's mailbox
+        let out = core.transfer_finished(t.transfer_id.clone(), answer(201, "")).unwrap();
+        assert_eq!(out.item.unwrap().stage, QueueStage::Waiting);
+        let wait = &out.follow_up[0];
+        assert_eq!(wait.purpose, TransferPurpose::BridgeResult);
+        let job_json = serde_json::json!({
+            "id": it.job, "state": "done", "class": "own", "created_ms": 1,
+            "started_ms": 2, "finished_ms": 3,
+            "result": {"language": "de", "duration": 1.0, "text": "geheim", "model": "m"}
+        });
+        let job: nurvoice_proto::api::Job = serde_json::from_value(job_json).unwrap();
+        // sealed by the cloud node's key, not by one the phone does not know
+        let res = nurvoice_node::bridge::seal_result(&node, &upload, &job).unwrap();
+        let out = core
+            .transfer_finished(
+                wait.transfer_id.clone(),
+                TransferResponse { status: 200, headers: vec![], body: Some(res.envelope), body_file: None },
+            )
+            .unwrap();
+        assert_eq!(out.notice.unwrap().kind, NoticeKind::TranscriptReady);
+        let done = &core.queue(true).unwrap()[0];
+        assert_eq!((done.stage, done.origin.as_deref()), (QueueStage::Transcribed, Some("cloud")));
+    }
+
+    /// 429 is "wait", not a failure: no attempt is counted, the job is not
+    /// handed out again before its time, and runs when the time is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_429_makes_the_job_wait_and_it_runs_later_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let it = queued(&core, inbox.path());
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+
+        let busy = TransferResponse {
+            status: 429,
+            headers: vec![HttpHeader { name: "Retry-After".into(), value: "3600".into() }],
+            body: Some(br#"{"error":{"code":"rate_limited","message":"daily limit"}}"#.to_vec()),
+            body_file: None,
+        };
+        let out = core.transfer_finished(t.transfer_id.clone(), busy).unwrap();
+        assert!(out.notice.is_none());
+        let waiting = out.item.unwrap();
+        assert_eq!(waiting.stage, QueueStage::Recorded);
+        assert_eq!(waiting.blocked, Some(BlockReason::CloudWaiting));
+        assert_eq!((waiting.attempts, waiting.failure_origin), (0, None));
+        assert_eq!(waiting.origin.as_deref(), Some("cloud"));
+        assert!(waiting.retry_at_ms.unwrap() >= nurvoice_sync::now_ms() + 3_500_000);
+        // the list says the same after evaluating, and nothing goes out
+        assert_eq!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::CloudWaiting));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        // "try now" runs it
+        core.retry(it.id).unwrap();
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].purpose, TransferPurpose::BridgeUpload);
+
+        // a blocked allowance is a state, not an error either
+        let out = core.transfer_finished(plan[0].transfer_id.clone(), answer(403, "")).unwrap();
+        assert_eq!(out.item.unwrap().blocked, Some(BlockReason::CloudRefused));
+        assert!(matches!(
+            core.cloud_state().unwrap(),
+            CloudState::Refused { reason: CloudRefusal::Blocked, .. }
+        ));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+    }
+
+    /// A paired node keeps its jobs (P1): the cloud is asked when no node
+    /// is there, and never in front of one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paired_node_keeps_its_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let cloud_node = KeyPair::generate();
+        let own = KeyPair::generate();
+        let core = NurVoiceCore::open_with_secrets(
+            CoreConfig {
+                connect_url: Some(CONNECT.into()),
+                bridge_enabled: true,
+                ..config(dir.path())
+            },
+            {
+                let s = MemorySecrets::new();
+                s.set(IROH_KEY.into(), DEVICE.to_vec()).unwrap();
+                s
+            },
+        )
+        .unwrap();
+        core.set_cloud_target(Some(CloudTarget {
+            bridge_key: fingerprint_hex(&cloud_node.public()),
+            gate_key: fingerprint_hex(&gate().verifying_key().to_bytes()),
+        }))
+        .unwrap();
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        core.clone().pair(ticket(port, Some(own.public())), vec![]).await.unwrap();
+        let _ = queued(&core, inbox.path());
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        let own_box = nurvoice_proto::connect::bridge_mailbox(&own.public());
+        assert!(plan[0].url.contains(&own_box), "{}", plan[0].url);
+        assert!(header(&plan[0], "authorization").is_none());
+        let item = &core.queue(false).unwrap()[0];
+        assert_eq!(item.origin.as_deref(), Some("desk"));
+    }
+}

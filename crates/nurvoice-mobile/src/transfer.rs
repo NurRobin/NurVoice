@@ -33,7 +33,7 @@ use nurvoice_proto::endpoints::{
     IDEMPOTENCY_KEY, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, UPLOAD_LENGTH, UPLOAD_OFFSET,
     WANTS_HEADER, WANTS_SPEAKERS, blob_path, bridge_path, job_result_path,
 };
-use nurvoice_proto::pairing::{fingerprint_hex, parse_hex32};
+use nurvoice_proto::pairing::{PairingTicket, fingerprint_hex, parse_hex32};
 use nurvoice_proto::sync::{BlobHash, Uid};
 use nurvoice_sync::{Replica, SqliteStore, now_ms};
 use rusqlite::{OptionalExtension, params};
@@ -185,7 +185,7 @@ fn resume_from(file: &mut std::fs::File, total: u64) -> std::io::Result<Option<R
 
 const ITEM_SELECT: &str = "SELECT id, job, recording, track, stage, blocked, detail, urgent,
     size, sent, position, progress, attempts, via, created_ms, updated_ms, retry_at_ms,
-    node_confirmed, failure_origin FROM m_queue";
+    node_confirmed, failure_origin, origin FROM m_queue";
 
 fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
     let stage: String = row.get(4)?;
@@ -215,6 +215,7 @@ fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
             Some("node_job") => Some(FailureOrigin::NodeJob),
             _ => None,
         },
+        origin: row.get(19)?,
     })
 }
 
@@ -269,7 +270,7 @@ fn body_of(resp: &TransferResponse) -> Result<Vec<u8>, MobileError> {
     }
 }
 
-fn api_message(body: &[u8]) -> String {
+pub(crate) fn api_message(body: &[u8]) -> String {
     serde_json::from_slice::<nurvoice_proto::api::ErrorBody>(body)
         .map(|b| b.error.message)
         .unwrap_or_else(|_| String::from_utf8_lossy(body).chars().take(200).collect())
@@ -308,7 +309,8 @@ impl NurVoiceCore {
             .execute(
                 "UPDATE m_queue SET stage = ?2, blocked = ?3, detail = ?4, urgent = ?5,
                     sent = ?6, position = ?7, progress = ?8, attempts = ?9, via = ?10,
-                    updated_ms = ?11, retry_at_ms = ?12, node_confirmed = ?13, failure_origin = ?14
+                    updated_ms = ?11, retry_at_ms = ?12, node_confirmed = ?13, failure_origin = ?14,
+                    origin = ?15
                  WHERE id = ?1",
                 params![
                     it.id,
@@ -328,6 +330,7 @@ impl NurVoiceCore {
                         FailureOrigin::Transport => "transport",
                         FailureOrigin::NodeJob => "node_job",
                     }),
+                    it.origin,
                 ],
             )
             .map_err(storage)?;
@@ -468,38 +471,58 @@ impl NurVoiceCore {
     }
 
     /// Plans the background transfer for one item, or says why there is none.
+    /// With a paired node (`ticket`) the item goes there, as ever; without
+    /// one it goes to the cloud when `cloud` is there.
     fn plan_item(
         &self,
         r: &Replica<SqliteStore>,
         it: &mut QueueItem,
-        token: &str,
-        device: &str,
-        node_bridge_key: Option<[u8; 32]>,
+        ticket: Option<&PairingTicket>,
+        cloud: Option<&crate::cloud::CloudRoute>,
     ) -> Result<Option<TransferRequest>, MobileError> {
         let route = self.route();
         let cfg = self.config();
-        let direct = route
-            .as_ref()
-            .and_then(|i| i.base_url.clone().map(|b| (b, i.pinned_sha256.clone())));
-        let bridge = match (&cfg.connect_url, node_bridge_key) {
-            (Some(u), Some(k)) if cfg.bridge_enabled => Some((u.clone(), k)),
-            _ => None,
-        };
+        let device = r.device().to_string();
+        let is_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN);
         let f = Self::files_in(r, it.id)?;
         if awaiting_result(it.stage) {
             return Ok(match it.via {
-                Some(Via::Bridge) => bridge
-                    .map(|(u, _)| self.bridge_result(r, &u, it, None))
-                    .transpose()?,
-                _ => self
-                    .result_base()
-                    .and_then(|(b, pin)| self.result_poll(&b, pin, token, device, it, None)),
+                Some(Via::Bridge) => {
+                    // a cloud job's result comes through the same mailbox
+                    let url = match (&cfg.connect_url, ticket.and_then(|t| t.bridge_key)) {
+                        (Some(u), _) if is_cloud => Some(u.clone()),
+                        (Some(u), Some(_)) if cfg.bridge_enabled => Some(u.clone()),
+                        _ => None,
+                    };
+                    url.map(|u| self.bridge_result(r, &u, it, None))
+                        .transpose()?
+                }
+                _ => match ticket {
+                    Some(t) => self.result_base().and_then(|(b, pin)| {
+                        self.result_poll(&b, pin, &t.token, &device, it, None)
+                    }),
+                    None => None,
+                },
             });
         }
         let Some(audio) = Self::audio_file_in(r, &f.hash) else {
             it.stage = QueueStage::Failed;
             it.detail = Some("the audio is no longer on this device".into());
             return Ok(None);
+        };
+        let Some(ticket) = ticket else {
+            return match cloud {
+                Some(c) => self.plan_cloud_upload(it, &f, &audio, &device, c).map(Some),
+                None => Ok(None),
+            };
+        };
+        let token = ticket.token.as_str();
+        let direct = route
+            .as_ref()
+            .and_then(|i| i.base_url.clone().map(|b| (b, i.pinned_sha256.clone())));
+        let bridge = match (&cfg.connect_url, ticket.bridge_key) {
+            (Some(u), Some(k)) if cfg.bridge_enabled => Some((u.clone(), k)),
+            _ => None,
         };
         if let Some((base, pin)) = direct {
             let name = format!("{}.multipart", it.job);
@@ -511,7 +534,7 @@ impl NurVoiceCore {
             let mp =
                 upload::write_multipart(&req, &audio, &file_name, &f.mime, &self.staging(&name))
                     .map_err(storage)?;
-            let mut headers = Self::auth_headers(token, device);
+            let mut headers = Self::auth_headers(token, &device);
             headers.push(header("Content-Type", mp.content_type));
             headers.push(header(IDEMPOTENCY_KEY, it.job.clone()));
             if let Some(w) = wants(&req) {
@@ -519,6 +542,7 @@ impl NurVoiceCore {
             }
             it.stage = QueueStage::Uploading;
             it.via = Some(Via::Direct);
+            it.origin = Some(ticket.name.clone());
             it.blocked = None;
             return Ok(Some(TransferRequest {
                 transfer_id: format!("up:{}", it.id),
@@ -559,6 +583,7 @@ impl NurVoiceCore {
             )?;
             it.stage = QueueStage::Uploading;
             it.via = Some(Via::Bridge);
+            it.origin = Some(ticket.name.clone());
             it.blocked = None;
             return Ok(Some(TransferRequest {
                 transfer_id: format!("bup:{}", it.id),
@@ -589,6 +614,76 @@ impl NurVoiceCore {
                 }),
         );
         Ok(None)
+    }
+
+    /// The sealed upload of a job to the cloud: version 3 header (the
+    /// device key signs it with the grant) into the gated cloud mailbox,
+    /// whose put is signed again for Connect.
+    fn plan_cloud_upload(
+        &self,
+        it: &mut QueueItem,
+        f: &ItemFiles,
+        audio: &Path,
+        device: &str,
+        c: &crate::cloud::CloudRoute,
+    ) -> Result<TransferRequest, MobileError> {
+        use nurvoice_proto::grant;
+        let name = format!("{}.nvb", it.job);
+        let mut req = self.transcription_request(it, f);
+        req.r#async = true;
+        let reply = self.reply()?;
+        let head = UploadHeader {
+            version: bridge::UPLOAD_VERSION_CLOUD,
+            client: bridge::ClientProof {
+                device: device.to_string(),
+                proof: String::new(),
+            },
+            cloud: None,
+            request: req,
+            mime: f.mime.clone(),
+            file_name: audio.file_name().map(|n| n.to_string_lossy().into_owned()),
+            reply_key: fingerprint_hex(&reply.public()),
+            reply_mailbox: bridge_mailbox(&reply.public()),
+        };
+        let time = (now_ms() / 1000) as i64;
+        bridge::seal_upload_cloud_file(
+            &c.bridge_key,
+            &head,
+            &c.token,
+            &c.device,
+            time,
+            audio,
+            &self.staging(&name),
+        )
+        .map_err(|e| MobileError::Crypto {
+            message: e.to_string(),
+        })?;
+        let mailbox = Self::cloud_mailbox(c);
+        let object = bridge::object_name(&it.job, BridgeObjectKind::Upload);
+        let sig = grant::sign_message(
+            &c.device,
+            &grant::put_message(&mailbox, &object, time, &c.token),
+        );
+        it.stage = QueueStage::Uploading;
+        it.via = Some(Via::Bridge);
+        it.origin = Some(crate::cloud::CLOUD_ORIGIN.into());
+        it.blocked = None;
+        Ok(TransferRequest {
+            transfer_id: format!("bup:{}", it.id),
+            purpose: TransferPurpose::BridgeUpload,
+            item_id: Some(it.id),
+            method: "PUT".into(),
+            url: format!("{}{}", c.connect, bridge_path(&mailbox, &object)),
+            headers: vec![
+                header("Content-Type", "application/octet-stream"),
+                header(AUTHORIZATION, format!("{} {}", grant::AUTH_SCHEME, c.token)),
+                header(grant::HEADER_DEVICE_TIME, time.to_string()),
+                header(grant::HEADER_DEVICE_SIG, grant::sig_hex(&sig)),
+            ],
+            body_file: Some(self.staging(&name).to_string_lossy().into_owned()),
+            pinned_sha256: None,
+            not_before_ms: None,
+        })
     }
 
     /// Next piece of each blob the node asked for.
@@ -774,9 +869,14 @@ impl NurVoiceCore {
                 it.job
             )));
         }
-        let node_key = Self::stored_ticket_in(r)?
-            .and_then(|(t, _)| t.bridge_key)
-            .ok_or_else(|| crypto("the paired node has no bridge key".into()))?;
+        let node_key = if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) {
+            Self::cloud_bridge_key_in(r)
+                .ok_or_else(|| crypto("the cloud target is not set".into()))?
+        } else {
+            Self::stored_ticket_in(r)?
+                .and_then(|(t, _)| t.bridge_key)
+                .ok_or_else(|| crypto("the paired node has no bridge key".into()))?
+        };
         let plain = bridge::open_result(self.reply()?, &node_key, &it.job, body)
             .map_err(|e| crypto(e.to_string()))?;
         let job: Job = serde_json::from_slice(&plain)
@@ -1075,10 +1175,33 @@ impl NurVoiceCore {
                 .collect::<Result<_, _>>()
                 .map_err(storage)?
         };
+        // with no node, the cloud's state decides what a job that still has
+        // to travel waits for
+        let cloud = if paired {
+            None
+        } else {
+            Some(self.cloud_status(&r, (now_ms() / 1000) as i64)?.0)
+        };
+        let now = now_ms();
         let mut out = Vec::new();
         for mut it in items {
-            it.blocked = if !paired {
-                Some(BlockReason::NotPaired)
+            it.blocked = if let Some(cloud) = &cloud {
+                if needs_upload(it.stage) {
+                    match Self::cloud_block(cloud) {
+                        None => queue::rule_block(&it, &rules, &conditions).or(
+                            // told to wait: stays so until its time
+                            (it.blocked == Some(BlockReason::CloudWaiting)
+                                && it.retry_at_ms.is_some_and(|t| t > now))
+                            .then_some(BlockReason::CloudWaiting),
+                        ),
+                        some => some,
+                    }
+                } else if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) {
+                    // already at the cloud: only its result is awaited
+                    (conditions.network == NetworkKind::None).then_some(BlockReason::NoNetwork)
+                } else {
+                    Some(BlockReason::NotPaired)
+                }
             } else if needs_upload(it.stage) {
                 queue::rule_block(&it, &rules, &conditions).or(route_block)
             } else if conditions.network == NetworkKind::None {
@@ -1120,14 +1243,20 @@ impl NurVoiceCore {
         limit: u32,
     ) -> Result<Vec<TransferRequest>, MobileError> {
         let ticket = match self.active_ticket() {
-            Ok(t) => t,
-            Err(MobileError::NotPaired) => return Ok(Vec::new()),
+            Ok(t) => Some(t),
+            Err(MobileError::NotPaired) => None,
             Err(e) => return Err(e),
         };
         let items = self.evaluate_queue(conditions.clone())?;
         let r = self.lock();
+        // no node: the cloud takes jobs when the switch is on and a grant
+        // is there; a paired node keeps its jobs (the cloud is not asked)
+        let cloud = if ticket.is_none() {
+            self.cloud_status(&r, (now_ms() / 1000) as i64)?.1
+        } else {
+            None
+        };
         let rules = Self::rules_in(&r);
-        let device = r.device().to_string();
         let now = now_ms();
         let in_flight = self.planned.busy(&in_flight, now);
         let mut out = Vec::new();
@@ -1150,6 +1279,12 @@ impl NurVoiceCore {
             // a try that has to wait goes to the session with its start
             // time, so it runs then even when nothing else wakes the app
             let later = it.retry_at_ms.filter(|t| *t > now);
+            // A cloud put is signed for five minutes: one that has to wait
+            // is planned by the next pump after its time, not handed to the
+            // session now.
+            if later.is_some() && ticket.is_none() && needs_upload(it.stage) {
+                continue;
+            }
             if needs_upload(it.stage) && queue::rule_block(&it, &rules, &conditions).is_some() {
                 continue;
             }
@@ -1157,8 +1292,7 @@ impl NurVoiceCore {
                 continue;
             }
             let before = it.clone();
-            let mut planned =
-                self.plan_item(&r, &mut it, &ticket.token, &device, ticket.bridge_key)?;
+            let mut planned = self.plan_item(&r, &mut it, ticket.as_ref(), cloud.as_ref())?;
             if let Some(at) = later {
                 if let Some(p) = planned.as_mut() {
                     p.not_before_ms = Some(at);
@@ -1177,7 +1311,10 @@ impl NurVoiceCore {
             }
             out.extend(planned);
         }
-        out.extend(self.plan_blobs(&r, &ticket.token, &device, &in_flight, &conditions, &rules)?);
+        if let Some(t) = &ticket {
+            let device = r.device().to_string();
+            out.extend(self.plan_blobs(&r, &t.token, &device, &in_flight, &conditions, &rules)?);
+        }
         self.planned.add(&out, now);
         Ok(out)
     }
@@ -1766,6 +1903,16 @@ impl NurVoiceCore {
                         it.detail = Some(api_message(&body));
                         it.attempts += 1;
                         it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+                    }
+                    ("bup", false, s)
+                        if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) =>
+                    {
+                        if needs_upload(it.stage) {
+                            it.stage = QueueStage::Recorded;
+                        }
+                        Self::cloud_upload_refused(&r, &mut it, s, &body, retry_after, &mut out);
+                        let reason = if it.stage == QueueStage::Failed { Reason::Failed } else { Reason::Retry };
+                        update(conn(&r), &it.recording, |t| t.mark(reason));
                     }
                     (_, _, s) => {
                         if needs_upload(it.stage) {

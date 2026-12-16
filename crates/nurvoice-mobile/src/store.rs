@@ -115,6 +115,8 @@ const MIGRATIONS: &[&str] = &[
      CREATE TRIGGER timeline_unpaired AFTER DELETE ON m_nodes BEGIN
          DELETE FROM m_timeline_sent WHERE device = OLD.device;
      END;",
+    // Where a job runs: the node's name or "cloud".
+    "ALTER TABLE m_queue ADD COLUMN origin TEXT;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {

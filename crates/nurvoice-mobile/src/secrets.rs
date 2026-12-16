@@ -13,6 +13,11 @@ pub const IROH_KEY: &str = "iroh-secret-key";
 /// The X25519 secret of the app's bridge reply key (32 bytes).
 pub const REPLY_KEY: &str = "bridge-reply-key";
 
+/// The cloud grant token (UTF-8). Like the iroh key it stays in the app's
+/// own keychain service: the share extension hands files to the app (App
+/// Group inbox) and never talks to the cloud itself.
+pub const CLOUD_GRANT: &str = "cloud-grant";
+
 /// Key of a paired node's device token (UTF-8).
 pub fn token_key(device: &DeviceId) -> String {
     format!("node-token/{device}")

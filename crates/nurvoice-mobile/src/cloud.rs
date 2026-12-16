@@ -1,0 +1,504 @@
+//! The cloud as a target without pairing: a switch, a grant ("Zusage") the
+//! gate in NurVoice Connect signs after App Attest, and the state Swift
+//! shows from them. The cloud takes jobs through the Connect bridge only
+//! (sealed upload v3 into the gated cloud mailbox), see
+//! [`crate::transfer`] for the planning.
+//!
+//! Order on the phone: `set_cloud_target` (fixed app configuration), the
+//! first tap on "cloud" calls `set_cloud_enabled(true)`, then
+//! `cloud_grant_client_data` -> App Attest -> `cloud_grant_request` -> the
+//! app POSTs it -> `cloud_grant_answer`. The core has no HTTPS client with
+//! public CA trust (its own client pins node certificates), so the app runs
+//! this one request, like it runs every other Connect request.
+//!
+//! The device key is the phone's iroh key. The grant names it; every upload
+//! is signed with it, so a grant seen by someone else is worth nothing.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use nurvoice_proto::connect::bridge_mailbox;
+use nurvoice_proto::endpoints::CONNECT_GRANT;
+use nurvoice_proto::grant::{self, Grant, GrantRequest, GrantResponse, SigningKey, VerifyingKey};
+use nurvoice_proto::pairing::{fingerprint_hex, parse_hex32};
+use nurvoice_sync::{Replica, SqliteStore, now_ms};
+use serde::{Deserialize, Serialize};
+
+use crate::app::{NurVoiceCore, conn, invalid, storage};
+use crate::secrets;
+use crate::store;
+use crate::queue;
+use crate::types::{
+    BlockReason, FailureOrigin, HttpHeader, Notice, NoticeKind, QueueItem, QueueStage,
+    TransferOutcome,
+};
+use crate::MobileError;
+
+/// What a queue item's `origin` says for the cloud.
+pub const CLOUD_ORIGIN: &str = "cloud";
+
+const KV_ENABLED: &str = "cloud_enabled";
+const KV_TARGET: &str = "cloud_target";
+const KV_REFUSAL: &str = "cloud_refusal";
+
+/// A grant that ends within this many seconds is "expiring soon": the app
+/// renews it in its next run.
+pub const RENEW_WITHIN_S: i64 = 5 * 24 * 3600;
+/// Wait after a 429 without `Retry-After`, and after an unclear answer.
+const LATER_DEFAULT_S: u64 = 15 * 60;
+const OTHER_DEFAULT_S: u64 = 5 * 60;
+
+/// Who the cloud is. The mailbox is derived from `bridge_key`
+/// ([`bridge_mailbox`]); Connect's base URL is the core's `connect_url`.
+///
+/// P1: Swift sets this from fixed app configuration. A later step takes it
+/// from a signed cloud address (Connect serves it, an offline root key the
+/// app knows signs it), so a taken-over Connect cannot point audio at
+/// another machine: that replaces the caller of
+/// [`NurVoiceCore::set_cloud_target`], nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct CloudTarget {
+    /// The cloud node's bridge X25519 public key, 64 hex.
+    pub bridge_key: String,
+    /// The gate's pinned Ed25519 public key, 64 hex: grants signed by any
+    /// other key are refused.
+    pub gate_key: String,
+}
+
+/// What the gate or the cloud refused, as the app acts on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum CloudRefusal {
+    /// 401: attest again (a new App Attest key if the gate does not know
+    /// the old one), then ask for a new grant.
+    Reattest,
+    /// 403: this allowance is blocked.
+    Blocked,
+    /// 429: not now; `retry_at_ms` says when.
+    Later,
+    /// Anything else (5xx, 400 ...); `retry_at_ms` says when to try again.
+    Other,
+}
+
+/// Where the cloud stands for this phone.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum CloudState {
+    /// The switch is off: nothing goes to the cloud.
+    Off,
+    /// The switch is on, but the target or Connect's URL is not set.
+    NotConfigured,
+    /// On, and no usable grant (none yet, or it ended): get one.
+    NoGrant,
+    /// A grant until `expires_at` (Unix seconds); `class` is `beta`,
+    /// `review`, `trial`, `subscription` or `pack`.
+    Valid { expires_at: i64, class: String },
+    /// Valid, but ends in less than five days: renew in this run.
+    ExpiresSoon { expires_at: i64, class: String },
+    /// The gate or the cloud refused. `status` is the HTTP code.
+    Refused {
+        reason: CloudRefusal,
+        status: u16,
+        retry_at_ms: Option<u64>,
+    },
+}
+
+/// The App Attest object for the grant request.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AppAttestProof {
+    /// `attestKey`: the first time this key is seen by the gate.
+    Attestation { data: Vec<u8> },
+    /// `generateAssertion`: every time after.
+    Assertion { data: Vec<u8> },
+}
+
+/// A request the app runs itself and answers to
+/// [`NurVoiceCore::cloud_grant_answer`].
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct CloudHttpRequest {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+}
+
+/// The stored last refusal.
+#[derive(Serialize, Deserialize)]
+struct StoredRefusal {
+    status: u16,
+    retry_at_ms: Option<u64>,
+}
+
+fn refusal_kind(status: u16) -> CloudRefusal {
+    match status {
+        401 => CloudRefusal::Reattest,
+        403 => CloudRefusal::Blocked,
+        429 => CloudRefusal::Later,
+        _ => CloudRefusal::Other,
+    }
+}
+
+/// Everything an upload to the cloud needs.
+pub(crate) struct CloudRoute {
+    pub connect: String,
+    pub bridge_key: [u8; 32],
+    pub token: String,
+    pub device: SigningKey,
+}
+
+fn gate_key(t: &CloudTarget) -> Result<VerifyingKey, MobileError> {
+    let bytes = parse_hex32(&t.gate_key).ok_or_else(|| invalid("gate_key is not 64 hex digits"))?;
+    VerifyingKey::from_bytes(&bytes).map_err(|_| invalid("gate_key is not an Ed25519 key"))
+}
+
+impl NurVoiceCore {
+    pub(crate) fn cloud_target_in(r: &Replica<SqliteStore>) -> Option<CloudTarget> {
+        store::kv_get(conn(r), KV_TARGET)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    fn cloud_enabled_in(r: &Replica<SqliteStore>) -> bool {
+        store::kv_get(conn(r), KV_ENABLED).ok().flatten().as_deref() == Some("1")
+    }
+
+    fn cloud_refusal_in(r: &Replica<SqliteStore>) -> Option<StoredRefusal> {
+        store::kv_get(conn(r), KV_REFUSAL)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub(crate) fn device_signing_key(&self) -> Result<SigningKey, MobileError> {
+        Ok(SigningKey::from_bytes(&self.iroh_secret()?.to_bytes()))
+    }
+
+    /// Records what the gate or the cloud refused with `status`.
+    pub(crate) fn note_cloud_refusal(
+        r: &Replica<SqliteStore>,
+        status: u16,
+        retry_after_s: Option<u64>,
+    ) {
+        let retry_at_ms = match refusal_kind(status) {
+            CloudRefusal::Later => {
+                Some(now_ms() + retry_after_s.unwrap_or(LATER_DEFAULT_S) * 1000)
+            }
+            CloudRefusal::Other => {
+                Some(now_ms() + retry_after_s.unwrap_or(OTHER_DEFAULT_S) * 1000)
+            }
+            _ => None,
+        };
+        let json = serde_json::to_string(&StoredRefusal { status, retry_at_ms }).ok();
+        if let Err(e) = store::kv_set(conn(r), KV_REFUSAL, json.as_deref()) {
+            log::warn!("cloud: refusal not stored: {e}");
+        }
+    }
+
+    /// The stored grant that is valid at `now_s` and made for this device.
+    fn valid_grant(
+        &self,
+        gate: &VerifyingKey,
+        now_s: i64,
+    ) -> Result<Option<(String, Grant)>, MobileError> {
+        let Some(bytes) = self.secrets.get(secrets::CLOUD_GRANT.into())? else {
+            return Ok(None);
+        };
+        let Ok(token) = String::from_utf8(bytes) else {
+            return Ok(None);
+        };
+        let Ok(g) = grant::verify(&token, &[*gate], now_s, 0) else {
+            return Ok(None);
+        };
+        let ours = fingerprint_hex(&self.device_signing_key()?.verifying_key().to_bytes());
+        Ok((g.device_key == ours).then_some((token, g)))
+    }
+
+    /// The state, and the way to the cloud when jobs may go there now.
+    pub(crate) fn cloud_status(
+        &self,
+        r: &Replica<SqliteStore>,
+        now_s: i64,
+    ) -> Result<(CloudState, Option<CloudRoute>), MobileError> {
+        if !Self::cloud_enabled_in(r) {
+            return Ok((CloudState::Off, None));
+        }
+        let (Some(target), Some(connect)) = (Self::cloud_target_in(r), self.config().connect_url)
+        else {
+            return Ok((CloudState::NotConfigured, None));
+        };
+        let gate = gate_key(&target)?;
+        let refusal = Self::cloud_refusal_in(r);
+        let refused = |rf: &StoredRefusal| CloudState::Refused {
+            reason: refusal_kind(rf.status),
+            status: rf.status,
+            retry_at_ms: rf.retry_at_ms,
+        };
+        if let Some(rf) = refusal.as_ref().filter(|f| f.status == 403) {
+            return Ok((refused(rf), None));
+        }
+        let Some((token, g)) = self.valid_grant(&gate, now_s)? else {
+            return Ok((
+                match &refusal {
+                    Some(rf) if rf.retry_at_ms.is_some_and(|t| t > now_ms()) => refused(rf),
+                    _ => CloudState::NoGrant,
+                },
+                None,
+            ));
+        };
+        if let Some(rf) = refusal.as_ref().filter(|f| f.status == 401) {
+            return Ok((refused(rf), None));
+        }
+        let class = g.class.as_str().to_string();
+        let state = if g.expires_at - now_s < RENEW_WITHIN_S {
+            CloudState::ExpiresSoon { expires_at: g.expires_at, class }
+        } else {
+            CloudState::Valid { expires_at: g.expires_at, class }
+        };
+        let bridge_key = parse_hex32(&target.bridge_key)
+            .ok_or_else(|| invalid("bridge_key is not 64 hex digits"))?;
+        let route = CloudRoute {
+            connect: connect.trim_end_matches('/').to_string(),
+            bridge_key,
+            token,
+            device: self.device_signing_key()?,
+        };
+        Ok((state, Some(route)))
+    }
+
+    /// The block reason for a queued job that has no node to go to, from the
+    /// cloud's state. `None`: the cloud takes it.
+    pub(crate) fn cloud_block(state: &CloudState) -> Option<crate::types::BlockReason> {
+        use crate::types::BlockReason as B;
+        match state {
+            CloudState::Off | CloudState::NotConfigured => Some(B::NotPaired),
+            CloudState::NoGrant => Some(B::CloudNeedsGrant),
+            CloudState::Valid { .. } | CloudState::ExpiresSoon { .. } => None,
+            CloudState::Refused { reason, .. } => Some(match reason {
+                CloudRefusal::Reattest => B::CloudNeedsGrant,
+                CloudRefusal::Blocked => B::CloudRefused,
+                CloudRefusal::Later | CloudRefusal::Other => B::CloudWaiting,
+            }),
+        }
+    }
+
+    /// A non-2xx answer to a put into the cloud mailbox. A job that is told
+    /// to wait (429, 503) stays an item that waits: its next try is planned
+    /// after `retry_at_ms`, by the next pump.
+    pub(crate) fn cloud_upload_refused(
+        r: &Replica<SqliteStore>,
+        it: &mut QueueItem,
+        status: u16,
+        body: &[u8],
+        retry_after_s: Option<u64>,
+        out: &mut TransferOutcome,
+    ) {
+        it.detail = Some(crate::transfer::api_message(body));
+        match status {
+            429 | 503 => {
+                it.blocked = Some(BlockReason::CloudWaiting);
+                it.retry_at_ms = Some(now_ms() + retry_after_s.unwrap_or(LATER_DEFAULT_S) * 1000);
+            }
+            403 => {
+                Self::note_cloud_refusal(r, 403, None);
+                it.blocked = Some(BlockReason::CloudRefused);
+            }
+            401 => {
+                // most often a put signed too long before it started (the
+                // session was late): signed again by the next plan. Only a
+                // refusal that keeps coming means the grant is no good.
+                it.attempts += 1;
+                it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+                if it.attempts >= 3 {
+                    Self::note_cloud_refusal(r, 401, None);
+                    it.blocked = Some(BlockReason::CloudNeedsGrant);
+                }
+            }
+            400 | 413 | 415 => {
+                it.stage = QueueStage::Failed;
+                it.failure_origin = Some(FailureOrigin::Transport);
+                out.notice = Some(Notice {
+                    kind: NoticeKind::JobFailed,
+                    recording: it.recording.clone(),
+                    title: None,
+                });
+            }
+            _ => {
+                it.attempts += 1;
+                it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+            }
+        }
+    }
+
+    /// The cloud node's bridge key, for opening its results.
+    pub(crate) fn cloud_bridge_key_in(r: &Replica<SqliteStore>) -> Option<[u8; 32]> {
+        Self::cloud_target_in(r).and_then(|t| parse_hex32(&t.bridge_key))
+    }
+
+    /// The cloud mailbox name (what Connect guards).
+    pub(crate) fn cloud_mailbox(route: &CloudRoute) -> String {
+        bridge_mailbox(&route.bridge_key)
+    }
+}
+
+#[uniffi::export]
+impl NurVoiceCore {
+    /// The cloud switch. Off by default; the app turns it on with the first
+    /// tap on "cloud" (that tap is the consent). Off: nothing new goes to
+    /// the cloud; jobs it already holds still deliver their results.
+    pub fn set_cloud_enabled(&self, enabled: bool) -> Result<(), MobileError> {
+        let r = self.lock();
+        store::kv_set(conn(&r), KV_ENABLED, Some(if enabled { "1" } else { "0" }))
+            .map_err(storage)
+    }
+
+    pub fn cloud_enabled(&self) -> bool {
+        Self::cloud_enabled_in(&self.lock())
+    }
+
+    /// Sets who the cloud is (or `None`). See [`CloudTarget`].
+    pub fn set_cloud_target(&self, target: Option<CloudTarget>) -> Result<(), MobileError> {
+        if let Some(t) = &target {
+            gate_key(t)?;
+            parse_hex32(&t.bridge_key).ok_or_else(|| invalid("bridge_key is not 64 hex digits"))?;
+        }
+        let r = self.lock();
+        let json = target
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(storage)?;
+        store::kv_set(conn(&r), KV_TARGET, json.as_deref()).map_err(storage)
+    }
+
+    pub fn cloud_target(&self) -> Option<CloudTarget> {
+        Self::cloud_target_in(&self.lock())
+    }
+
+    /// The bytes App Attest signs for a grant request: pass SHA-256 of them
+    /// as `clientDataHash` to `attestKey` or `generateAssertion`.
+    /// `device_verification_id` is `AppStore.deviceVerificationID` (a UUID
+    /// string), `app_transaction_jws` the `jwsRepresentation` of
+    /// `AppTransaction.shared`, `timestamp` Unix seconds now. Use the same
+    /// three values in [`Self::cloud_grant_request`].
+    pub fn cloud_grant_client_data(
+        &self,
+        device_verification_id: String,
+        app_transaction_jws: String,
+        timestamp: i64,
+    ) -> Result<Vec<u8>, MobileError> {
+        if device_verification_id.trim().is_empty() || app_transaction_jws.trim().is_empty() {
+            return Err(invalid("device verification id and AppTransaction are needed"));
+        }
+        let key = self.device_signing_key()?.verifying_key().to_bytes();
+        Ok(grant::client_data(
+            &key,
+            &app_transaction_jws,
+            timestamp,
+            device_verification_id.trim(),
+        ))
+    }
+
+    /// The `POST` to the gate that asks for a grant. The app runs it and
+    /// hands the answer to [`Self::cloud_grant_answer`].
+    pub fn cloud_grant_request(
+        &self,
+        key_id: String,
+        proof: AppAttestProof,
+        app_transaction_jws: String,
+        device_verification_id: String,
+        timestamp: i64,
+    ) -> Result<CloudHttpRequest, MobileError> {
+        let connect = self
+            .config()
+            .connect_url
+            .ok_or_else(|| invalid("no Connect URL is set"))?;
+        let (attestation, assertion) = match proof {
+            AppAttestProof::Attestation { data } => (Some(STANDARD.encode(data)), None),
+            AppAttestProof::Assertion { data } => (None, Some(STANDARD.encode(data))),
+        };
+        let body = GrantRequest {
+            key_id,
+            attestation,
+            assertion,
+            app_transaction: app_transaction_jws,
+            device_key: fingerprint_hex(&self.device_signing_key()?.verifying_key().to_bytes()),
+            timestamp,
+            device_verification_id: device_verification_id.trim().to_string(),
+        };
+        Ok(CloudHttpRequest {
+            method: "POST".into(),
+            url: format!("{}{CONNECT_GRANT}", connect.trim_end_matches('/')),
+            headers: vec![HttpHeader {
+                name: "Content-Type".into(),
+                value: "application/json".into(),
+            }],
+            body: serde_json::to_vec(&body).map_err(storage)?,
+        })
+    }
+
+    /// Takes the gate's answer to [`Self::cloud_grant_request`]: a 2xx
+    /// carries the grant, which is checked against the pinned gate key and
+    /// this device's key and stored in the secret store; any other answer
+    /// is noted as the refusal [`Self::cloud_state`] reports. Returns the
+    /// state after. An answer that says 2xx but holds no usable grant is an
+    /// error.
+    pub fn cloud_grant_answer(
+        &self,
+        status: u16,
+        body: Vec<u8>,
+        retry_after_s: Option<u64>,
+    ) -> Result<CloudState, MobileError> {
+        let r = self.lock();
+        let now_s = (now_ms() / 1000) as i64;
+        if (200..300).contains(&status) {
+            let target = Self::cloud_target_in(&r)
+                .ok_or_else(|| invalid("the cloud target is not set"))?;
+            let resp: GrantResponse =
+                serde_json::from_slice(&body).map_err(|e| MobileError::Http {
+                    status,
+                    message: format!("unexpected answer: {e}"),
+                })?;
+            let g = grant::verify(&resp.grant, &[gate_key(&target)?], now_s, 0)
+                .map_err(|e| invalid(format!("the grant is not usable: {e}")))?;
+            let ours = fingerprint_hex(&self.device_signing_key()?.verifying_key().to_bytes());
+            if g.device_key != ours {
+                return Err(invalid("the grant is for another device key"));
+            }
+            self.secrets
+                .set(secrets::CLOUD_GRANT.into(), resp.grant.trim().as_bytes().to_vec())?;
+            store::kv_set(conn(&r), KV_REFUSAL, None).map_err(storage)?;
+        } else {
+            Self::note_cloud_refusal(&r, status, retry_after_s);
+        }
+        Ok(self.cloud_status(&r, now_s)?.0)
+    }
+
+    /// Where the cloud stands now.
+    pub fn cloud_state(&self) -> Result<CloudState, MobileError> {
+        let r = self.lock();
+        Ok(self.cloud_status(&r, (now_ms() / 1000) as i64)?.0)
+    }
+
+    /// The short bucket tag for an error report or an anonymous log
+    /// (`apple:1a2b3c4d`): finds a user again, proves nothing. `None`
+    /// without a stored grant from the pinned gate. Never for display.
+    pub fn cloud_support_label(&self) -> Option<String> {
+        let target = Self::cloud_target_in(&self.lock())?;
+        let gate = gate_key(&target).ok()?;
+        let bytes = self.secrets.get(secrets::CLOUD_GRANT.into()).ok()??;
+        let token = String::from_utf8(bytes).ok()?;
+        // an ended grant still names its bucket: check it as of its issue
+        let signed = grant::SignedGrant::from_token(&token).ok()?;
+        let issued = serde_json::from_slice::<Grant>(&signed.grant_bytes)
+            .ok()?
+            .issued_at;
+        grant::verify(&token, &[gate], issued, 0)
+            .ok()
+            .map(|g| g.bucket_id().label())
+    }
+
+    /// Forgets the stored grant and the last refusal (the switch stays).
+    pub fn cloud_forget_grant(&self) -> Result<(), MobileError> {
+        let r = self.lock();
+        self.secrets.delete(secrets::CLOUD_GRANT.into())?;
+        store::kv_set(conn(&r), KV_REFUSAL, None).map_err(storage)
+    }
+}
