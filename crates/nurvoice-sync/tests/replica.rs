@@ -994,3 +994,24 @@ fn a_rotation_survives_a_restart_in_the_middle_of_the_comparison() {
     let s = pc.recording(rec).unwrap().unwrap();
     assert_eq!((s.title(), s.notes()), (Some("zwei"), Some("nach restore")));
 }
+
+#[test]
+fn rotating_on_purpose_after_a_restore_keeps_old_ops_and_diverges_nothing() {
+    let (mut phone, mut pc, rec) = phone_after_a_backup();
+    let old = phone.device();
+    // the app saw the restore: a new id before any sync
+    let new = phone.rotate_device().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(phone.device(), new);
+    assert_eq!(phone.rotated_from(), Some(old));
+    // asking again while the comparison runs changes nothing
+    assert_eq!(phone.rotate_device().unwrap(), new);
+    edit_after_restore(&mut phone, rec);
+
+    sync(&mut phone, &mut pc, 500);
+    assert_eq!(phone.device(), new);
+    assert_eq!(phone.rotated_from(), None, "the comparison is through");
+    assert_level(&phone, &pc);
+    assert_restored_state(&phone, rec);
+    assert_restored_state(&pc, rec);
+}

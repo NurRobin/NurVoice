@@ -1174,6 +1174,15 @@ impl NurVoiceCore {
         self.lock().device().to_string()
     }
 
+    /// Takes a new replica id for a database the app knows to be restored
+    /// from a backup or copied from another device. Ops made under the old id
+    /// stay valid; the old id is compared with the nodes' copies on the
+    /// next syncs. Answers the new id.
+    pub fn rotate_device_id(&self) -> Result<String, MobileError> {
+        let id = self.lock().rotate_device().map_err(storage)?;
+        Ok(id.to_string())
+    }
+
     pub fn set_connect_url(&self, url: Option<String>) {
         self.cfg
             .lock()

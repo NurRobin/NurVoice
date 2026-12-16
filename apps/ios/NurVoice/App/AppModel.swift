@@ -278,6 +278,8 @@ final class AppModel {
         case .restored: if let core, CoreHost.assignNewDeviceID(core) { DeviceRestore.settle() }
         case .unknown: break
         }
+        // files the core made while opening (transfer-pins.json, ...) carry no mark yet
+        applyBackupPolicy()
         started = true
         openError = nil
         archiveUnavailable = false
@@ -317,12 +319,15 @@ final class AppModel {
 
     func didEnterBackground() {
         lock.lockIfEnabled()
+        // a backup runs while the app sleeps: whatever the core wrote since the last mark is out of it
+        defer { applyBackupPolicy() }
         if !recorder.isRecording {
             // no iroh endpoint or route kept open while the app sleeps;
             // finished before iOS suspends the app
             let task = UIApplication.shared.beginBackgroundTask(withName: "suspend")
             Task {
                 await core?.suspend()
+                applyBackupPolicy()
                 UIApplication.shared.endBackgroundTask(task)
             }
         }

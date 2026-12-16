@@ -2473,3 +2473,30 @@ mod cloud {
         assert_eq!(item.origin.as_deref(), Some("desk"));
     }
 }
+
+#[test]
+fn rotating_the_device_id_keeps_recordings_and_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let old = core.device_id();
+    let rec = core
+        .create_recording(RecordingKind::Memo, 1_000, 2_000, Some("ios".into()))
+        .unwrap();
+    let new = core.rotate_device_id().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(core.device_id(), new);
+    let all = || ListFilter {
+        inbox_only: false,
+        project: None,
+        tag: None,
+        kind: None,
+        trash: false,
+        limit: 0,
+        offset: 0,
+    };
+    assert!(core.recordings(all()).unwrap().iter().any(|r| r.id == rec));
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(core.device_id(), new);
+    assert_eq!(core.recordings(all()).unwrap().len(), 1);
+}

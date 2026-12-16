@@ -114,17 +114,10 @@ enum CoreHost {
 
     /// The call after a restore: this archive is a copy that another phone
     /// may still be extending under the same device id, so it must stamp
-    /// with a new one. `true` once it did.
-    ///
-    /// The core has no function for it yet: the replica rotates its id only
-    /// when a peer shows it a divergence (`Replica::notice_peer_view`,
-    /// private). Needed: `Replica::rotate_device()` (new `DeviceId`, the old
-    /// one kept as `retired` with `checked: 0` when it had ops, as
-    /// `notice_peer_view` does) and an exported
-    /// `NurVoiceCore::rotate_device_id() -> String`. Until then this
-    /// returns `false` and the next start asks again.
+    /// with a new one. `true` once it did (the caller then sets the keychain
+    /// marker); `false` if the core could not, and the next start asks again.
     static func assignNewDeviceID(_ core: NurVoiceCore) -> Bool {
-        false
+        (try? core.rotateDeviceId()) != nil
     }
 
     /// Whether a settings change needs a new core (the rest is set live).

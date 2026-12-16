@@ -968,6 +968,14 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func restoreRecording(recording: String) throws 
     
     /**
+     * Takes a new replica id for a database the app knows to be restored
+     * from a backup or copied from another device. Ops made under the old id
+     * stay valid; the old id is compared with the nodes' copies on the
+     * next syncs. Answers the new id.
+     */
+    func rotateDeviceId() throws  -> String
+    
+    /**
      * The way that worked last, if any. For iroh with what iroh says now:
      * straight between the devices, or through a relay.
      */
@@ -1611,6 +1619,21 @@ open func restoreRecording(recording: String)throws   {try rustCallWithError(Ffi
         FfiConverterString.lower(recording),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Takes a new replica id for a database the app knows to be restored
+     * from a backup or copied from another device. Ops made under the old id
+     * stay valid; the old id is compared with the nodes' copies on the
+     * next syncs. Answers the new id.
+     */
+open func rotateDeviceId()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_rotate_device_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -8345,6 +8368,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_restore_recording() != 21241) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_rotate_device_id() != 28586) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_route() != 12005) {
