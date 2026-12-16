@@ -23,5 +23,7 @@ enum Erklaerung {
     static var relay: String { String(localized: "Helps to set up the encrypted iroh connection when iPhone and PC can’t reach each other directly. It only forwards encrypted packets.") }
     static var weg: String { String(localized: "Home network: iPhone and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted.") }
     static var kiZusammenfassung: String { String(localized: "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPhone sends nothing to outside services for this.") }
+    static var cloud: String { String(localized: "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPhone and is not stored. The result waits encrypted at the go-between for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent.") }
+    static var backup: String { String(localized: "Puts only the text database into the iPhone backup, never audio or keys. After a restore this iPhone gets a new device id and has to be paired with the PC again.") }
     static var haptik: String { String(localized: "Tangible feedback for keys, wheel and recording, like the sounds on the PC.") }
 }

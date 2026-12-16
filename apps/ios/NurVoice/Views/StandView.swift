@@ -91,6 +91,13 @@ extension AppModel {
 
     /// The LED of the way to the active PC.
     var routeLed: Led.Farbe {
+        if cloudIstWeg {
+            switch cloudLine.kind {
+            case .active: return .gruen
+            case .blocked: return .signal
+            default: return .gelb
+            }
+        }
         if nodes.isEmpty { return .aus }
         if route != nil { return .gruen }
         if let p = routeProblem { return p.key.needsPairing ? .signal : .gelb }
@@ -106,6 +113,7 @@ extension AppModel {
 
     /// The active PC's name, or what is missing.
     var routeName: String {
+        if cloudIstWeg { return "cloud" }
         if nodes.isEmpty { return String(localized: "no pc paired") }
         return route?.nodeName ?? (nodes.first(where: \.active) ?? nodes[0]).name
     }
@@ -120,6 +128,7 @@ extension AppModel {
     /// in the home network), address (HTTPS to the ticket's address, a VPN),
     /// direct or relay (iroh), bridge (only the bridge carries uploads).
     var routeWort: String {
+        if cloudIstWeg { return cloudLine.word() }
         if let r = route { return r.wort }
         if ueberBruecke { return String(localized: "bridge") }
         if let p = routeProblem { return p.key.title.lowercased() }

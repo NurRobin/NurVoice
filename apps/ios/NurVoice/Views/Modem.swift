@@ -43,6 +43,9 @@ struct ModemFront: View {
     let geraet: Namespace.ID
     let linkOK: Bool
     let nurAufnehmen: () -> Void
+    /// The first tap on "cloud": the consent. Without a cloud in this build
+    /// the key is not there and the first screen is the modem it was.
+    let ueberCloud: () -> Void
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -72,6 +75,12 @@ struct ModemFront: View {
 
             Spacer(minLength: 12)
 
+            if model.cloudWaehlbar {
+                HStack(spacing: 14) {
+                    Taste("cloud", art: .primary, symbol: "cloud", breit: true, hoehe: 47, action: ueberCloud)
+                    InfoKnopf("cloud", Erklaerung.cloud)
+                }
+            }
             // where the QR code comes from: on the PC, not on this phone
             VStack(alignment: .leading, spacing: 4) {
                 Beschriftung(String(localized: "at the pc"))
@@ -80,7 +89,8 @@ struct ModemFront: View {
                     .foregroundStyle(T.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Taste(String(localized: "scan qr code"), art: .primary, symbol: "qrcode", breit: true, hoehe: 47) {
+            Taste(model.cloudWaehlbar ? String(localized: "own pc") : String(localized: "scan qr code"),
+                  art: model.cloudWaehlbar ? .normal : .primary, symbol: "qrcode", breit: true, hoehe: 47) {
                 model.showPairing = true
             }
             Button("just record", action: nurAufnehmen)

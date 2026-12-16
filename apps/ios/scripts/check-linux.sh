@@ -57,6 +57,7 @@ EOF
         "$ios/NurVoice/Core/CoreMapping.swift" \
         "$ios/NurVoice/Core/CoreHost.swift" \
         "$ios/NurVoice/Core/CoreBox.swift" \
+        "$ios/NurVoice/Core/CloudConfig.swift" \
         "$ios/NurVoice/System/SecondMicLinker.swift" \
         "$ios/NurVoice/Services/ShareInbox.swift" \
         "$ios/Shared/Group/InboxEntry.swift" \

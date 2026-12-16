@@ -26,8 +26,12 @@ struct RecordView: View {
         NavigationStack {
             Group {
                 if modem {
-                    ModemFront(geraet: geraet, linkOK: linkOK) { erststartUebersprungen = true }
-                        .transition(.opacity)
+                    ModemFront(geraet: geraet, linkOK: linkOK, nurAufnehmen: { erststartUebersprungen = true }) {
+                        // the first tap is the consent; the first screen is done with it
+                        erststartUebersprungen = true
+                        Task { await model.setCloud(true) }
+                    }
+                    .transition(.opacity)
                 } else {
                     Rekorder(geraet: geraet)
                         .transition(.asymmetric(insertion: .opacity, removal: .opacity))
@@ -580,7 +584,7 @@ private struct PCKopf: View {
             model.showStand()
         } label: {
             DisplayKopf(led: model.routeLed, links: model.routeName,
-                        rechts: model.nodes.isEmpty ? String(localized: "iphone only") : model.routeWort)
+                        rechts: model.nodes.isEmpty && !model.cloudIstWeg ? String(localized: "iphone only") : model.routeWort)
                 .frame(minHeight: 30)
                 .contentShape(Rectangle())
         }

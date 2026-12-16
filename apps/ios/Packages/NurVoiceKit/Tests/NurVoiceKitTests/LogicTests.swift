@@ -381,3 +381,89 @@ import FoundationNetworking
             .hasPrefix("try 3 · 2:32"))
     }
 }
+
+@Suite struct CloudTests {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func line(_ s: CloudStateKey, enabled: Bool = true, attest: Bool = true) -> CloudLine {
+        CloudLine(state: s, enabled: enabled, attestSupported: attest, now: now)
+    }
+
+    @Test func rowStates() {
+        #expect(line(.off, enabled: false).kind == .off)
+        #expect(line(.off, enabled: false).word() == "off")
+        #expect(line(.noGrant).kind == .settingUp)
+        #expect(line(.refused(.reattest, retryAtMs: nil)).kind == .settingUp)
+        let until = Int64(now.timeIntervalSince1970) + 20 * 86_400
+        let a = line(.valid(expiresAt: until))
+        #expect(a.kind == .active && a.until != nil && a.isOn)
+        #expect(line(.expiresSoon(expiresAt: until)).kind == .active)
+        #expect(line(.refused(.blocked, retryAtMs: nil)).kind == .blocked)
+        #expect(line(.refused(.other, retryAtMs: nil)).kind == .waiting)
+        #expect(line(.notConfigured).kind == .unavailable)
+        #expect(!line(.notConfigured).isOn)
+    }
+
+    @Test func noAppAttestMeansNotAvailable() {
+        // the simulator: even a valid state is not offered
+        #expect(line(.noGrant, attest: false).kind == .unavailable)
+        #expect(line(.off, enabled: false, attest: false).word() == "not available")
+    }
+
+    @Test func waitingBecomesTheDailyLimitWhenItLastsHours() {
+        let nowMs = UInt64(now.timeIntervalSince1970 * 1000)
+        #expect(line(.refused(.later, retryAtMs: nowMs + 15 * 60_000)).kind == .waiting)
+        #expect(line(.refused(.later, retryAtMs: nowMs + 9 * 3_600_000)).kind == .dailyLimit)
+        #expect(CloudWords.isDailyLimit(detail: "x is used up for today; the job waits", retryAtMs: nil, now: now))
+        #expect(!CloudWords.isDailyLimit(detail: "busy", retryAtMs: nowMs + 60_000, now: now))
+        #expect(!CloudWords.isDailyLimit(detail: nil, retryAtMs: nil, now: now))
+    }
+
+    @Test func grantIsWantedOnlyWhereAskingHelps() {
+        #expect(CloudStateKey.noGrant.wantsGrant)
+        #expect(CloudStateKey.expiresSoon(expiresAt: 1).wantsGrant)
+        #expect(CloudStateKey.refused(.reattest, retryAtMs: nil).wantsGrant)
+        #expect(!CloudStateKey.valid(expiresAt: 1).wantsGrant)
+        #expect(!CloudStateKey.refused(.blocked, retryAtMs: nil).wantsGrant)
+        #expect(!CloudStateKey.refused(.later, retryAtMs: 5).wantsGrant)
+        #expect(!CloudStateKey.off.wantsGrant)
+    }
+
+    @Test func buildKeysMustBeSixtyFourHexDigits() {
+        let k = String(repeating: "Ab", count: 32)
+        #expect(CloudKeys.normalized(k) == k.lowercased())
+        #expect(CloudKeys.normalized(" \(k)\n") == k.lowercased())
+        #expect(CloudKeys.normalized("") == nil)
+        #expect(CloudKeys.normalized(nil) == nil)
+        #expect(CloudKeys.normalized(String(repeating: "g", count: 64)) == nil)
+        #expect(CloudKeys.normalized("abcd") == nil)
+    }
+
+    @Test func cloudBlocksHaveWordsAndOnlyTheGrantOneHasAFix() {
+        #expect(BlockKey.cloudNeedsGrant.fix == .cloudGrant)
+        for b in [BlockKey.cloudWaiting, .cloudDailyLimit, .cloudRefused] { #expect(b.fix == nil) }
+        #expect(QueueWords.word(stage: .recorded, blocked: .cloudWaiting, position: nil) == "waiting")
+        #expect(QueueWords.word(stage: .recorded, blocked: .cloudDailyLimit, position: nil) == "limit, runs tomorrow")
+        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: 3, atCloud: true) == "at the cloud")
+        #expect(QueueWords.word(stage: .waiting, blocked: nil, position: 3) == "at the pc · place 4")
+    }
+}
+
+@Suite struct BackupTests {
+    @Test func onlyTheDatabaseAndItsLogFilesGoIntoABackup() {
+        for n in ["nurvoice.db", "nurvoice.db-wal", "nurvoice.db-shm"] { #expect(BackupPolicy.isDatabaseFile(n)) }
+        for n in ["audio", "staging", "settings.json", "transfer-pins.json", "nurvoice.db-journal", "x.db"] {
+            #expect(!BackupPolicy.isDatabaseFile(n))
+        }
+    }
+
+    @Test func restoreIsAnArchiveWithoutItsMarkerThatWasBackedUp() {
+        #expect(RestoreCheck.isRestored(databaseExists: true, markerPresent: false, backupWasOn: true))
+        // normal start
+        #expect(!RestoreCheck.isRestored(databaseExists: true, markerPresent: true, backupWasOn: true))
+        // update from a version that kept no marker and never backed up
+        #expect(!RestoreCheck.isRestored(databaseExists: true, markerPresent: false, backupWasOn: false))
+        // first start
+        #expect(!RestoreCheck.isRestored(databaseExists: false, markerPresent: false, backupWasOn: false))
+    }
+}

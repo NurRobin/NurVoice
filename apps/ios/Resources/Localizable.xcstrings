@@ -6708,6 +6708,196 @@
           }
         }
       }
+    },
+    "own pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "eigener pc"
+          }
+        }
+      }
+    },
+    "backup" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "backup"
+          }
+        }
+      }
+    },
+    "texts in the iphone backup" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "texte im iphone-backup"
+          }
+        }
+      }
+    },
+    "Texts in the iPhone backup" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texte im iPhone-Backup"
+          }
+        }
+      }
+    },
+    "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPhone and is not stored. The result waits encrypted at the go-between for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In der Testphase gratis, später kostet es. In der Beta steht der Rechner beim Entwickler zu Hause. Der Ton verlässt dieses iPhone und wird nicht gespeichert. Das Ergebnis liegt höchstens 72 Stunden verschlüsselt beim Vermittler, bis das iPhone es abholt. Texte liegen nur auf deinen Geräten. Mit dem Einschalten stimmst du zu."
+          }
+        }
+      }
+    },
+    "Puts only the text database into the iPhone backup, never audio or keys. After a restore this iPhone gets a new device id and has to be paired with the PC again." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nimmt nur die Text-Datenbank ins iPhone-Backup auf, nie Ton oder Schlüssel. Nach einer Wiederherstellung bekommt dieses iPhone eine neue Geräte-Id und muss neu mit dem PC gekoppelt werden."
+          }
+        }
+      }
+    },
+    "setting up" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wird eingerichtet"
+          }
+        }
+      }
+    },
+    "active until %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "aktiv bis %@"
+          }
+        }
+      }
+    },
+    "daily limit" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tagesgrenze"
+          }
+        }
+      }
+    },
+    "not available" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht verfügbar"
+          }
+        }
+      }
+    },
+    "at the cloud" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bei der cloud"
+          }
+        }
+      }
+    },
+    "Cloud not ready" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cloud nicht bereit"
+          }
+        }
+      }
+    },
+    "Waiting" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wartet"
+          }
+        }
+      }
+    },
+    "Limit, runs tomorrow" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tagesgrenze, läuft morgen"
+          }
+        }
+      }
+    },
+    "Cloud blocked" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cloud gesperrt"
+          }
+        }
+      }
+    },
+    "Continues as soon as the cloud is set up." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht weiter, sobald die Cloud eingerichtet ist."
+          }
+        }
+      }
+    },
+    "Continues by itself." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht von selbst weiter."
+          }
+        }
+      }
+    },
+    "Continues tomorrow." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geht morgen weiter."
+          }
+        }
+      }
+    },
+    "The cloud is blocked for this iPhone." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Cloud ist für dieses iPhone gesperrt."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

@@ -26,6 +26,12 @@ settings:
     # the NurVoice Connect server the app uses until the paired PC names one
     # or the user enters their own; empty: none (a build for self-hosters)
     NURVOICE_CONNECT_URL: https://connect.nurvoice.nurrobin.de
+    # The cloud of this build, 64 hex digits each: the gate's public Ed25519
+    # key (it signs the approvals) and the cloud node's bridge X25519 public
+    # key. While either is empty the build has no cloud: no key on the first
+    # screen, no row on the devices page.
+    NURVOICE_CLOUD_GATE_KEY: ""
+    NURVOICE_CLOUD_BRIDGE_KEY: ""
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
@@ -98,6 +104,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NurVoiceAppGroup: $(NURVOICE_APP_GROUP)
         NurVoiceConnectURL: $(NURVOICE_CONNECT_URL)
+        NVCloudGateKey: $(NURVOICE_CLOUD_GATE_KEY)
+        NVCloudBridgeKey: $(NURVOICE_CLOUD_BRIDGE_KEY)
         UIAppFonts:
           - Archivo-200.ttf
           - Archivo-250.ttf

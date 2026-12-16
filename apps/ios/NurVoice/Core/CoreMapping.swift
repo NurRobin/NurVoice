@@ -53,6 +53,33 @@ extension BlockReason {
         case .wrongNode: .wrongNode
         case .relayUnreachable: .relayUnreachable
         case .foregroundOnly: .foregroundOnly
+        case .cloudNeedsGrant: .cloudNeedsGrant
+        case .cloudWaiting: .cloudWaiting
+        case .cloudRefused: .cloudRefused
+        }
+    }
+}
+
+extension CloudState {
+    var key: CloudStateKey {
+        switch self {
+        case .off: .off
+        case .notConfigured: .notConfigured
+        case .noGrant: .noGrant
+        case .valid(let at, _): .valid(expiresAt: at)
+        case .expiresSoon(let at, _): .expiresSoon(expiresAt: at)
+        case .refused(let reason, _, let retryAt): .refused(reason.key, retryAtMs: retryAt)
+        }
+    }
+}
+
+extension CloudRefusal {
+    var key: CloudRefusalKey {
+        switch self {
+        case .reattest: .reattest
+        case .blocked: .blocked
+        case .later: .later
+        case .other: .other
         }
     }
 }
