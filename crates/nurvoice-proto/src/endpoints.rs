@@ -104,6 +104,8 @@ pub const RETRY_AFTER: &str = "Retry-After";
 
 /// POST: [`crate::connect::PushRegister`] -> [`crate::connect::PushRegistered`].
 pub const CONNECT_PUSH_REGISTER: &str = "/connect/v1/push/register";
+/// POST: [`crate::connect::BindActivity`] -> 204.
+pub const CONNECT_PUSH_ACTIVITY: &str = "/connect/v1/push/activity";
 /// POST: [`crate::connect::WakeHandle`] (a node asks the gateway to send a
 /// content-free push to a handle).
 pub const CONNECT_PUSH_WAKE: &str = "/connect/v1/push/wake";

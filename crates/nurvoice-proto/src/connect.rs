@@ -4,8 +4,8 @@
 //! 1. Push gateway. The app registers its APNs token and gets an anonymous
 //!    [`PushHandle`]; it gives the handle to its node (by sync or pairing);
 //!    the node asks the gateway to wake the handle ([`WakeHandle`]); the
-//!    gateway sends a push without content. It stores only handle -> token
-//!    and throttles per handle. Errors use [`crate::api::ErrorBody`]
+//!    gateway sends a push without content. It persists only handle -> token,
+//!    can bind an activity in memory and throttles per handle. Errors use [`crate::api::ErrorBody`]
 //!    (`rate_limited`, `not_found` for a handle that is gone — the node then
 //!    forgets it).
 //! 2. iroh relay: stock `iroh-relay`, no types here.
@@ -94,6 +94,16 @@ pub struct PushRegister {
     /// (`[attest] mode` of NurVoice Connect).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation: Option<String>,
+}
+
+/// `POST /connect/v1/push/activity`: end the recording's activity when
+/// the node reports the jobs. Neither token is shared with the node.
+#[derive(Serialize, Deserialize)]
+pub struct BindActivity {
+    pub handle: PushHandle,
+    pub device_token: String,
+    pub activity_token: String,
+    pub jobs: Vec<JobId>,
 }
 
 /// Answer of the registration.

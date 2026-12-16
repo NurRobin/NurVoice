@@ -19,8 +19,6 @@ final class RecordingController: RecordingCommandHandler {
     /// The running recording could not be written to disk (a segment or the
     /// journal): the record screen's "saved" LED turns orange with this.
     private(set) var writeError: String?
-    /// Recording ids handed to the core during this run, newest first.
-    private(set) var handedOver: [String] = []
     /// A handover (assembly, core, preview) is running.
     private(set) var isFinishing = false
     /// The recording stopped last in this run, for the record screen's
@@ -207,7 +205,8 @@ final class RecordingController: RecordingCommandHandler {
             throw error
         }
         activity.start(journal: j.id, kind: kind.rawValue,
-                       since: Date(timeIntervalSince1970: Double(started) / 1000))
+                       since: Date(timeIntervalSince1970: Double(started) / 1000),
+                       push: settings().pushActive && kind != .memo && origin != SecondMic.origin)
     }
 
     func stop() async throws {
@@ -438,7 +437,7 @@ final class RecordingController: RecordingCommandHandler {
     /// snippet's ended with its stop, and a newer recording owns it once
     /// it runs.
     private func ownsActivity(_ j: RecordingJournal) -> Bool {
-        j.kind != .memo && journal == nil
+        activity.journal == j.id.uuidString
     }
 
     /// Assembles the pieces, puts them into the core, queues the
@@ -516,14 +515,16 @@ final class RecordingController: RecordingCommandHandler {
             j.state = .handedOver
             save(j)
             try? store.remove(j.id)
-            handedOver.insert(rec, at: 0)
             if secondMic {
                 // transcribed with the PC's recording once it is linked
                 if ownsActivity(j) { activity.end(state: nil) }
                 onSecondMicTake?(rec, j.startedMs, j.durationMs(now: nowMs()))
                 return nil
             }
-            if ownsActivity(j) { activity.update(.init(state: "queued", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count)) }
+            if ownsActivity(j) {
+                activity.recording = rec
+                activity.update(.init(state: "queued", recordedMs: j.recordedMs(now: nowMs()), markers: j.markers.count))
+            }
             onQueued?(rec, j.urgent)
         } catch {
             lastError = String(localized: "Taking it into the archive failed: \(userMessage(error))")
@@ -575,7 +576,7 @@ final class RecordingController: RecordingCommandHandler {
 /// system's time runs out, by its expiration handler (an unended task gets the
 /// app terminated).
 @MainActor
-private final class HintergrundAufgabe {
+final class HintergrundAufgabe {
     private var kennung = UIBackgroundTaskIdentifier.invalid
 
     func beginne(name: String) {

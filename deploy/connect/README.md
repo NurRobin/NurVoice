@@ -20,6 +20,12 @@ Copy `connect.example.toml` to `connect.toml` alongside `docker-compose.yml` and
 
 Older apps stored handles without the issuing gateway. Keep the gateway database across the update and forward the `Authorization` header on `DELETE /connect/v1/push/register` unchanged. The updated gateway also accepts `LegacyPushV1` for these encrypted deletions, even in `off` mode. Until the issuer confirms deletion, the app keeps the pending handle in the keychain. It retries on activation after one day, then doubles the interval up to 30 days. A 404 can also mean that an attested registration already replaced the handle. If the original gateway is no longer among the app's known addresses, it cannot complete cleanup.
 
+## Recording Live Activities
+
+`POST /connect/v1/push/activity` checks the device handle against the registered device token. It cannot prove the ActivityKit token belongs to that device. App Attest covers registration, not this binding, and `log` accepts registrations without proof. Treat activity tokens as secrets: someone who learns one could end that activity early. Connect allows one end attempt per token across all handles in eight hours, including direct Live Activity wakes. The limit uses a token digest in memory and resets on restart.
+
+A binding covers up to 32 jobs and expires eight hours after the first bind. Token rotation does not extend it. Connect retains the terminal state for up to two minutes so a replacement token can still receive the end. Each completion can target at most three distinct tokens, including the original. Deleting the handle clears its binding and completions; any request prunes expired entries. When all `limits.max_tracked` slots are occupied, new bindings receive HTTP 503 with `Retry-After`. Device alerts still work.
+
 ## Bridge rollout
 
 1. Update the iOS app and `nurvoiced` (and any `nurvoice-server` worker using the bridge) before updating the gateway. The updated clients still work with the old gateway.

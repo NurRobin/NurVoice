@@ -83,6 +83,39 @@ private func waitTime(_ d: ActivationPacer.Decision) -> Double? {
         #expect(PushAlert.syncConflict.title(recording: "x") == "Sync conflict")
     }
 
+    @Test func onlyTheSameReadyJobSuppressesTheFallback() {
+        let id = UUID().uuidString
+        let ready = PushPayload(userInfo: ["nv": ["job": id.lowercased(), "key": "transcript_ready"]])
+        let legacy = PushPayload(userInfo: ["job": id, "aps": ["alert": ["loc-key": "NV_TRANSCRIPT_READY"]]])
+        #expect(TranscriptNotice.identifier(id) == id.lowercased())
+        #expect(!TranscriptNotice.shouldPost(job: id, received: false, delivered: [ready]))
+        #expect(!TranscriptNotice.shouldPost(job: id, received: false, delivered: [legacy]))
+        #expect(!TranscriptNotice.shouldPost(job: id, received: true, delivered: []))
+        #expect(TranscriptNotice.shouldPost(job: id, received: false, delivered: []))
+        #expect(TranscriptNotice.shouldPost(job: UUID().uuidString, received: false, delivered: [ready]))
+        #expect(TranscriptNotice.shouldPost(job: id, received: false, delivered: [
+            .init(alert: .jobFailed, job: id), .init(kind: "background", job: id), .init(alert: .transcriptReady),
+        ]))
+        #expect(TranscriptNotice.shouldPost(job: nil, received: false, delivered: [ready]))
+        #expect(TranscriptNotice.identifier("../unknown") == nil)
+    }
+
+    @Test func onlyTheFirstReadyBannerIsPresented() {
+        for remote in [false, true] {
+            #expect(TranscriptNotice.shouldPresent(remote: remote, localDelivered: false,
+                                                 remoteReceived: remote, alreadyPresented: false))
+            #expect(!TranscriptNotice.shouldPresent(remote: remote, localDelivered: true,
+                                                  remoteReceived: true, alreadyPresented: false))
+            #expect(!TranscriptNotice.shouldPresent(remote: remote, localDelivered: false,
+                                                  remoteReceived: true, alreadyPresented: true))
+        }
+        #expect(!TranscriptNotice.shouldPresent(remote: false, localDelivered: false,
+                                              remoteReceived: true, alreadyPresented: false))
+        #expect(!TranscriptNotice.quietReplacement(localDelivered: false, previousPush: false))
+        #expect(TranscriptNotice.quietReplacement(localDelivered: true, previousPush: false))
+        #expect(TranscriptNotice.quietReplacement(localDelivered: false, previousPush: true))
+    }
+
     @Test func noticeIndexIsCapped() throws {
         var i = NoticeIndex()
         for n in 0..<(NoticeIndex.limit + 5) {

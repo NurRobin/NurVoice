@@ -65,6 +65,20 @@ public enum Connect {
         return r
     }
 
+    /// Bind only at the gateway that issued this device's handle.
+    public static func activityRequest(settings: AppSettings, token: Data, jobs: [String]) -> URLRequest? {
+        guard settings.pushActive, let handle = settings.currentPushHandle,
+              let gateway = settings.pushGateway, let base = URL(string: gateway),
+              let device = settings.pushToken, !token.isEmpty, !jobs.isEmpty else { return nil }
+        var r = URLRequest(url: endpoint(base, "/connect/v1/push/activity"), timeoutInterval: 8)
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "handle": handle, "device_token": device, "activity_token": hexString(token), "jobs": jobs,
+        ], options: .sortedKeys)
+        return r
+    }
+
     /// `DELETE /connect/v1/push/register` with the handle as bearer.
     public static func unregisterRequest(base: URL, handle: String) -> URLRequest {
         var r = URLRequest(url: endpoint(base, registerPath))
@@ -111,4 +125,45 @@ public func hexString<D: Sequence>(_ bytes: D) -> String where D.Element == UInt
         s.append(digits[Int(b & 0x0f)])
     }
     return s
+}
+
+/// Only the optional remote end depends on gateway support. Local completion
+/// is driven by the queue even if the gateway cannot bind an activity.
+public struct ActivityBinding: Sendable {
+    public enum Result: Equatable, Sendable {
+        case bound, unsupported, retry(TimeInterval)
+    }
+
+    private var unsupported: Set<URL> = []
+    public init() {}
+
+    public func supports(_ endpoint: URL) -> Bool { !unsupported.contains(endpoint) }
+
+    public mutating func response(endpoint: URL, status: Int?, unknownHandle: Bool = false,
+                                  retryAfter: String?, attempt: Int, now: Date = .now) -> Result {
+        if let status, (200..<300).contains(status) { return .bound }
+        if status == 404 && !unknownHandle {
+            unsupported.insert(endpoint)
+            return .unsupported
+        }
+        let delay = min(60.0, pow(2.0, Double(min(attempt, 5) + 1)))
+        if let seconds = retryAfterSeconds(retryAfter) { return .retry(max(delay, Double(seconds))) }
+        if let retryAfter {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let date = formatter.date(from: retryAfter) { return .retry(max(delay, date.timeIntervalSince(now))) }
+        }
+        return .retry(delay)
+    }
+
+    public enum Action: Equatable, Sendable { case wait, bind, done, failed, dismiss }
+
+    public static func action(stages: [StageKey]) -> Action {
+        if stages.isEmpty { return .wait }
+        if stages.contains(.failed) { return .failed }
+        if stages.contains(where: \.isOpen) { return .bind }
+        return stages.allSatisfy { $0 == .cancelled } ? .dismiss : .done
+    }
 }

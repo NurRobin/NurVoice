@@ -110,6 +110,9 @@ impl Drop for Ticket {
 
 /// Middleware: open requests per client address, and the request deadline.
 pub async fn bound_requests(State(s): State<Shared>, req: Request, next: Next) -> Response {
+    if let Some(push) = &s.push {
+        push.prune_activities();
+    }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let _ticket = match peer {
         Some(p) => {

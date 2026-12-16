@@ -11,8 +11,7 @@ import UserNotifications
 /// words of their own under NurVoice's name. The core's database is never
 /// opened here.
 final class NotificationService: UNNotificationServiceExtension {
-    private var content: UNMutableNotificationContent?
-    private var deliver: ((UNNotificationContent) -> Void)?
+    private var pending: Delivery?
 
     override func didReceive(_ request: UNNotificationRequest,
                              withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
@@ -20,21 +19,39 @@ final class NotificationService: UNNotificationServiceExtension {
             contentHandler(request.content)
             return
         }
-        content = c
-        deliver = contentHandler
+        let delivery = Delivery(c, contentHandler)
 
         let payload = PushPayload(userInfo: request.content.userInfo)
         if let alert = payload.alert {
             let entry = payload.job.flatMap { NoticeIndex.read(from: AppGroup.noticeIndexURL).lookup(job: $0) }
             c.title = alert.title(recording: entry?.title)
             c.body = alert.body
-            c.threadIdentifier = alert.rawValue
+            c.threadIdentifier = TranscriptNotice.identifier(payload.job) ?? entry?.recording ?? alert.rawValue
             if let rec = entry?.recording {
                 // the app opens this recording when the notice is tapped
                 c.userInfo[NoticeKeys.recording] = rec
             }
             c.interruptionLevel = alert == .jobFailed ? .active : .passive
             c.relevanceScore = alert == .transcriptReady ? 0.8 : 0.5
+            if alert == .transcriptReady, let job = TranscriptNotice.identifier(payload.job) {
+                let previous = !TranscriptReceipts.record(job, .remote)
+                let center = UNUserNotificationCenter.current()
+                center.removePendingNotificationRequests(withIdentifiers: [job])
+                if TranscriptNotice.quietReplacement(localDelivered: TranscriptReceipts.contains(job, .local),
+                                                     previousPush: previous) {
+                    delivery.finish(quiet: true)
+                    return
+                }
+                pending = delivery
+                // Background delivery does not call the app's willPresent.
+                center.getDeliveredNotifications { notices in
+                    if notices.contains(where: { $0.request.identifier == job && !($0.request.trigger is UNPushNotificationTrigger) }) {
+                        TranscriptReceipts.record(job, .local)
+                    }
+                    delivery.finish(quiet: TranscriptReceipts.contains(job, .local))
+                }
+                return
+            }
         } else {
             c.title = "NurVoice"
             c.subtitle = ""
@@ -42,15 +59,36 @@ final class NotificationService: UNNotificationServiceExtension {
             c.attachments = []
             c.interruptionLevel = .passive
         }
-        contentHandler(c)
-        content = nil
-        deliver = nil
+        delivery.finish()
     }
 
-    /// Out of time: deliver what there is.
     override func serviceExtensionTimeWillExpire() {
-        if let c = content, let d = deliver { d(c) }
-        content = nil
-        deliver = nil
+        pending?.finish()
+    }
+}
+
+/// The delivered-notifications lookup and the extension deadline can race.
+private final class Delivery: @unchecked Sendable {
+    private let lock = NSLock()
+    private let content: UNMutableNotificationContent
+    private var handler: ((UNNotificationContent) -> Void)?
+
+    init(_ content: UNMutableNotificationContent, _ handler: @escaping (UNNotificationContent) -> Void) {
+        self.content = content
+        self.handler = handler
+    }
+
+    func finish(quiet: Bool = false) {
+        let deliver = lock.withLock {
+            defer { handler = nil }
+            return handler
+        }
+        guard let deliver else { return }
+        if quiet {
+            content.sound = nil
+            content.interruptionLevel = .passive
+            content.userInfo[NoticeKeys.quietReplacement] = true
+        }
+        deliver(content)
     }
 }

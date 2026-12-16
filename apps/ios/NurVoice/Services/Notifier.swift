@@ -1,4 +1,5 @@
 import Foundation
+import NurVoiceKit
 import UserNotifications
 
 /// Local notifications for what the core reports ("Transkript fertig").
@@ -20,7 +21,19 @@ enum Notifier {
         }
     }
 
-    static func show(_ notice: Notice) async {
+    static func show(_ notice: Notice, job: String?, expectsPush: Bool) async {
+        let center = UNUserNotificationCenter.current()
+        let ready = notice.kind == .transcriptReady ? TranscriptNotice.identifier(job) : nil
+        if let ready {
+            let delivered = await center.deliveredNotifications().map { notification in
+                var payload = PushPayload(userInfo: notification.request.content.userInfo)
+                if payload.job == nil { payload.job = notification.request.identifier }
+                return payload
+            }
+            guard TranscriptNotice.shouldPost(job: ready, received: TranscriptReceipts.contains(ready, .remote)
+                                              || TranscriptReceipts.contains(ready, .local),
+                                              delivered: delivered) else { return }
+        }
         let content = UNMutableNotificationContent()
         switch notice.kind {
         case .transcriptReady:
@@ -35,8 +48,18 @@ enum Notifier {
             content.body = String(localized: "The PC no longer knows this phone.")
         }
         content.userInfo = [NoticeKeys.recording: notice.recording]
-        content.threadIdentifier = notice.recording
-        let request = UNNotificationRequest(identifier: "\(notice.kind)-\(notice.recording)", content: content, trigger: nil)
-        try? await UNUserNotificationCenter.current().add(request)
+        content.threadIdentifier = ready ?? notice.recording
+        if let ready {
+            content.categoryIdentifier = NoticeKeys.fallbackCategory
+            content.userInfo["nv"] = ["job": ready, "key": PushAlert.transcriptReady.rawValue]
+        }
+        // The direct poll can win the race with APNs. Give the service
+        // extension time to cancel the fallback even if iOS suspends us.
+        let trigger = ready != nil && expectsPush ? UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false) : nil
+        let identifier = ready ?? "\(notice.kind)-\(notice.recording)"
+        try? await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+        if let ready, trigger != nil, TranscriptReceipts.contains(ready, .remote) {
+            center.removePendingNotificationRequests(withIdentifiers: [ready])
+        }
     }
 }

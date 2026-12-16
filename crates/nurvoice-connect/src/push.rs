@@ -1,14 +1,19 @@
 //! The push gateway: register a token for an anonymous handle, wake a
 //! handle, forget a handle.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
-use nurvoice_proto::api::{ApiError, ErrorCode};
-use nurvoice_proto::connect::{PushHandle, PushRegister, PushRegistered, WakeHandle, WakeResult};
+use nurvoice_proto::api::{ApiError, ErrorCode, JobState};
+use nurvoice_proto::connect::{
+    AlertKey, BindActivity, PushChannel, PushHandle, PushRegister, PushRegistered, WakeHandle,
+    WakeKind, WakeResult,
+};
 
-use crate::apns::{PushSender, SendOutcome, build_message};
+use crate::activity::{Activities, Event, LIFETIME, Limit, MAX_JOBS, fingerprint};
+use crate::apns::{PushSender, SendOutcome, build_message, unix_now};
 use crate::attest::AttestationVerifier;
 use crate::config::{AttestMode, PushConfig};
 use crate::http::{Failure, HttpResult};
@@ -26,6 +31,9 @@ pub struct PushService {
     pub attest: Option<Box<dyn AttestationVerifier>>,
     pub topics: Vec<String>,
     pub limit_per_hour: u32,
+    activities: Mutex<Activities>,
+    activity_ends: RateLimiter<[u8; 32]>,
+    activity_updates: RateLimiter<[u8; 32]>,
     per_handle: RateLimiter<HandleKey>,
     register_per_ip: RateLimiter<IpKey>,
 }
@@ -46,6 +54,9 @@ impl PushService {
             attest,
             topics: cfg.topics.clone(),
             limit_per_hour: cfg.limit_per_hour,
+            activities: Mutex::new(Activities::new(max_tracked)),
+            activity_ends: RateLimiter::new(1, LIFETIME, 1, max_tracked.max(MAX_JOBS)),
+            activity_updates: RateLimiter::new(60, Duration::from_secs(3600), 10, max_tracked),
             per_handle: RateLimiter::new(
                 cfg.limit_per_hour,
                 Duration::from_secs(3600),
@@ -100,7 +111,16 @@ impl PushService {
             channel: req.channel,
             topic: req.topic,
         };
-        let handle = self.store.register(&reg, req.previous.as_ref(), attested)?;
+        let handle = {
+            let mut activities = self.activities();
+            let (handle, removed) =
+                self.store
+                    .register_with_removals(&reg, req.previous.as_ref(), attested)?;
+            for key in removed {
+                activities.remove(&key);
+            }
+            handle
+        };
         tracing::info!(
             handle = log_tag(&handle_key(&handle)),
             attested,
@@ -153,7 +173,118 @@ impl PushService {
         }
     }
 
-    pub async fn wake(&self, body: &Bytes) -> HttpResult<WakeResult> {
+    pub(crate) fn bind_activity(self: &Arc<Self>, body: &Bytes) -> HttpResult<()> {
+        let req: BindActivity = parse_json(body)?;
+        let key = self.known_key(&req.handle)?;
+        let token = normalize_token(&req.activity_token)
+            .ok_or_else(|| Failure::new(ErrorCode::BadRequest, "invalid activity token"))?;
+        if req.jobs.is_empty() || req.jobs.len() > MAX_JOBS {
+            return Err(Failure::new(
+                ErrorCode::BadRequest,
+                "invalid number of jobs",
+            ));
+        }
+        let mut activities = self.activities();
+        // A node knows the handle, but not the phone's registered token.
+        // This issues no new handle and cannot change the alert destination.
+        let reg = self
+            .store
+            .lookup(&key)?
+            .filter(|r| r.channel == PushChannel::Device && r.token == req.device_token)
+            .ok_or_else(handle_not_found)?;
+        let end = activities
+            .apply(key, Event::Bind(token, req.jobs), Instant::now())
+            .map_err(|limit| match limit {
+                Limit::Full => {
+                    ApiError::new(ErrorCode::Busy, "activity capacity reached").with_retry(60)
+                }
+                Limit::Rotations(wait) => {
+                    ApiError::new(ErrorCode::RateLimited, "activity rotation limit reached")
+                        .with_retry(retry_secs(wait))
+                }
+            })?;
+        drop(activities);
+        if let Some((token, state)) = end {
+            self.end_activity(key, &reg, req.handle, token, state);
+        }
+        Ok(())
+    }
+
+    // Serialize the lookup and RAM mutation with every handle deletion.
+    fn activities(&self) -> std::sync::MutexGuard<'_, Activities> {
+        self.activities.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn prune_activities(&self) {
+        self.activities().prune(Instant::now());
+    }
+
+    fn remove(&self, key: &HandleKey) -> HttpResult<bool> {
+        let mut activities = self.activities();
+        let removed = self.store.remove(key)?;
+        activities.remove(key);
+        Ok(removed)
+    }
+
+    fn check_activity_token(&self, token: &str, end: bool) -> HttpResult<()> {
+        let key = fingerprint(token);
+        let limit = if end {
+            &self.activity_ends
+        } else {
+            &self.activity_updates
+        };
+        limit.check(&key, Instant::now()).map_err(|wait| {
+            Failure(
+                ApiError::new(ErrorCode::RateLimited, "activity token limit reached")
+                    .with_retry(retry_secs(wait)),
+            )
+        })
+    }
+
+    fn end_activity(
+        self: &Arc<Self>,
+        key: HandleKey,
+        device: &Registration,
+        handle: PushHandle,
+        token: String,
+        state: JobState,
+    ) {
+        if self.check_activity_token(&token, true).is_err() {
+            return;
+        }
+        let reg = Registration {
+            channel: PushChannel::LiveActivity,
+            token,
+            ..device.clone()
+        };
+        let wake = WakeHandle {
+            handle,
+            kind: WakeKind::LiveActivity {
+                state,
+                position: None,
+                end: true,
+            },
+            job: None,
+            collapse_id: None,
+        };
+        // Never delay or retry the visible alert because of an activity, or
+        // unregister the device when only its short-lived token is gone.
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let tag = log_tag(&key);
+            let now = unix_now();
+            let Ok(mut msg) = build_message(&reg, &wake, now) else {
+                return;
+            };
+            msg.expiration = now + 3600;
+            let outcome = service.sender.send(&msg, &tag).await;
+            if !matches!(outcome, SendOutcome::Delivered | SendOutcome::Disabled) {
+                tracing::warn!(handle = tag.as_str(), "activity end not delivered");
+            }
+        });
+    }
+
+    pub async fn wake(self: &Arc<Self>, body: &Bytes) -> HttpResult<WakeResult> {
         let req: WakeHandle = parse_json(body)?;
         let key = self.known_key(&req.handle)?;
         let reg = self.store.lookup(&key)?.ok_or_else(handle_not_found)?;
@@ -167,16 +298,32 @@ impl PushService {
                         .with_retry(retry_secs(wait)),
                 )
             })?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let msg = build_message(&reg, &req, now)?;
+        let msg = build_message(&reg, &req, unix_now())?;
+        if let WakeKind::LiveActivity { end, .. } = &req.kind {
+            self.check_activity_token(&reg.token, *end)?;
+        }
+        if let (Some(job), WakeKind::Alert { key: alert }) = (req.job, &req.kind) {
+            let state = match alert {
+                AlertKey::TranscriptReady => Some(JobState::Done),
+                AlertKey::JobFailed => Some(JobState::Failed),
+                AlertKey::SyncConflict => None,
+            };
+            if let Some(state) = state {
+                // A full activity table must not block a normal device alert.
+                let mut activities = self.activities();
+                if self.store.lookup(&key)?.as_ref() == Some(&reg)
+                    && let Ok(Some((token, state))) =
+                        activities.apply(key, Event::Finished(job, state), Instant::now())
+                {
+                    self.end_activity(key, &reg, req.handle, token, state);
+                }
+            }
+        }
         match self.sender.send(&msg, &tag).await {
             SendOutcome::Delivered => Ok(WakeResult { delivered: true }),
             SendOutcome::Disabled => Ok(WakeResult { delivered: false }),
             SendOutcome::Gone => {
-                self.store.remove(&key)?;
+                self.remove(&key)?;
                 tracing::info!(handle = tag.as_str(), "token gone, handle removed");
                 Err(handle_not_found().into())
             }
@@ -217,7 +364,7 @@ impl PushService {
                 )
             })?;
         let key = self.known_key(&handle)?;
-        if self.store.remove(&key)? {
+        if self.remove(&key)? {
             tracing::info!(handle = log_tag(&key), "unregistered");
             Ok(StatusCode::NO_CONTENT)
         } else {
@@ -256,7 +403,7 @@ impl PushService {
             .ok_or_else(handle_not_found)?;
         let handle =
             PushHandle(String::from_utf8(plaintext.to_vec()).map_err(|_| handle_not_found())?);
-        if !valid_handle(&handle) || handle_key(&handle) != key || !self.store.remove(&key)? {
+        if !valid_handle(&handle) || handle_key(&handle) != key || !self.remove(&key)? {
             return Err(handle_not_found().into());
         }
         let receipt = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), &packet);
