@@ -8,7 +8,8 @@
 //! extensions that tell an App Store signing certificate from any other
 //! certificate Apple issues (a free developer certificate chains to the
 //! same root and must not pass), and the ES256 signature. The verifier
-//! reads `bundleId`, `appTransactionId` and `environment`; whether the
+//! reads `bundleId`, `appTransactionId`, `receiptType` (Apple's name for
+//! the environment) and the `deviceVerification` pair; any other field is ignored; whether the
 //! bundle id is the right one is the caller's decision.
 
 use base64::Engine;
@@ -81,7 +82,8 @@ struct Header {
 struct Payload {
     bundle_id: String,
     app_transaction_id: Option<String>,
-    environment: String,
+    /// Production, Sandbox or Xcode (Apple's `Environment` values).
+    receipt_type: String,
     device_verification: Option<String>,
     device_verification_nonce: Option<String>,
 }
@@ -158,10 +160,10 @@ impl AppTransactionVerifier {
             .app_transaction_id
             .filter(|id| !id.is_empty() && id.len() <= 64)
             .ok_or("appTransactionId missing")?;
-        let environment = match payload.environment.as_str() {
+        let environment = match payload.receipt_type.as_str() {
             "Production" => Environment::Production,
-            "Sandbox" | "Xcode" => Environment::Sandbox,
-            _ => return Err("unknown environment".into()),
+            "Sandbox" | "ProductionSandbox" | "Xcode" => Environment::Sandbox,
+            _ => return Err("unknown receiptType".into()),
         };
         Ok(AppTransaction {
             bundle_id: payload.bundle_id,
@@ -250,8 +252,14 @@ pub(crate) mod testkit {
             }
         }
 
-        /// A compact JWS over `{bundleId, appTransactionId, environment}`.
+        /// A compact JWS over Apple's AppTransaction fields (`bundleId`,
+        /// `appTransactionId`, `receiptType`, ...).
         pub fn jws(&self, o: &Options) -> String {
+            self.jws_with(o, |_| {})
+        }
+
+        /// Like `jws`, with a hook to add or change payload fields.
+        pub fn jws_with(&self, o: &Options, edit: impl FnOnce(&mut serde_json::Value)) -> String {
             let int_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
             let mut int_params = CertificateParams::new(Vec::<String>::new()).unwrap();
             int_params
@@ -289,7 +297,7 @@ pub(crate) mod testkit {
             let mut payload = serde_json::json!({
                 "bundleId": o.bundle_id,
                 "appTransactionId": o.transaction_id,
-                "environment": o.environment,
+                "receiptType": o.environment,
             });
             if let Some(id) = o.device_id {
                 let mut ctx = ring::digest::Context::new(&ring::digest::SHA384);
@@ -298,6 +306,7 @@ pub(crate) mod testkit {
                 payload["deviceVerification"] = STANDARD.encode(ctx.finish()).into();
                 payload["deviceVerificationNonce"] = TEST_NONCE.into();
             }
+            edit(&mut payload);
             let signing_input = format!(
                 "{}.{}",
                 URL_SAFE_NO_PAD.encode(header.to_string()),
@@ -374,6 +383,41 @@ mod tests {
     }
 
     #[test]
+    fn payload_in_apples_schema_is_read() {
+        let fake = FakeStore::new();
+        // every field Apple's AppTransaction carries, including ones the
+        // verifier does not read
+        let jws = fake.jws_with(&Options::default(), |p| {
+            let extra = serde_json::json!({
+                "appAppleId": 1234567890_i64,
+                "applicationVersion": "1.2.3",
+                "versionExternalIdentifier": 8765_i64,
+                "originalApplicationVersion": "1.0",
+                "originalPlatform": "iOS",
+                "originalPurchaseDate": 1_700_000_000_000_i64,
+                "preorderDate": 1_690_000_000_000_i64,
+                "receiptCreationDate": 1_700_000_001_000_i64,
+                "storeType": "App Store",
+                "signedDate": 1_700_000_002_000_i64,
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+        });
+        let t = verifier(&fake).verify(&jws, now()).unwrap();
+        assert_eq!(t.bundle_id, "app.example.voice");
+        assert_eq!(t.app_transaction_id, "100000000000001");
+        assert_eq!(t.environment, Environment::Production);
+        assert!(t.is_for_device(super::testkit::TEST_DEVICE_ID));
+        // the old, wrong field name is not accepted as the environment
+        let wrong = fake.jws_with(&Options::default(), |p| {
+            let v = p.as_object_mut().unwrap().remove("receiptType").unwrap();
+            p["environment"] = v;
+        });
+        assert!(verifier(&fake).verify(&wrong, now()).is_err());
+    }
+
+    #[test]
     fn device_verification_follows_apples_formula() {
         let fake = FakeStore::new();
         let v = verifier(&fake);
@@ -429,7 +473,7 @@ mod tests {
         let jws = fake.jws(&Options::default());
         let parts: Vec<&str> = jws.split('.').collect();
         let other = URL_SAFE_NO_PAD.encode(
-            serde_json::json!({"bundleId": "app.example.voice", "appTransactionId": "2", "environment": "Production"})
+            serde_json::json!({"bundleId": "app.example.voice", "appTransactionId": "2", "receiptType": "Production"})
                 .to_string(),
         );
         let forged = format!("{}.{other}.{}", parts[0], parts[2]);
