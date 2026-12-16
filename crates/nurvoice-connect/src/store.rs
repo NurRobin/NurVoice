@@ -145,6 +145,15 @@ impl Store {
         previous: Option<&PushHandle>,
         replace_older: bool,
     ) -> anyhow::Result<PushHandle> {
+        Ok(self.register_with_removals(reg, previous, replace_older)?.0)
+    }
+
+    pub(crate) fn register_with_removals(
+        &self,
+        reg: &Registration,
+        previous: Option<&PushHandle>,
+        replace_older: bool,
+    ) -> anyhow::Result<(PushHandle, Vec<HandleKey>)> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let now = now_s();
@@ -163,14 +172,21 @@ impl Store {
             )?;
             if n == 1 {
                 tx.commit()?;
-                return Ok(prev.clone());
+                return Ok((prev.clone(), Vec::new()));
             }
         }
+        let mut removed = Vec::new();
         if replace_older {
-            tx.execute(
-                "DELETE FROM handles WHERE token = ?1 AND topic = ?2 AND channel = ?3",
-                params![reg.token, reg.topic, channel_str(reg.channel)],
+            let mut stmt = tx.prepare(
+                "DELETE FROM handles WHERE token = ?1 AND topic = ?2 AND channel = ?3 RETURNING key",
             )?;
+            let keys = stmt.query_map(
+                params![reg.token, reg.topic, channel_str(reg.channel)],
+                |r| r.get(0),
+            )?;
+            for key in keys {
+                removed.push(key?);
+            }
         }
         let handle = self.new_handle()?;
         tx.execute(
@@ -186,7 +202,7 @@ impl Store {
             ],
         )?;
         tx.commit()?;
-        Ok(handle)
+        Ok((handle, removed))
     }
 
     pub fn lookup(&self, key: &HandleKey) -> anyhow::Result<Option<Registration>> {

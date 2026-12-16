@@ -435,17 +435,19 @@ async fn topics_allowlist() {
     assert_eq!(r.status(), 403);
 }
 
-#[tokio::test]
-async fn activity_end_is_separate_from_the_device_alert() {
-    use tokio::sync::mpsc;
-    use tokio::time::{Duration, timeout};
+const ACTIVITY: &str = "/connect/v1/push/activity";
+const JOB: &str = "0192f1e4-7a3b-7c00-8000-000000000001";
 
+async fn capture_activity(
+    config: &str,
+) -> (Server, tokio::sync::mpsc::UnboundedReceiver<PushMessage>) {
+    use tokio::sync::mpsc;
     struct Capture(mpsc::UnboundedSender<PushMessage>);
     impl PushSender for Capture {
         fn send<'a>(&'a self, msg: &'a PushMessage, _: &'a str) -> SendFuture<'a> {
             self.0.send(msg.clone()).unwrap();
             Box::pin(async move {
-                if msg.push_type == "liveactivity" {
+                if msg.push_type == "liveactivity" && msg.token == token(3) {
                     SendOutcome::Gone
                 } else {
                     SendOutcome::Delivered
@@ -456,15 +458,132 @@ async fn activity_end_is_separate_from_the_device_alert() {
             true
         }
     }
-
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let s = start_with("", |state| {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let s = start_with(config, |state| {
         Arc::get_mut(state.push.as_mut().unwrap()).unwrap().sender = Box::new(Capture(tx));
     })
     .await;
+    (s, rx)
+}
+
+fn binding(handle: &str, device: u8, activity: u8) -> Value {
+    json!({"handle": handle, "device_token": token(device), "activity_token": token(activity), "jobs": [JOB]})
+}
+
+#[tokio::test]
+async fn activity_capacity_is_retryable_and_unregister_frees_the_slot() {
+    let s = start("[limits]\nmax_tracked = 1").await;
+    let a = s.register(&token(1)).await.handle.0;
+    let b = s.register(&token(2)).await.handle.0;
+    assert_eq!(s.post(ACTIVITY, binding(&a, 1, 3)).await.status(), 204);
+    let full = s.post(ACTIVITY, binding(&b, 2, 4)).await;
+    assert_eq!(full.status(), 503);
+    assert_eq!(full.headers()["retry-after"], "60");
+    assert_eq!(error_code(full).await, ErrorCode::Busy);
+    let deleted = s
+        .client
+        .delete(format!("{}/connect/v1/push/register", s.base))
+        .bearer_auth(&a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 204);
+    assert_eq!(s.post(ACTIVITY, binding(&b, 2, 4)).await.status(), 204);
+}
+
+#[tokio::test]
+async fn attested_replacement_frees_activity_capacity() {
+    let s = start_with(
+        "[limits]\nmax_tracked = 1\n[attest]\nmode = \"log\"\napp_ids = [\"TEAMID1234.app.example.voice\"]",
+        |state| Arc::get_mut(state.push.as_mut().unwrap()).unwrap().attest = Some(Box::new(FakeAttest)),
+    ).await;
+    let old = s.register(&token(14)).await.handle.0;
+    assert_eq!(s.post(ACTIVITY, binding(&old, 14, 3)).await.status(), 204);
+    let r = s.post("/connect/v1/push/register", json!({
+        "platform": "apns", "token": token(14), "topic": TOPIC, "attestation": "ok"
+    })).await;
+    let fresh = r.json::<PushRegistered>().await.unwrap().handle.0;
+    assert_eq!(s.post(ACTIVITY, binding(&old, 14, 3)).await.status(), 404);
+    assert_eq!(s.post(ACTIVITY, binding(&fresh, 14, 4)).await.status(), 204);
+}
+
+#[tokio::test]
+async fn oversized_bindings_do_not_store_or_send() {
+    let (s, mut rx) = capture_activity("[limits]\nmax_tracked = 1").await;
+    let a = s.register(&token(1)).await.handle.0;
+    let b = s.register(&token(2)).await.handle.0;
+    let mut body = binding(&a, 1, 3);
+    body["activity_token"] = json!("ab".repeat(201));
+    assert_eq!(s.post(ACTIVITY, body).await.status(), 400);
+    let mut body = binding(&a, 1, 3);
+    body["jobs"] = json!(vec![JOB; 33]);
+    assert_eq!(s.post(ACTIVITY, body).await.status(), 400);
+    let mut body = binding(&a, 1, 3);
+    body["padding"] = json!("x".repeat(16 * 1024));
+    assert_eq!(s.post(ACTIVITY, body).await.status(), 413);
+    assert_eq!(s.post(ACTIVITY, binding(&b, 2, 4)).await.status(), 204);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn failed_completion_survives_gone_and_sends_once_per_token_across_handles() {
+    use tokio::time::{Duration, timeout};
+    let (s, mut rx) = capture_activity("").await;
+    let a = s.register(&token(1)).await.handle.0;
+    let b = s.register(&token(2)).await.handle.0;
+    let failed =
+        |handle: &str| json!({"handle": handle, "kind": "alert", "key": "job_failed", "job": JOB});
+    assert_eq!(
+        s.post("/connect/v1/push/wake", failed(&a)).await.status(),
+        200
+    );
+    assert_eq!(rx.recv().await.unwrap().push_type, "alert");
+    for id in [3, 4] {
+        assert_eq!(s.post(ACTIVITY, binding(&a, 1, id)).await.status(), 204);
+        let msg = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.token, token(id));
+        assert_eq!(msg.push_type, "liveactivity");
+        assert_eq!(msg.priority, 10);
+        let aps = &msg.payload["aps"];
+        assert_eq!(aps["event"], "end");
+        assert_eq!(aps["content-state"], json!({"state": "failed"}));
+        assert_eq!(
+            aps["dismissal-date"],
+            aps["timestamp"].as_u64().unwrap() + 900
+        );
+        assert!(aps.get("alert").is_none());
+        assert!(aps.get("sound").is_none());
+    }
+    for id in [4, 3, 4] {
+        assert_eq!(s.post(ACTIVITY, binding(&a, 1, id)).await.status(), 204);
+    }
+    assert_eq!(s.post(ACTIVITY, binding(&b, 2, 4)).await.status(), 204);
+    for handle in [&a, &b] {
+        assert_eq!(
+            s.post("/connect/v1/push/wake", failed(handle))
+                .await
+                .status(),
+            200
+        );
+        assert_eq!(rx.recv().await.unwrap().push_type, "alert");
+    }
+    assert!(
+        timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn activity_end_is_separate_from_the_device_alert() {
+    use tokio::time::{Duration, timeout};
+    let (s, mut rx) = capture_activity("").await;
     let handle = s.register(&token(1)).await.handle.0;
-    let job = "0192f1e4-7a3b-7c00-8000-000000000001";
-    let path = "/connect/v1/push/activity";
+    let job = JOB;
+    let path = ACTIVITY;
     let mut binding = json!({"handle": handle, "device_token": token(2),
                              "activity_token": token(3), "jobs": [job]});
     assert_eq!(s.post(path, binding.clone()).await.status(), 404);
@@ -533,8 +652,9 @@ async fn delivered_and_gone() {
     assert_eq!(sent.load(Ordering::SeqCst), 1);
 
     // APNs says the token is gone: the handle goes, the node hears not_found
-    let s = start_with("", with_fake(SendOutcome::Gone, sent.clone())).await;
+    let s = start_with("[limits]\nmax_tracked = 1", with_fake(SendOutcome::Gone, sent.clone())).await;
     let reg = s.register(&token(12)).await;
+    assert_eq!(s.post(ACTIVITY, binding(&reg.handle.0, 12, 3)).await.status(), 204);
     let r = s.wake(&reg.handle.0).await;
     assert_eq!(r.status(), 404);
     assert_eq!(s.wake(&reg.handle.0).await.status(), 404);
@@ -543,6 +663,9 @@ async fn delivered_and_gone() {
         2,
         "the second wake never reaches APNs"
     );
+
+    let fresh = s.register(&token(13)).await;
+    assert_eq!(s.post(ACTIVITY, binding(&fresh.handle.0, 13, 4)).await.status(), 204);
 
     let s = start_with("", with_fake(SendOutcome::Failed("x".into()), sent.clone())).await;
     let reg = s.register(&token(13)).await;
