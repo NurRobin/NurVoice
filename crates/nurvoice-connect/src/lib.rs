@@ -10,6 +10,7 @@
 //! Wire types come from `nurvoice_proto::connect`; errors are
 //! `nurvoice_proto::api::ErrorBody`.
 
+mod activity;
 pub mod apns;
 pub mod attest;
 #[cfg(feature = "bridge")]
@@ -33,7 +34,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use nurvoice_proto::endpoints::{CONNECT_PUSH_REGISTER, CONNECT_PUSH_WAKE};
+use nurvoice_proto::endpoints::{CONNECT_PUSH_ACTIVITY, CONNECT_PUSH_REGISTER, CONNECT_PUSH_WAKE};
 
 use crate::config::{AttestMode, Config};
 use crate::http::{HttpResult, client_ip, guard};
@@ -150,6 +151,7 @@ pub fn router(state: Shared) -> Router {
                 CONNECT_PUSH_REGISTER,
                 post(push_register).delete(push_unregister),
             )
+            .route(CONNECT_PUSH_ACTIVITY, post(push_activity))
             .route(CONNECT_PUSH_WAKE, post(push_wake))
             .layer(DefaultBodyLimit::max(PUSH_BODY_LIMIT));
         r = r.merge(push);
@@ -232,6 +234,17 @@ async fn push_unregister(
         return Ok(push_of(&s).unregister_legacy(sealed)?.into_response());
     }
     Ok(push_of(&s).unregister(&headers)?.into_response())
+}
+
+async fn push_activity(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResult<StatusCode> {
+    guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+    push_of(&s).bind_activity(&body)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn push_wake(

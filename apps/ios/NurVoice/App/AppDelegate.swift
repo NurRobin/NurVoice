@@ -1,4 +1,5 @@
 import BackgroundTasks
+import NurVoiceKit
 import UIKit
 import UserNotifications
 
@@ -51,11 +52,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
         async -> UNNotificationPresentationOptions {
-        [.banner, .sound]
+        let payload = PushPayload(userInfo: notification.request.content.userInfo)
+        if payload.alert == .transcriptReady, let job = payload.job { TranscriptReceipts.record(job) }
+        return [.banner, .sound]
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard let id = response.notification.request.content.userInfo[NoticeKeys.recording] as? String else { return }
+        let info = response.notification.request.content.userInfo
+        let payload = PushPayload(userInfo: info)
+        if payload.alert == .transcriptReady, let job = payload.job { TranscriptReceipts.record(job) }
+        guard let id = info[NoticeKeys.recording] as? String else { return }
         await MainActor.run { AppModel.shared.showRecording(id) }
     }
 

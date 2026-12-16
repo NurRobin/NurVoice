@@ -65,6 +65,20 @@ public enum Connect {
         return r
     }
 
+    /// Bind only at the gateway that issued this device's handle.
+    public static func activityRequest(settings: AppSettings, token: Data, jobs: [String]) -> URLRequest? {
+        guard settings.pushActive, let handle = settings.currentPushHandle,
+              let gateway = settings.pushGateway, let base = URL(string: gateway),
+              let device = settings.pushToken, !token.isEmpty, !jobs.isEmpty else { return nil }
+        var r = URLRequest(url: endpoint(base, "/connect/v1/push/activity"), timeoutInterval: 8)
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "handle": handle, "device_token": device, "activity_token": hexString(token), "jobs": jobs,
+        ], options: .sortedKeys)
+        return r
+    }
+
     /// `DELETE /connect/v1/push/register` with the handle as bearer.
     public static func unregisterRequest(base: URL, handle: String) -> URLRequest {
         var r = URLRequest(url: endpoint(base, registerPath))

@@ -225,6 +225,27 @@ import FoundationNetworking
         #expect(back == Connect.Registered(handle: "h1", limitPerHour: 60))
     }
 
+    @Test func activityUsesOnlyTheRegisteredDeviceAndGateway() throws {
+        var s = AppSettings()
+        s.pushViaConnect = true
+        s.connectURL = "https://connect.example"
+        s.pushGateway = s.connectURL
+        s.pushHandle = "h"
+        s.pushToken = "device"
+        func request() -> URLRequest? {
+            Connect.activityRequest(settings: s, token: Data([10, 255]), jobs: ["a", "b"])
+        }
+        let r = try #require(request())
+        #expect(r.url?.absoluteString == "https://connect.example/connect/v1/push/activity")
+        #expect(r.httpMethod == "POST")
+        #expect(String(decoding: r.httpBody!, as: UTF8.self) == #"{"activity_token":"0aff","device_token":"device","handle":"h","jobs":["a","b"]}"#)
+        s.connectURL = "https://other.example"
+        #expect(request() == nil)
+        s.connectURL = s.pushGateway
+        s.pushViaConnect = false
+        #expect(request() == nil)
+    }
+
     @Test func unregisterUsesTheHandleAsBearer() {
         let r = Connect.unregisterRequest(base: URL(string: "https://connect.example")!, handle: "h1")
         #expect(r.httpMethod == "DELETE")

@@ -144,6 +144,21 @@ public struct PushPayload: Sendable, Equatable {
     }
 }
 
+/// A recording may be transcribed again. Only the same completed job
+/// replaces a local alert, never a failure or another job of that recording.
+public enum TranscriptNotice {
+    public static func identifier(_ job: String?) -> String? {
+        job.flatMap(UUID.init(uuidString:))?.uuidString.lowercased()
+    }
+
+    public static func shouldPost(job: String?, received: Bool, delivered: [PushPayload]) -> Bool {
+        guard let id = identifier(job) else { return true }
+        return !received && !delivered.contains {
+            $0.alert == .transcriptReady && identifier($0.job) == id
+        }
+    }
+}
+
 /// Which job belongs to which recording and title, so a notification
 /// service extension can name the recording without opening the core's
 /// database (it may not, see the share extension) and without the title

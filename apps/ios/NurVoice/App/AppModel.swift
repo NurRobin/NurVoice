@@ -372,6 +372,7 @@ final class AppModel {
         // stores the current cause (rules, route) on every open item
         _ = try? core.evaluateQueue(conditions: network.conditions)
         queue = mitFortschritt((try? core.queue(includeFinished: true)) ?? [])
+        syncActivity()
         status.publish(recorder: recorder, queue: queue, recordings: recordings, pc: pcStand)
     }
 
@@ -459,8 +460,10 @@ final class AppModel {
     func refreshJobs() async {
         guard let core else { return }
         let outcomes = (try? await core.refreshJobs()) ?? []
-        for o in outcomes where o.notice != nil {
-            if let notice = o.notice { await Notifier.show(notice) }
+        for outcome in outcomes {
+            if let notice = outcome.notice {
+                await Notifier.show(notice, job: outcome.item?.job, expectsPush: settings.currentPushHandle != nil)
+            }
         }
         reloadAll()
         if outcomes.contains(where: { $0.item?.stage == .recorded }) { await pump() }
@@ -501,10 +504,7 @@ final class AppModel {
 
     private func handle(_ outcome: TransferOutcome) {
         if let notice = outcome.notice {
-            Task { await Notifier.show(notice) }
-            if notice.kind == .transcriptReady {
-                if !recorder.isRecording { recorder.activity.end(state: .init(state: "done")) }
-            }
+            Task { await Notifier.show(notice, job: outcome.item?.job, expectsPush: settings.currentPushHandle != nil) }
         }
         if let item = outcome.item {
             updateActivity(for: item)
@@ -597,8 +597,23 @@ final class AppModel {
         _ = try await core.uploadNow(item: item)
     }
 
+    /// Sync and foreground polling can finish without a transfer callback.
+    private func syncActivity() {
+        let activity = recorder.activity
+        guard let recording = activity.recording else { return }
+        let items = queue.filter { $0.recording == recording }
+        guard !items.isEmpty else { return }
+        if items.contains(where: { $0.stage == .failed }) {
+            activity.end(state: .init(state: "failed"))
+        } else if items.contains(where: { $0.stage.key.isOpen }) {
+            activity.bind(jobs: items.filter { $0.stage.key.isOpen }.map(\.job).sorted(), settings: settings)
+        } else {
+            activity.end(state: items.allSatisfy { $0.stage == .cancelled } ? nil : .init(state: "done"))
+        }
+    }
+
     private func updateActivity(for item: QueueItem) {
-        guard recorder.activity.isActive, !recorder.isRecording, recorder.handedOver.first == item.recording else { return }
+        guard recorder.activity.recording == item.recording else { return }
         switch item.stage {
         case .waiting: recorder.activity.update(.init(state: "queued", position: item.position.map(Int.init)))
         case .transcribing: recorder.activity.update(.init(state: "running"))
@@ -958,6 +973,7 @@ final class AppModel {
             }
         }
         guard started, let core else { return }
+        syncActivity()
         if CoreHost.needsReopen(from: old, to: settings) {
             Task {
                 await core.suspend()

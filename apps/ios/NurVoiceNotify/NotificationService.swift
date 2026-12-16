@@ -28,7 +28,11 @@ final class NotificationService: UNNotificationServiceExtension {
             let entry = payload.job.flatMap { NoticeIndex.read(from: AppGroup.noticeIndexURL).lookup(job: $0) }
             c.title = alert.title(recording: entry?.title)
             c.body = alert.body
-            c.threadIdentifier = alert.rawValue
+            c.threadIdentifier = TranscriptNotice.identifier(payload.job) ?? entry?.recording ?? alert.rawValue
+            if alert == .transcriptReady, let job = TranscriptNotice.identifier(payload.job) {
+                TranscriptReceipts.record(job)
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [job])
+            }
             if let rec = entry?.recording {
                 // the app opens this recording when the notice is tapped
                 c.userInfo[NoticeKeys.recording] = rec

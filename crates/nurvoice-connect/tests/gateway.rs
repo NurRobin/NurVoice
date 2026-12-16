@@ -435,6 +435,66 @@ async fn topics_allowlist() {
     assert_eq!(r.status(), 403);
 }
 
+#[tokio::test]
+async fn activity_end_is_separate_from_the_device_alert() {
+    use tokio::sync::mpsc;
+    use tokio::time::{Duration, timeout};
+
+    struct Capture(mpsc::UnboundedSender<PushMessage>);
+    impl PushSender for Capture {
+        fn send<'a>(&'a self, msg: &'a PushMessage, _: &'a str) -> SendFuture<'a> {
+            self.0.send(msg.clone()).unwrap();
+            Box::pin(async move {
+                if msg.push_type == "liveactivity" {
+                    SendOutcome::Gone
+                } else {
+                    SendOutcome::Delivered
+                }
+            })
+        }
+        fn enabled(&self) -> bool {
+            true
+        }
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let s = start_with("", |state| {
+        Arc::get_mut(state.push.as_mut().unwrap()).unwrap().sender = Box::new(Capture(tx));
+    })
+    .await;
+    let handle = s.register(&token(1)).await.handle.0;
+    let job = "0192f1e4-7a3b-7c00-8000-000000000001";
+    let path = "/connect/v1/push/activity";
+    let mut binding = json!({"handle": handle, "device_token": token(2),
+                             "activity_token": token(3), "jobs": [job]});
+    assert_eq!(s.post(path, binding.clone()).await.status(), 404);
+    binding["device_token"] = json!(token(1));
+    assert_eq!(s.post(path, binding.clone()).await.status(), 204);
+    let alert = json!({"handle": handle, "kind": "alert", "key": "transcript_ready",
+                       "job": job, "collapse_id": job});
+    assert_eq!(s.post("/connect/v1/push/wake", alert).await.status(), 200);
+    let mut sent = Vec::new();
+    for _ in 0..2 {
+        sent.push(timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap());
+    }
+    sent.sort_by_key(|msg| msg.push_type);
+    assert_eq!(sent[0].push_type, "alert");
+    assert_eq!(sent[0].collapse_id.as_deref(), Some(job));
+    assert_eq!(sent[0].token, token(1));
+    let end = &sent[1];
+    assert_eq!(end.push_type, "liveactivity");
+    assert_eq!(end.token, token(3));
+    assert!(end.sandbox);
+    assert_eq!(end.topic, format!("{TOPIC}.push-type.liveactivity"));
+    assert_eq!(end.payload["aps"]["event"], "end");
+    assert_eq!(end.payload["aps"]["content-state"], json!({"state": "done"}));
+    assert!(end.payload["aps"].get("alert").is_none());
+    assert_eq!(s.wake(&handle).await.status(), 200);
+    assert_eq!(rx.recv().await.unwrap().push_type, "background");
+    binding["jobs"] = json!([]);
+    assert_eq!(s.post(path, binding).await.status(), 400);
+}
+
 /// Stands in for APNs: counts sends and answers with a fixed outcome.
 struct FakeApns {
     outcome: SendOutcome,
