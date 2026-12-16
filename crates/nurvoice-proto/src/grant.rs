@@ -318,6 +318,11 @@ pub struct GrantRequest {
     pub device_key: String,
     /// Unix seconds when the request was made; accepted within 24 h.
     pub timestamp: i64,
+    /// `AppStore.deviceVerificationID` of this device (a UUID string).
+    /// Part of the signed [`client_data`]; on a first attestation the gate
+    /// also checks it against the AppTransaction's `deviceVerification`, so
+    /// the receipt only works from the device it was issued to.
+    pub device_verification_id: String,
 }
 
 /// The answer: the grant and when it ends.
@@ -341,18 +346,26 @@ pub struct GateKey {
     pub not_before: Option<i64>,
 }
 
-/// The data an App Attest attestation or assertion is made over:
-/// `"nurvoice-grant-request-v1\0" || device_key(32) ||
-/// SHA-256(app_transaction JWS bytes)(32) || timestamp (u64, big endian)`.
+/// The data an App Attest attestation or assertion is made over (v2):
+/// `"nurvoice-grant-request-v2\0" || device_key(32) ||
+/// SHA-256(app_transaction JWS bytes)(32) || timestamp (u64, big endian) ||
+/// lowercase(device_verification_id)` (the UUID string as ASCII/UTF-8, 36
+/// bytes, last field, no terminator).
 /// The client hands `SHA-256` of this to App Attest as `clientDataHash`.
 #[cfg(feature = "hash")]
-pub fn client_data(device_key: &[u8; 32], app_transaction: &str, timestamp: i64) -> Vec<u8> {
-    const LABEL: &[u8] = b"nurvoice-grant-request-v1\0";
-    let mut out = Vec::with_capacity(LABEL.len() + 32 + 32 + 8);
+pub fn client_data(
+    device_key: &[u8; 32],
+    app_transaction: &str,
+    timestamp: i64,
+    device_verification_id: &str,
+) -> Vec<u8> {
+    const LABEL: &[u8] = b"nurvoice-grant-request-v2\0";
+    let mut out = Vec::with_capacity(LABEL.len() + 32 + 32 + 8 + 36);
     out.extend_from_slice(LABEL);
     out.extend_from_slice(device_key);
     out.extend_from_slice(&crate::sync::BlobHash::of(app_transaction.as_bytes()).0);
     out.extend_from_slice(&(timestamp as u64).to_be_bytes());
+    out.extend_from_slice(device_verification_id.to_lowercase().as_bytes());
     out
 }
 
@@ -674,13 +687,17 @@ mod tests {
 
     #[cfg(feature = "hash")]
     #[test]
-    fn client_data_binds_all_three_inputs() {
+    fn client_data_binds_all_inputs() {
         let key = [7u8; 32];
-        let base = client_data(&key, "jws", 100);
-        assert_eq!(base.len(), 26 + 32 + 32 + 8);
-        assert_eq!(base, client_data(&key, "jws", 100));
-        assert_ne!(base, client_data(&[8u8; 32], "jws", 100));
-        assert_ne!(base, client_data(&key, "jws2", 100));
-        assert_ne!(base, client_data(&key, "jws", 101));
+        let id = "AAAAAAAA-0000-4000-8000-000000000001";
+        let base = client_data(&key, "jws", 100, id);
+        assert_eq!(base.len(), 26 + 32 + 32 + 8 + 36);
+        assert!(base.starts_with(b"nurvoice-grant-request-v2\0"));
+        assert!(base.ends_with(id.to_lowercase().as_bytes()));
+        assert_eq!(base, client_data(&key, "jws", 100, &id.to_lowercase()));
+        assert_ne!(base, client_data(&[8u8; 32], "jws", 100, id));
+        assert_ne!(base, client_data(&key, "jws2", 100, id));
+        assert_ne!(base, client_data(&key, "jws", 101, id));
+        assert_ne!(base, client_data(&key, "jws", 100, "bbbbbbbb-0000-4000-8000-000000000001"));
     }
 }

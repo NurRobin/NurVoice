@@ -3,17 +3,22 @@
 //!
 //! A request carries the App Attest key id, an attestation (the first time
 //! the key is seen) or an assertion, the signed AppTransaction, the
-//! device's Ed25519 key and a timestamp. App Attest signs over
-//! `SHA-256(client_data(device_key, SHA-256(AppTransaction), timestamp))`,
-//! so the device key, the exact receipt and the time are inside the signed
+//! device's Ed25519 key, a timestamp and the device verification id.
+//! App Attest signs over `SHA-256(client_data(device_key,
+//! SHA-256(AppTransaction), timestamp, device_verification_id))`, so the
+//! device key, the exact receipt, the time and the id are inside the signed
 //! data: a receipt copied from another phone, or a swapped device key, makes
-//! the signature fail. A replay is stopped by the strictly increasing
+//! the signature fail. On a first attestation the receipt's
+//! `deviceVerification` must also match the device verification id (Apple's
+//! SHA-384 formula, see `AppTransaction::is_for_device`), so someone who
+//! only holds a stranger's receipt cannot attest a key into that bucket. A replay is stopped by the strictly increasing
 //! assertion counter, the 24 h window bounds how long an attestation can be
 //! presented again.
 //!
 //! The bucket is `HMAC-SHA256(secret, appTransactionId)`: stable for one
 //! Apple account and app, useless without the secret. Connect remembers up
-//! to five attested keys per bucket and their counters. The gate holds no
+//! to five attested keys per bucket and their counters; a bucket adds at
+//! most three new keys per 24 h, further ones get a 429. The gate holds no
 //! quantities; limits live at the node that checks the grant.
 //!
 //! Errors are 400, 401, 403 and 429 only (a closed error code enum in the
@@ -44,8 +49,10 @@ use crate::limit::{IpKey, RateLimiter};
 use crate::store::{AddKey, Store};
 
 /// Attest keys remembered per bucket; a sixth takes the place of the least
-/// recently used one.
+/// recently used one, within [`MAX_NEW_KEYS_PER_DAY`].
 pub const MAX_KEYS_PER_BUCKET: usize = 5;
+/// New attest keys one bucket may add per 24 h; more is a 429.
+pub const MAX_NEW_KEYS_PER_DAY: usize = 3;
 /// How far a request's timestamp may be from the gate's clock.
 pub const TIMESTAMP_WINDOW_S: i64 = 24 * 3600;
 
@@ -251,10 +258,18 @@ impl Gate {
             return Err(fail(ErrorCode::Forbidden, "no grant for this installation"));
         }
 
-        let data = client_data(&device_key, &req.app_transaction, req.timestamp);
+        let device_id = req.device_verification_id.trim();
+        if device_id.len() != 36 || !device_id.is_ascii() {
+            return Err(bad("device_verification_id is not a UUID string"));
+        }
+        let data = client_data(&device_key, &req.app_transaction, req.timestamp, device_id);
         let hash = sha256(&data);
         let store_err = |e: anyhow::Error| Failure::from(e);
         if let Some(attestation) = &req.attestation {
+            if !txn.is_for_device(device_id) {
+                tracing::info!(bucket = %label, "grant: receipt was not issued to this device");
+                return Err(unproven("the app transaction is not for this device"));
+            }
             let key = self.attest.attest(attestation, &hash, now).map_err(|e| {
                 tracing::debug!(bucket = %label, "grant: attestation refused: {e}");
                 unproven("the attestation is not valid")
@@ -264,7 +279,14 @@ impl Gate {
             }
             match self
                 .store
-                .gate_add_key(&bucket, &key_id, &key.public_key, MAX_KEYS_PER_BUCKET)
+                .gate_add_key(
+                    &bucket,
+                    &key_id,
+                    &key.public_key,
+                    MAX_KEYS_PER_BUCKET,
+                    MAX_NEW_KEYS_PER_DAY,
+                    now,
+                )
                 .map_err(store_err)?
             {
                 AddKey::Added { evicted } if evicted > 0 => {
@@ -275,6 +297,13 @@ impl Gate {
                     return Err(fail(
                         ErrorCode::Forbidden,
                         "this key belongs to another bucket",
+                    ));
+                }
+                AddKey::Limited => {
+                    tracing::info!(bucket = %label, "grant refused: too many new keys today");
+                    return Err(fail(
+                        ErrorCode::RateLimited,
+                        "too many new devices for this installation today",
                     ));
                 }
             }
@@ -440,8 +469,10 @@ mod tests {
         })
     }
 
+    use crate::apptxn::testkit::TEST_DEVICE_ID;
+
     fn hash_of(device: &[u8; 32], jws: &str, ts: i64) -> [u8; 32] {
-        sha256(&client_data(device, jws, ts))
+        sha256(&client_data(device, jws, ts, TEST_DEVICE_ID))
     }
 
     fn base(device: &[u8; 32], jws: &str, ts: i64, key_id: &[u8; 32]) -> GrantRequest {
@@ -452,6 +483,7 @@ mod tests {
             app_transaction: jws.to_string(),
             device_key: fingerprint_hex(device),
             timestamp: ts,
+            device_verification_id: TEST_DEVICE_ID.to_string(),
         }
     }
 
@@ -684,24 +716,96 @@ mod tests {
         let j = jws(&h, "6001", "Sandbox");
         let id = h.gate.bucket(AnchorKind::Apple, "6001");
         let mut keys = Vec::new();
+        // three new keys a day: one every 9 h stays inside the daily limit
         for i in 0..MAX_KEYS_PER_BUCKET + 1 {
             let device = [i as u8 + 20; 32];
-            let (req, dev) = attest_req(&h, &device, &j, t);
-            h.gate.issue(&req, t).unwrap();
-            keys.push((device, dev));
+            let at = t + i as i64 * 9 * 3600;
+            let ts = at;
+            let (req, dev) = attest_req(&h, &device, &j, ts);
+            h.gate.issue(&req, at).unwrap();
+            keys.push((device, dev, ts));
             assert_eq!(
                 h.gate.store.gate_key_count(&id).unwrap(),
                 (i + 1).min(MAX_KEYS_PER_BUCKET)
             );
         }
+        let at = t + 5 * 9 * 3600;
         // the first one is gone and must attest again; the others still work
-        let (device, dev) = &keys[0];
+        let (device, dev, _) = &keys[0];
         assert_eq!(
-            code(h.gate.issue(&assert_req(device, &j, t, dev, 1), t)),
+            code(h.gate.issue(&assert_req(device, &j, at, dev, 1), at)),
             401
         );
-        let (device, dev) = &keys[5];
-        assert!(h.gate.issue(&assert_req(device, &j, t, dev, 1), t).is_ok());
+        let (device, dev, _) = &keys[5];
+        assert!(h.gate.issue(&assert_req(device, &j, at, dev, 1), at).is_ok());
+    }
+
+    #[test]
+    fn at_most_three_new_keys_per_bucket_and_day() {
+        let h = harness(cfg());
+        let t = now();
+        let j = jws(&h, "6101", "Sandbox");
+        let id = h.gate.bucket(AnchorKind::Apple, "6101");
+        let mut first = None;
+        for i in 0..MAX_NEW_KEYS_PER_DAY {
+            let (req, dev) = attest_req(&h, &[i as u8 + 40; 32], &j, t);
+            h.gate.issue(&req, t).unwrap();
+            first.get_or_insert(dev);
+        }
+        // the fourth is refused and evicts nobody
+        let (req, _) = attest_req(&h, &[50; 32], &j, t);
+        assert_eq!(code(h.gate.issue(&req, t + 1)), 429);
+        assert_eq!(h.gate.store.gate_key_count(&id).unwrap(), 3);
+        // a known key still renews, and other buckets are not affected
+        let first = first.unwrap();
+        assert!(h.gate.issue(&assert_req(&[40; 32], &j, t, &first, 1), t).is_ok());
+        let other = jws(&h, "6102", "Sandbox");
+        assert!(h.gate.issue(&attest_req(&h, &[50; 32], &other, t).0, t).is_ok());
+        // a day later the bucket may add again
+        let later = t + 86_400 + 10;
+        let (req, _) = attest_req(&h, &[51; 32], &j, later);
+        assert!(h.gate.issue(&req, later).is_ok());
+    }
+
+    #[test]
+    fn a_receipt_of_another_device_cannot_attest() {
+        let h = harness(cfg());
+        let t = now();
+        let id = h.gate.bucket(AnchorKind::Apple, "6201");
+        // the receipt was issued to TEST_DEVICE_ID; a stranger signs with
+        // his own device verification id
+        let j = jws(&h, "6201", "Sandbox");
+        let stranger = "11111111-2222-4333-8444-555555555555";
+        let data = client_data(&DEV, &j, t, stranger);
+        let (att, dev) = h.apple.attest_hash(&sha256(&data), &AttestOptions::default());
+        let mut r = base(&DEV, &j, t, &dev.key_id);
+        r.attestation = Some(att);
+        r.device_verification_id = stranger.into();
+        assert_eq!(code(h.gate.issue(&r, t)), 401);
+        assert_eq!(h.gate.store.gate_key_count(&id).unwrap(), 0);
+        // a receipt without device verification fields matches no device
+        let bare = h.store.jws(&TxnOptions {
+            transaction_id: "6201",
+            environment: "Sandbox",
+            device_id: None,
+            ..Default::default()
+        });
+        assert_eq!(code(h.gate.issue(&attest_req(&h, &DEV, &bare, t).0, t)), 401);
+        // the id is part of the signed data: the right id on a request
+        // signed over another one fails too
+        let (mut r, _) = attest_req(&h, &DEV, &j, t);
+        r.device_verification_id = "0A1B2C3D-0000-4000-8000-00000000AAAA".into();
+        assert!(h.gate.issue(&r, t).is_ok(), "case does not matter");
+        let (mut r, _) = attest_req(&h, &DEV, &j, t);
+        r.device_verification_id = "short".into();
+        assert_eq!(code(h.gate.issue(&r, t)), 400);
+        // assertions do not need the receipt to match (an AppTransaction
+        // refresh may change the nonce), the signature covers the id
+        let (req, dev) = attest_req(&h, &DEV, &j, t);
+        h.gate.issue(&req, t).unwrap();
+        let mut a = assert_req(&DEV, &j, t, &dev, 1);
+        a.device_verification_id = stranger.into();
+        assert_eq!(code(h.gate.issue(&a, t)), 401);
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub enum AddKey {
     Known,
     /// The key belongs to another bucket and never moves.
     OtherBucket,
+    /// The bucket already took its daily share of new keys; nothing stored.
+    Limited,
 }
 
 pub struct GateKeyRow {
@@ -150,6 +152,12 @@ impl Store {
                  last_used  INTEGER NOT NULL
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS gate_keys_bucket ON gate_keys(anchor, bucket);
+             CREATE TABLE IF NOT EXISTS gate_key_adds (
+                 anchor TEXT NOT NULL,
+                 bucket TEXT NOT NULL,
+                 at     INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS gate_key_adds_bucket ON gate_key_adds(anchor, bucket, at);
              PRAGMA user_version = 1;",
         )?;
         Ok(Self {
@@ -290,16 +298,20 @@ impl Store {
     }
 
     /// Remembers an attested App Attest key for `bucket` with counter 0.
-    /// A bucket holds at most `max_keys`; for a new key beyond that the
-    /// least recently used ones go (a reinstall makes a fresh key, so
-    /// refusing would lock real users out; the owner of an evicted key
-    /// attests again).
+    /// A bucket takes at most `max_new_per_day` new keys per 24 h before
+    /// `now_s` (more: [`AddKey::Limited`]), so a stranger who got hold of
+    /// someone's receipt cannot churn their keys out. A bucket holds at
+    /// most `max_keys`; within the daily share, a new key beyond that
+    /// replaces the least recently used ones (a reinstall makes a fresh
+    /// key; the owner of an evicted key attests again).
     pub fn gate_add_key(
         &self,
         bucket: &BucketId,
         key_id: &[u8; 32],
         public_key: &[u8],
         max_keys: usize,
+        max_new_per_day: usize,
+        now_s: i64,
     ) -> anyhow::Result<AddKey> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -319,6 +331,22 @@ impl Store {
         }
         let now = now_ms();
         let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
+        tx.execute(
+            "DELETE FROM gate_key_adds WHERE at <= ?1",
+            params![now_s - 86_400],
+        )?;
+        let recent: i64 = tx.query_row(
+            "SELECT count(*) FROM gate_key_adds WHERE anchor = ?1 AND bucket = ?2",
+            params![anchor, b],
+            |r| r.get(0),
+        )?;
+        if recent >= max_new_per_day as i64 {
+            return Ok(AddKey::Limited);
+        }
+        tx.execute(
+            "INSERT INTO gate_key_adds (anchor, bucket, at) VALUES (?1, ?2, ?3)",
+            params![anchor, b, now_s],
+        )?;
         let have: i64 = tx.query_row(
             "SELECT count(*) FROM gate_keys WHERE anchor = ?1 AND bucket = ?2",
             params![anchor, b],
@@ -475,34 +503,34 @@ mod tests {
         let other_anchor = BucketId::new(AnchorKind::Google, "aa".repeat(32));
         let id = |n: u8| [n; 32];
         assert_eq!(
-            s.gate_add_key(&a, &id(1), b"pk1", 3).unwrap(),
+            s.gate_add_key(&a, &id(1), b"pk1", 3, 100, 0).unwrap(),
             AddKey::Added { evicted: 0 }
         );
         // the same key again changes nothing; in another bucket it is refused
-        assert_eq!(s.gate_add_key(&a, &id(1), b"pk1", 3).unwrap(), AddKey::Known);
+        assert_eq!(s.gate_add_key(&a, &id(1), b"pk1", 3, 100, 0).unwrap(), AddKey::Known);
         assert_eq!(
-            s.gate_add_key(&b, &id(1), b"pk1", 3).unwrap(),
+            s.gate_add_key(&b, &id(1), b"pk1", 3, 100, 0).unwrap(),
             AddKey::OtherBucket
         );
         assert_eq!(
-            s.gate_add_key(&other_anchor, &id(1), b"pk1", 3).unwrap(),
+            s.gate_add_key(&other_anchor, &id(1), b"pk1", 3, 100, 0).unwrap(),
             AddKey::OtherBucket,
             "the same bucket value under another anchor is another bucket"
         );
         // the counter only goes up, and adding the key again keeps it
-        s.gate_add_key(&b, &id(8), b"pk8", 3).unwrap();
+        s.gate_add_key(&b, &id(8), b"pk8", 3, 100, 0).unwrap();
         assert!(s.gate_advance_counter(&id(8), 4).unwrap());
         assert!(!s.gate_advance_counter(&id(8), 4).unwrap());
         assert!(!s.gate_advance_counter(&id(8), 2).unwrap());
         assert!(s.gate_advance_counter(&id(8), 5).unwrap());
-        assert_eq!(s.gate_add_key(&b, &id(8), b"pk8", 3).unwrap(), AddKey::Known);
+        assert_eq!(s.gate_add_key(&b, &id(8), b"pk8", 3, 100, 0).unwrap(), AddKey::Known);
         assert_eq!(s.gate_key(&id(8)).unwrap().unwrap().counter, 5);
         // beyond the limit the least recently used goes; other buckets stay
-        s.gate_add_key(&a, &id(2), b"pk2", 3).unwrap();
-        s.gate_add_key(&a, &id(3), b"pk3", 3).unwrap();
-        s.gate_add_key(&b, &id(9), b"pk9", 3).unwrap();
+        s.gate_add_key(&a, &id(2), b"pk2", 3, 100, 0).unwrap();
+        s.gate_add_key(&a, &id(3), b"pk3", 3, 100, 0).unwrap();
+        s.gate_add_key(&b, &id(9), b"pk9", 3, 100, 0).unwrap();
         assert_eq!(
-            s.gate_add_key(&a, &id(4), b"pk4", 3).unwrap(),
+            s.gate_add_key(&a, &id(4), b"pk4", 3, 100, 0).unwrap(),
             AddKey::Added { evicted: 1 }
         );
         assert_eq!(s.gate_key_count(&a).unwrap(), 3);
@@ -510,6 +538,34 @@ mod tests {
         assert!(s.gate_key(&id(4)).unwrap().is_some());
         assert_eq!(s.gate_key_count(&b).unwrap(), 2);
         assert_eq!(s.gate_key(&id(4)).unwrap().unwrap().bucket, a);
+    }
+
+    #[test]
+    fn new_keys_are_limited_per_bucket_and_day() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
+        let id = |n: u8| [n; 32];
+        let t = 1_000_000;
+        for n in 1..=3 {
+            assert!(matches!(
+                s.gate_add_key(&a, &id(n), b"pk", 5, 3, t + i64::from(n)).unwrap(),
+                AddKey::Added { .. }
+            ));
+        }
+        assert_eq!(s.gate_add_key(&a, &id(4), b"pk", 5, 3, t + 10).unwrap(), AddKey::Limited);
+        assert!(s.gate_key(&id(4)).unwrap().is_none(), "nothing stored");
+        // a known key is no new key; another bucket has its own share
+        assert_eq!(s.gate_add_key(&a, &id(1), b"pk", 5, 3, t + 11).unwrap(), AddKey::Known);
+        assert!(matches!(
+            s.gate_add_key(&b, &id(5), b"pk", 5, 3, t + 12).unwrap(),
+            AddKey::Added { .. }
+        ));
+        // the share comes back after 24 h
+        assert!(matches!(
+            s.gate_add_key(&a, &id(4), b"pk", 5, 3, t + 86_401 + 3).unwrap(),
+            AddKey::Added { .. }
+        ));
     }
 
     #[test]

@@ -294,7 +294,10 @@ impl Queue {
                 .or_else(|| sub.client.as_ref().map(|c| c.id.clone()));
             let meter = sub.client.as_ref().and_then(|c| {
                 let limit = c.limits.max_audio_secs_per_day?;
-                let m = AudioMeter::new(self.usage.clone(), &c.quota_key(), limit);
+                let mut m = AudioMeter::new(self.usage.clone(), &c.quota_key(), limit);
+                if c.cloud.is_some() {
+                    m = m.with_cloud();
+                }
                 // free cloud audio also counts against the global budget
                 Some(match (&c.cloud, &self.cloud) {
                     (Some(t), Some(cloud))
@@ -616,6 +619,22 @@ impl Queue {
             .get_mut(id)
             .filter(|e| caller.may_access(&e.owner))
             .ok_or_else(job_not_found)?;
+        // A cloud job that met the end of its account's day does not end as
+        // failed: it is forgotten and the caller is told to wait (429 with
+        // `Retry-After`; the bridge leaves the upload in its mailbox).
+        if e.job.state == JobState::Failed
+            && e.client.as_ref().is_some_and(|c| c.cloud.is_some())
+            && let Some(wait) = e
+                .job
+                .error
+                .as_ref()
+                .filter(|er| er.code == ErrorCode::RateLimited && er.retry_after_s.is_some())
+        {
+            let wait = wait.clone();
+            drop(st);
+            self.forget_job(id);
+            return Err(wait);
+        }
         if e.job.state == JobState::Done
             && !e
                 .job

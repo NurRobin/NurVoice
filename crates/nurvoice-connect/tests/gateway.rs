@@ -741,6 +741,7 @@ async fn the_gate_publishes_its_key_and_refuses_bad_requests() {
                 "app_transaction": "a.b.c",
                 "device_key": token(1),
                 "timestamp": now,
+                "device_verification_id": "0a1b2c3d-0000-4000-8000-00000000aaaa",
             }),
         )
         .await;

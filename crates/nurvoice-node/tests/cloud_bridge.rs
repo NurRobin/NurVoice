@@ -60,6 +60,9 @@ fn logged() -> String {
 struct Engine {
     runs: AtomicUsize,
     fail_next: AtomicBool,
+    /// Counts one second of audio per byte against the day, like an engine
+    /// that knows the length.
+    metered: AtomicBool,
 }
 
 impl Transcriber for Engine {
@@ -72,6 +75,9 @@ impl Transcriber for Engine {
             self.runs.fetch_add(1, Ordering::SeqCst);
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 return Err(ApiError::new(ErrorCode::ModelUnavailable, "the model is not there"));
+            }
+            if self.metered.load(Ordering::SeqCst) {
+                job.charge_audio(job.audio.bytes.len() as f64)?;
             }
             Ok(common::heard(&String::from_utf8_lossy(&job.audio.bytes)))
         })
@@ -395,4 +401,47 @@ async fn with_the_free_budget_used_up_an_upload_waits_in_the_mailbox() {
     let _worker = env.worker();
     assert_eq!(result_of(&env, &s3).await.expect("it runs").state, JobState::Done);
     assert_eq!(env.engine.runs.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn audio_longer_than_the_days_rest_waits_in_the_mailbox_and_too_long_audio_fails() {
+    let env = start(|c| c.beta.secs_per_day = 10).await;
+    env.engine.metered.store(true, Ordering::SeqCst);
+    let _worker = env.worker();
+    let d = dev(1);
+    let g = grant(&d, 1);
+    // 6 of 10 seconds
+    let first = put_cloud_upload(&env, &d, &d, &g, JobId::new(), "aaaaaa").await;
+    assert_eq!(result_of(&env, &first).await.unwrap().state, JobState::Done);
+
+    // 6 more fit a day but not its rest: it waits, there is no failed result
+    let second = put_cloud_upload(&env, &d, &d, &g, JobId::new(), "bbbbbb").await;
+    assert_eq!(second.status, 201);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(env.engine.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(mailbox_objects(&env).await, 1, "it waits in the mailbox");
+    let url = format!(
+        "{}/connect/v1/bridge/{}/{}.result",
+        env.connect,
+        bridge_mailbox(&second.reply.public()),
+        second.job
+    );
+    assert_eq!(http("GET", &url, &[], vec![]).await.0, 404, "no failed result either");
+
+    // a day that is over: the next look at the mailbox runs it
+    env.usage
+        .forget(&nurvoice_node::cloud::quota_key(&nurvoice_proto::grant::BucketId::new(AnchorKind::Apple, bucket_hex(1))));
+    _worker.abort();
+    let _worker = env.worker();
+    assert_eq!(result_of(&env, &second).await.expect("it runs").state, JobState::Done);
+
+    // audio longer than a whole day's allowance can never run: it fails
+    // (another bucket, the refused attempt takes the day of its own)
+    let d2 = dev(2);
+    let g2 = grant(&d2, 2);
+    let long = put_cloud_upload(&env, &d2, &d2, &g2, JobId::new(), "01234567890").await;
+    let job = result_of(&env, &long).await.expect("a failed result");
+    assert_eq!(job.state, JobState::Failed);
+    let e = job.error.unwrap();
+    assert_eq!((e.code, e.retry_after_s), (ErrorCode::RateLimited, None));
 }

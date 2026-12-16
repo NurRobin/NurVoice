@@ -273,7 +273,12 @@ pub fn now_s() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// A hex form of a bucket for the ledger of audio used per day.
-pub(crate) fn quota_key(bucket: &BucketId) -> String {
-    format!("cloud/{bucket}")
+/// The name of a bucket in the ledger of audio used per day, which is a
+/// file on disk: the short log label plus the first 16 hex digits of the
+/// SHA-256 of the whole bucket id. Counting stays unique per bucket and
+/// anchor, but the file holds no bucket a gate's records could be matched
+/// with.
+pub fn quota_key(bucket: &BucketId) -> String {
+    let h = nurvoice_proto::sync::BlobHash::of(bucket.to_string().as_bytes()).to_string();
+    format!("cloud/{}-{}", bucket.label(), &h[..16])
 }

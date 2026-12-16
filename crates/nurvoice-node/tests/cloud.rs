@@ -14,7 +14,9 @@ use common::*;
 use http_body_util::BodyExt;
 use nurvoice_node::cloud::{FREE_POOL_KEY, now_s};
 use nurvoice_node::{AudioUsage, ClassLimit, Cloud, CloudConfig, Node, Peer};
-use nurvoice_proto::api::Job;
+use nurvoice_proto::api::{ApiError, ErrorCode, Job};
+use nurvoice_node::{BoxFuture, CancelToken, TranscribeJob, Transcriber};
+use nurvoice_proto::api::TranscriptionVerbose;
 use nurvoice_proto::grant::{
     AnchorKind, GRANT_VERSION, Grant, GrantClass, HEADER_DEVICE_SIG, HEADER_DEVICE_TIME, SigningKey, request_message,
     sig_hex, sign_message,
@@ -56,6 +58,9 @@ impl Mint {
             issued_at: now - 10,
             expires_at: now + 3600,
         }
+    }
+    fn bucket_id(&self) -> nurvoice_proto::grant::BucketId {
+        nurvoice_proto::grant::BucketId::new(self.anchor, self.bucket.clone())
     }
     fn token(&self, device: &SigningKey) -> String {
         Grant {
@@ -454,4 +459,115 @@ fn the_device_key_is_the_iroh_key() {
     assert!(!peer.local);
     assert_eq!(Peer::from(&NetPeer::Unix).key, None);
     assert_eq!(Peer::from(&NetPeer::Tcp("127.0.0.1:1".parse().unwrap())).key, None);
+}
+
+/// An engine that knows the length before it transcribes: one second per
+/// byte of the upload.
+struct Metered;
+
+impl Transcriber for Metered {
+    fn transcribe<'a>(
+        &'a self,
+        job: &'a TranscribeJob,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            let secs = job.audio.bytes.len() as f64;
+            job.charge_audio(secs)?;
+            Ok(TranscriptionVerbose {
+                duration: secs,
+                ..heard("ok")
+            })
+        })
+    }
+}
+
+/// Audio longer than the rest of the bucket's day, but short enough for a
+/// whole day, waits for the next day (429 with `Retry-After`, nothing is
+/// left behind); audio longer than a whole day's allowance still fails.
+#[tokio::test]
+async fn a_job_longer_than_the_days_rest_waits_instead_of_failing() {
+    let usage = Arc::new(AudioUsage::in_memory());
+    let mut b = Node::builder(common::config())
+        .tokens(tokens())
+        .transcriber(Arc::new(Metered))
+        .cloud(Arc::new(Cloud::new(CloudConfig {
+            beta: ClassLimit {
+                secs_per_day: 10,
+                active_jobs: 4,
+            },
+            ..config()
+        })));
+    b = b.usage(usage.clone());
+    let n = b.build();
+    let d = device(1);
+    let (g, via) = (Mint::new(1).token(&d), Via::Iroh(pubkey(&d)));
+    let wait = |j: Job| {
+        let (n, via, g) = (n.clone(), via.clone(), g.clone());
+        async move { send(&n, &via, &g, get(&format!("/v1/jobs/{}?wait=5", j.id)), 0).await }
+    };
+
+    // never fits a day (another bucket: the refused attempt uses up the
+    // day of its own): a failed job, no retry time
+    let d2 = device(2);
+    let (g2, via2) = (Mint::new(2).token(&d2), Via::Iroh(pubkey(&d2)));
+    let long = upload(&n, &via2, &g2, &[b'a'; 11]).await;
+    assert_eq!(long.status, StatusCode::ACCEPTED);
+    let r = send(&n, &via2, &g2, get(&format!("/v1/jobs/{}?wait=5", long.job().id)), 0).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let failed = r.job();
+    assert_eq!(failed.state, nurvoice_proto::api::JobState::Failed);
+    let e = failed.error.unwrap();
+    assert_eq!((e.code, e.retry_after_s), (ErrorCode::RateLimited, None));
+
+    // fits the day, not its rest: waits
+    let done = upload(&n, &via, &g, &[b'b'; 6]).await;
+    assert_eq!(wait(done.job()).await.job().state, nurvoice_proto::api::JobState::Done);
+    let again = upload(&n, &via, &g, &[b'c'; 6]).await;
+    assert_eq!(again.status, StatusCode::ACCEPTED);
+    let r = wait(again.job()).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(error_code(&r), "rate_limited");
+    let retry: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=86_400).contains(&retry), "{retry}");
+    assert!(
+        jobs(&n, &via, &g).await.iter().all(|j| j.state != nurvoice_proto::api::JobState::Failed),
+        "no failed job is left behind for it"
+    );
+    // a new day: the same audio goes through
+    usage.forget(&nurvoice_node::cloud::quota_key(&Mint::new(1).bucket_id()));
+    let ok = upload(&n, &via, &g, &[b'c'; 6]).await;
+    assert_eq!(wait(ok.job()).await.job().state, nurvoice_proto::api::JobState::Done);
+}
+
+/// The ledger file names a bucket by its label and a short hash, never by
+/// the bucket id a gate's records could be matched with; two buckets (and
+/// two anchors) stay apart.
+#[tokio::test]
+async fn the_usage_file_holds_no_bucket_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let usage = Arc::new(AudioUsage::open(&path));
+    let n = cloud_node(config(), Some(usage.clone()), Arc::new(Fake::default()));
+    let d = device(1);
+    let (via, id) = (Via::Iroh(pubkey(&d)), Mint::new(0xab));
+    let g = id.token(&d);
+    let j = upload(&n, &via, &g, b"x").await.job();
+    send(&n, &via, &g, get(&format!("/v1/jobs/{}?wait=5", j.id)), 0).await;
+    let key = nurvoice_node::cloud::quota_key(&id.bucket_id());
+    assert!(key.starts_with("cloud/apple:abababab-"), "{key}");
+    assert_eq!(key.len(), "cloud/apple:abababab-".len() + 16);
+    let mut text = String::new();
+    for _ in 0..100 {
+        text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.contains(&key) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(text.contains(&key), "{text}");
+    assert!(!text.contains(&bucket(0xab)), "{text}");
+    let other = nurvoice_node::cloud::quota_key(&Mint { anchor: AnchorKind::Google, ..Mint::new(0xab) }.bucket_id());
+    let second = nurvoice_node::cloud::quota_key(&Mint::new(0xac).bucket_id());
+    assert!(key != other && key != second && other != second);
 }

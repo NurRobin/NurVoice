@@ -12,6 +12,14 @@
 //! further jobs of the client end as failed with `rate_limited` right when
 //! they arrive.
 //!
+//! A cloud client's job that meets the end of its bucket's day does not
+//! fail: it waits for the next day (`429` with `Retry-After`; a bridge
+//! upload stays in its mailbox), unless its audio is longer than a whole
+//! day's allowance, which can never run.
+//!
+//! Buckets are named in the file by [`crate::cloud::quota_key`]: label and
+//! a short hash, not the bucket id.
+//!
 //! A job whose audio is longer than what is left of the day is refused and
 //! counts as [`REFUSED_COUNTS_MS`]: the upload and its decoding were work,
 //! and attempts that cost nothing could be repeated without end. An engine
@@ -224,6 +232,9 @@ pub struct AudioMeter {
     /// A key counted along with the client's, without a limit that fails
     /// the job: the global free budget (jobs wait at arrival instead).
     pool: Option<String>,
+    /// A cloud client's job: beyond the day's rest it waits (see
+    /// [`waits_for_tomorrow`]) instead of failing for good.
+    cloud: bool,
     /// The job was counted; a second run of it is not counted again.
     charged: Mutex<bool>,
 }
@@ -244,7 +255,37 @@ impl AudioMeter {
             client: client.to_string(),
             limit_ms: limit_secs.saturating_mul(1000),
             pool: None,
+            cloud: false,
             charged: Mutex::new(false),
+        }
+    }
+
+    /// Marks the job as a cloud client's: when its audio is longer than
+    /// what is left of the day but would fit an empty day, it waits for
+    /// the next day (`429` with `Retry-After`, or in the bridge mailbox)
+    /// instead of ending as failed. Audio longer than a whole day's
+    /// allowance can never run and still fails.
+    pub(crate) fn with_cloud(mut self) -> Self {
+        self.cloud = true;
+        self
+    }
+
+    /// The error for audio beyond the day's rest. `fits_empty_day`: the
+    /// audio would be allowed on a day without any use.
+    fn over_the_rest(&self, fits_empty_day: bool, now_ms: u64) -> ApiError {
+        match (self.cloud, fits_empty_day) {
+            (false, _) => limit_reached(self.limit_ms, now_ms),
+            (true, true) => waits_for_tomorrow("the rest of this account's allowance", now_ms),
+            (true, false) => {
+                // no retry time: this recording never fits
+                let mut e = limit_reached(self.limit_ms, now_ms);
+                e.retry_after_s = None;
+                e.message = format!(
+                    "this recording is longer than the daily audio allowance ({} min)",
+                    (self.limit_ms / 1000).div_ceil(60)
+                );
+                e
+            }
         }
     }
 
@@ -270,7 +311,7 @@ impl AudioMeter {
     /// The error of a job that arrives when the day's audio is used up.
     pub(crate) fn used_up(&self, now_ms: u64) -> Option<ApiError> {
         (self.usage.used_ms(&self.client, now_ms) >= self.limit_ms)
-            .then(|| limit_reached(self.limit_ms, now_ms))
+            .then(|| self.over_the_rest(true, now_ms))
     }
 
     /// What is left of the client's day; `None` once this job is counted
@@ -288,10 +329,13 @@ impl AudioMeter {
     /// The job's audio is longer than what was left: counts the refused
     /// attempt and gives the error the job ends with.
     pub(crate) fn refuse(&self, now_ms: u64) -> ApiError {
-        self.usage
-            .charge(&self.client, u64::MAX, Some(self.limit_ms), now_ms)
-            .err()
-            .unwrap_or_else(|| limit_reached(self.limit_ms, now_ms))
+        // the engine stopped at the day's rest: only if nothing was used
+        // yet, the audio is longer than a whole day's allowance
+        let fits = self.usage.used_ms(&self.client, now_ms) > 0;
+        let _ = self
+            .usage
+            .charge(&self.client, u64::MAX, Some(self.limit_ms), now_ms);
+        self.over_the_rest(fits, now_ms)
     }
 
     /// Counts the job's audio once; a second call (the job runs again
@@ -301,8 +345,10 @@ impl AudioMeter {
         if *charged {
             return Ok(());
         }
+        let ms = millis(secs);
         self.usage
-            .charge(&self.client, millis(secs), Some(self.limit_ms), now_ms)?;
+            .charge(&self.client, ms, Some(self.limit_ms), now_ms)
+            .map_err(|_| self.over_the_rest(ms <= self.limit_ms, now_ms))?;
         self.pool_add(millis(secs), now_ms);
         *charged = true;
         Ok(())
@@ -398,6 +444,30 @@ mod tests {
         assert_eq!(u.used_ms("alex", NOON), LIMIT);
         assert!(AudioMeter::new(u.clone(), "alex", 300).used_up(NOON).is_some());
         assert_eq!(u.used_ms("sam", NOON), 0);
+    }
+
+    #[test]
+    fn a_cloud_job_beyond_the_rest_waits_unless_it_never_fits() {
+        let u = Arc::new(AudioUsage::in_memory());
+        let cloud = || AudioMeter::new(u.clone(), "cloud/x", 300).with_cloud();
+        u.charge("cloud/x", 100_000, Some(LIMIT), NOON).unwrap();
+        // 250 s fit a day, not its rest
+        let e = cloud().charge(250.0, NOON).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RateLimited);
+        assert_eq!(e.retry_after_s, Some(12 * 3600));
+        // an engine that stopped decoding at the rest, with use today
+        assert_eq!(cloud().refuse(NOON).retry_after_s, Some(12 * 3600));
+        // more than a whole day: no retry time, a failure for good
+        let e = cloud().charge(301.0, NOON).unwrap_err();
+        assert_eq!((e.code, e.retry_after_s), (ErrorCode::RateLimited, None));
+        assert!(e.message.contains("5 min"), "{}", e.message);
+        // untouched day and still too long: never fits
+        let fresh = AudioMeter::new(u.clone(), "cloud/y", 300).with_cloud();
+        assert_eq!(fresh.refuse(NOON).retry_after_s, None);
+        // an own client's error is as before
+        let own = AudioMeter::new(u.clone(), "alex", 300);
+        u.charge("alex", 100_000, Some(LIMIT), NOON).unwrap();
+        assert_eq!(own.charge(250.0, NOON).unwrap_err().retry_after_s, Some(12 * 3600));
     }
 
     #[test]

@@ -864,12 +864,14 @@ impl Shared {
                     }
                     return Ran::Unpaired;
                 }
-                Ran::Ended(Box::new(
-                    self.node
-                        .wait_for(&job.id, &caller)
-                        .await
-                        .unwrap_or_else(|e| failed(upload, class, e)),
-                ))
+                match self.node.wait_for(&job.id, &caller).await {
+                    Ok(job) => Ran::Ended(Box::new(job)),
+                    // the audio is longer than what is left of the
+                    // account's day: it waits in the mailbox like a used-up
+                    // allowance
+                    Err(e) if is_deferral(&e, &caller) => self.later(upload, &caller, &e),
+                    Err(e) => Ran::Ended(Box::new(failed(upload, class, e))),
+                }
             }
             Err(e) if e.code == ErrorCode::Busy => {
                 log::info!("bridge: queue full, {} waits in the mailbox", upload.job);
@@ -877,19 +879,22 @@ impl Shared {
             }
             // a cloud allowance used up for today: the job waits in the
             // mailbox until it starts anew, it does not fail
-            Err(e) if e.code == ErrorCode::RateLimited && caller.client().is_some_and(|c| c.cloud.is_some()) => {
-                let after = Duration::from_secs(u64::from(e.retry_after_s.unwrap_or(0)));
-                log::info!(
-                    "bridge: {} from {} waits in the mailbox for {} s: {}",
-                    upload.job,
-                    caller.client().map_or_else(String::new, |c| c.log_label()),
-                    after.as_secs(),
-                    e.message
-                );
-                Ran::Later(Some(after))
-            }
+            Err(e) if is_deferral(&e, &caller) => self.later(upload, &caller, &e),
             Err(e) => Ran::Ended(Box::new(failed(upload, class, e))),
         }
+    }
+
+    /// The upload stays in its mailbox for the time the error names.
+    fn later(&self, upload: &BridgeUpload, caller: &Caller, e: &ApiError) -> Ran {
+        let after = Duration::from_secs(u64::from(e.retry_after_s.unwrap_or(0)));
+        log::info!(
+            "bridge: {} from {} waits in the mailbox for {} s: {}",
+            upload.job,
+            caller.client().map_or_else(String::new, |c| c.log_label()),
+            after.as_secs(),
+            e.message
+        );
+        Ran::Later(Some(after))
     }
 
     async fn put(&self, r: &super::ResultObject) -> Result<(), String> {
@@ -922,6 +927,14 @@ enum Ran {
     Later(Option<Duration>),
     /// Its client is no longer paired: no job, no result.
     Unpaired,
+}
+
+/// A cloud client's allowance for today is used up and the error names when
+/// it starts anew: the job waits, it does not fail.
+fn is_deferral(e: &ApiError, caller: &Caller) -> bool {
+    e.code == ErrorCode::RateLimited
+        && e.retry_after_s.is_some()
+        && caller.client().is_some_and(|c| c.cloud.is_some())
 }
 
 /// The job as the app learns of an upload the queue refused.

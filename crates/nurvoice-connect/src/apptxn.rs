@@ -41,6 +41,33 @@ pub struct AppTransaction {
     pub bundle_id: String,
     pub app_transaction_id: String,
     pub environment: Environment,
+    /// `deviceVerification`: SHA-384 of the device the receipt was issued
+    /// to, if the receipt carries one (decoded from base64).
+    device_verification: Option<Vec<u8>>,
+    /// `deviceVerificationNonce`, a UUID string.
+    device_verification_nonce: Option<String>,
+}
+
+impl AppTransaction {
+    /// Whether the receipt was issued to the device with this
+    /// `AppStore.deviceVerificationID`. Per Apple: SHA-384 over the
+    /// lowercase UUID string of the nonce followed by the lowercase UUID
+    /// string of the device verification id, as ASCII. A receipt without
+    /// the fields never matches.
+    pub fn is_for_device(&self, device_verification_id: &str) -> bool {
+        let (Some(want), Some(nonce)) = (&self.device_verification, &self.device_verification_nonce)
+        else {
+            return false;
+        };
+        let id = device_verification_id.trim();
+        if id.len() != 36 || !id.is_ascii() {
+            return false;
+        }
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA384);
+        ctx.update(nonce.to_ascii_lowercase().as_bytes());
+        ctx.update(id.to_ascii_lowercase().as_bytes());
+        ctx.finish().as_ref() == want.as_slice()
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,6 +82,8 @@ struct Payload {
     bundle_id: String,
     app_transaction_id: Option<String>,
     environment: String,
+    device_verification: Option<String>,
+    device_verification_nonce: Option<String>,
 }
 
 pub struct AppTransactionVerifier {
@@ -138,6 +167,10 @@ impl AppTransactionVerifier {
             bundle_id: payload.bundle_id,
             app_transaction_id,
             environment,
+            device_verification: payload
+                .device_verification
+                .and_then(|v| STANDARD.decode(v.trim()).ok()),
+            device_verification_nonce: payload.device_verification_nonce,
         })
     }
 }
@@ -173,7 +206,14 @@ pub(crate) mod testkit {
         /// certificate chained to the same root.
         pub no_markers: bool,
         pub alg: &'a str,
+        /// The device the receipt is issued to; `None` leaves the
+        /// deviceVerification fields out.
+        pub device_id: Option<&'a str>,
     }
+
+    /// The device id the default test receipt is issued to.
+    pub const TEST_DEVICE_ID: &str = "0a1b2c3d-0000-4000-8000-00000000aaaa";
+    const TEST_NONCE: &str = "9F8E7D6C-0000-4000-8000-00000000BBBB";
 
     impl Default for Options<'_> {
         fn default() -> Self {
@@ -183,6 +223,7 @@ pub(crate) mod testkit {
                 environment: "Production",
                 no_markers: false,
                 alg: "ES256",
+                device_id: Some(TEST_DEVICE_ID),
             }
         }
     }
@@ -245,11 +286,18 @@ pub(crate) mod testkit {
                 "alg": o.alg,
                 "x5c": [STANDARD.encode(&leaf_der), STANDARD.encode(&int_der), STANDARD.encode(&self.root_der)],
             });
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "bundleId": o.bundle_id,
                 "appTransactionId": o.transaction_id,
                 "environment": o.environment,
             });
+            if let Some(id) = o.device_id {
+                let mut ctx = ring::digest::Context::new(&ring::digest::SHA384);
+                ctx.update(TEST_NONCE.to_lowercase().as_bytes());
+                ctx.update(id.to_lowercase().as_bytes());
+                payload["deviceVerification"] = STANDARD.encode(ctx.finish()).into();
+                payload["deviceVerificationNonce"] = TEST_NONCE.into();
+            }
             let signing_input = format!(
                 "{}.{}",
                 URL_SAFE_NO_PAD.encode(header.to_string()),
@@ -323,6 +371,31 @@ mod tests {
             ..Default::default()
         });
         assert!(verifier(&fake).verify(&odd, now()).is_err());
+    }
+
+    #[test]
+    fn device_verification_follows_apples_formula() {
+        let fake = FakeStore::new();
+        let v = verifier(&fake);
+        let t = v.verify(&fake.jws(&Options::default()), now()).unwrap();
+        assert!(t.is_for_device(super::testkit::TEST_DEVICE_ID));
+        assert!(t.is_for_device(&super::testkit::TEST_DEVICE_ID.to_uppercase()));
+        assert!(!t.is_for_device("0a1b2c3d-0000-4000-8000-00000000aaab"));
+        assert!(!t.is_for_device(""));
+        // known vector: SHA-384("9f8e...bbbb" + "0a1b...aaaa")
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA384);
+        ctx.update(b"9f8e7d6c-0000-4000-8000-00000000bbbb0a1b2c3d-0000-4000-8000-00000000aaaa");
+        assert_eq!(
+            t.device_verification.as_deref(),
+            Some(ctx.finish().as_ref())
+        );
+        // a receipt without the fields matches no device
+        let bare = fake.jws(&Options {
+            device_id: None,
+            ..Default::default()
+        });
+        let t = v.verify(&bare, now()).unwrap();
+        assert!(!t.is_for_device(super::testkit::TEST_DEVICE_ID));
     }
 
     #[test]
