@@ -100,3 +100,7 @@ max_bytes_per_ip = 2147483648
 # blocked_buckets = ["apple:0123abcd"]
 # not_before = 1800000000
 # grant_ttl_days = 30
+# # The cloud node's bridge mailbox (32 hex digits, `bridge_mailbox` of its
+# # bridge key): an upload into it needs a grant signed by this gate and the
+# # device key's signature on the put, checked before the body is read.
+# cloud_mailbox = "0123456789abcdef0123456789abcdef"

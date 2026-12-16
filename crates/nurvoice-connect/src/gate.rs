@@ -62,6 +62,8 @@ pub struct Gate {
     /// (anchor, lower-case bucket prefix)
     blocked: Vec<(AnchorKind, String)>,
     not_before: Option<i64>,
+    /// The mailbox that takes uploads only with this gate's grant.
+    cloud_mailbox: Option<String>,
     ttl_s: i64,
     /// Per client address, on top of the general limit.
     pub limiter: RateLimiter<IpKey>,
@@ -176,6 +178,7 @@ impl Gate {
             production_class: g.production_class,
             blocked,
             not_before: g.not_before,
+            cloud_mailbox: g.cloud_mailbox.clone(),
             ttl_s: i64::from(g.grant_ttl_days) * 86_400,
             limiter: RateLimiter::new(
                 g.per_ip_per_hour,
@@ -321,6 +324,62 @@ impl Gate {
             expires_at: grant.expires_at,
             class,
         })
+    }
+
+    /// Whether uploads into `mailbox` need a grant ([`GateConfig::cloud_mailbox`]).
+    pub fn guards_mailbox(&self, mailbox: &str) -> bool {
+        self.cloud_mailbox.as_deref() == Some(mailbox)
+    }
+
+    /// The check of an upload into the cloud mailbox, from its HTTP
+    /// headers alone (nothing of the body is read yet): `Authorization:
+    /// Grant <token>` signed by this gate, not expired, issued after the
+    /// gate's cut-off and for a bucket that is not blocked; and the
+    /// device key named in the grant must have signed this very put
+    /// (`nurvoice_proto::grant::put_message`, the time header within five
+    /// minutes), so a grant someone saw or kept is worth nothing without
+    /// the device key. The end-to-end envelope itself stays opaque: the
+    /// node checks the upload header inside it (version 3) when it opens it.
+    pub fn check_cloud_put(
+        &self,
+        mailbox: &str,
+        object: &str,
+        headers: &axum::http::HeaderMap,
+        now: i64,
+    ) -> HttpResult<()> {
+        use nurvoice_proto::grant;
+        let unproven = |m: &str| fail(ErrorCode::InvalidToken, m);
+        let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let token = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(grant::grant_from_authorization)
+            .ok_or_else(|| unproven("this mailbox takes uploads with a grant only"))?;
+        let g = grant::verify(
+            token,
+            &[self.verifying_key()],
+            now,
+            self.not_before.unwrap_or(0),
+        )
+        .map_err(|e| unproven(&e.to_string()))?;
+        if self.is_blocked(&g.bucket_id()) {
+            tracing::info!(bucket = %g.bucket_id().label(), "cloud upload refused: bucket is blocked");
+            return Err(fail(ErrorCode::Forbidden, "this allowance is blocked"));
+        }
+        let time: i64 = text(grant::HEADER_DEVICE_TIME)
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| unproven("the upload carries no signed time"))?;
+        let sig = text(grant::HEADER_DEVICE_SIG)
+            .and_then(grant::parse_sig_hex)
+            .ok_or_else(|| unproven("the upload is not signed by the device key"))?;
+        if time.abs_diff(now) > grant::DEVICE_SIG_WINDOW_S as u64 {
+            return Err(unproven("the upload's time is too far from this gateway's clock"));
+        }
+        let device = g.device_key_bytes().expect("verify checked the device key");
+        if !grant::verify_message(&device, &grant::put_message(mailbox, object, time, token), &sig) {
+            return Err(unproven("the upload is not signed by the grant's device key"));
+        }
+        Ok(())
     }
 
     /// A rate-limit check for the request's address, 429 when over.

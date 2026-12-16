@@ -16,7 +16,13 @@ use crate::auth::{ClientInfo, TokenStore};
 use nurvoice_proto::connect::{BridgeObjectKind, bridge_mailbox};
 use nurvoice_proto::pairing::parse_hex32;
 
-pub use nurvoice_bridge::{BridgeError, ClientProof, KeyPair, UploadHeader};
+pub use nurvoice_bridge::{BridgeError, ClientProof, CloudProof, KeyPair, UploadHeader};
+
+/// How old a version 3 upload's signed time may be: the longest an upload
+/// can wait in a mailbox, with room.
+pub const CLOUD_UPLOAD_MAX_AGE_S: i64 = 7 * 24 * 3600;
+/// How far in the future it may be (clock skew).
+pub const CLOUD_UPLOAD_SKEW_S: i64 = 300;
 
 #[cfg(feature = "bridge-worker")]
 pub mod worker;
@@ -114,6 +120,8 @@ pub fn client_of(
 pub struct Proven {
     pub client: ClientInfo,
     audio_sha256: [u8; 32],
+    /// Proven by a grant (version 3): there is no pairing to look up again.
+    cloud: bool,
 }
 
 impl Proven {
@@ -121,6 +129,9 @@ impl Proven {
     /// asked again once the upload's job is in the queue, since the
     /// pairing may have been removed after [`proven_client`] looked.
     pub fn still_paired(&self, tokens: &dyn TokenStore, header: &UploadHeader) -> bool {
+        if self.cloud {
+            return true;
+        }
         tokens
             .find_by_token_hash(&mut |key| {
                 nurvoice_bridge::verify_client_proof_digest(key, header, &self.audio_sha256)
@@ -134,6 +145,24 @@ pub fn proven_client(
     tokens: &dyn TokenStore,
     upload: &BridgeUpload,
 ) -> Result<Proven, BridgeError> {
+    proven_upload(tokens, None, upload, crate::cloud::now_s())
+}
+
+/// [`proven_client`] for a node that also takes version 3 uploads
+/// (`cloud`): the grant must be valid at `now` (signature, expiry, cut-off,
+/// blocklist) and the device key in it must have signed this upload
+/// (`nurvoice_bridge::CloudProof`): the app's device id, the job, the reply
+/// key, the time, the grant and the audio, so nothing of it can be changed
+/// or redirected, and a grant without its device key is worth nothing.
+pub fn proven_upload(
+    tokens: &dyn TokenStore,
+    cloud: Option<&crate::cloud::Cloud>,
+    upload: &BridgeUpload,
+    now: i64,
+) -> Result<Proven, BridgeError> {
+    if upload.header.version == nurvoice_bridge::UPLOAD_VERSION_CLOUD {
+        return proven_cloud(cloud, upload, now);
+    }
     let device = DeviceId::parse(&upload.header.client.device)
         .map_err(|_| format("upload names no device id"))?;
     if nurvoice_proto::pairing::parse_hex32(&upload.header.client.proof).is_none() {
@@ -156,6 +185,40 @@ pub fn proven_client(
     Ok(Proven {
         client,
         audio_sha256,
+        cloud: false,
+    })
+}
+
+fn proven_cloud(
+    cloud: Option<&crate::cloud::Cloud>,
+    upload: &BridgeUpload,
+    now: i64,
+) -> Result<Proven, BridgeError> {
+    let cloud = cloud.ok_or_else(|| format("this node takes no grants"))?;
+    let proof = upload
+        .header
+        .cloud
+        .as_ref()
+        .ok_or_else(|| format("upload carries no cloud proof"))?;
+    DeviceId::parse(&upload.header.client.device).map_err(|_| format("upload names no device id"))?;
+    let grant = cloud
+        .check(&proof.grant, now)
+        .map_err(|e| format(e.message))?;
+    if proof.time > now + CLOUD_UPLOAD_SKEW_S || now - proof.time > CLOUD_UPLOAD_MAX_AGE_S {
+        return Err(format("upload's signed time is out of range"));
+    }
+    let audio_sha256 = nurvoice_bridge::audio_digest(&mut upload.audio.as_slice())
+        .map_err(|e| format(format!("upload audio: {e}")))?;
+    let device_key = grant
+        .device_key_bytes()
+        .ok_or_else(|| format("grant names no device key"))?;
+    if !nurvoice_bridge::verify_cloud_proof(&device_key, &upload.header, &audio_sha256) {
+        return Err(format("upload is not signed by the grant's device key"));
+    }
+    Ok(Proven {
+        client: cloud.client(&grant),
+        audio_sha256,
+        cloud: true,
     })
 }
 
@@ -198,6 +261,7 @@ mod tests {
         let header = UploadHeader {
             version: nurvoice_bridge::UPLOAD_VERSION,
             client: ClientProof::default(),
+            cloud: None,
             request: TranscriptionRequest {
                 job_id: Some(job),
                 ..Default::default()
@@ -284,6 +348,7 @@ mod tests {
                     device: device.into(),
                     proof: fingerprint_hex(&proof),
                 },
+                cloud: None,
                 request: TranscriptionRequest {
                     job_id: Some(job),
                     ..Default::default()
@@ -356,6 +421,103 @@ mod tests {
         // the token now belongs to another client
         let renamed = crate::auth::StaticTokens::new().with("phone-token", ClientInfo::own("tablet"));
         assert!(!proven.still_paired(&renamed, &up.header));
+    }
+
+    /// A version 3 upload carrying `grant`, signed by `signer`.
+    fn cloud_upload(
+        signer: &nurvoice_proto::grant::SigningKey,
+        grant: &str,
+        time: i64,
+    ) -> BridgeUpload {
+        let mut up = from_client("x", &DeviceId::new().to_string());
+        up.header.version = nurvoice_bridge::UPLOAD_VERSION_CLOUD;
+        up.header.client.proof = String::new();
+        let digest = nurvoice_bridge::audio_digest(&mut up.audio.as_slice()).unwrap();
+        let msg = nurvoice_bridge::cloud_message(
+            &up.header.client.device,
+            &up.job.to_string(),
+            &up.header.reply_key,
+            time,
+            grant,
+            &digest,
+        );
+        up.header.cloud = Some(CloudProof {
+            grant: grant.into(),
+            time,
+            sig: nurvoice_proto::grant::sig_hex(&nurvoice_proto::grant::sign_message(signer, &msg)),
+        });
+        up
+    }
+
+    fn a_grant(device: &nurvoice_proto::grant::SigningKey, gate: &nurvoice_proto::grant::SigningKey, issued: i64, expires: i64) -> String {
+        nurvoice_proto::grant::Grant {
+            v: nurvoice_proto::grant::GRANT_VERSION,
+            anchor: nurvoice_proto::grant::AnchorKind::Apple,
+            bucket: "ab".repeat(32),
+            class: nurvoice_proto::grant::GrantClass::Beta,
+            processor: "media".into(),
+            device_key: fingerprint_hex(&device.verifying_key().to_bytes()),
+            issued_at: issued,
+            expires_at: expires,
+            receipt_hash: None,
+        }
+        .sign(gate)
+        .to_token()
+    }
+
+    /// A grant for key X with key Y's signature on the upload is worth
+    /// nothing over the bridge; nor are an expired grant, one beyond the
+    /// node's cut-off, a blocked bucket, or a node without a cloud section.
+    #[test]
+    fn a_cloud_upload_needs_the_grants_device_key_and_a_good_grant() {
+        use nurvoice_proto::grant::SigningKey;
+        let (gate, x, y) = (SigningKey::from_bytes(&[9; 32]), SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+        let now = crate::cloud::now_s();
+        let tokens = crate::auth::StaticTokens::new();
+        let cloud = crate::cloud::Cloud::new(crate::cloud::CloudConfig::new(vec![gate.verifying_key()]));
+        let g = a_grant(&x, &gate, now - 10, now + 3600);
+
+        let ok = proven_upload(&tokens, Some(&cloud), &cloud_upload(&x, &g, now), now).unwrap();
+        assert!(ok.client.cloud.is_some() && !ok.client.own);
+        assert_eq!(ok.client.id, format!("cloud:{}", fingerprint_hex(&x.verifying_key().to_bytes())));
+        assert!(ok.still_paired(&tokens, &cloud_upload(&x, &g, now).header));
+
+        // X's grant, Y's signature
+        assert!(proven_upload(&tokens, Some(&cloud), &cloud_upload(&y, &g, now), now).is_err());
+        // a grant that Y holds for Y, signed by X
+        let gy = a_grant(&y, &gate, now - 10, now + 3600);
+        assert!(proven_upload(&tokens, Some(&cloud), &cloud_upload(&x, &gy, now), now).is_err());
+        // changed after signing
+        let mut up = cloud_upload(&x, &g, now);
+        up.audio = b"other".to_vec();
+        assert!(proven_upload(&tokens, Some(&cloud), &up, now).is_err());
+        let mut up = cloud_upload(&x, &g, now);
+        up.header.reply_key = "00".repeat(32);
+        assert!(proven_upload(&tokens, Some(&cloud), &up, now).is_err());
+        // expired, from another gate, before the cut-off
+        let old = a_grant(&x, &gate, now - 7200, now - 3600);
+        assert!(proven_upload(&tokens, Some(&cloud), &cloud_upload(&x, &old, now), now).is_err());
+        let other_gate = a_grant(&x, &SigningKey::from_bytes(&[8; 32]), now - 10, now + 3600);
+        assert!(proven_upload(&tokens, Some(&cloud), &cloud_upload(&x, &other_gate, now), now).is_err());
+        let mut cfg = crate::cloud::CloudConfig::new(vec![gate.verifying_key()]);
+        cfg.not_before = now;
+        let strict = crate::cloud::Cloud::new(cfg);
+        assert!(proven_upload(&tokens, Some(&strict), &cloud_upload(&x, &g, now), now).is_err());
+        // a blocked bucket
+        let mut cfg = crate::cloud::CloudConfig::new(vec![gate.verifying_key()]);
+        cfg.blocked = vec![(nurvoice_proto::grant::AnchorKind::Apple, "abababab".into())];
+        let blocking = crate::cloud::Cloud::new(cfg);
+        assert!(proven_upload(&tokens, Some(&blocking), &cloud_upload(&x, &g, now), now).is_err());
+        // a signed time from the future or from long ago
+        for t in [now + 3600, now - CLOUD_UPLOAD_MAX_AGE_S - 10] {
+            assert!(proven_upload(&tokens, Some(&cloud), &cloud_upload(&x, &g, t), now).is_err(), "{t}");
+        }
+        // no cloud section: no grants
+        assert!(proven_upload(&tokens, None, &cloud_upload(&x, &g, now), now).is_err());
+        // and a version 3 header is no way around the token proof
+        let mut up = from_client("phone-token", &DeviceId::new().to_string());
+        up.header.version = nurvoice_bridge::UPLOAD_VERSION_CLOUD;
+        assert!(proven_upload(&tokens, Some(&cloud), &up, now).is_err());
     }
 
     #[test]

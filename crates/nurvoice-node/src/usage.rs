@@ -202,11 +202,28 @@ pub(crate) fn limit_reached(limit_ms: u64, now_ms: u64) -> ApiError {
     .with_retry(left_s.min(u32::MAX as u64) as u32)
 }
 
+/// The error of a cloud job that arrives while its allowance for the day
+/// is used up: not a failed job but `429` with the time until the next day
+/// in `retry_after_s`. The app reads it as "busy" and sends the upload
+/// again later (a bridge upload stays in its mailbox), so the job runs on
+/// the next day or as soon as there is room.
+pub(crate) fn waits_for_tomorrow(what: &str, now_ms: u64) -> ApiError {
+    let left_s = (DAY_MS - now_ms % DAY_MS).div_ceil(1000);
+    ApiError::new(
+        ErrorCode::RateLimited,
+        format!("{what} is used up for today; the job waits and runs when it starts anew at 00:00 UTC"),
+    )
+    .with_retry(left_s.min(u32::MAX as u64) as u32)
+}
+
 /// One job's share of its client's daily audio.
 pub struct AudioMeter {
     usage: Arc<AudioUsage>,
     client: String,
     limit_ms: u64,
+    /// A key counted along with the client's, without a limit that fails
+    /// the job: the global free budget (jobs wait at arrival instead).
+    pool: Option<String>,
     /// The job was counted; a second run of it is not counted again.
     charged: Mutex<bool>,
 }
@@ -226,7 +243,23 @@ impl AudioMeter {
             usage,
             client: client.to_string(),
             limit_ms: limit_secs.saturating_mul(1000),
+            pool: None,
             charged: Mutex::new(false),
+        }
+    }
+
+    /// Counts the job's audio under `key` as well.
+    pub(crate) fn with_pool(mut self, key: &str) -> Self {
+        self.pool = Some(key.to_string());
+        self
+    }
+
+    fn pool_add(&self, ms: u64, now_ms: u64) {
+        if let Some(p) = &self.pool {
+            // a job that is running is not stopped by the budget: it can
+            // end beyond it by one job per bucket at most, and the next
+            // arrival waits
+            let _ = self.usage.charge(p, ms, None, now_ms);
         }
     }
 
@@ -270,6 +303,7 @@ impl AudioMeter {
         }
         self.usage
             .charge(&self.client, millis(secs), Some(self.limit_ms), now_ms)?;
+        self.pool_add(millis(secs), now_ms);
         *charged = true;
         Ok(())
     }
@@ -279,6 +313,7 @@ impl AudioMeter {
     pub(crate) fn done(&self, secs: f64, now_ms: u64) {
         let mut charged = self.charged();
         if !*charged && self.usage.charge(&self.client, millis(secs), None, now_ms).is_ok() {
+            self.pool_add(millis(secs), now_ms);
             *charged = true;
         }
     }

@@ -1,0 +1,237 @@
+//! The cloud mailbox (`gate.cloud_mailbox`) takes no byte without a grant
+//! this gate signed and the device key's signature on the put. Every other
+//! mailbox stays as it was.
+#![cfg(feature = "bridge")]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nurvoice_connect::config::Config;
+use nurvoice_connect::{AppState, install_crypto, serve};
+use nurvoice_proto::connect::{BridgeCipher, BridgeEnvelope, bridge_mailbox};
+use nurvoice_proto::grant::{
+    AnchorKind, GRANT_VERSION, Grant, GrantClass, HEADER_DEVICE_SIG, HEADER_DEVICE_TIME, SigningKey, put_message,
+    sig_hex, sign_message,
+};
+use nurvoice_proto::pairing::fingerprint_hex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const OBJ: &str = "0192f1e4-7a3b-7c00-8000-000000000001.upload";
+
+struct Server {
+    addr: std::net::SocketAddr,
+    client: reqwest::Client,
+    state: Arc<AppState>,
+    cloud: String,
+    _dir: tempfile::TempDir,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+fn gate() -> SigningKey {
+    SigningKey::from_bytes(&[9; 32])
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+async fn start(extra_gate: &str) -> Server {
+    install_crypto();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("gate.key");
+    std::fs::write(&key, [9u8; 32]).unwrap();
+    let cloud = bridge_mailbox(&[0x42; 32]);
+    let text = format!(
+        "data_dir = {:?}\n[bridge]\nenabled = true\nopen_mailboxes = true\n\
+         [gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"\n\
+         signing_key_path = {:?}\ncloud_mailbox = {cloud:?}\n{extra_gate}",
+        dir.path().display().to_string(),
+        key.display().to_string(),
+    );
+    let state = Arc::new(AppState::from_config(&Config::from_toml(&text).unwrap()).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(serve(listener, state.clone(), async move {
+        let _ = stopped.await;
+    }));
+    Server {
+        addr,
+        client: reqwest::Client::new(),
+        state,
+        cloud,
+        _dir: dir,
+        _stop: stop,
+    }
+}
+
+fn envelope() -> Vec<u8> {
+    let mut b = BridgeEnvelope {
+        cipher: BridgeCipher::X25519XChaCha20Poly1305,
+        ephemeral_key: [7; 32],
+        nonce_prefix: [9; 19],
+        chunk_size: 0,
+    }
+    .header_bytes()
+    .to_vec();
+    b.extend_from_slice(b"ciphertext");
+    b.extend_from_slice(&[0xEE; 16]);
+    b
+}
+
+fn grant_for(device: &SigningKey, bucket: &str, issued: i64, expires: i64) -> String {
+    Grant {
+        v: GRANT_VERSION,
+        anchor: AnchorKind::Apple,
+        bucket: bucket.into(),
+        class: GrantClass::Beta,
+        processor: "media".into(),
+        device_key: fingerprint_hex(&device.verifying_key().to_bytes()),
+        issued_at: issued,
+        expires_at: expires,
+        receipt_hash: None,
+    }
+    .sign(&gate())
+    .to_token()
+}
+
+impl Server {
+    fn url(&self, mailbox: &str) -> String {
+        format!("http://{}/connect/v1/bridge/{mailbox}/{OBJ}", self.addr)
+    }
+
+    async fn put(&self, mailbox: &str, headers: Vec<(&str, String)>) -> u16 {
+        let mut r = self.client.put(self.url(mailbox)).body(envelope());
+        for (k, v) in headers {
+            r = r.header(k, v);
+        }
+        r.send().await.unwrap().status().as_u16()
+    }
+
+    /// The headers of a put made with `grant`, signed by `signer` at `time`.
+    fn signed(&self, grant: &str, signer: &SigningKey, time: i64) -> Vec<(&'static str, String)> {
+        let sig = sign_message(signer, &put_message(&self.cloud, OBJ, time, grant));
+        vec![
+            ("authorization", format!("Grant {grant}")),
+            (HEADER_DEVICE_TIME, time.to_string()),
+            (HEADER_DEVICE_SIG, sig_hex(&sig)),
+        ]
+    }
+
+    fn nothing_stored(&self) {
+        let b = self.state.bridge.as_ref().unwrap();
+        assert_eq!((b.total_bytes(), b.reserved_bytes()), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn the_cloud_mailbox_takes_no_byte_without_a_grant() {
+    let s = start("").await;
+    // nothing, a bearer, a malformed or a foreign grant: refused
+    assert_eq!(s.put(&s.cloud, vec![]).await, 401);
+    assert_eq!(s.put(&s.cloud, vec![("authorization", "Bearer abc".into())]).await, 401);
+    assert_eq!(s.put(&s.cloud, vec![("authorization", "Grant abc.def".into())]).await, 401);
+    let foreign = Grant {
+        v: GRANT_VERSION,
+        anchor: AnchorKind::Apple,
+        bucket: "ab".repeat(32),
+        class: GrantClass::Beta,
+        processor: "media".into(),
+        device_key: fingerprint_hex(&SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes()),
+        issued_at: now() - 10,
+        expires_at: now() + 600,
+        receipt_hash: None,
+    }
+    .sign(&SigningKey::from_bytes(&[5; 32]))
+    .to_token();
+    let d = SigningKey::from_bytes(&[1; 32]);
+    assert_eq!(s.put(&s.cloud, s.signed(&foreign, &d, now())).await, 401, "another gate's grant");
+    s.nothing_stored();
+
+    // the decision is made on the headers: a request that announces a body
+    // and never sends it is answered at once
+    let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    tcp.write_all(
+        format!(
+            "PUT /connect/v1/bridge/{}/{OBJ} HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n",
+            s.cloud
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut head = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(3), tcp.read_exact(&mut head))
+        .await
+        .expect("answered without the body")
+        .unwrap();
+    assert_eq!(&head, b"HTTP/1.1 401");
+    s.nothing_stored();
+    // the object is not there
+    let got = s.client.get(s.url(&s.cloud)).send().await.unwrap();
+    assert_eq!(got.status(), 404);
+}
+
+#[tokio::test]
+async fn a_valid_grant_with_its_device_signature_is_taken() {
+    let s = start("").await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    let g = grant_for(&d, &"ab".repeat(32), now() - 10, now() + 3600);
+    assert_eq!(s.put(&s.cloud, s.signed(&g, &d, now())).await, 201);
+    assert_eq!(s.client.get(s.url(&s.cloud)).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn an_expired_grant_a_wrong_key_and_a_stale_signature_take_nothing() {
+    let s = start("").await;
+    let (x, y) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+    let expired = grant_for(&x, &"ab".repeat(32), now() - 7200, now() - 3600);
+    assert_eq!(s.put(&s.cloud, s.signed(&expired, &x, now())).await, 401);
+    let g = grant_for(&x, &"ab".repeat(32), now() - 10, now() + 3600);
+    // the grant of X, signed by Y
+    assert_eq!(s.put(&s.cloud, s.signed(&g, &y, now())).await, 401);
+    // ten minutes old signature
+    assert_eq!(s.put(&s.cloud, s.signed(&g, &x, now() - 600)).await, 401);
+    // a signature for another object or mailbox does not carry over
+    let other = sign_message(&x, &put_message(&s.cloud, "0192f1e4-7a3b-7c00-8000-000000000002.upload", now(), &g));
+    assert_eq!(
+        s.put(
+            &s.cloud,
+            vec![
+                ("authorization", format!("Grant {g}")),
+                (HEADER_DEVICE_TIME, now().to_string()),
+                (HEADER_DEVICE_SIG, sig_hex(&other)),
+            ]
+        )
+        .await,
+        401
+    );
+    // a grant without the signature
+    assert_eq!(s.put(&s.cloud, vec![("authorization", format!("Grant {g}"))]).await, 401);
+    s.nothing_stored();
+}
+
+#[tokio::test]
+async fn the_gates_cut_off_and_blocklist_apply_and_other_mailboxes_stay_open() {
+    let blocked = "ab".repeat(32);
+    let s = start(&format!("not_before = {}\nblocked_buckets = [\"apple:{}\"]\n", now() - 5, &blocked[..8])).await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    // issued before the cut-off
+    let old = grant_for(&d, &"cd".repeat(32), now() - 100, now() + 3600);
+    assert_eq!(s.put(&s.cloud, s.signed(&old, &d, now())).await, 401);
+    // a blocked bucket
+    let b = grant_for(&d, &blocked, now(), now() + 3600);
+    assert_eq!(s.put(&s.cloud, s.signed(&b, &d, now())).await, 403);
+    s.nothing_stored();
+    // another mailbox needs no grant
+    assert_eq!(s.put(&bridge_mailbox(&[0x43; 32]), vec![]).await, 201);
+}
+
+#[test]
+fn the_cloud_mailbox_must_be_a_mailbox_name() {
+    let text = "[bridge]\nenabled = true\n[gate]\nteam_id = \"T\"\nbundle_id = \"b\"\ncloud_mailbox = \"nope\"\n";
+    assert!(Config::from_toml(text).is_err());
+}

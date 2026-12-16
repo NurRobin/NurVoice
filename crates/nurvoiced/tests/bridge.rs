@@ -164,6 +164,7 @@ async fn put_upload(connect_url: &str, node_key: &[u8; 32], token: &str, device:
     let header = UploadHeader {
         version: UPLOAD_VERSION,
         client: ClientProof { device: device.into(), proof: String::new() },
+        cloud: None,
         request: TranscriptionRequest { job_id: Some(job), r#async: true, ..Default::default() },
         mime: "audio/mp4".into(),
         file_name: Some("memo.m4a".into()),

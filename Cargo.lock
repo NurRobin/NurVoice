@@ -5822,6 +5822,7 @@ dependencies = [
  "hyper-util",
  "log",
  "nurvoice-bridge",
+ "nurvoice-connect",
  "nurvoice-net",
  "nurvoice-proto",
  "nurvoice-sync",

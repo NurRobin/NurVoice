@@ -545,6 +545,7 @@ impl NurVoiceCore {
                     device: device.to_string(),
                     proof: String::new(),
                 },
+                cloud: None,
                 request: req,
                 mime: f.mime.clone(),
                 file_name: audio.file_name().map(|n| n.to_string_lossy().into_owned()),
@@ -972,6 +973,21 @@ impl NurVoiceCore {
         let r = self.lock();
         let mut it = Self::item_in(&r, item)?;
         if matches!(it.stage, QueueStage::Failed | QueueStage::Cancelled) {
+            if it.via == Some(Via::Bridge) {
+                // A job that went through the bridge keeps its result object
+                // (`{job}.result`, written once) in the app's mailbox, and the
+                // node would otherwise meet the same id again: a retry over
+                // the bridge is a new job, so it runs and its result is
+                // not the old failure.
+                self.remove_staging(&format!("{}.nvb", it.job));
+                it.job = JobId::new().to_string();
+                conn(&r)
+                    .execute(
+                        "UPDATE m_queue SET job = ?2 WHERE id = ?1",
+                        params![it.id, it.job],
+                    )
+                    .map_err(storage)?;
+            }
             it.stage = QueueStage::Recorded;
             it.sent = 0;
             it.node_confirmed = false;

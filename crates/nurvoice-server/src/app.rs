@@ -97,6 +97,13 @@ pub fn takes_testers(cfg: &Config) -> bool {
     cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
 }
 
+/// A server takes cloud grants only under the same condition as testers:
+/// a cloud client is foreign, and its limits hold in this server's own
+/// queue.
+pub fn takes_cloud(cfg: &Config) -> bool {
+    takes_testers(cfg)
+}
+
 /// The clients of `[[tokens]]`, and the testers table where the server
 /// takes testers ([`takes_testers`]).
 pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
@@ -299,6 +306,9 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         .push_book(push)
         .usage(usage);
 
+    if let Some(c) = cfg.cloud.as_ref().filter(|_| takes_cloud(cfg)) {
+        b = b.cloud(Arc::new(nurvoice_node::Cloud::new(c.to_config()?)));
+    }
     if cfg.has(Role::Worker) {
         b = b.transcriber(worker(cfg)?);
     }

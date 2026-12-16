@@ -356,6 +356,106 @@ pub fn client_data(device_key: &[u8; 32], app_transaction: &str, timestamp: i64)
     out
 }
 
+// --- Presenting a grant ---------------------------------------------------
+
+/// `Authorization: Grant <token>` carries a grant; `Bearer` stays the
+/// paired clients' scheme.
+pub const AUTH_SCHEME: &str = "Grant";
+/// Unix seconds (decimal) a device-signed request was made at.
+pub const HEADER_DEVICE_TIME: &str = "x-nurvoice-device-time";
+/// 128 hex digits: the device key's Ed25519 signature, see
+/// [`request_message`] and [`put_message`].
+pub const HEADER_DEVICE_SIG: &str = "x-nurvoice-device-sig";
+/// How far a device-signed request's time may be from the checker's clock.
+pub const DEVICE_SIG_WINDOW_S: i64 = 300;
+
+const REQUEST_LABEL: &[u8] = b"nurvoice-cloud-request-v1\0";
+const PUT_LABEL: &[u8] = b"nurvoice-cloud-put-v1\0";
+
+/// SHA-256 of the token text: what device signatures bind the grant by.
+#[cfg(feature = "hash")]
+pub fn token_hash(token: &str) -> [u8; 32] {
+    crate::sync::BlobHash::of(token.trim().as_bytes()).0
+}
+
+/// What a device signs to use a grant on a node's HTTP API without an iroh
+/// connection (which would prove the key itself): `REQUEST_LABEL ||
+/// method || 0 || path_and_query || 0 || content_length (decimal, 0 when
+/// there is none) || 0 || time (decimal) || 0 || SHA-256(token)`.
+/// The body is not hashed (it streams in after the check); the signature
+/// is good for [`DEVICE_SIG_WINDOW_S`] only.
+#[cfg(feature = "hash")]
+pub fn request_message(
+    method: &str,
+    path_and_query: &str,
+    content_length: u64,
+    time: i64,
+    token: &str,
+) -> Vec<u8> {
+    let mut m = REQUEST_LABEL.to_vec();
+    for part in [method, path_and_query] {
+        m.extend_from_slice(part.as_bytes());
+        m.push(0);
+    }
+    m.extend_from_slice(content_length.to_string().as_bytes());
+    m.push(0);
+    m.extend_from_slice(time.to_string().as_bytes());
+    m.push(0);
+    m.extend_from_slice(&token_hash(token));
+    m
+}
+
+/// What a device signs to put an object into a gated bridge mailbox:
+/// `PUT_LABEL || mailbox || 0 || object || 0 || time (decimal) || 0 ||
+/// SHA-256(token)`.
+#[cfg(feature = "hash")]
+pub fn put_message(mailbox: &str, object: &str, time: i64, token: &str) -> Vec<u8> {
+    let mut m = PUT_LABEL.to_vec();
+    for part in [mailbox, object] {
+        m.extend_from_slice(part.as_bytes());
+        m.push(0);
+    }
+    m.extend_from_slice(time.to_string().as_bytes());
+    m.push(0);
+    m.extend_from_slice(&token_hash(token));
+    m
+}
+
+/// The device's Ed25519 signature over `msg`.
+pub fn sign_message(key: &SigningKey, msg: &[u8]) -> [u8; 64] {
+    key.sign(msg).to_bytes()
+}
+
+/// True when `device_key` (32 bytes) signed `msg` (strict).
+pub fn verify_message(device_key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
+    VerifyingKey::from_bytes(device_key)
+        .is_ok_and(|k| k.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
+}
+
+/// Lower-case hex of a 64-byte signature.
+pub fn sig_hex(sig: &[u8; 64]) -> String {
+    sig.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A signature from its 128 hex digits.
+pub fn parse_sig_hex(s: &str) -> Option<[u8; 64]> {
+    let s = s.trim();
+    if s.len() != 128 || !s.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The token of an `Authorization: Grant <token>` value.
+pub fn grant_from_authorization(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case(AUTH_SCHEME) && !token.trim().is_empty()).then(|| token.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

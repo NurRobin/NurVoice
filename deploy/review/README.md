@@ -62,7 +62,7 @@ All testers share the limits of `[testers]` in `server.toml` (see `server.exampl
 
 A job counts toward the day once its audio is decoded, however it ends; a job cancelled before it started does not. A recording longer than what is left of the day is refused, is decoded no further than that rest, and the attempt counts as one minute. A tester's job never runs as urgent, whatever the app asks for.
 
-"Try again" keeps the job's id. Over the bridge the node runs an upload once per job id and remembers the id for 30 days (`bridge.done`), whether the job ended as done or failed. A retry that travels over the bridge is therefore not run again, also not on the next day. It runs only when the app sends it to the node directly (app open, node reachable over iroh); otherwise the tester records again. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
+Over the bridge the node remembers the id of a job that ended as done for 30 days (`bridge.done`), so an upload that comes back does not run twice. A job that failed is not remembered: it runs again when it is sent again, also on the next day. The app takes a new job id for a retry that travels over the bridge, because the failed job's result object stays in its mailbox (written once); an older app that keeps the id gets a node that runs the job, but still reads the old failure. The clients of `[[tokens]]` are not held to these; they can get limits of their own, see `deploy/server/server.example.toml`. `[worker] max_queued` is the waiting room for everybody together.
 
 ## What the node keeps
 
@@ -75,7 +75,7 @@ In the data volume, besides the node's keys:
 | `testers.toml` | Name, token hash and time added per tester; revoked client ids for 30 days. |
 | `usage.json` | Milliseconds of audio per client for the current day. |
 | `push.json` | The push targets the paired apps registered. |
-| `bridge.done` | Job ids whose result went out over the bridge, for 30 days, so an upload does not run twice. |
+| `bridge.done` | Job ids that ended as done and went out over the bridge, for 30 days, so an upload does not run twice. |
 
 The log names jobs and clients by id, the stations of a job with their times, and errors. It holds no transcript text; `crates/nurvoice-server/tests/testers.rs` checks that for the server at the most talkative log level. From the audio itself the engine process logs one thing at the default level, and only with ONNX models: into how many pieces a long recording was cut and how many held speech. Leave `RUST_LOG` unset; raising it lets whisper.cpp add lines of its own, such as the detected language.
 

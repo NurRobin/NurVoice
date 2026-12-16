@@ -27,7 +27,9 @@
 //! An upload object's plaintext is a JSON [`UploadHeader`] (the
 //! transcription request, where the result goes and the [`ClientProof`] of
 //! the paired client that sends it) followed by the audio. Only headers of
-//! [`UPLOAD_VERSION`] are read.
+//! [`UPLOAD_VERSION`] (a paired client, proven by its token) and
+//! [`UPLOAD_VERSION_CLOUD`] (a cloud client, proven by a grant and its
+//! device key, see [`CloudProof`]) are read.
 //! A result object's plaintext is the JSON of the [`nurvoice_proto::api::Job`].
 
 use std::fs::File;
@@ -54,6 +56,10 @@ pub const HKDF_INFO_STATIC: &[u8] = b"nurvoice bridge v1 static";
 /// Version of the [`UploadHeader`]; an upload with another one (or none,
 /// the anonymous version 1) does not open.
 pub const UPLOAD_VERSION: u32 = 2;
+
+/// Version of an [`UploadHeader`] from a device that holds a grant instead
+/// of a pairing token; it carries a [`CloudProof`], not a [`ClientProof`].
+pub const UPLOAD_VERSION_CLOUD: u32 = 3;
 
 /// Domain tag of the [`ClientProof`] MAC.
 pub const CLIENT_PROOF_TAG: &[u8] = b"nurvoice bridge upload v2";
@@ -495,6 +501,72 @@ pub struct ClientProof {
     pub proof: String,
 }
 
+/// Domain tag of the [`CloudProof`] signature.
+pub const CLOUD_PROOF_TAG: &[u8] = b"nurvoice bridge upload v3\0";
+
+/// Who sends a version 3 upload: the grant, and the device key's signature
+/// that binds this upload to it. The signature (Ed25519, 128 hex) covers
+/// [`cloud_message`]: the app's device id, job id, reply key, `time` and
+/// the SHA-256 of the grant token, each text part followed by a zero byte,
+/// then the SHA-256 of the audio. That is everything the version 2 MAC
+/// binds, plus the grant: a stolen upload object cannot be redirected to
+/// another reply key, and a stolen grant is useless without the device key.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct CloudProof {
+    /// The grant token (`nurvoice_proto::grant`).
+    pub grant: String,
+    /// Unix seconds the upload was made at (signed).
+    pub time: i64,
+    /// The signature, 128 hex digits.
+    pub sig: String,
+}
+
+/// The bytes a [`CloudProof`] signs; `grant_token` is hashed here.
+pub fn cloud_message(
+    device: &str,
+    job_id: &str,
+    reply_key: &str,
+    time: i64,
+    grant_token: &str,
+    audio_sha256: &[u8; 32],
+) -> Vec<u8> {
+    let mut m = CLOUD_PROOF_TAG.to_vec();
+    for part in [device, job_id, reply_key] {
+        m.extend_from_slice(part.as_bytes());
+        m.push(0);
+    }
+    m.extend_from_slice(time.to_string().as_bytes());
+    m.push(0);
+    m.extend_from_slice(&nurvoice_proto::grant::token_hash(grant_token));
+    m.extend_from_slice(audio_sha256);
+    m
+}
+
+/// Whether the header's cloud proof was signed by `device_key` for this
+/// header and the audio with SHA-256 `audio_sha256`. The grant itself is
+/// checked by the caller (`nurvoice_proto::grant::verify`).
+pub fn verify_cloud_proof(
+    device_key: &[u8; 32],
+    header: &UploadHeader,
+    audio_sha256: &[u8; 32],
+) -> bool {
+    let (Ok(job), Some(cloud)) = (upload_job(header), header.cloud.as_ref()) else {
+        return false;
+    };
+    let Some(sig) = nurvoice_proto::grant::parse_sig_hex(&cloud.sig) else {
+        return false;
+    };
+    let msg = cloud_message(
+        &header.client.device,
+        &job,
+        &header.reply_key,
+        cloud.time,
+        &cloud.grant,
+        audio_sha256,
+    );
+    nurvoice_proto::grant::verify_message(device_key, &msg, &sig)
+}
+
 /// SHA-256 of a pairing token: the key of its [`ClientProof`]s.
 pub fn token_key(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
@@ -597,8 +669,14 @@ pub struct UploadHeader {
     /// The bridge mailbox the result object goes to.
     pub reply_mailbox: String,
     /// The paired client that sends it; [`seal_upload_file`] fills in the
-    /// proof.
+    /// proof. Version 3 names only the app's `device` id here (bound by
+    /// the cloud signature) and no proof.
+    #[serde(default)]
     pub client: ClientProof,
+    /// Version 3: the grant and the device key's signature;
+    /// [`seal_upload_cloud_file`] fills in the signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudProof>,
 }
 
 /// Builds the plaintext of an upload object from a header and an audio
@@ -630,14 +708,19 @@ pub fn read_upload_payload(plain: &[u8]) -> Result<(UploadHeader, &[u8]), Bridge
     }
     let v: Version =
         serde_json::from_slice(json).map_err(|e| BridgeError::Format(format!("header: {e}")))?;
-    if v.version != Some(UPLOAD_VERSION) {
+    if !matches!(v.version, Some(UPLOAD_VERSION | UPLOAD_VERSION_CLOUD)) {
         return Err(BridgeError::Format(format!(
-            "upload header version {}, this node reads {UPLOAD_VERSION}",
+            "upload header version {}, this node reads {UPLOAD_VERSION} and {UPLOAD_VERSION_CLOUD}",
             v.version.unwrap_or(1)
         )));
     }
-    let header =
+    let header: UploadHeader =
         serde_json::from_slice(json).map_err(|e| BridgeError::Format(format!("header: {e}")))?;
+    if (header.version == UPLOAD_VERSION_CLOUD) != header.cloud.is_some() {
+        return Err(BridgeError::Format(
+            "upload header: version and proof do not match".into(),
+        ));
+    }
     Ok((header, &plain[4 + len..]))
 }
 
@@ -665,6 +748,7 @@ pub fn seal_upload_file(
     let digest = audio_digest(&mut BufReader::new(File::open(audio)?))?;
     let mut header = header.clone();
     header.version = UPLOAD_VERSION;
+    header.cloud = None;
     header.client.proof = nurvoice_proto::pairing::fingerprint_hex(&client_proof(
         &token_key(token),
         &header.client.device,
@@ -672,7 +756,49 @@ pub fn seal_upload_file(
         &header.reply_key,
         &digest,
     ));
-    let header = &header;
+    seal_header_and_file(node_key, &job, &header, audio, dst)
+}
+
+/// [`seal_upload_file`] for a device that holds a grant: the header goes
+/// out as [`UPLOAD_VERSION_CLOUD`], carrying `grant` and `device`'s
+/// signature (see [`CloudProof`]) made at `time` (Unix seconds).
+pub fn seal_upload_cloud_file(
+    node_key: &[u8; 32],
+    header: &UploadHeader,
+    grant: &str,
+    device: &nurvoice_proto::grant::SigningKey,
+    time: i64,
+    audio: &Path,
+    dst: &Path,
+) -> Result<u64, BridgeError> {
+    let job = upload_job(header)?;
+    let digest = audio_digest(&mut BufReader::new(File::open(audio)?))?;
+    let mut header = header.clone();
+    header.version = UPLOAD_VERSION_CLOUD;
+    let msg = cloud_message(
+        &header.client.device,
+        &job,
+        &header.reply_key,
+        time,
+        grant,
+        &digest,
+    );
+    header.client.proof = String::new();
+    header.cloud = Some(CloudProof {
+        grant: grant.trim().to_string(),
+        time,
+        sig: nurvoice_proto::grant::sig_hex(&nurvoice_proto::grant::sign_message(device, &msg)),
+    });
+    seal_header_and_file(node_key, &job, &header, audio, dst)
+}
+
+fn seal_header_and_file(
+    node_key: &[u8; 32],
+    job: &str,
+    header: &UploadHeader,
+    audio: &Path,
+    dst: &Path,
+) -> Result<u64, BridgeError> {
     // The payload is sealed as one stream: header, then the file.
     let json = serde_json::to_vec(header).map_err(|e| BridgeError::Format(e.to_string()))?;
     let mut prefix = Vec::with_capacity(4 + json.len());
@@ -684,7 +810,7 @@ pub fn seal_upload_file(
     seal_stream(
         node_key,
         None,
-        &Binding::object(&job, BridgeObjectKind::Upload),
+        &Binding::object(job, BridgeObjectKind::Upload),
         DEFAULT_CHUNK,
         &mut input,
         &mut out,
@@ -898,6 +1024,7 @@ mod tests {
                 device: "0192f1e4-7a3b-7c00-8000-000000000001".into(),
                 proof: String::new(),
             },
+            cloud: None,
             request: TranscriptionRequest {
                 source: Some("ios".into()),
                 r#async: true,
@@ -967,12 +1094,107 @@ mod tests {
         );
     }
 
+    fn cloud_upload(
+        device: &nurvoice_proto::grant::SigningKey,
+        grant: &str,
+        time: i64,
+    ) -> (KeyPair, String, UploadHeader, Vec<u8>) {
+        let node = KeyPair::generate();
+        let app = KeyPair::generate();
+        let job = JobId::new();
+        let header = UploadHeader {
+            version: 0,
+            client: ClientProof {
+                device: "0192f1e4-7a3b-7c00-8000-000000000001".into(),
+                proof: String::new(),
+            },
+            cloud: None,
+            request: TranscriptionRequest {
+                job_id: Some(job),
+                ..Default::default()
+            },
+            mime: "audio/mp4".into(),
+            file_name: None,
+            reply_key: nurvoice_proto::pairing::fingerprint_hex(&app.public()),
+            reply_mailbox: nurvoice_proto::connect::bridge_mailbox(&app.public()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("a.m4a");
+        std::fs::write(&audio, vec![7u8; 2_500_000]).unwrap();
+        let sealed = dir.path().join("a.nvb");
+        seal_upload_cloud_file(&node.public(), &header, grant, device, time, &audio, &sealed).unwrap();
+        let env = std::fs::read(sealed).unwrap();
+        let (h, bytes) = open_upload(&node, &job.to_string(), &env).unwrap();
+        (node, job.to_string(), h, bytes)
+    }
+
+    /// Version 3 binds device, job, reply key, time, grant and audio to the
+    /// device key; the grant alone proves nothing.
+    #[test]
+    fn a_cloud_upload_is_bound_to_its_device_key() {
+        let device = nurvoice_proto::grant::SigningKey::from_bytes(&[3; 32]);
+        let other = nurvoice_proto::grant::SigningKey::from_bytes(&[4; 32]);
+        let (_, _, h, audio) = cloud_upload(&device, "the.grant", 1_800_000_000);
+        assert_eq!(h.version, UPLOAD_VERSION_CLOUD);
+        assert_eq!(h.client.proof, "");
+        let key = device.verifying_key().to_bytes();
+        let digest: [u8; 32] = sha2::Sha256::digest(&audio).into();
+        assert!(verify_cloud_proof(&key, &h, &digest));
+        // another key's signature, other audio, a moved reply key, another
+        // device id, another grant or time all break it
+        assert!(!verify_cloud_proof(&other.verifying_key().to_bytes(), &h, &digest));
+        assert!(!verify_cloud_proof(&key, &h, &[0; 32]));
+        let moved = UploadHeader { reply_key: "00".repeat(32), ..h.clone() };
+        assert!(!verify_cloud_proof(&key, &moved, &digest));
+        let mut v = h.clone();
+        v.client.device = "0192f1e4-7a3b-7c00-8000-000000000002".into();
+        assert!(!verify_cloud_proof(&key, &v, &digest));
+        let mut v = h.clone();
+        v.cloud.as_mut().unwrap().grant = "another.grant".into();
+        assert!(!verify_cloud_proof(&key, &v, &digest));
+        let mut v = h.clone();
+        v.cloud.as_mut().unwrap().time += 1;
+        assert!(!verify_cloud_proof(&key, &v, &digest));
+        let mut v = h.clone();
+        v.cloud.as_mut().unwrap().sig = "zz".into();
+        assert!(!verify_cloud_proof(&key, &v, &digest));
+        // a version 2 header is no cloud proof
+        let mut v = h;
+        v.cloud = None;
+        assert!(!verify_cloud_proof(&key, &v, &digest));
+    }
+
+    /// The version and the proof must agree, or the header does not open.
+    #[test]
+    fn a_header_version_and_proof_must_match() {
+        let node = KeyPair::generate();
+        let job = JobId::new().to_string();
+        for (version, cloud) in [(3, serde_json::Value::Null), (2, serde_json::json!({"grant": "g", "time": 1, "sig": "s"}))] {
+            let mut v = serde_json::json!({
+                "version": version,
+                "request": {"job_id": job, "response_format": "json"},
+                "mime": "audio/mp4", "reply_key": "", "reply_mailbox": ""
+            });
+            if !cloud.is_null() {
+                v["cloud"] = cloud;
+                v["client"] = serde_json::json!({"device": "d", "proof": "p"});
+            }
+            let json = serde_json::to_vec(&v).unwrap();
+            let mut plain = (json.len() as u32).to_le_bytes().to_vec();
+            plain.extend_from_slice(&json);
+            plain.extend_from_slice(b"x");
+            let env = seal(&node.public(), None, &anon(&job), 0, &plain).unwrap();
+            assert!(matches!(open_upload(&node, &job, &env), Err(BridgeError::Format(_))), "version {version}");
+        }
+    }
+
     #[test]
     fn upload_needs_a_job_id() {
         let node = KeyPair::generate();
         let header = UploadHeader {
             version: UPLOAD_VERSION,
             client: ClientProof::default(),
+            cloud: None,
             request: TranscriptionRequest::default(),
             mime: "audio/mp4".into(),
             file_name: None,
@@ -997,6 +1219,7 @@ mod tests {
         let header = UploadHeader {
             version: UPLOAD_VERSION,
             client: ClientProof::default(),
+            cloud: None,
             request: TranscriptionRequest {
                 job_id: Some(JobId::new()),
                 ..Default::default()

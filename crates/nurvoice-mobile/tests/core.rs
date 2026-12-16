@@ -1170,18 +1170,32 @@ async fn unreachable_node_and_bridge_fallback() {
     let retried = core.retry(it.id).unwrap();
     assert!(!retried.node_confirmed);
     assert_eq!(retried.failure_origin, None);
-    let uploaded = core
-        .transfer_finished(t.transfer_id.clone(), answer(201, ""))
-        .unwrap()
-        .item
+    // A retry over the bridge is a new job. The failed job's
+    // result object stays in the app's mailbox (written once), so the same
+    // id would bring that failure back again.
+    assert_ne!(retried.job, it.job);
+    let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+    let t2 = &plan[0];
+    assert_eq!(t2.purpose, TransferPurpose::BridgeUpload);
+    assert!(t2.url.ends_with(&format!("{}.upload", retried.job)), "{}", t2.url);
+    let name2 = format!("{}.upload", retried.job);
+    let upload2 =
+        nurvoice_node::bridge::open_upload(&node_key, &name2, &std::fs::read(t2.body_file.as_ref().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(upload2.job.to_string(), retried.job);
+    assert_eq!(upload2.audio, b"geheim");
+    let out = core
+        .transfer_finished(t2.transfer_id.clone(), answer(201, ""))
         .unwrap();
+    let uploaded = out.item.unwrap();
     assert!(!uploaded.node_confirmed);
+    let wait = &out.follow_up[0];
 
     // the node's side seals the finished job; it goes where the app waits
-    let job: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&it.job)).unwrap();
+    let job: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&retried.job)).unwrap();
     let wrong: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&other)).unwrap();
-    assert!(nurvoice_node::bridge::seal_result(&node_key, &upload, &wrong).is_err());
-    let res = nurvoice_node::bridge::seal_result(&node_key, &upload, &job).unwrap();
+    assert!(nurvoice_node::bridge::seal_result(&node_key, &upload2, &wrong).is_err());
+    let res = nurvoice_node::bridge::seal_result(&node_key, &upload2, &job).unwrap();
     assert!(
         wait.url
             .contains(&format!("/connect/v1/bridge/{}/{}?", res.mailbox, res.name)),

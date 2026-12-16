@@ -34,7 +34,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
-use crate::auth::{Caller, LocalAccess, Peer, StaticTokens, TokenStore, authenticate_with};
+use crate::auth::{
+    Caller, Credential, LocalAccess, Peer, RequestLine, StaticTokens, TokenStore, authenticate_request,
+    authenticate_with, credential,
+};
+use crate::cloud::Cloud;
 use crate::backend::{ArchiveHook, Audio, BoxFuture, CancelToken, TranscribeJob, Transcriber};
 use crate::config::{FixedIdentity, Identity, NodeConfig};
 use crate::error::{Failure, bad_request};
@@ -52,6 +56,8 @@ pub(crate) struct Shared {
     pub(crate) push: Option<Arc<crate::push::PushBook>>,
     pub(crate) has_engine: bool,
     pub(crate) identity: Arc<dyn Identity>,
+    /// The cloud entrance; without it a grant is refused.
+    pub(crate) cloud: Option<Arc<Cloud>>,
     /// Uploads in flight per foreign or limited client.
     uploads: Mutex<HashMap<String, usize>>,
 }
@@ -109,8 +115,9 @@ impl Shared {
             (false, None) => self.cfg.foreign_uploads_at_once,
             (false, Some(n)) => n.min(self.cfg.foreign_uploads_at_once),
         };
+        let key = c.quota_key();
         let mut m = self.uploads.lock().unwrap_or_else(|p| p.into_inner());
-        let n = m.entry(c.id.clone()).or_insert(0);
+        let n = m.entry(key.clone()).or_insert(0);
         if *n >= at_once.max(1) {
             return Err(Failure(
                 ApiError::new(ErrorCode::Busy, "too many uploads of this client at once")
@@ -120,7 +127,7 @@ impl Shared {
         *n += 1;
         Ok(Some(UploadPlace {
             shared: Arc::clone(self),
-            client: c.id.clone(),
+            client: key,
         }))
     }
 
@@ -131,6 +138,17 @@ impl Shared {
         let Caller::Client(c) = caller else {
             return Ok(());
         };
+        if c.cloud.is_some() {
+            // a grant has no pairing to lose; this node's blocklist may
+            // have changed (it is fixed while running, so this is cheap)
+            return match (credential(headers).map_err(Failure)?, &self.cloud) {
+                (Some(Credential::Grant(t)), Some(cloud)) => cloud
+                    .check(t, crate::cloud::now_s())
+                    .map(|_| ())
+                    .map_err(Failure),
+                _ => Err(Failure::new(ErrorCode::InvalidToken, "unknown token")),
+            };
+        }
         let now = match crate::auth::bearer(headers).map_err(Failure)? {
             Some(t) => self
                 .tokens
@@ -196,10 +214,18 @@ impl FromRequestParts<Arc<Shared>> for Auth {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, s: &Arc<Shared>) -> Result<Self, Failure> {
-        let caller = authenticate_with(
+        let caller = authenticate_request(
             &*s.tokens,
+            s.cloud.as_deref(),
             s.local_access(),
             parts.extensions.get::<Peer>(),
+            &RequestLine {
+                method: parts.method.as_str(),
+                target: parts
+                    .uri
+                    .path_and_query()
+                    .map_or_else(|| parts.uri.path(), |p| p.as_str()),
+            },
             &parts.headers,
         )
         .map_err(Failure)?;
@@ -238,6 +264,7 @@ pub struct NodeBuilder {
     usage: Option<Arc<crate::usage::AudioUsage>>,
     runtime: Option<tokio::runtime::Handle>,
     identity: Option<Arc<dyn Identity>>,
+    cloud: Option<Arc<Cloud>>,
 }
 
 impl NodeBuilder {
@@ -288,6 +315,14 @@ impl NodeBuilder {
         self.usage = Some(u);
         self
     }
+    /// Takes cloud grants (`Authorization: Grant`, see [`crate::cloud`]);
+    /// without it a grant is refused. Only for a node that is a worker and
+    /// nothing else: a cloud client is a foreign client whose limits hold
+    /// in this node's own queue.
+    pub fn cloud(mut self, c: Arc<Cloud>) -> Self {
+        self.cloud = Some(c);
+        self
+    }
     /// The runtime jobs run on; default: the one `build` is called in.
     pub fn runtime(mut self, h: tokio::runtime::Handle) -> Self {
         self.runtime = Some(h);
@@ -313,6 +348,7 @@ impl NodeBuilder {
             self.archive.clone(),
             notifier,
             self.usage.unwrap_or_default(),
+            self.cloud.clone(),
             rt,
         ));
         if let Some(archive) = self.archive {
@@ -330,6 +366,7 @@ impl NodeBuilder {
             blobs: self.blobs,
             push: self.push,
             has_engine,
+            cloud: self.cloud,
             uploads: Mutex::default(),
         });
         Node {
@@ -368,6 +405,7 @@ impl Node {
             usage: None,
             runtime: None,
             identity: None,
+            cloud: None,
         }
     }
 
@@ -415,6 +453,11 @@ impl Node {
                 s.forget_client(client, removed);
             }
         })
+    }
+
+    /// The cloud entrance, when the node has one.
+    pub fn cloud_entrance(&self) -> Option<&Arc<Cloud>> {
+        self.shared.cloud.as_ref()
     }
 
     /// The token store the node's requests are checked against.
@@ -524,7 +567,7 @@ impl Node {
                             Ok(Ok(stream)) => {
                                 // TLS is the network listener: never local, even
                                 // through a proxy or port forward on this host
-                                let peer = Peer { local: false, addr: Some(addr) };
+                                let peer = Peer { local: false, addr: Some(addr), key: None };
                                 if let Err(e) = serve_io(router, stream, peer, rx).await {
                                     log::debug!("connection from {addr}: {e}");
                                 }

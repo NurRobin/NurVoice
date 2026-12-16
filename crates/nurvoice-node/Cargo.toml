@@ -48,3 +48,6 @@ nurvoice-sync = { path = "../nurvoice-sync", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 hyper = { version = "1", features = ["client", "http1"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "crypto"] }
+# a local Connect with the gate, for the cloud bridge tests
+nurvoice-connect = { path = "../nurvoice-connect", default-features = false, features = ["bridge"] }
+tempfile = "3"

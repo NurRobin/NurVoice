@@ -338,6 +338,12 @@ pub struct GateConfig {
     pub grant_ttl_days: u32,
     /// Requests per client address and hour (on top of `limits`).
     pub per_ip_per_hour: u32,
+    /// The bridge mailbox of the cloud node (the 32 hex digits of
+    /// `bridge_mailbox` of its bridge key). Connect takes an upload into
+    /// it only with a grant this gate signed, checked before the first
+    /// byte of the body is read. Unset: the mailbox is open like any other
+    /// (senders only know the public key).
+    pub cloud_mailbox: Option<String>,
 }
 
 impl Default for GateConfig {
@@ -354,6 +360,7 @@ impl Default for GateConfig {
             not_before: None,
             grant_ttl_days: 30,
             per_ip_per_hour: 30,
+            cloud_mailbox: None,
         }
     }
 }
@@ -398,6 +405,12 @@ impl GateConfig {
             "gate.grant_ttl_days must be 1..=35"
         );
         anyhow::ensure!(!self.processor.is_empty(), "gate.processor must not be empty");
+        if let Some(m) = &self.cloud_mailbox {
+            anyhow::ensure!(
+                m.len() == 32 && m.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "gate.cloud_mailbox must be 32 lower-case hex digits"
+            );
+        }
         for b in &self.blocked_buckets {
             anyhow::ensure!(
                 parse_blocked(b).is_some(),

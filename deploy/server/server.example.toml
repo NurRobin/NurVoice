@@ -71,6 +71,26 @@ own = false
 # max_audio_minutes_per_day = 60
 # keep_finished_secs = 900
 
+# The cloud entrance: grants signed by NurVoice Connect's gate instead of
+# tokens (`Authorization: Grant <token>`). Off without this section. Only for
+# a server whose one role is worker. A grant makes a foreign client (like a
+# tester) owned by its device key and counted per bucket (Apple account).
+# Free audio of all buckets counts against `free_minutes_per_day`; beyond it,
+# or beyond a bucket's day, a job waits for the next day instead of failing.
+# Take this section out before rolling back to a release without it
+# (unknown sections are refused there, as with `register_push` before).
+# [cloud]
+# gate_keys = ["<64 hex: GET /connect/v1/grant/key>"]
+# not_before = 0                    # Unix seconds; older grants are void
+# blocked_buckets = ["apple:0123abcd"]
+# beta_minutes_per_day = 60         # per bucket (also `trial`)
+# review_minutes_per_day = 10
+# trial_minutes_per_day = 60
+# max_active_jobs = 2               # per bucket
+# free_minutes_per_day = 600        # all free classes together; unset: none
+# max_upload_mb = 50
+# keep_finished_secs = 900
+
 [worker]
 # Default: nurvoice-asr-cuda, -vulkan, -cpu next to nurvoice-server.
 # asr = "/usr/lib/nurvoice/nurvoice-asr-cpu"

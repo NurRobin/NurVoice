@@ -372,6 +372,11 @@ mod bridge_routes {
     ) -> HttpResult<StatusCode> {
         let ip = client_ip(peer, &headers, &s.trusted_proxies);
         guard(&s.per_ip, ip)?;
+        // the cloud mailbox takes no byte without a grant: refused here, on
+        // the headers, before the body is touched
+        if let Some(gate) = s.gate.as_ref().filter(|g| g.guards_mailbox(&mailbox)) {
+            gate.check_cloud_put(&mailbox, &object, &headers, gate::now_s())?;
+        }
         let len = headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())

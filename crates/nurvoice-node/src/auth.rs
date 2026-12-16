@@ -28,6 +28,9 @@ pub struct Peer {
     /// Loopback TCP or the Unix socket: the user's own machine.
     pub local: bool,
     pub addr: Option<SocketAddr>,
+    /// The remote's authenticated public key, for a transport that proves
+    /// one (an iroh connection): what a grant is bound to.
+    pub key: Option<[u8; 32]>,
 }
 
 impl Peer {
@@ -36,13 +39,24 @@ impl Peer {
         Self {
             local: true,
             addr: None,
+            key: None,
         }
     }
-    /// A remote transport without an IP address (an iroh stream).
+    /// A remote transport without an IP address and without a proven key.
     pub const fn network() -> Self {
         Self {
             local: false,
             addr: None,
+            key: None,
+        }
+    }
+    /// An iroh stream whose remote endpoint id (its Ed25519 public key) the
+    /// transport has authenticated.
+    pub const fn iroh(key: [u8; 32]) -> Self {
+        Self {
+            local: false,
+            addr: None,
+            key: Some(key),
         }
     }
     /// A TCP peer; local exactly when the address is a loopback address.
@@ -50,6 +64,7 @@ impl Peer {
         Self {
             local: addr.ip().is_loopback(),
             addr: Some(addr),
+            key: None,
         }
     }
     /// The Unix socket or in-process: local without an address.
@@ -110,6 +125,9 @@ pub struct ClientInfo {
     pub register_push: bool,
     /// What this client may use of the node; default: no limit of its own.
     pub limits: ClientLimits,
+    /// A cloud client (it presented a grant): the bucket its allowances are
+    /// counted under, see [`crate::cloud`].
+    pub cloud: Option<crate::cloud::CloudTag>,
 }
 
 /// What one client may use of the node, from its token entry. A field left
@@ -157,6 +175,23 @@ impl ClientInfo {
             archive: false,
             register_push: false,
             limits: ClientLimits::default(),
+            cloud: None,
+        }
+    }
+    /// What the client's allowances (audio per day, jobs at once) are
+    /// counted under: its bucket for a cloud client, else its id.
+    pub fn quota_key(&self) -> String {
+        match &self.cloud {
+            Some(c) => crate::cloud::quota_key(&c.bucket),
+            None => self.id.clone(),
+        }
+    }
+    /// A tag for logs: the short bucket label of a cloud client (never the
+    /// whole bucket, never the device key), else the id.
+    pub fn log_label(&self) -> String {
+        match &self.cloud {
+            Some(c) => c.bucket.label(),
+            None => self.id.clone(),
         }
     }
     pub fn foreign(id: impl Into<String>) -> Self {
@@ -298,9 +333,16 @@ pub fn restrict_request(client: Option<&ClientInfo>, req: &mut TranscriptionRequ
     Ok(())
 }
 
-/// The bearer token of a request: `None` without the header, `Err` for a
-/// header that is not `Bearer <token>`.
-pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+/// What a request presents: a pairing token or a cloud grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Credential<'a> {
+    Bearer(&'a str),
+    Grant(&'a str),
+}
+
+/// The credential of a request: `None` without the header, `Err` for a
+/// header that is neither `Bearer <token>` nor `Grant <token>`.
+pub(crate) fn credential(headers: &HeaderMap) -> Result<Option<Credential<'_>>, ApiError> {
     let Some(v) = headers.get(AUTHORIZATION) else {
         return Ok(None);
     };
@@ -310,10 +352,26 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
     let (scheme, token) = v
         .split_once(' ')
         .ok_or_else(|| invalid("expected Authorization: Bearer <token>"))?;
-    if !scheme.eq_ignore_ascii_case("bearer") || token.trim().is_empty() {
+    let token = token.trim();
+    if token.is_empty() {
         return Err(invalid("expected Authorization: Bearer <token>"));
     }
-    Ok(Some(token.trim()))
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Ok(Some(Credential::Bearer(token)))
+    } else if scheme.eq_ignore_ascii_case(nurvoice_proto::grant::AUTH_SCHEME) {
+        Ok(Some(Credential::Grant(token)))
+    } else {
+        Err(invalid("expected Authorization: Bearer <token>"))
+    }
+}
+
+/// The bearer token of a request: `None` without the header (or with a
+/// grant), `Err` for a header that is not `Bearer <token>` or `Grant <token>`.
+pub(crate) fn bearer(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    Ok(match credential(headers)? {
+        Some(Credential::Bearer(t)) => Some(t),
+        _ => None,
+    })
 }
 
 fn invalid(msg: &str) -> ApiError {
@@ -346,12 +404,56 @@ pub fn authenticate_with(
     peer: Option<&Peer>,
     headers: &HeaderMap,
 ) -> Result<Caller, ApiError> {
-    match bearer(headers)? {
-        Some(token) => match store.lookup(token) {
+    authenticate_request(store, None, access, peer, &RequestLine::default(), headers)
+}
+
+/// The parts of a request a grant's device signature covers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RequestLine<'a> {
+    pub method: &'a str,
+    /// Path and query as received.
+    pub target: &'a str,
+}
+
+/// [`authenticate_with`] for a node that also takes grants (`cloud`).
+pub fn authenticate_request(
+    store: &dyn TokenStore,
+    cloud: Option<&crate::cloud::Cloud>,
+    access: LocalAccess,
+    peer: Option<&Peer>,
+    line: &RequestLine<'_>,
+    headers: &HeaderMap,
+) -> Result<Caller, ApiError> {
+    match credential(headers)? {
+        Some(Credential::Bearer(token)) => match store.lookup(token) {
             Ok(Some(c)) => Ok(Caller::Client(c)),
             Ok(None) => Err(invalid("unknown token")),
             Err(e) => Err(store_failed(&e)),
         },
+        Some(Credential::Grant(token)) => {
+            let cloud = cloud.ok_or_else(|| invalid("this node takes no grants"))?;
+            let how = crate::cloud::Presented {
+                transport_key: peer.and_then(|p| p.key),
+                method: line.method,
+                target: line.target,
+                content_length: headers
+                    .get(axum::http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0),
+                time: headers
+                    .get(nurvoice_proto::grant::HEADER_DEVICE_TIME)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse().ok()),
+                sig: headers
+                    .get(nurvoice_proto::grant::HEADER_DEVICE_SIG)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(nurvoice_proto::grant::parse_sig_hex),
+            };
+            cloud
+                .admit(token, &how, crate::cloud::now_s())
+                .map(Caller::Client)
+        }
         None if let Some(p) = peer.filter(|p| access.allows(p)) => {
             not_from_a_browser(p, headers)?;
             Ok(Caller::Local)

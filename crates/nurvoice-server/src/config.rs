@@ -55,6 +55,10 @@ pub struct Config {
     pub tokens: Vec<TokenConfig>,
     #[serde(default)]
     pub testers: TestersSection,
+    /// The cloud entrance (grants instead of tokens). Absent: off. A
+    /// release that does not know this section does not start with it
+    /// (`deny_unknown_fields`): take it out of the file before a rollback.
+    pub cloud: Option<CloudSection>,
     pub worker: Option<WorkerSection>,
     #[serde(default)]
     pub router: RouterSection,
@@ -283,6 +287,97 @@ impl TestersSection {
     }
 }
 
+/// `[cloud]`: this node takes grants signed by NurVoice Connect's gate
+/// (`Authorization: Grant <token>`), see `nurvoice_node::cloud`. A grant
+/// makes a foreign client like a tester, counted per bucket (Apple account).
+/// Only for a server whose one role is worker ([`crate::app::takes_cloud`]).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudSection {
+    /// The gate's public keys (Ed25519, 64 hex), from
+    /// `GET /connect/v1/grant/key`. Pinned here: a key the node did not
+    /// get from its operator is not trusted.
+    pub gate_keys: Vec<String>,
+    /// Grants issued before this (Unix seconds) are void: the emergency
+    /// cut-off. 0: none.
+    #[serde(default)]
+    pub not_before: i64,
+    /// Buckets that get nothing: `anchor:` and at least 8 hex digits of the
+    /// bucket, as the logs show it (`apple:1a2b3c4d`).
+    #[serde(default)]
+    pub blocked_buckets: Vec<String>,
+    /// Audio per bucket and day (UTC) of the classes beta and trial, and of
+    /// review.
+    #[serde(default = "default_tester_minutes")]
+    pub beta_minutes_per_day: u64,
+    #[serde(default = "default_review_minutes")]
+    pub review_minutes_per_day: u64,
+    #[serde(default = "default_tester_minutes")]
+    pub trial_minutes_per_day: u64,
+    /// Jobs queued or running at once per bucket.
+    #[serde(default = "default_tester_jobs")]
+    pub max_active_jobs: usize,
+    /// All free classes together per day (UTC). Unset: no global budget.
+    /// Beyond it jobs wait for the next day, they do not fail.
+    pub free_minutes_per_day: Option<u64>,
+    #[serde(default = "default_tester_upload_mb")]
+    pub max_upload_mb: usize,
+    #[serde(default = "default_tester_keep")]
+    pub keep_finished_secs: u64,
+}
+
+fn default_review_minutes() -> u64 {
+    10
+}
+
+impl CloudSection {
+    pub fn to_config(&self) -> Result<nurvoice_node::CloudConfig> {
+        use nurvoice_node::cloud::{parse_blocked, parse_gate_key};
+        if self.gate_keys.is_empty() {
+            bail!("[cloud] gate_keys: at least one gate public key (64 hex digits)");
+        }
+        let keys = self
+            .gate_keys
+            .iter()
+            .map(|k| parse_gate_key(k).with_context(|| format!("[cloud] gate_keys: {k:?} is no Ed25519 public key (64 hex digits)")))
+            .collect::<Result<Vec<_>>>()?;
+        let blocked = self
+            .blocked_buckets
+            .iter()
+            .map(|b| parse_blocked(b).with_context(|| format!("[cloud] blocked_buckets: {b:?} is not anchor:bucket with at least 8 hex digits")))
+            .collect::<Result<Vec<_>>>()?;
+        for (what, v) in [
+            ("beta_minutes_per_day", self.beta_minutes_per_day),
+            ("review_minutes_per_day", self.review_minutes_per_day),
+            ("trial_minutes_per_day", self.trial_minutes_per_day),
+            ("max_active_jobs", self.max_active_jobs as u64),
+            ("max_upload_mb", self.max_upload_mb as u64),
+        ] {
+            if v == 0 {
+                bail!("[cloud] {what} must be at least 1");
+            }
+        }
+        if self.keep_finished_secs < MIN_KEEP_FINISHED_SECS {
+            bail!("[cloud] keep_finished_secs must be at least {MIN_KEEP_FINISHED_SECS}");
+        }
+        let limit = |minutes: u64| nurvoice_node::ClassLimit {
+            secs_per_day: minutes * 60,
+            active_jobs: self.max_active_jobs,
+        };
+        Ok(nurvoice_node::CloudConfig {
+            gate_keys: keys,
+            not_before: self.not_before,
+            blocked,
+            beta: limit(self.beta_minutes_per_day),
+            review: limit(self.review_minutes_per_day),
+            trial: limit(self.trial_minutes_per_day),
+            free_secs_per_day: self.free_minutes_per_day.map(|m| m * 60),
+            max_upload_bytes: self.max_upload_mb << 20,
+            keep_finished: Duration::from_secs(self.keep_finished_secs),
+        })
+    }
+}
+
 /// A job is fetched after it ended (long poll, bridge): a retention below
 /// this would drop results before the app has them.
 const MIN_KEEP_FINISHED_SECS: u64 = 60;
@@ -431,6 +526,7 @@ impl Config {
             listen: Listen::default(),
             tokens: Vec::new(),
             testers: TestersSection::default(),
+            cloud: None,
             worker: None,
             router: RouterSection::default(),
             cache: CacheSection::default(),
@@ -489,6 +585,15 @@ impl Config {
             check_limits(&format!("client {:?}", t.client), &t.limits())?;
         }
         check_limits("[testers]", &self.testers.limits())?;
+        if let Some(c) = &self.cloud {
+            c.to_config()?;
+            if !crate::app::takes_cloud(self) {
+                bail!(
+                    "[cloud] needs the worker role as the server's one role: a router would hand \
+                     cloud jobs to other nodes without their limits"
+                );
+            }
+        }
         if self.has(Role::Router) && self.tokens.iter().any(|t| !t.limits().is_unlimited()) {
             log::warn!(
                 "client limits hold in this server's own queue (role worker);                  the router does not apply them to jobs it hands to other nodes"
@@ -612,6 +717,43 @@ mod tests {
         assert_eq!(cfg.testers.limits().max_audio_secs_per_day, Some(1200));
         assert_eq!(cfg.testers_file(), PathBuf::from("/etc/nurvoice-server/guests.toml"));
         assert!(with("[testers]\nkeep_finished_secs = 0").is_err());
+    }
+
+    #[test]
+    fn the_cloud_section_is_off_by_default_and_checked() {
+        let key = "09".repeat(32);
+        let parse = |roles: &str, cloud: &str| {
+            let text = format!(
+                "roles = [{roles}]\n[worker]\nmodel = \"m.bin\"\n{cloud}\n\
+                 [router]\n[[router.nodes]]\nname = \"n\"\nlocal = true\n"
+            );
+            toml::from_str::<Config>(&text).unwrap()
+        };
+        let plain = parse("\"worker\"", "");
+        assert!(plain.cloud.is_none(), "no [cloud]: the entrance is off");
+        plain.check().unwrap();
+
+        let ok = parse(
+            "\"worker\"",
+            &format!("[cloud]\ngate_keys = [\"{key}\"]\nblocked_buckets = [\"apple:0123abcd\"]\nfree_minutes_per_day = 600"),
+        );
+        ok.check().unwrap();
+        let c = ok.cloud.as_ref().unwrap().to_config().unwrap();
+        assert_eq!((c.beta.secs_per_day, c.review.secs_per_day, c.trial.secs_per_day), (3600, 600, 3600));
+        assert_eq!((c.beta.active_jobs, c.free_secs_per_day), (2, Some(36_000)));
+        assert_eq!(c.gate_keys.len(), 1);
+        assert_eq!(c.blocked.len(), 1);
+
+        let bad = |cloud: &str| parse("\"worker\"", cloud).check().is_err();
+        assert!(bad("[cloud]\ngate_keys = []"), "a gate key is needed");
+        assert!(bad("[cloud]\ngate_keys = [\"nothex\"]"));
+        assert!(bad(&format!("[cloud]\ngate_keys = [\"{key}\"]\nblocked_buckets = [\"0123abcd\"]")));
+        assert!(bad(&format!("[cloud]\ngate_keys = [\"{key}\"]\nbeta_minutes_per_day = 0")));
+        assert!(bad(&format!("[cloud]\ngate_keys = [\"{key}\"]\nkeep_finished_secs = 5")));
+        // not next to a router: its jobs would skip this server's limits
+        assert!(parse("\"worker\", \"router\"", &format!("[cloud]\ngate_keys = [\"{key}\"]")).check().is_err());
+        // a typo is no setting
+        assert!(toml::from_str::<Config>(&format!("[cloud]\ngate_keys = [\"{key}\"]\nfree_minutes = 1")).is_err());
     }
 
     #[test]
