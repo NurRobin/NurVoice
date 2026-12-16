@@ -189,6 +189,7 @@ impl Shared {
         let s = self;
         let stats = s.queue.stats();
         let backend = s.queue.transcriber().status();
+        let backend_model = backend.model.clone();
         let mut roles = s.cfg.roles;
         if !s.has_engine {
             roles = Roles(roles.0 & !Roles::COMPUTE.0);
@@ -206,6 +207,11 @@ impl Shared {
             running: stats.running,
             dictation_active: stats.dictation_active,
             hosts: Vec::new(),
+            speeds: if s.has_engine {
+                s.queue.speeds().report(backend_model.as_ref(), stats.queued_audio_s)
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -265,6 +271,8 @@ pub struct NodeBuilder {
     runtime: Option<tokio::runtime::Handle>,
     identity: Option<Arc<dyn Identity>>,
     cloud: Option<Arc<Cloud>>,
+    speeds: Option<Arc<crate::speed::SpeedBook>>,
+    benchmark: bool,
 }
 
 impl NodeBuilder {
@@ -323,6 +331,18 @@ impl NodeBuilder {
         self.cloud = Some(c);
         self
     }
+    /// Where the measured speed per model is kept (`/health` reports it);
+    /// default: in memory, so a restart measures anew.
+    pub fn speeds(mut self, s: Arc<crate::speed::SpeedBook>) -> Self {
+        self.speeds = Some(s);
+        self
+    }
+    /// Rates a model that has no measured rate on a built-in clip, once,
+    /// when it is warm and the queue idle (after a job ended). Default off.
+    pub fn benchmark(mut self, on: bool) -> Self {
+        self.benchmark = on;
+        self
+    }
     /// The runtime jobs run on; default: the one `build` is called in.
     pub fn runtime(mut self, h: tokio::runtime::Handle) -> Self {
         self.runtime = Some(h);
@@ -349,6 +369,8 @@ impl NodeBuilder {
             notifier,
             self.usage.unwrap_or_default(),
             self.cloud.clone(),
+            self.speeds.unwrap_or_default(),
+            self.benchmark,
             rt,
         ));
         if let Some(archive) = self.archive {
@@ -406,6 +428,8 @@ impl Node {
             runtime: None,
             identity: None,
             cloud: None,
+            speeds: None,
+            benchmark: false,
         }
     }
 

@@ -34,6 +34,7 @@ pub mod push;
 mod queue;
 pub mod replica;
 mod server;
+pub mod speed;
 pub mod usage;
 
 #[cfg(feature = "apns")]
@@ -61,6 +62,7 @@ pub use push::PushBook;
 pub use queue::{QueueStats, Submission};
 pub use replica::{BlobStat, BlobStore, MemoryBlobs, SyncCaller, SyncStore};
 pub use server::{Node, NodeBuilder, StreamListener};
+pub use speed::SpeedBook;
 pub use usage::AudioUsage;
 
 #[cfg(feature = "net")]

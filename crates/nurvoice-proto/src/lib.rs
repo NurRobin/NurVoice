@@ -93,6 +93,7 @@ pub mod connect;
 pub mod endpoints;
 pub mod grant;
 pub mod pairing;
+pub mod placement;
 pub mod sync;
 pub mod timeline;
 

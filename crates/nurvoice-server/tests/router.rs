@@ -47,6 +47,22 @@ async fn nodes_are_tried_in_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_that_finishes_first_takes_the_job_not_the_first_in_order() {
+    // 3x first in the configuration, 70x second; an unmeasured node counts as slow
+    let slow = FakeNode::start_measured(Fake::new("slow"), 10, Some(3.0)).await;
+    let fast = FakeNode::start_measured(Fake::new("fast"), 11, Some(70.0)).await;
+    let unknown = FakeNode::start(Fake::new("unknown"), 12).await;
+    let rs = router_server(vec![slow.entry(), unknown.entry(), fast.entry()], quick()).await;
+    let r = upload(&rs.route, Some(PHONE), &[("response_format", "text")], b"hallo").await;
+    assert_eq!(r.text(), "fast: hallo\n");
+    // the speeds are in the router's health, per node
+    let h: Health = serde_json::from_slice(&get(&rs.route, "/health", Some(PHONE)).await.body).unwrap();
+    let s = &h.hosts[2].health.as_ref().unwrap().speeds;
+    assert_eq!(s.len(), 1);
+    assert!((s[0].rate - 70.0).abs() < 1e-6 && s[0].loaded);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gespraech_goes_to_a_node_with_speaker_separation_and_health_shows_the_nodes() {
     let a = FakeNode::start(Fake::new("A"), 10).await;
     let fb = Fake::new("B");

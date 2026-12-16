@@ -1263,6 +1263,8 @@ impl NodeHost {
                         .blobs(Arc::new(sync))
                         .notifier(notifier)
                         .push_book(push)
+                        .speeds(Arc::new(nurvoice_node::SpeedBook::open(&key_dir.join("speeds.json"))))
+                        .benchmark(true)
                         .identity(identity2);
                     if let Some(e) = engine {
                         b = b.transcriber(e);

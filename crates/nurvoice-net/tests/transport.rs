@@ -75,6 +75,7 @@ impl Node {
                     running: None,
                     dictation_active: false,
                     hosts: Vec::new(),
+                    speeds: Vec::new(),
                 };
                 json(StatusCode::OK, &if authorized { h } else { h.public() })
             }

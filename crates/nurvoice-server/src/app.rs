@@ -318,7 +318,9 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         .tokens(tokens.clone())
         .notifier(notifier)
         .push_book(push)
-        .usage(usage);
+        .usage(usage)
+        .speeds(Arc::new(nurvoice_node::SpeedBook::open(&cfg.data_dir.join("speeds.json"))))
+        .benchmark(true);
 
     if let Some(c) = cfg.cloud.as_ref().filter(|_| takes_cloud(cfg)) {
         let mut cc = c.to_config_for(cfg.processor.as_ref())?;

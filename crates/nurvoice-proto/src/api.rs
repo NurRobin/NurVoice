@@ -604,6 +604,11 @@ pub struct Health {
     /// node; like `device`, only for an authorized caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<Host>,
+    /// Measured speed per model ([`crate::placement`]); what a submitting
+    /// device rates this node by. Only for an authorized caller; empty on
+    /// a node that does not measure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<crate::placement::NodeSpeed>,
 }
 
 /// A node behind a router, in the router's `/health`.
@@ -644,6 +649,7 @@ impl Health {
             running: None,
             dictation_active: false,
             hosts: Vec::new(),
+            speeds: Vec::new(),
         }
     }
 }
@@ -885,6 +891,7 @@ mod tests {
             running: Some(JobClass::Own),
             dictation_active: true,
             hosts: Vec::new(),
+            speeds: Vec::new(),
         };
         let s = serde_json::to_string(&h).unwrap();
         assert_eq!(serde_json::from_str::<Health>(&s).unwrap(), h);

@@ -784,6 +784,7 @@ mod tests {
             running: None,
             dictation_active: false,
             hosts: Vec::new(),
+            speeds: Vec::new(),
         };
         serde_json::to_vec(&h).unwrap()
     }
