@@ -111,6 +111,11 @@ pub const CONNECT_PUSH_ACTIVITY: &str = "/connect/v1/push/activity";
 pub const CONNECT_PUSH_WAKE: &str = "/connect/v1/push/wake";
 /// DELETE with the handle as bearer: forget the handle.
 pub const CONNECT_PUSH_UNREGISTER: &str = "/connect/v1/push/register";
+/// POST: [`crate::grant::GrantRequest`] -> [`crate::grant::GrantResponse`]
+/// (the gate issues a grant). 404 when the gate is off.
+pub const CONNECT_GRANT: &str = "/connect/v1/grant";
+/// GET: [`crate::grant::GateKey`], the gate's public signing key.
+pub const CONNECT_GRANT_KEY: &str = "/connect/v1/grant/key";
 /// Prefix of `/connect/v1/bridge/{mailbox}/{object}` (PUT / GET / DELETE of a
 /// [`crate::connect::BridgeEnvelope`]); off by default.
 pub const CONNECT_BRIDGE_PREFIX: &str = "/connect/v1/bridge/";

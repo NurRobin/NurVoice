@@ -1,5 +1,5 @@
-//! The only state of the push gateway: handle -> APNs token, platform,
-//! channel and topic.
+//! The state of the gateway: push (handle -> APNs token, platform, channel
+//! and topic) and the gate's App Attest keys.
 //!
 //! The handle itself is never stored, only its SHA-256: a copy of the
 //! database is a list of tokens, but no list of handles anyone could use to
@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use nurvoice_proto::connect::{PushChannel, PushHandle, PushPlatform};
+use nurvoice_proto::grant::{AnchorKind, BucketId};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -23,6 +24,22 @@ pub struct Registration {
     pub platform: PushPlatform,
     pub channel: PushChannel,
     pub topic: String,
+}
+
+/// What [`Store::gate_add_key`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddKey {
+    Added { evicted: usize },
+    /// Already stored for this bucket; nothing changed (the counter stays).
+    Known,
+    /// The key belongs to another bucket and never moves.
+    OtherBucket,
+}
+
+pub struct GateKeyRow {
+    pub bucket: BucketId,
+    pub public_key: Vec<u8>,
+    pub counter: u32,
 }
 
 pub struct Store {
@@ -87,6 +104,15 @@ fn now_s() -> i64 {
         .unwrap_or(0)
 }
 
+/// Milliseconds: the order in which keys were last used needs finer
+/// steps than the seconds of the push tables.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(dir) = path.parent() {
@@ -113,6 +139,17 @@ impl Store {
                  updated  INTEGER NOT NULL
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS handles_token ON handles(token, topic, channel);
+             CREATE TABLE IF NOT EXISTS gate_keys (
+                 key_id     BLOB PRIMARY KEY,
+                 anchor     TEXT NOT NULL,
+                 bucket     TEXT NOT NULL,
+                 public_key BLOB NOT NULL,
+                 counter    INTEGER NOT NULL,
+                 seq        INTEGER NOT NULL,
+                 created    INTEGER NOT NULL,
+                 last_used  INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS gate_keys_bucket ON gate_keys(anchor, bucket);
              PRAGMA user_version = 1;",
         )?;
         Ok(Self {
@@ -252,6 +289,105 @@ impl Store {
         )? == 1)
     }
 
+    /// Remembers an attested App Attest key for `bucket` with counter 0.
+    /// A bucket holds at most `max_keys`; for a new key beyond that the
+    /// least recently used ones go (a reinstall makes a fresh key, so
+    /// refusing would lock real users out; the owner of an evicted key
+    /// attests again).
+    pub fn gate_add_key(
+        &self,
+        bucket: &BucketId,
+        key_id: &[u8; 32],
+        public_key: &[u8],
+        max_keys: usize,
+    ) -> anyhow::Result<AddKey> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let known: Option<(String, String)> = tx
+            .query_row(
+                "SELECT anchor, bucket FROM gate_keys WHERE key_id = ?1",
+                params![key_id.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((anchor, b)) = known {
+            return Ok(if anchor == bucket.anchor.as_str() && b == bucket.bucket {
+                AddKey::Known
+            } else {
+                AddKey::OtherBucket
+            });
+        }
+        let now = now_ms();
+        let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
+        let have: i64 = tx.query_row(
+            "SELECT count(*) FROM gate_keys WHERE anchor = ?1 AND bucket = ?2",
+            params![anchor, b],
+            |r| r.get(0),
+        )?;
+        let excess = (have + 1 - max_keys as i64).max(0);
+        if excess > 0 {
+            tx.execute(
+                "DELETE FROM gate_keys WHERE key_id IN (
+                     SELECT key_id FROM gate_keys WHERE anchor = ?1 AND bucket = ?2
+                     ORDER BY last_used, seq LIMIT ?3)",
+                params![anchor, b, excess],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO gate_keys (key_id, anchor, bucket, public_key, counter, seq, created, last_used)
+             VALUES (?1, ?2, ?3, ?4, 0, (SELECT coalesce(max(seq), 0) + 1 FROM gate_keys), ?5, ?5)",
+            params![key_id.as_slice(), anchor, b, public_key, now],
+        )?;
+        tx.commit()?;
+        Ok(AddKey::Added {
+            evicted: excess as usize,
+        })
+    }
+
+    pub fn gate_key(&self, key_id: &[u8; 32]) -> anyhow::Result<Option<GateKeyRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT anchor, bucket, public_key, counter FROM gate_keys WHERE key_id = ?1",
+                params![key_id.as_slice()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(anchor, bucket, public_key, counter)| {
+            Some(GateKeyRow {
+                bucket: BucketId::new(AnchorKind::parse(&anchor)?, bucket),
+                public_key,
+                counter: u32::try_from(counter).ok()?,
+            })
+        }))
+    }
+
+    /// Moves the counter of a key up to `counter`; false when the stored one
+    /// is already at or beyond it (a replay, or a concurrent request).
+    pub fn gate_advance_counter(&self, key_id: &[u8; 32], counter: u32) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.execute(
+            "UPDATE gate_keys SET counter = ?2, last_used = ?3 WHERE key_id = ?1 AND counter < ?2",
+            params![key_id.as_slice(), i64::from(counter), now_ms()],
+        )? == 1)
+    }
+
+    pub fn gate_key_count(&self, bucket: &BucketId) -> anyhow::Result<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row(
+            "SELECT count(*) FROM gate_keys WHERE anchor = ?1 AND bucket = ?2",
+            params![bucket.anchor.as_str(), bucket.bucket],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+
     pub fn count(&self) -> anyhow::Result<u64> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn.query_row("SELECT count(*) FROM handles", [], |r| r.get::<_, i64>(0))? as u64)
@@ -329,6 +465,51 @@ mod tests {
         assert!(s.lookup(&handle_key(&victim)).unwrap().is_some());
         assert!(s.lookup(&handle_key(&other)).unwrap().is_some());
         assert_eq!(s.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn gate_keys_per_bucket() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
+        let other_anchor = BucketId::new(AnchorKind::Google, "aa".repeat(32));
+        let id = |n: u8| [n; 32];
+        assert_eq!(
+            s.gate_add_key(&a, &id(1), b"pk1", 3).unwrap(),
+            AddKey::Added { evicted: 0 }
+        );
+        // the same key again changes nothing; in another bucket it is refused
+        assert_eq!(s.gate_add_key(&a, &id(1), b"pk1", 3).unwrap(), AddKey::Known);
+        assert_eq!(
+            s.gate_add_key(&b, &id(1), b"pk1", 3).unwrap(),
+            AddKey::OtherBucket
+        );
+        assert_eq!(
+            s.gate_add_key(&other_anchor, &id(1), b"pk1", 3).unwrap(),
+            AddKey::OtherBucket,
+            "the same bucket value under another anchor is another bucket"
+        );
+        // the counter only goes up, and adding the key again keeps it
+        s.gate_add_key(&b, &id(8), b"pk8", 3).unwrap();
+        assert!(s.gate_advance_counter(&id(8), 4).unwrap());
+        assert!(!s.gate_advance_counter(&id(8), 4).unwrap());
+        assert!(!s.gate_advance_counter(&id(8), 2).unwrap());
+        assert!(s.gate_advance_counter(&id(8), 5).unwrap());
+        assert_eq!(s.gate_add_key(&b, &id(8), b"pk8", 3).unwrap(), AddKey::Known);
+        assert_eq!(s.gate_key(&id(8)).unwrap().unwrap().counter, 5);
+        // beyond the limit the least recently used goes; other buckets stay
+        s.gate_add_key(&a, &id(2), b"pk2", 3).unwrap();
+        s.gate_add_key(&a, &id(3), b"pk3", 3).unwrap();
+        s.gate_add_key(&b, &id(9), b"pk9", 3).unwrap();
+        assert_eq!(
+            s.gate_add_key(&a, &id(4), b"pk4", 3).unwrap(),
+            AddKey::Added { evicted: 1 }
+        );
+        assert_eq!(s.gate_key_count(&a).unwrap(), 3);
+        assert!(s.gate_key(&id(1)).unwrap().is_none());
+        assert!(s.gate_key(&id(4)).unwrap().is_some());
+        assert_eq!(s.gate_key_count(&b).unwrap(), 2);
+        assert_eq!(s.gate_key(&id(4)).unwrap().unwrap().bucket, a);
     }
 
     #[test]

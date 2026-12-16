@@ -3,6 +3,9 @@
 //!
 //! - Push gateway (`/connect/v1/push/...`): APNs token -> anonymous handle,
 //!   content-free pushes on a node's request.
+//! - Gate (`/connect/v1/grant`, off unless `[gate]` is configured): signs
+//!   short-lived grants for devices that prove a genuine app (App Attest,
+//!   AppTransaction).
 //! - iroh relay (feature `relay`): the stock relay on its own ports.
 //! - Bridge (feature `bridge`, off in the config by default): mailboxes for
 //!   end-to-end encrypted objects with long-poll.
@@ -12,10 +15,12 @@
 
 mod activity;
 pub mod apns;
+pub mod apptxn;
 pub mod attest;
 #[cfg(feature = "bridge")]
 pub mod bridge;
 pub mod config;
+pub mod gate;
 pub mod http;
 pub mod limit;
 pub mod push;
@@ -34,7 +39,10 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use nurvoice_proto::endpoints::{CONNECT_PUSH_ACTIVITY, CONNECT_PUSH_REGISTER, CONNECT_PUSH_WAKE};
+use nurvoice_proto::endpoints::{
+    CONNECT_GRANT, CONNECT_GRANT_KEY, CONNECT_PUSH_ACTIVITY, CONNECT_PUSH_REGISTER,
+    CONNECT_PUSH_WAKE,
+};
 
 use crate::config::{AttestMode, Config};
 use crate::http::{HttpResult, client_ip, guard};
@@ -43,6 +51,9 @@ use crate::push::PushService;
 
 /// Largest JSON body on the push endpoints.
 const PUSH_BODY_LIMIT: usize = 16 * 1024;
+/// Largest grant request: an attestation object is about 6 KB in base64,
+/// an AppTransaction about 4 KB.
+const GRANT_BODY_LIMIT: usize = 64 * 1024;
 
 /// Makes ring the process-wide rustls provider (iroh-relay and reqwest
 /// look it up).
@@ -60,6 +71,7 @@ pub struct AppState {
     /// Open requests per client address.
     pub in_flight: Arc<server::Counter>,
     pub push: Option<Arc<PushService>>,
+    pub gate: Option<Arc<gate::Gate>>,
     #[cfg(feature = "bridge")]
     pub bridge: Option<Arc<bridge::Bridge>>,
 }
@@ -121,6 +133,10 @@ impl AppState {
             ),
             in_flight: server::Counter::new(server::REQUESTS_PER_CLIENT),
             push,
+            gate: match &cfg.gate {
+                Some(g) => Some(Arc::new(gate::Gate::open(cfg, g)?)),
+                None => None,
+            },
             #[cfg(feature = "bridge")]
             bridge,
         })
@@ -155,6 +171,13 @@ pub fn router(state: Shared) -> Router {
             .route(CONNECT_PUSH_WAKE, post(push_wake))
             .layer(DefaultBodyLimit::max(PUSH_BODY_LIMIT));
         r = r.merge(push);
+    }
+    if state.gate.is_some() {
+        let gate = Router::new()
+            .route(CONNECT_GRANT, post(grant_issue))
+            .route(CONNECT_GRANT_KEY, get(grant_key))
+            .layer(DefaultBodyLimit::max(GRANT_BODY_LIMIT));
+        r = r.merge(gate);
     }
     #[cfg(feature = "bridge")]
     if state.bridge.is_some() {
@@ -201,11 +224,44 @@ async fn health(State(s): State<Shared>) -> impl IntoResponse {
         "protocol": nurvoice_proto::PROTOCOL_VERSION,
         "push": push,
         "bridge": bridge,
+        "gate": s.gate.is_some(),
     }))
 }
 
 fn push_of(s: &AppState) -> &Arc<PushService> {
     s.push.as_ref().expect("push routes exist only with push")
+}
+
+fn gate_of(s: &AppState) -> &Arc<gate::Gate> {
+    s.gate.as_ref().expect("gate routes exist only with the gate")
+}
+
+async fn grant_issue(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResult<Response> {
+    let ip = client_ip(peer, &headers, &s.trusted_proxies);
+    guard(&s.per_ip, ip)?;
+    gate_of(&s).check_rate(ip)?;
+    let req: nurvoice_proto::grant::GrantRequest = serde_json::from_slice(&body).map_err(|_| {
+        http::Failure::new(
+            nurvoice_proto::api::ErrorCode::BadRequest,
+            "not a grant request",
+        )
+    })?;
+    let r = gate_of(&s).issue(&req, gate::now_s())?;
+    Ok(axum::Json(r).into_response())
+}
+
+async fn grant_key(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> HttpResult<Response> {
+    guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
+    Ok(axum::Json(gate_of(&s).key_info()).into_response())
 }
 
 async fn push_register(

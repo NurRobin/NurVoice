@@ -5872,6 +5872,8 @@ dependencies = [
 name = "nurvoice-proto"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "sha2 0.11.1",
