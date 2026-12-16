@@ -10,6 +10,7 @@ use crate::store::HandleKey;
 
 pub(crate) const MAX_JOBS: usize = 32;
 pub(crate) const LIFETIME: Duration = Duration::from_secs(8 * 3600);
+const MAX_END_TOKENS: usize = 3;
 const LATE_TOKEN: Duration = Duration::from_secs(120);
 
 pub(crate) enum Event {
@@ -23,6 +24,7 @@ struct Binding {
     jobs: Vec<JobId>,
     waiting: Vec<JobId>,
     terminal: Option<JobState>,
+    attempted: Vec<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -55,11 +57,10 @@ impl Device {
                 {
                     // The phone may now list only the still-open tracks. Neither
                     // a shorter list nor token rotation extends the deadline.
-                    let rotated = b.token != token;
-                    b.token = token;
                     if let Some(state) = b.terminal {
-                        return rotated.then(|| (b.token.clone(), state));
+                        return Some((token, state));
                     }
+                    b.token = token;
                     b.waiting.retain(|id| jobs.contains(id));
                     for id in jobs {
                         if !b.jobs.contains(&id) && b.jobs.len() < MAX_JOBS {
@@ -74,6 +75,7 @@ impl Device {
                         waiting: jobs.clone(),
                         jobs,
                         terminal: None,
+                        attempted: Vec::new(),
                     });
                 }
             }
@@ -118,7 +120,15 @@ impl Device {
 }
 
 #[derive(Debug)]
-pub(crate) struct Full;
+pub(crate) enum Limit {
+    Full,
+    Rotations(Duration),
+}
+
+pub(crate) fn fingerprint(token: &str) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    digest.as_ref().try_into().expect("SHA-256")
+}
 
 pub(crate) struct Activities {
     devices: HashMap<HandleKey, Device>,
@@ -165,10 +175,10 @@ impl Activities {
         key: HandleKey,
         event: Event,
         now: Instant,
-    ) -> Result<Option<(String, JobState)>, Full> {
+    ) -> Result<Option<(String, JobState)>, Limit> {
         self.prune(now);
         if self.devices.len() >= self.limit && !self.devices.contains_key(&key) {
-            return Err(Full);
+            return Err(Limit::Full);
         }
         let device = self.devices.entry(key).or_default();
         if let Some(old) = device.next_expiry() {
@@ -177,6 +187,18 @@ impl Activities {
         let end = device.apply(event, now);
         self.expiries
             .insert((device.next_expiry().expect("binding or completion"), key));
+        // Bound each completion before touching the gateway-wide token budget.
+        if let Some((token, _)) = &end {
+            let b = device.binding.as_mut().expect("terminal binding");
+            let id = fingerprint(token);
+            if b.attempted.contains(&id) {
+                return Ok(None);
+            }
+            if b.attempted.len() >= MAX_END_TOKENS {
+                return Err(Limit::Rotations(b.until.saturating_duration_since(now)));
+            }
+            b.attempted.push(id);
+        }
         Ok(end)
     }
 }

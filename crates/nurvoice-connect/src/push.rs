@@ -12,7 +12,7 @@ use nurvoice_proto::connect::{
     WakeKind, WakeResult,
 };
 
-use crate::activity::{Activities, Event, LIFETIME, MAX_JOBS};
+use crate::activity::{Activities, Event, LIFETIME, Limit, MAX_JOBS, fingerprint};
 use crate::apns::{PushSender, SendOutcome, build_message, unix_now};
 use crate::attest::AttestationVerifier;
 use crate::config::{AttestMode, PushConfig};
@@ -194,8 +194,14 @@ impl PushService {
             .ok_or_else(handle_not_found)?;
         let end = activities
             .apply(key, Event::Bind(token, req.jobs), Instant::now())
-            .map_err(|_| {
-                ApiError::new(ErrorCode::Busy, "activity capacity reached").with_retry(60)
+            .map_err(|limit| match limit {
+                Limit::Full => {
+                    ApiError::new(ErrorCode::Busy, "activity capacity reached").with_retry(60)
+                }
+                Limit::Rotations(wait) => {
+                    ApiError::new(ErrorCode::RateLimited, "activity rotation limit reached")
+                        .with_retry(retry_secs(wait))
+                }
             })?;
         drop(activities);
         if let Some((token, state)) = end {
@@ -221,8 +227,7 @@ impl PushService {
     }
 
     fn check_activity_token(&self, token: &str, end: bool) -> HttpResult<()> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
-        let key = digest.as_ref().try_into().expect("SHA-256");
+        let key = fingerprint(token);
         let limit = if end {
             &self.activity_ends
         } else {

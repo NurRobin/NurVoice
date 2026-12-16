@@ -560,6 +560,13 @@ async fn failed_completion_survives_gone_and_sends_once_per_token_across_handles
     for id in [4, 3, 4] {
         assert_eq!(s.post(ACTIVITY, binding(&a, 1, id)).await.status(), 204);
     }
+    assert_eq!(s.post(ACTIVITY, binding(&a, 1, 5)).await.status(), 204);
+    let third = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert_eq!(third.token, token(5));
+    let limited = s.post(ACTIVITY, binding(&a, 1, 6)).await;
+    assert_eq!(limited.status(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+    assert_eq!(s.post(ACTIVITY, binding(&a, 1, 4)).await.status(), 204);
     assert_eq!(s.post(ACTIVITY, binding(&b, 2, 4)).await.status(), 204);
     for handle in [&a, &b] {
         assert_eq!(

@@ -24,7 +24,7 @@ Older apps stored handles without the issuing gateway. Keep the gateway database
 
 `POST /connect/v1/push/activity` checks the device handle against the registered device token. It cannot prove the ActivityKit token belongs to that device. App Attest covers registration, not this binding, and `log` accepts registrations without proof. Treat activity tokens as secrets: someone who learns one could end that activity early. Connect allows one end attempt per token across all handles in eight hours, including direct Live Activity wakes. The limit uses a token digest in memory and resets on restart.
 
-A binding covers up to 32 jobs and expires eight hours after the first bind. Token rotation does not extend it. Connect retains the terminal state for up to two minutes so a replacement token can still receive the end. Deleting the handle clears its binding and completions; any request prunes expired entries. When all `limits.max_tracked` slots are occupied, new bindings receive HTTP 503 with `Retry-After`. Device alerts still work.
+A binding covers up to 32 jobs and expires eight hours after the first bind. Token rotation does not extend it. Connect retains the terminal state for up to two minutes so a replacement token can still receive the end. Each completion can target at most three distinct tokens, including the original. Deleting the handle clears its binding and completions; any request prunes expired entries. When all `limits.max_tracked` slots are occupied, new bindings receive HTTP 503 with `Retry-After`. Device alerts still work.
 
 ## Bridge rollout
 
