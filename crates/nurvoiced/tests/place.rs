@@ -43,7 +43,7 @@ impl Transcriber for Home {
 }
 
 /// A node that reports `rate` for the model `whisper-turbo` in its `/health`.
-fn home_pc(root: &PathBuf, rate: f64) -> NodeHost {
+fn home_pc(root: &std::path::Path, rate: f64) -> NodeHost {
     let node_dir = root.join("node");
     std::fs::create_dir_all(&node_dir).unwrap();
     let speed = NodeSpeed { rate, loaded: true, samples: 5, measured_at: nurvoice_sync::now_ms(), ..NodeSpeed::new("whisper-turbo") };
@@ -58,7 +58,7 @@ fn home_pc(root: &PathBuf, rate: f64) -> NodeHost {
         iroh: false,
         ..Default::default()
     };
-    NodeHost::start(HostOptions { archive_root: root.clone(), settings, engine: Some(Arc::new(Home)), daemon: None, watch: None }).unwrap()
+    NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: Some(Arc::new(Home)), daemon: None, watch: None }).unwrap()
 }
 
 /// The laptop's placer: its own model runs at `rate`, the home PC is its peer.

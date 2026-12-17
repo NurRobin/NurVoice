@@ -22,7 +22,8 @@ receive_snapshot() {
 
 # Sets domain, cert_file, key_file, subnet, proxy and the APNs key (apns_file,
 # apns_key_id, apns_team_id, apns_topic) and the App Attest app id
-# (attest_app_id) from the NVC_ lines of
+# (attest_app_id) and the grant gate (gate, gate_processor, gate_mailbox,
+# gate_sandbox, gate_production) from the NVC_ lines of
 # <site> (base64 of site.env); what it does not name keeps the example value.
 # Nothing of it is evaluated: every value is matched against what it may be.
 read_site() {
@@ -37,6 +38,11 @@ read_site() {
     apns_team_id=
     apns_topic=
     attest_app_id=
+    gate=
+    gate_processor=
+    gate_mailbox=
+    gate_sandbox=
+    gate_production=
     while IFS= read -r line; do
         [[ -z $line ]] && continue
         if ! [[ $line =~ ^(NVC_[A-Z_]+)=([A-Za-z0-9._:/@-]*)$ ]]; then
@@ -55,6 +61,11 @@ read_site() {
             NVC_APNS_TEAM_ID) apns_team_id=$value ;;
             NVC_APNS_TOPIC) apns_topic=$value ;;
             NVC_ATTEST_APP_ID) attest_app_id=$value ;;
+            NVC_GATE) gate=$value ;;
+            NVC_GATE_PROCESSOR) gate_processor=$value ;;
+            NVC_GATE_CLOUD_MAILBOX) gate_mailbox=$value ;;
+            NVC_GATE_SANDBOX_CLASS) gate_sandbox=$value ;;
+            NVC_GATE_PRODUCTION_CLASS) gate_production=$value ;;
             *) echo "site: unknown name $name" >&2; return 1 ;;
         esac
     done < <(base64 -d <<<"${1:-}" 2>/dev/null)
@@ -80,6 +91,51 @@ read_site() {
         echo "site: NVC_ATTEST_APP_ID is the team id, a dot and the bundle id" >&2
         return 1
     }
+    # The grant gate: [gate] is written only for NVC_GATE=1, and the app it
+    # serves is the one of NVC_ATTEST_APP_ID. Its other values would be lost
+    # silently without the switch, so they are refused then.
+    [[ -z $gate || $gate == 1 ]] || {
+        echo "site: NVC_GATE is 1 or not set" >&2
+        return 1
+    }
+    if [[ -z $gate ]]; then
+        [[ -z $gate_processor && -z $gate_mailbox && -z $gate_sandbox && -z $gate_production ]] || {
+            echo "site: NVC_GATE_* values need NVC_GATE=1" >&2
+            return 1
+        }
+    else
+        [[ -n $attest_app_id ]] || {
+            echo "site: NVC_GATE=1 needs NVC_ATTEST_APP_ID (the app the gate serves)" >&2
+            return 1
+        }
+    fi
+    [[ -z $gate_processor || $gate_processor =~ ^[A-Za-z0-9._-]+$ ]] || {
+        echo "site: NVC_GATE_PROCESSOR is a plain name" >&2
+        return 1
+    }
+    [[ -z $gate_mailbox || $gate_mailbox =~ ^[0-9a-f]{32}$ ]] || {
+        echo "site: NVC_GATE_CLOUD_MAILBOX is 32 lower-case hex digits" >&2
+        return 1
+    }
+    # never a paid class: a sandbox purchase is free
+    [[ -z $gate_sandbox || $gate_sandbox =~ ^(beta|review|trial)$ ]] || {
+        echo "site: NVC_GATE_SANDBOX_CLASS is beta, review or trial" >&2
+        return 1
+    }
+    [[ -z $gate_production || $gate_production =~ ^(beta|review|trial)$ ]] || {
+        echo "site: NVC_GATE_PRODUCTION_CLASS is beta, review or trial" >&2
+        return 1
+    }
+}
+
+# The [gate] section for the values read_site found: nothing without NVC_GATE=1.
+gate_section() {
+    [[ -n $gate ]] || return 0
+    printf '\n[gate]\n'
+    [[ -z $gate_processor ]] || printf 'processor = "%s"\n' "$gate_processor"
+    [[ -z $gate_sandbox ]] || printf 'sandbox_class = "%s"\n' "$gate_sandbox"
+    [[ -z $gate_production ]] || printf 'production_class = "%s"\n' "$gate_production"
+    [[ -z $gate_mailbox ]] || printf 'cloud_mailbox = "%s"\n' "$gate_mailbox"
 }
 
 main() {
@@ -141,6 +197,14 @@ install_snapshot() {
     if [[ -n $attest_app_id ]]; then
         printf 'NVC_ATTEST_APP_ID=%s\n' "$attest_app_id" >>"$work/site.env"
     fi
+    if [[ -n $gate ]]; then
+        printf 'NVC_GATE=1\n' >>"$work/site.env"
+        local v
+        for v in "NVC_GATE_PROCESSOR=$gate_processor" "NVC_GATE_CLOUD_MAILBOX=$gate_mailbox" \
+            "NVC_GATE_SANDBOX_CLASS=$gate_sandbox" "NVC_GATE_PRODUCTION_CLASS=$gate_production"; do
+            [[ $v == *= ]] || printf '%s\n' "$v" >>"$work/site.env"
+        done
+    fi
     sudo install -m 0644 "$work/site.env" "$base/site.env"
     sudo install -m 0644 "$work/site.env" "$base/.env.new"
     # only the gateway of the container's subnet is a trusted proxy
@@ -162,6 +226,9 @@ install_snapshot() {
         printf '\n[push.apns]\nkey_path = "/run/secrets/apns/AuthKey.p8"\nkey_id = "%s"\nteam_id = "%s"\n' \
             "$apns_key_id" "$apns_team_id" >>"$work/connect.toml"
     fi
+    # connect.toml is rebuilt from the repository on every deploy, so the
+    # gate lives in site.env; team and bundle id come from [attest]
+    gate_section >>"$work/connect.toml"
     sudo install -m 0644 "$work/connect.toml" "$base/connect.toml.new"
     sudo sed "s|@NVC_CERT_FILE@|$cert_file|" "$here/nurvoice-connect-cert.path" >"$work/nurvoice-connect-cert.path"
     sudo install -m 0755 "$here/nurvoice-connect-firewall.sh" "$here/nurvoice-connect-cert.sh" "$base/bin/"

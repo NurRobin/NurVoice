@@ -238,3 +238,66 @@ fn the_attest_app_id_comes_from_site_env_and_is_checked() {
         assert!(!out.status.success(), "{bad}");
     }
 }
+
+/// Runs `read_site` and `gate_section` of install.sh on a site.env text.
+fn gate_section_of(site: &str) -> std::process::Output {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(site);
+    Command::new("bash")
+        .arg("-c")
+        .arg("source \"$1\"; read_site \"$2\" && gate_section")
+        .arg("bash")
+        .arg(script("install.sh"))
+        .arg(b64)
+        .env("NVC_INSTALL_SOURCE_ONLY", "1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn the_gate_comes_from_site_env_and_only_with_the_switch() {
+    use nurvoice_connect::config::Config;
+    let app = "NVC_ATTEST_APP_ID=ABCDE12345.org.example.App\n";
+    let mailbox = "ab".repeat(16);
+    let site = format!(
+        "{app}NVC_GATE=1\nNVC_GATE_PROCESSOR=media\nNVC_GATE_CLOUD_MAILBOX={mailbox}\nNVC_GATE_SANDBOX_CLASS=review\nNVC_GATE_PRODUCTION_CLASS=trial\n"
+    );
+    let out = gate_section_of(&site);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let section = String::from_utf8(out.stdout).unwrap();
+    // appended to the repository's file the way install.sh does it
+    let base = std::fs::read_to_string(script("connect.toml")).unwrap();
+    let text = base.replace("app_ids = []", "app_ids = [\"ABCDE12345.org.example.App\"]") + &section;
+    let c = Config::from_toml(&text).unwrap();
+    let g = c.gate.as_ref().expect("[gate] is there");
+    assert_eq!(g.cloud_mailbox.as_deref(), Some(mailbox.as_str()));
+    assert_eq!(g.processor, "media");
+    assert_eq!(g.sandbox_class.as_str(), "review");
+    assert_eq!(g.production_class.as_str(), "trial");
+    assert_eq!(g.app_id(&c.attest).as_deref(), Some("ABCDE12345.org.example.App"));
+
+    // only the switch: the defaults of [gate]
+    let out = gate_section_of(&format!("{app}NVC_GATE=1\n"));
+    assert!(out.status.success());
+    assert!(Config::from_toml(&(base.replace("app_ids = []", "app_ids = [\"ABCDE12345.org.example.App\"]") + &String::from_utf8(out.stdout).unwrap())).unwrap().gate.is_some());
+
+    // no switch, no [gate], as before
+    for site in ["", "NVC_DOMAIN=connect.example.org\n", app] {
+        let out = gate_section_of(site);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{site:?}");
+    }
+
+    // values without the switch, the switch without an app, and bad values are refused
+    for bad in [
+        format!("{app}NVC_GATE_CLOUD_MAILBOX={mailbox}\n"),
+        format!("{app}NVC_GATE=0\n"),
+        "NVC_GATE=1\n".to_string(),
+        format!("{app}NVC_GATE=1\nNVC_GATE_CLOUD_MAILBOX=ABCD\n"),
+        format!("{app}NVC_GATE=1\nNVC_GATE_SANDBOX_CLASS=subscription\n"),
+        format!("{app}NVC_GATE=1\nNVC_GATE_PRODUCTION_CLASS=pack\n"),
+        format!("{app}NVC_GATE=1\nNVC_GATE_PROCESSOR=a/b\n"),
+    ] {
+        assert!(!gate_section_of(&bad).status.success(), "{bad}");
+    }
+}

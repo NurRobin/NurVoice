@@ -48,7 +48,7 @@ pub mod replica_sync;
 pub mod tls;
 
 pub use auth::{
-    Caller, ClientInfo, ClientLimits, LocalAccess, Owner, Peer, StaticTokens, TokenStore,
+    Caller, ClientInfo, ClientLimits, LocalAccess, Owner, PairKind, Peer, StaticTokens, TokenStore,
     RequestLine, authenticate, authenticate_request, authenticate_with, restrict_request,
 };
 pub use backend::{

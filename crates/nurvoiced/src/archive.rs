@@ -342,6 +342,12 @@ const MIGRATIONS: &[&str] = &[
     // whether its uid is in the log shared with the other devices
     "ALTER TABLE recordings ADD COLUMN share TEXT;
      ALTER TABLE recordings ADD COLUMN exposed INTEGER NOT NULL DEFAULT 1;",
+    // 14: what a pairing is, 'app' (a QR-paired phone, may sync without a
+    // device) or 'desktop' (bound to a device of the list). Rows from before
+    // cannot be told apart (a desktop paired by QR looks like a phone), so
+    // they are 'app': they keep syncing unbound until they bind or are
+    // removed with `nurvoicectl unpair`.
+    "ALTER TABLE paired_clients ADD COLUMN kind TEXT NOT NULL DEFAULT 'app';",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an
@@ -2037,12 +2043,12 @@ mod tests {
         assert_eq!(a.share_mode(), None, "nobody applied a mode yet");
         let r = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
         let uid = crate::sync::synced_uid(&a.db, r.id).unwrap().unwrap();
-        assert_eq!(a.share_of(r.id).unwrap().1, false, "not offered");
+        assert!(!a.share_of(r.id).unwrap().1, "not offered");
         assert!(lock(&a.replica).is_kept_local(&uid), "its ops go under the shadow origin");
         // once the mode is applied, new recordings follow it
         a.set_share_mode(crate::config::ShareMode::Blacklist);
         let r2 = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
-        assert_eq!(a.share_of(r2.id).unwrap().1, true);
+        assert!(a.share_of(r2.id).unwrap().1);
         assert!(!lock(&a.replica).is_kept_local(&crate::sync::synced_uid(&a.db, r2.id).unwrap().unwrap()));
         std::fs::remove_dir_all(dir).ok();
     }

@@ -2,6 +2,8 @@
 
 Copy `connect.example.toml` to `connect.toml` alongside `docker-compose.yml` and configure the listeners and reverse proxy. For the VPS setup, copy `vps/site.env.example` to `vps/site.env` and set the values for your host. Keep local configuration and APNs keys out of Git.
 
+On the VPS, `install.sh` builds `connect.toml` from the repository on every deploy, so a hand-edited `[gate]` (or `[attest]`) on the host is gone after the next one. Set the gate in `site.env` instead: `NVC_GATE=1` (needs `NVC_ATTEST_APP_ID`, the app the gate serves) and, optionally, `NVC_GATE_PROCESSOR`, `NVC_GATE_CLOUD_MAILBOX`, `NVC_GATE_SANDBOX_CLASS` and `NVC_GATE_PRODUCTION_CLASS` (`beta`, `review` or `trial`). Without `NVC_GATE=1` no `[gate]` is written; taking it out again is needed before rolling back to a binary without the gate. The signing key and HMAC secret stay in the data directory across deploys. See `vps/site.env.example`.
+
 ## App Attest for push registrations
 
 1. Release the iOS app first. It sends a proof with the APNs token, but still works with a gateway in `off` mode.

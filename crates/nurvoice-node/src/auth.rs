@@ -99,6 +99,31 @@ impl LocalAccess {
     }
 }
 
+/// What kind of client a pairing is. It decides what a token without a
+/// device id may do once a device list exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairKind {
+    /// An app paired by QR code (a phone): it has no device key, so it never
+    /// binds to a device id, and it may sync.
+    #[default]
+    App,
+    /// A desktop node: it must be bound to its entry on the device list.
+    Desktop,
+}
+
+impl PairKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Desktop => "desktop",
+        }
+    }
+    /// Anything but `desktop` is an app (the default of older rows).
+    pub fn parse(s: &str) -> Self {
+        if s == "desktop" { Self::Desktop } else { Self::App }
+    }
+}
+
 /// What the node knows about a token's client.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClientInfo {
@@ -110,6 +135,8 @@ pub struct ClientInfo {
     pub own: bool,
     /// The paired device, if the client is a NurVoice replica.
     pub device: Option<DeviceId>,
+    /// App or desktop, see [`PairKind`].
+    pub kind: PairKind,
     /// Where to send a push when one of its jobs ends, when the token
     /// entry names it. Empty: what the client registered with
     /// `PUT /v1/push`, looked up when the job ends.
@@ -175,6 +202,7 @@ impl ClientInfo {
             id: id.into(),
             own: true,
             device: None,
+            kind: PairKind::App,
             push: Vec::new(),
             archive: false,
             register_push: false,

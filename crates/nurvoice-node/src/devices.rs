@@ -10,11 +10,13 @@
 //! - An introduction code is issued only for a device that is on the list
 //!   and not removed, bound to that device's key (rules a and b); redeeming
 //!   checks the list again (rule c, [`DeviceBook::may_redeem`]).
-//! - Migration: a device paired before the list existed writes its record
-//!   at its next contact, with a [`BindProof`] signed by its device key;
-//!   only then is its token bound to its device id. A token without a
+//! - Migration: a device paired before the list existed binds its token at
+//!   its next contact with a [`BindProof`] signed by its device key, but
+//!   only to an entry that was on this node's list before the request; a
+//!   token that brings its own new entry is turned away. A token without a
 //!   device id may not use the list or an introduction once a list exists,
-//!   and is never found by a name when a device is removed.
+//!   may sync only when it is of the kind [`PairKind::App`], and is never
+//!   found by a name when a device is removed.
 //! - What a peer answers is taken only from a peer this node knows as an
 //!   own device of the list ([`ListPeer`]); see [`DeviceBook::absorb`].
 
@@ -29,7 +31,7 @@ use nurvoice_proto::grant::SigningKey;
 use nurvoice_proto::sync::DeviceId;
 use std::sync::Arc;
 
-use crate::auth::ClientInfo;
+use crate::auth::{ClientInfo, PairKind};
 
 /// How long an introduction code works.
 pub const INTRODUCE_VALID: Duration = Duration::from_secs(10 * 60);
@@ -58,7 +60,8 @@ pub trait Introductions: Send + Sync + 'static {
     /// by whoever pairs.
     fn revoke(&self, device: DeviceId) -> Result<usize, String>;
 
-    /// Binds the token of client `client` to `device` when it has none yet.
+    /// Binds the token of client `client` to `device` when it has none yet;
+    /// a bound token is a desktop ([`PairKind::Desktop`]).
     fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String>;
 }
 
@@ -228,14 +231,16 @@ impl DeviceBook {
 
     /// Whether the token of an own client may sync and fetch blobs: not when
     /// it is bound to a device that is removed or compute-only. A token bound
-    /// to no device still may: an app paired by QR code (a phone) has no
-    /// device key to bind with, and sync is all it does; it never reaches the
-    /// list or an introduction ([`Self::check_member`]).
+    /// to no device may only while no list exists or when it is an app
+    /// ([`PairKind::App`]): a phone paired by QR code has no device key to
+    /// bind with, and sync is all it does; it never reaches the list or an
+    /// introduction ([`Self::check_member`]). An unbound desktop or old token
+    /// is turned away once a list exists.
     pub fn may_sync(&self, client: &ClientInfo) -> bool {
         let l = self.lock();
         match client.device {
             Some(d) => l.get(&d).is_none() || l.role_of(&d) == Some(DeviceRole::Full),
-            None => true,
+            None => l.is_empty() || client.kind == PairKind::App,
         }
     }
 
@@ -250,24 +255,39 @@ impl DeviceBook {
         peer_device_in(&self.lock(), peer)
     }
 
+    /// Whether this node may sync with `peer` and place jobs on it. A peer
+    /// made for a device needs that device live on the list with the full
+    /// role. A peer known by its key is the same once any entry (live or
+    /// removed, whatever its role) carries that key; a key the list does not
+    /// know at all is a peer of the configuration only and is the list's
+    /// business no further.
+    pub fn peer_listed(&self, peer: ListPeer) -> bool {
+        let l = self.lock();
+        match peer {
+            ListPeer::Device(_) => peer_device_in(&l, peer).is_some(),
+            ListPeer::Key(k) => peer_device_in(&l, peer).is_some() || !l.records().any(|r| r.key == k),
+        }
+    }
+
     /// `POST /v1/devices`: joins the caller's list, answers the joined one.
     pub fn exchange(&self, caller: &ClientInfo, msg: DevicesMessage) -> Result<DevicesMessage, ApiError> {
         let mut l = self.lock();
         if caller.device.is_none() && caller.own && !l.is_empty() {
             // a token from before the list: the device proves with its key
-            // that the token is its own, on this node; nothing else binds it
-            let mut probe = l.clone();
-            probe.merge(msg.records.iter().cloned());
-            let proved = probe.live(&msg.device).is_some_and(|r| {
+            // that the token is its own, on this node. It binds only to an
+            // entry this node already had, never to one this very request
+            // brings (the caller could sign that itself), and nothing of
+            // the message is taken now.
+            let proved = l.live(&msg.device).is_some_and(|r| {
                 r.body.role == DeviceRole::Full && msg.bind.as_ref().is_some_and(|b| b.verify(&r.key, msg.device, self.me))
             });
             if !proved {
                 return Err(ApiError::new(ErrorCode::Forbidden, "this token belongs to no device of the list"));
             }
             self.tokens.bind_device(&caller.id, msg.device).map_err(internal)?;
-        } else {
-            self.check_member_in(&l, caller)?;
+            return Ok(l.message(self.me));
         }
+        self.check_member_in(&l, caller)?;
         let report = l.merge(msg.records);
         self.settle(&l, &report)?;
         Ok(l.message(self.me))

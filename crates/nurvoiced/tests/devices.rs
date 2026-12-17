@@ -266,15 +266,20 @@ async fn migration_writes_the_entry_of_a_pairing_from_before_the_list() {
     // an unbound token does not use the list, and a list without the proof binds nothing
     let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&l.message(phone.id))).await;
     assert_eq!(s, 403);
-    assert!(h.devices().unwrap().snapshot().get(&phone.id).is_none());
-    assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, None);
-    // the device's proof binds it
+    // the proof of an entry the request brings itself binds nothing either
     let mut msg = l.message(phone.id);
     msg.bind = Some(BindProof::sign(&pk, phone.id, device_of(&r)));
+    let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&msg)).await;
+    assert_eq!(s, 403);
+    assert!(h.devices().unwrap().snapshot().get(&phone.id).is_none());
+    assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, None);
+    // the entry is on the node's list first (a scan or a peer's list): the device's proof binds it
+    h.devices().unwrap().announce(phone.clone(), 5).unwrap();
     let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&msg)).await;
     assert_eq!(s, 200);
     assert!(h.devices().unwrap().snapshot().live(&phone.id).is_some());
     assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, Some(phone.id), "the token is bound to its device now");
+    assert_eq!(h.tokens().authenticate(&legacy).unwrap().kind, nurvoice_node::PairKind::Desktop, "and it is a desktop");
     // so removing the device strikes that very token
     h.remove_device(phone.id).unwrap();
     assert!(h.tokens().authenticate(&legacy).is_none());
@@ -413,8 +418,10 @@ async fn the_lists_of_three_devices_converge_over_the_peer_sync_and_a_removal_re
     }
     let (ia, ib, ic) = (device_of(&ra), device_of(&rb), device_of(&rc));
     // a chain A -> B -> C: nobody talks to everybody, and each knows the one it asks
+    // (a token from before the list binds only to an entry its node had already)
     seed(&ra, &[&rb]);
-    seed(&rb, &[&rc]);
+    seed(&rb, &[&rc, &ra]);
+    seed(&rc, &[&rb]);
     let c = start_syncing(&rc, "gamma", vec![]);
     // the tokens are those of before the list: they are bound by the first exchange
     let b = start_syncing(&rb, "beta", vec![(format!("http://{}", c.reachable().local[0]), c.tokens().add("beta", true, None).unwrap(), ic)]);

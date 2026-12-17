@@ -2997,7 +2997,7 @@ mod tests {
             dictating: Arc::new(AtomicBool::new(false)),
         };
         let spec = ChildSpec { model: dir.path().join(format!("{model}.bin")), ..worker.cfg.asr_child() };
-        let mut asked = |w: &mut Worker, id: i64, short: bool| {
+        let asked = |w: &mut Worker, id: i64, short: bool| {
             let before = calls.load(std::sync::atomic::Ordering::SeqCst);
             let params = AsrParams::default();
             assert!(w.place(id, &spec, &[0.1; 320], &params, short, None).unwrap().is_none());

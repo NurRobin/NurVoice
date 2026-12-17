@@ -138,9 +138,14 @@ async fn an_introduction_code_is_issued_only_for_a_listed_device_that_is_not_rem
 async fn a_tombstone_from_a_peer_strikes_the_token_and_a_forged_rejoin_does_not_lift_it() {
     let (node, book, toks) = setup();
     let victim = new_device(5, DeviceRole::Full);
-    book.announce(victim.clone(), 100).unwrap();
     // the phone (the member whose token calls) is on the list
     book.announce(new_device(1, DeviceRole::Full), 100).unwrap();
+    // the victim signed its own start (only such an entry can carry a rejoin)
+    let mut own = DeviceList::new();
+    own.announce_self(victim.clone(), &key(5), 100).unwrap();
+    let r = call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &own.message(DeviceId::from_bytes(PHONE)))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(book.snapshot().live(&victim.id).is_some());
 
     // another own device sends a list with the tombstone, signed by the phone
     let mut theirs = book.snapshot();
@@ -179,7 +184,17 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
         json_post("/v1/devices", &m)
     };
     let pc = DeviceId::from_bytes(PC);
+    let good = BindProof::sign(&key(7), phone.id, pc);
 
+    // an entry the caller brings itself is no entry of this node: even with a
+    // valid proof for it nothing is bound or merged
+    let r = call(&legacy, From::Net(Some("legacy-token")), post(Some(good.clone()))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(toks.bound.lock().unwrap().is_empty(), "nothing was bound");
+    assert!(book.snapshot().get(&phone.id).is_none(), "and nothing was merged");
+
+    // the entry was on this node's list before (a scan, or a peer's list)
+    book.announce(phone.clone(), 5).unwrap();
     // the entry alone binds nothing, nor does a proof of another key, for
     // another node, or a stranger's replay of the list
     for bind in [None, Some(BindProof::sign(&key(8), phone.id, pc)), Some(BindProof::sign(&key(7), phone.id, DeviceId::from_bytes([3; 16])))] {
@@ -187,13 +202,17 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     }
     assert!(toks.bound.lock().unwrap().is_empty(), "nothing was bound");
-    assert!(book.snapshot().get(&phone.id).is_none(), "and nothing was merged");
 
-    // the device's own proof does
-    let r = call(&legacy, From::Net(Some("legacy-token")), post(Some(BindProof::sign(&key(7), phone.id, pc)))).await;
+    // the device's own proof does, and brings no entry of its own along
+    let attacker = new_device(4, DeviceRole::Full);
+    let mut with_extra = l.clone();
+    with_extra.announce_self(attacker.clone(), &key(4), 11).unwrap();
+    let mut m = with_extra.message(phone.id);
+    m.bind = Some(good);
+    let r = call(&legacy, From::Net(Some("legacy-token")), json_post("/v1/devices", &m)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert!(book.snapshot().live(&phone.id).is_some(), "the entry is written");
     assert_eq!(toks.bound.lock().unwrap().as_slice(), [("old-phone".to_string(), phone.id)]);
+    assert!(book.snapshot().get(&attacker.id).is_none(), "the binding request merges nothing");
     let answer: DevicesMessage = serde_json::from_slice(&r.body).unwrap();
     assert!(answer.records.iter().any(|r| r.id == phone.id));
     drop(node);
@@ -216,6 +235,23 @@ async fn once_a_list_exists_a_token_without_a_device_uses_neither_the_list_nor_a
     let legacy = StaticTokensNoDevice::node(empty);
     let r = call(&legacy, From::Net(Some("legacy-token")), json_post("/v1/devices", &DevicesMessage::default())).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn an_unbound_desktop_token_does_not_sync_once_a_list_exists_but_an_app_does() {
+    let (_, book, _) = setup();
+    let node = |kind| {
+        let t = nurvoice_node::StaticTokens::new().with("t", nurvoice_node::ClientInfo { kind, ..nurvoice_node::ClientInfo::own("c") });
+        Node::builder(config()).tokens(Arc::new(t)).sync(Arc::new(Echo)).blobs(Arc::new(MemoryBlobs::new())).devices(book.clone()).build()
+    };
+    let blob = || Request::head(format!("/v1/blobs/{}", nurvoice_proto::sync::BlobHash::from_bytes([3; 32]))).body(Body::empty()).unwrap();
+    // no list yet: nothing changes for either
+    assert_eq!(call(&node(nurvoice_node::PairKind::Desktop), From::Net(Some("t")), sync_req()).await.status, StatusCode::OK);
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    let desktop = call(&node(nurvoice_node::PairKind::Desktop), From::Net(Some("t")), sync_req()).await;
+    assert_eq!(desktop.status, StatusCode::FORBIDDEN, "{}", desktop.text());
+    assert_eq!(call(&node(nurvoice_node::PairKind::Desktop), From::Net(Some("t")), blob()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&node(nurvoice_node::PairKind::App), From::Net(Some("t")), sync_req()).await.status, StatusCode::OK);
 }
 
 #[tokio::test]

@@ -261,12 +261,29 @@ impl DeviceRecord {
         if self.origin.is_some() && !self.origin_valid() {
             return Err(Reject::BadSignature);
         }
+        // a rejoin lifts a removal, so only a record the device itself signed
+        // from the start may carry one
+        if self.rejoin.is_some() && !self.origin_valid() {
+            return Err(Reject::BadSignature);
+        }
         if let Some(r) = &self.rejoin
             && (r.epoch == 0 || !verify_message(&r.key, &rejoin_message(self.id, &r.key, r.epoch, r.at), &r.sig))
         {
             return Err(Reject::BadSignature);
         }
         Ok(())
+    }
+
+    /// The record as it is kept when only a member's removal of it is known:
+    /// the tombstone and the signed start, but no rejoin and a body that
+    /// any real one outranks, so it never comes alive and carries nothing
+    /// the device did not sign.
+    fn placeholder(&self) -> DeviceRecord {
+        DeviceRecord {
+            body: DeviceBody { name: String::new(), role: DeviceRole::ComputeOnly, ticket: String::new(), updated: 0, by: self.id },
+            rejoin: None,
+            ..self.clone()
+        }
     }
 
     /// Joins `o` (same device, same key, checked) into `self`; true when
@@ -417,7 +434,7 @@ impl DeviceList {
                 // kept, so the removal is not lost when the device's own entry
                 // arrives later
                 None if room && rec.check().is_ok() => {
-                    self.records.insert(rec.id, rec.clone());
+                    self.records.insert(rec.id, rec.placeholder());
                     report.changed = true;
                 }
                 None => report.rejected += 1,
@@ -702,7 +719,10 @@ mod tests {
     fn a_rejoin_by_the_device_lifts_the_tombstone_for_good() {
         let (mut l, a, ak) = own(1, 10);
         let (b, bk) = dev(2, DeviceRole::Full);
-        l.announce(b.clone(), a.id, 11).unwrap();
+        // b signed its own start: only such an entry can carry a rejoin
+        let mut theirs = DeviceList::new();
+        theirs.announce_self(b.clone(), &bk, 11).unwrap();
+        l.merge(theirs.records().cloned());
         l.remove(b.id, &ak, a.id, 20).unwrap();
         let r = l.rejoin(b.id, &bk, 30).unwrap();
         assert_eq!(r.added, [b.id]);
@@ -891,6 +911,37 @@ mod tests {
         own_c.announce_self(c.clone(), &ck, 49).unwrap();
         late.merge(own_c.records().cloned());
         assert!(late.live(&c.id).is_none(), "the removal is not lost when the device's own entry arrives");
+    }
+
+    #[test]
+    fn a_placeholder_for_a_removed_entry_carries_no_body_and_a_rejoin_needs_a_signed_start() {
+        let (l, a, ak) = own(1, 10);
+        let (c, ck) = dev(3, DeviceRole::Full);
+        let mut scan = l.clone();
+        let mut named = c.clone();
+        named.name = "evil".into();
+        named.ticket = "NV1-whatever".into();
+        scan.announce(named, a.id, 50).unwrap();
+        scan.remove(c.id, &ak, a.id, 51).unwrap();
+
+        // the removal of an entry nobody signed is kept, with nothing else of it
+        let mut late = l.clone();
+        late.merge(scan.records().cloned());
+        let kept = late.get(&c.id).unwrap();
+        assert!(!kept.is_live());
+        assert_eq!((kept.body.name.as_str(), kept.body.ticket.as_str(), kept.body.role), ("", "", DeviceRole::ComputeOnly));
+        assert!(kept.rejoin.is_none());
+
+        // a rejoin that the key signed, on an entry the key never signed the start of: turned down
+        let mut forged = scan.get(&c.id).unwrap().clone();
+        forged.rejoin = Some(Rejoin { epoch: 1, at: 60, key: c.key, sig: sign_message(&ck, &rejoin_message(c.id, &c.key, 1, 60)) });
+        let mut fresh = l.clone();
+        let r = fresh.merge([forged.clone()]);
+        assert!(r.rejected >= 1, "{r:?}");
+        assert!(fresh.get(&c.id).is_none());
+        let mut late = late.clone();
+        late.merge([forged]);
+        assert!(!late.get(&c.id).unwrap().is_live(), "and it lifts nothing on a kept placeholder");
     }
 
     #[test]
