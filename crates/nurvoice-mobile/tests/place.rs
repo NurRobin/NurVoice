@@ -144,6 +144,8 @@ async fn two_nodes(core: &Arc<NurVoiceCore>) -> (Peer, Peer) {
     let fast = peer("fast", 8, BOTH, 70.0).await;
     core.clone().pair(ticket(&slow, BOTH), vec![]).await.unwrap();
     core.clone().pair(ticket(&fast, BOTH), vec![]).await.unwrap();
+    core.set_node_own(slow.id.to_string(), true).unwrap();
+    core.set_node_own(fast.id.to_string(), true).unwrap();
     (slow, fast)
 }
 
@@ -187,26 +189,40 @@ async fn the_fastest_node_takes_the_job_and_the_next_one_after_it_fails() {
 }
 
 /// A tester or review node pairs the phone as a foreign client. It is someone
-/// else's machine: with the cloud off no job goes there, however fast it is.
+/// else's machine, whatever it claims: with its row off no job goes there,
+/// however fast it is; with the row on it takes jobs like the cloud does.
 #[tokio::test(flavor = "multi_thread")]
-async fn someone_elses_node_is_no_place_while_the_cloud_is_off() {
+async fn someone_elses_machine_is_a_place_only_while_its_own_row_is_on() {
     let dir = tempfile::tempdir().unwrap();
     let inbox = tempfile::tempdir().unwrap();
     let core = open(dir.path());
     let theirs = peer_for("tester-node", 8, BOTH, 70.0, ClientInfo::foreign("appreview")).await;
-    core.clone().pair(ticket(&theirs, BOTH), vec![]).await.unwrap();
+    let node = core.clone().pair(ticket(&theirs, BOTH), vec![]).await.unwrap();
+    assert_eq!(node.own, None, "not asked yet");
     take(&core, inbox.path(), "only theirs");
-    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 0, "nothing goes to a foreign node");
+    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 0, "not asked yet: nothing goes there");
+    core.set_node_own(theirs.id.to_string(), false).unwrap();
+    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 0, "its row is off");
     assert!(core.queue(false).unwrap()[0].origin.is_none());
     assert!(core.placement().unwrap().is_empty(), "and it is not one of the places shown");
 
     // an own node, slower: it takes the job
     let mine = peer("mine", 7, BOTH, 3.0).await;
     core.clone().pair(ticket(&mine, BOTH), vec![]).await.unwrap();
+    core.set_node_own(mine.id.to_string(), true).unwrap();
     assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 1);
-    assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("mine"), "70x does not beat the cloud switch");
+    assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("mine"));
     let lines = core.placement().unwrap();
     assert_eq!(lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["mine"]);
+
+    // its row on: the next job goes to the faster machine, the one before stays put
+    core.set_node_enabled(theirs.id.to_string(), true).unwrap();
+    take(&core, inbox.path(), "second");
+    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 1);
+    let origins: Vec<_> = core.queue(false).unwrap().into_iter().map(|i| i.origin).collect();
+    assert!(origins.contains(&Some("tester-node".into())), "{origins:?}");
+    // and it never syncs
+    assert_eq!(core.paired_nodes().unwrap().iter().find(|n| n.active).unwrap().name, "mine");
     theirs.task.abort();
     mine.task.abort();
 }
@@ -221,6 +237,7 @@ async fn a_node_that_has_measured_nothing_is_still_a_place_and_a_huge_claim_is_c
     let core = open(dir.path());
     let fresh = peer("fresh", 7, BOTH, 0.0).await;
     core.clone().pair(ticket(&fresh, BOTH), vec![]).await.unwrap();
+    core.set_node_own(fresh.id.to_string(), true).unwrap();
     take(&core, inbox.path(), "first");
     assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 1, "an unmeasured node is a candidate");
     assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("fresh"));
@@ -229,6 +246,7 @@ async fn a_node_that_has_measured_nothing_is_still_a_place_and_a_huge_claim_is_c
 
     let liar = peer("liar", 8, BOTH, 1.0e7).await;
     core.clone().pair(ticket(&liar, BOTH), vec![]).await.unwrap();
+    core.set_node_own(liar.id.to_string(), true).unwrap();
     take(&core, inbox.path(), "second");
     core.clone().place_jobs(vec![]).await.unwrap();
     let lines = core.placement().unwrap();
@@ -272,6 +290,8 @@ async fn a_node_that_only_computes_does_not_become_the_sync_partner() {
     let calc = peer("calc", 8, Roles::COMPUTE, 70.0).await;
     core.clone().pair(ticket(&desk, BOTH), vec![]).await.unwrap();
     let calc_node = core.clone().pair(ticket(&calc, Roles::COMPUTE), vec![]).await.unwrap();
+    core.set_node_own(desk.id.to_string(), true).unwrap();
+    core.set_node_own(calc.id.to_string(), true).unwrap();
     assert!(!calc_node.active, "the PC with the archive stays the active one");
     let nodes = core.paired_nodes().unwrap();
     assert_eq!(nodes.iter().find(|n| n.active).unwrap().name, "desk");

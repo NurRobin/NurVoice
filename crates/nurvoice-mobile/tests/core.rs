@@ -145,9 +145,8 @@ fn ticket(port: u16, bridge_key: Option<[u8; 32]>) -> String {
     .to_uri()
 }
 
-/// The node `ticket()` pairs said it is the user's own when it was last
-/// reachable (what `/health` or the pairing answer keeps); these tests pair it
-/// when it is not.
+/// The user said the node `ticket()` pairs is their own PC; these tests set
+/// it behind the core's back, where `pair_now` was used.
 fn node_said_own(dir: &std::path::Path) {
     let db = rusqlite::Connection::open(dir.join("nurvoice.db")).unwrap();
     db.execute("UPDATE m_nodes SET own = 1 WHERE device = ?1", [DeviceId::from_bytes([7; 16]).to_string()]).unwrap();
@@ -166,6 +165,19 @@ fn config(dir: &std::path::Path) -> CoreConfig {
 
 fn open(dir: &std::path::Path) -> Arc<NurVoiceCore> {
     open_with(dir, MemorySecrets::new())
+}
+
+/// `pair` as the user does it for their own PC: scan, then answer "my pc".
+trait PairOwn {
+    async fn pair_own(self, code: String, lan: Vec<LanService>) -> Result<PairedNode, MobileError>;
+}
+
+impl PairOwn for Arc<NurVoiceCore> {
+    async fn pair_own(self, code: String, lan: Vec<LanService>) -> Result<PairedNode, MobileError> {
+        let node = self.clone().pair(code, lan).await?;
+        self.set_node_own(node.device.clone(), true)?;
+        Ok(node)
+    }
 }
 
 /// `pair` from a test without a runtime of its own.
@@ -276,7 +288,7 @@ async fn background_transfers_bring_the_transcript() {
 
     let paired = core
         .clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     assert!(paired.active && paired.roles.contains(&Role::Collection));
@@ -418,7 +430,7 @@ async fn finished_jobs_close_their_items_without_the_long_poll() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server(phone).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -581,7 +593,7 @@ async fn foreground_upload_sync_blobs_conflicts_and_retention() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server(phone).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
 
@@ -1028,7 +1040,7 @@ async fn unreachable_node_and_bridge_fallback() {
     let port = l.local_addr().unwrap().port();
     drop(l);
     core.clone()
-        .pair(ticket(port, Some(node_key.public())), vec![])
+        .pair_own(ticket(port, Some(node_key.public())), vec![])
         .await
         .unwrap();
     node_said_own(dir.path());
@@ -1567,7 +1579,7 @@ async fn audio_is_found_after_the_data_directory_moved() {
     assert!(std::path::Path::new(&local).starts_with(&new), "{local}");
 
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -1601,7 +1613,7 @@ async fn six_imports_at_once_all_get_planned() {
     let core = open(dir.path());
     let srv = server(DeviceId::parse(&core.device_id()).unwrap()).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -1727,7 +1739,7 @@ async fn send_to_clipboard_posts_the_text_to_the_active_node() {
         let _ = nurvoice_net::server::serve_tcp(l, handler).await;
     });
 
-    core.clone().pair(ticket(port, None), vec![]).await.unwrap();
+    core.clone().pair_own(ticket(port, None), vec![]).await.unwrap();
     assert!(matches!(
         core.clone().send_to_clipboard("  \n".into()).await,
         Err(MobileError::InvalidInput { .. })
@@ -1749,7 +1761,7 @@ async fn send_to_clipboard_posts_the_text_to_the_active_node() {
     let other = tempfile::tempdir().unwrap();
     let core = open(other.path());
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     match core.clone().send_to_clipboard("x".into()).await {
@@ -1903,7 +1915,7 @@ async fn a_refused_token_stops_the_uploads_until_a_route_works_again() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server(phone).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -1947,7 +1959,7 @@ async fn a_failed_upload_is_planned_for_its_retry_time() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server(phone).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -2003,7 +2015,7 @@ async fn the_result_poll_follows_an_upload_answered_after_suspend() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server_with(phone, Arc::new(Slow)).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -2044,7 +2056,7 @@ async fn a_sync_on_cellular_keeps_the_audio_when_wifi_only() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server(phone).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     let rec = core
@@ -2084,7 +2096,7 @@ async fn cancelling_an_item_cancels_its_job_on_the_node() {
     let phone = DeviceId::parse(&core.device_id()).unwrap();
     let srv = server_with(phone, Arc::new(Slow)).await;
     core.clone()
-        .pair(ticket(srv.port, None), vec![])
+        .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
     core.clone().connect(vec![]).await.unwrap();
@@ -2488,7 +2500,7 @@ mod cloud {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         drop(l);
-        core.clone().pair(ticket(port, Some(own.public())), vec![]).await.unwrap();
+        core.clone().pair_own(ticket(port, Some(own.public())), vec![]).await.unwrap();
         node_said_own(dir.path());
         let _ = queued(&core, inbox.path());
         let plan = core.next_transfers(wifi(), vec![], 4).unwrap();

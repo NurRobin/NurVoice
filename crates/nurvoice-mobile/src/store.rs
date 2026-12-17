@@ -126,6 +126,15 @@ const MIGRATIONS: &[&str] = &[
     // A node that is not known as own is no place for a job while the cloud
     // is off; the next contact fills it in.
     "ALTER TABLE m_nodes ADD COLUMN own INTEGER;",
+    // `own` is now only what the user chose (1 mine, 0 someone else's, NULL
+    // not asked yet); what the node said of itself moves to `claims_own` and
+    // stays a suggestion. Pairings from before keep their value as the
+    // choice: it came from the redeem answer of the user's own code (1) or
+    // from a tester or review node saying it is not theirs (0). `enabled`
+    // is the switch of a foreign machine (off until the user turns it on).
+    "ALTER TABLE m_nodes ADD COLUMN claims_own INTEGER;
+     UPDATE m_nodes SET claims_own = own;
+     ALTER TABLE m_nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -304,6 +313,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (false, None, "failed".into()));
+    }
+
+    #[test]
+    fn pairings_from_before_keep_their_value_as_the_choice_and_as_the_claim() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let last = MIGRATIONS.len() - 1;
+        for step in &MIGRATIONS[..last] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute("INSERT INTO m_meta VALUES ('schema', ?1)", [last.to_string()]).unwrap();
+        // a pairing with the user's own code (the node took the phone as own), a tester
+        // or review ticket (the node says it is not), and one that never answered
+        for (device, own) in [("mine", Some(1)), ("tester", Some(0)), ("silent", None)] {
+            db.execute(
+                "INSERT INTO m_nodes (device, ticket, paired_ms, own) VALUES (?1, 't', 0, ?2)",
+                rusqlite::params![device, own],
+            )
+            .unwrap();
+        }
+        migrate(&mut db).unwrap();
+        let rows: Vec<(String, Option<i64>, Option<i64>, i64)> = db
+            .prepare("SELECT device, own, claims_own, enabled FROM m_nodes ORDER BY device")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("mine".into(), Some(1), Some(1), 0),
+                ("silent".into(), None, None, 0),
+                ("tester".into(), Some(0), Some(0), 0),
+            ]
+        );
     }
 
     #[test]

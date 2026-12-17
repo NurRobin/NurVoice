@@ -2,10 +2,11 @@
 //!
 //! The phone submits, so it decides, per job, with the shared rating in
 //! [`nurvoice_proto::placement`]: every paired own node and, when the switch
-//! is on and a grant is valid, the cloud. A node counts as own only when it
-//! said so (pairing answer, `/health`); answering the device list proves
-//! nothing. A node of someone else (tester, app review) or one not known
-//! yet sits behind the cloud switch like the cloud. What it needs:
+//! is on and a grant is valid, the cloud. A node counts as own only when the
+//! user said so when pairing; what it says of itself, or answering the
+//! device list, proves nothing. A machine of someone else (tester, app
+//! review) is a place like the cloud: only while its own row is on. One
+//! the user was not asked about yet is none. What it needs:
 //!
 //! - the speed of each node: its `/health` (`speeds`), asked only when a
 //!   job is waiting to be placed ([`NurVoiceCore::place_jobs`]), never in
@@ -256,26 +257,28 @@ pub(crate) struct NodeRow {
     pub name: String,
     pub roles: Roles,
     pub bridge: bool,
-    /// The user's own node: the node said so when it was paired (redeem answer)
-    /// or at its `/health`. Answering the device list does not make one. Not
-    /// known yet counts as not.
+    /// The user's own PC: the user said so when pairing it. What the node
+    /// says of itself, or answering the device list, does not make one; not
+    /// asked yet counts as not.
     pub own: bool,
+    /// The switch of a machine that is not the user's own.
+    pub enabled: bool,
 }
 
 impl NurVoiceCore {
     /// The paired nodes that can compute (or route to one).
     pub(crate) fn compute_nodes_in(r: &Replica<SqliteStore>) -> Vec<NodeRow> {
         let db = conn(r);
-        let Ok(mut st) = db.prepare("SELECT device, ticket, own FROM m_nodes ORDER BY paired_ms") else {
+        let Ok(mut st) = db.prepare("SELECT device, ticket, own, enabled FROM m_nodes ORDER BY paired_ms") else {
             return Vec::new();
         };
-        let rows: Vec<(String, String, Option<bool>)> = st
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        let rows: Vec<(String, String, Option<bool>, bool)> = st
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default();
         let list = crate::devices::list_in(r);
         rows.into_iter()
-            .filter_map(|(device, ticket, own)| {
+            .filter_map(|(device, ticket, own, enabled)| {
                 // a removed device is no place for a job any more
                 if DeviceId::parse(&device).is_ok_and(|d| list.get(&d).is_some() && list.live(&d).is_none()) {
                     return None;
@@ -283,6 +286,7 @@ impl NurVoiceCore {
                 let t = crate::pairing::parse_stored(&ticket).ok()?;
                 (t.roles.contains(Roles::COMPUTE) || t.roles.contains(Roles::ROUTER)).then(|| NodeRow {
                     own: own == Some(true),
+                    enabled,
                     device,
                     name: t.name.clone(),
                     roles: t.roles,
@@ -312,8 +316,8 @@ impl NurVoiceCore {
         let stats = stats_in(r);
         let mut out = Vec::new();
         for n in Self::compute_nodes_in(r) {
-            // someone else's node is behind the cloud switch like the cloud
-            if !n.own && !cloud {
+            // someone else's machine is no place like the cloud: only while its own row is on
+            if !n.own && !n.enabled {
                 continue;
             }
             let stat = stats.nodes.get(&n.device).cloned().unwrap_or_default();
@@ -548,7 +552,7 @@ impl NurVoiceCore {
                 // what the node says of this phone's token: kept, so the next
                 // choice knows whose machine it is
                 if let Some(own) = health.own
-                    && let Err(e) = conn(&r).execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", params![device, own])
+                    && let Err(e) = conn(&r).execute("UPDATE m_nodes SET claims_own = ?2 WHERE device = ?1", params![device, own])
                 {
                     log::warn!("placement: {device}: {e}");
                 }
@@ -575,9 +579,10 @@ impl NurVoiceCore {
         }
     }
 
-    /// Asks one node once whose it is (`own` of its `/health`) and keeps only
-    /// that. Right after pairing with a token ticket; best effort: a node
-    /// that does not answer stays not known as own.
+    /// Asks one node once whose it says it is (`own` of its `/health`) and
+    /// keeps that as `claims_own`, the suggestion for the user's choice;
+    /// never as the choice. Right after pairing with a token ticket; best
+    /// effort.
     pub(crate) async fn learn_own(&self, device: String, lan: Vec<LanService>) {
         let ticket = {
             let r = self.lock();
@@ -594,7 +599,7 @@ impl NurVoiceCore {
             a.json::<Health>()
         };
         if let Ok(Ok(Health { own: Some(own), .. })) = tokio::time::timeout(PROBE_TIMEOUT, asked).await
-            && let Err(e) = conn(&self.lock()).execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", params![device, own])
+            && let Err(e) = conn(&self.lock()).execute("UPDATE m_nodes SET claims_own = ?2 WHERE device = ?1", params![device, own])
         {
             log::warn!("placement: {device}: {e}");
         }
@@ -609,6 +614,8 @@ impl NurVoiceCore {
             let stats = stats_in(&r);
             Self::compute_nodes_in(&r)
                 .into_iter()
+                // someone else's machine with its row off is not even asked
+                .filter(|n| n.own || n.enabled)
                 .filter(|n| {
                     let st = stats.nodes.get(&n.device);
                     let fresh = st.is_some_and(|s| now.saturating_sub(s.health_ms) < HEALTH_FRESH_MS);

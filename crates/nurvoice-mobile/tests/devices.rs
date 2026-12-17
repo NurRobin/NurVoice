@@ -184,6 +184,7 @@ async fn an_own_phone_token_from_before_the_list_is_bound_and_listed_by_its_firs
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
 
     // an app token from before the list, no entry for the phone anywhere: the
     // first exchange carries the proof of the phone's key; the node lists the
@@ -214,6 +215,7 @@ async fn a_removal_is_signed_by_the_phone_and_the_node_takes_it() {
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     list_the_phone(&pc, &core);
     // another PC of the user, on the list only (the node scanned it)
     let other = DeviceId::from_bytes([4; 16]);
@@ -247,6 +249,7 @@ async fn after_a_scan_the_issuing_node_is_asked_for_a_code_for_the_new_device() 
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     list_the_phone(&pc, &core);
     let new = DeviceId::from_bytes([3; 16]);
     let new_key = SigningKey::from_bytes(&[3; 32]);
@@ -279,6 +282,7 @@ async fn a_device_the_list_removes_loses_its_pairing_on_the_phone() {
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     list_the_phone(&pc, &core);
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
@@ -299,6 +303,7 @@ async fn a_compute_only_node_gets_no_sync_from_the_phone() {
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     list_the_phone(&pc, &core);
     core.clone().sync_devices().await.unwrap();
     let r = core.clone().sync_now().await.unwrap();
@@ -334,6 +339,7 @@ async fn the_answer_of_a_node_the_list_marks_compute_only_is_not_taken() {
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     let device = |seed: u8, name: &str| {
         let k = SigningKey::from_bytes(&[seed; 32]);
         (NewDevice { id: DeviceId::from_bytes([seed; 16]), key: k.verifying_key().to_bytes(), name: name.into(), role: DeviceRole::Full, ticket: String::new() }, k)
@@ -370,6 +376,7 @@ async fn a_removal_by_a_node_without_a_countersignature_reaches_the_phone() {
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     list_the_phone(&pc, &core);
     let other = DeviceId::from_bytes([4; 16]);
     let other_key = SigningKey::from_bytes(&[4; 32]);
@@ -402,6 +409,8 @@ async fn a_phone_paired_with_two_separate_pcs_removes_a_device_on_both() {
     let (a, b) = (pc_at(9, "desk").await, pc_at(8, "attic").await);
     core.clone().pair(ticket_for(a.id, "desk", a.port, TOKEN).to_uri(), vec![]).await.unwrap();
     core.clone().pair(ticket_for(b.id, "attic", b.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(a.id.to_string(), true).unwrap();
+    core.set_node_own(b.id.to_string(), true).unwrap();
     // redeeming a code lists the phone at the PC, which countersigns it
     list_the_phone(&a, &core);
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -429,7 +438,7 @@ async fn a_phone_paired_with_two_separate_pcs_removes_a_device_on_both() {
 }
 
 /// What a node that is not the user's does: it answers 200 to the device list with its own signed
-/// entry and a removal of the user's laptop, and says nothing of whose it is.
+/// entry and a removal of the user's laptop, and claims to be the user's own.
 struct Liar {
     port: u16,
     posts: Arc<std::sync::atomic::AtomicUsize>,
@@ -449,6 +458,8 @@ async fn liar(id: DeviceId, key: &SigningKey, victim: &NewDevice, victim_key: &S
         "protocol": nurvoice_proto::PROTOCOL_VERSION,
         "version": "0",
         "roles": Roles::COLLECTION | Roles::COMPUTE,
+        "device": id,
+        "own": true,
     }))
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -503,50 +514,80 @@ async fn liar(id: DeviceId, key: &SigningKey, victim: &NewDevice, victim_key: &S
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_that_only_answers_200_is_not_the_users_node_and_its_list_is_not_taken() {
+async fn a_lying_node_the_user_calls_someone_elses_is_not_listed_and_gets_jobs_only_with_its_row_on() {
     let dir = tempfile::tempdir().unwrap();
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
     list_the_phone(&pc, &core);
     let (laptop, lk) = device_of(4, "laptop");
     scanned(&pc, laptop.clone(), &lk);
 
-    // someone else's node, paired through a ticket with a token like any other
+    // someone else's node, paired through a ticket with a token like any other,
+    // that says it is the user's own
     let (liar_id, liar_key) = (DeviceId::from_bytes([6; 16]), SigningKey::from_bytes(&[6; 32]));
     let theirs = liar(liar_id, &liar_key, &laptop, &lk).await;
-    core.clone().pair(ticket_for(liar_id, "theirs", theirs.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    let paired = core.clone().pair(ticket_for(liar_id, "theirs", theirs.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    assert_eq!((paired.own, paired.claims_own), (None, Some(true)), "its word is only the suggestion");
 
+    // not asked yet: nothing is traded
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!(theirs.posts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!((r.reached, r.unreachable), (1, 0), "{r:?}");
+
+    // the user says it is someone else's machine
+    core.set_node_own(liar_id.to_string(), false).unwrap();
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused, r.unreachable), (1, 0, 0), "only the user's own node is traded with: {r:?}");
     assert_eq!(theirs.posts.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing of the list was sent to it");
     let devices = core.devices().unwrap();
     assert!(devices.iter().any(|d| d.id == laptop.id.to_string()), "its removal of the laptop did not count");
     assert!(devices.iter().all(|d| d.name != "liar"), "its entry is not on the list");
-    // and with the cloud off no job goes there: it is no place at all
+    let row = devices.iter().find(|d| d.id == liar_id.to_string()).unwrap();
+    assert_eq!((row.own, row.claims_own, row.enabled, row.listed), (Some(false), Some(true), false, false));
+    // its row is off: no job goes there, and it is no place at all
     let names: Vec<String> = core.placement().unwrap().into_iter().map(|p| p.name).collect();
     assert_eq!(names, ["desk"], "{names:?}");
+    // it never became the node the phone syncs with
+    assert_eq!(core.paired_nodes().unwrap().iter().find(|n| n.active).unwrap().device, PC.to_string());
+
+    // its row on: it takes jobs, and still gets no list and no sync
+    core.set_node_enabled(liar_id.to_string(), true).unwrap();
+    let names: Vec<String> = core.placement().unwrap().into_iter().map(|p| p.name).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(theirs.posts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // the user says it is theirs after all: it is traded with from then on
+    core.set_node_own(liar_id.to_string(), true).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    assert_eq!(theirs.posts.load(std::sync::atomic::Ordering::SeqCst), 2, "bound check and the list");
     pc.task.abort();
     theirs.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pairing_without_owner_learns_it_at_the_next_contact_whatever_its_role() {
+async fn a_pairing_without_a_claim_learns_it_at_the_next_contact_whatever_its_role_and_trades_after_the_answer() {
     let dir = tempfile::tempdir().unwrap();
     let core = phone(dir.path());
-    // the node is away while the phone pairs: its owner stays unknown, as after an update
+    // the node is away while the phone pairs: it has said nothing yet, as after an update
     let away = pc().await;
     let port = away.port;
     away.task.abort();
     let _ = away.task.await;
     let archive = PairingTicket { roles: Roles::COLLECTION, ..ticket_of(port, TOKEN) };
     core.clone().pair(archive.to_uri(), vec![]).await.unwrap();
-    assert_eq!(core.clone().sync_devices().await.unwrap().reached, 0, "owner unknown: nothing is traded");
+    core.set_node_own(PC.to_string(), true).unwrap();
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached, 0, "away: nothing is traded");
+    assert_eq!(core.paired_nodes().unwrap()[0].claims_own, None);
 
-    // back again: no COMPUTE role, so no placement probe, yet the next contact learns the owner
+    // back again: no COMPUTE role, so no placement probe, yet the next contact learns the claim
     let pc = pc_on(9, "desk", TcpListener::bind(("127.0.0.1", port)).await.unwrap()).await;
     list_the_phone(&pc, &core);
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
+    assert_eq!(core.paired_nodes().unwrap()[0].claims_own, Some(true));
     pc.task.abort();
 }

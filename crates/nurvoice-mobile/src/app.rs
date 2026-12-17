@@ -209,6 +209,17 @@ impl NurVoiceCore {
             .unwrap_or_default()
     }
 
+    /// The ownership columns of a paired node (all empty for an unknown one).
+    pub(crate) fn flags_in(r: &Replica<SqliteStore>, device: &str) -> pairing::Flags {
+        conn(r)
+            .query_row(
+                "SELECT own, claims_own, enabled FROM m_nodes WHERE device = ?1",
+                [device],
+                |row| Ok(pairing::Flags { own: row.get(0)?, claims_own: row.get(1)?, enabled: row.get(2)? }),
+            )
+            .unwrap_or_default()
+    }
+
     /// The active node's ticket as `m_nodes` keeps it: without the token.
     pub(crate) fn stored_ticket_in(
         r: &Replica<SqliteStore>,
@@ -662,17 +673,22 @@ impl NurVoiceCore {
     /// a token keeps that), then stores the node and makes it active.
     async fn pair_inner(&self, code: &str, lan: &[LanService]) -> Result<PairedNode, MobileError> {
         let mut t = pairing::parse(code).map_err(invalid)?;
-        let mut own = None;
+        let mut claim = None;
         if let Some(c) = t.pairing_code.take() {
-            (t.token, own) = self.redeem_code(&t, &c, lan).await?;
+            (t.token, claim) = self.redeem_code(&t, &c, lan).await?;
         }
-        let node = self.store_pairing(&t, own)?;
-        if own.is_none() {
+        self.store_pairing(&t, claim)?;
+        if claim.is_none() {
             // a token that came with the ticket does not say whose node this is:
             // ask once, now that the node is there
             self.learn_own(t.device.to_string(), lan.to_vec()).await;
         }
-        Ok(node)
+        // the answer carries what the node claims; whose machine it is, is
+        // for the user to say ([`NurVoiceCore::set_node_own`])
+        self.paired_nodes()?
+            .into_iter()
+            .find(|n| n.device == t.device.to_string())
+            .ok_or_else(|| invalid("the pairing was not kept"))
     }
 
     /// The app's bridge reply key; an error while the secret store cannot
@@ -687,9 +703,10 @@ impl NurVoiceCore {
 
     /// Keeps a paired node: the ticket without its token in `m_nodes`, the
     /// token in the secret store; the node becomes the active one.
-    /// `own`: what the node said when the code was redeemed (a token that came
-    /// with the ticket says nothing; the first `/health` does).
-    pub(crate) fn store_pairing(&self, t: &PairingTicket, own: Option<bool>) -> Result<PairedNode, MobileError> {
+    /// `claim`: what the node said of itself when the code was redeemed (a
+    /// token that came with the ticket says nothing; the first `/health`
+    /// does). It is a suggestion only: whose node it is, is the user's choice.
+    pub(crate) fn store_pairing(&self, t: &PairingTicket, claim: Option<bool>) -> Result<PairedNode, MobileError> {
         let now = now_ms();
         let r = self.lock();
         // A code for a device that is paired already may renew its token and
@@ -717,10 +734,10 @@ impl NurVoiceCore {
             .insert(t.device.to_string(), t.token.clone());
         let db = conn(&r);
         db.execute(
-            "INSERT INTO m_nodes (device, ticket, paired_ms, own) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO m_nodes (device, ticket, paired_ms, claims_own) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(device) DO UPDATE SET ticket = excluded.ticket,
-                 paired_ms = excluded.paired_ms, own = coalesce(excluded.own, own)",
-            params![t.device.to_string(), pairing::stored_form(t), now as i64, own],
+                 paired_ms = excluded.paired_ms, claims_own = coalesce(excluded.claims_own, claims_own)",
+            params![t.device.to_string(), pairing::stored_form(t), now as i64, claim],
         )
         .map_err(storage)?;
         // a node that only computes has no archive to sync with: it does not
@@ -732,11 +749,12 @@ impl NurVoiceCore {
         if !keeps {
             store::kv_set(db, KV_ACTIVE, Some(&t.device.to_string())).map_err(storage)?;
         }
+        let flags = Self::flags_in(&r, &t.device.to_string());
         drop(r);
         if !keeps {
             self.forget_route();
         }
-        Ok(pairing::view(t, now, !keeps))
+        Ok(pairing::view(t, now, !keeps, flags))
     }
 
     /// The home network addresses of the active node that worked before in
@@ -964,7 +982,7 @@ impl NurVoiceCore {
 
     /// Another node is active now (paired, chosen, unpaired): nothing of
     /// the old one's way may be used.
-    fn forget_route(&self) {
+    pub(crate) fn forget_route(&self) {
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.others.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.last_direct.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -980,6 +998,15 @@ impl NurVoiceCore {
     }
 
     async fn sync_inner(&self) -> Result<SyncReport, MobileError> {
+        // someone else's machine (or one not asked about yet) has no archive
+        // to sync with; it is not even contacted for it
+        let foreign_active = {
+            let r = self.lock();
+            Self::stored_ticket_in(&r)?.is_some_and(|(t, _)| !crate::devices::is_own_node(&r, &t.device.to_string()))
+        };
+        if foreign_active {
+            return Ok(SyncReport::default());
+        }
         let link = self.current_link().await?;
         let mut device = self.lock().device();
         // a node that only computes has no archive: nothing to sync with
@@ -1256,7 +1283,7 @@ impl From<&UploadRules> for RulesJson {
 #[uniffi::export]
 pub fn preview_pairing(code: String) -> Result<PairedNode, MobileError> {
     let t = pairing::parse(&code).map_err(invalid)?;
-    Ok(pairing::view(&t, 0, false))
+    Ok(pairing::view(&t, 0, false, pairing::Flags::default()))
 }
 
 #[uniffi::export]
@@ -1380,7 +1407,7 @@ impl NurVoiceCore {
         let db = conn(&r);
         let active = store::kv_get(db, KV_ACTIVE).map_err(storage)?;
         let mut st = db
-            .prepare("SELECT device, ticket, paired_ms FROM m_nodes ORDER BY paired_ms")
+            .prepare("SELECT device, ticket, paired_ms, own, claims_own, enabled FROM m_nodes ORDER BY paired_ms")
             .map_err(storage)?;
         let rows = st
             .query_map([], |r| {
@@ -1388,17 +1415,19 @@ impl NurVoiceCore {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    pairing::Flags { own: r.get(3)?, claims_own: r.get(4)?, enabled: r.get(5)? },
                 ))
             })
             .map_err(storage)?;
         let mut out = Vec::new();
         for row in rows {
-            let (device, ticket, at) = row.map_err(storage)?;
+            let (device, ticket, at, flags) = row.map_err(storage)?;
             if let Ok(t) = pairing::parse_stored(&ticket) {
                 out.push(pairing::view(
                     &t,
                     at as u64,
                     active.as_deref() == Some(&device),
+                    flags,
                 ));
             }
         }
@@ -1407,6 +1436,9 @@ impl NurVoiceCore {
 
     pub fn set_active_node(&self, device: String) -> Result<(), MobileError> {
         let r = self.lock();
+        if !crate::devices::is_own_node(&r, &device) {
+            return Err(invalid("only a PC of the user's own syncs"));
+        }
         let n: i64 = conn(&r)
             .query_row(
                 "SELECT count(*) FROM m_nodes WHERE device = ?1",
@@ -1437,8 +1469,9 @@ impl NurVoiceCore {
             .map_err(storage)?;
         if store::kv_get(db, KV_ACTIVE).map_err(storage)?.as_deref() == Some(&device) {
             let rest: Vec<(String, String)> = {
+                // only an own PC takes the place: someone else's machine never syncs
                 let mut st = db
-                    .prepare("SELECT device, ticket FROM m_nodes ORDER BY paired_ms DESC")
+                    .prepare("SELECT device, ticket FROM m_nodes WHERE own = 1 ORDER BY paired_ms DESC")
                     .map_err(storage)?;
                 st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(storage)?

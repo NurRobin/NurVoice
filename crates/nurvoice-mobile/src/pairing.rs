@@ -25,7 +25,7 @@ pub fn roles_of(r: Roles) -> Vec<Role> {
 }
 
 /// The ticket as the app shows it.
-pub fn view(t: &PairingTicket, paired_ms: u64, active: bool) -> PairedNode {
+pub fn view(t: &PairingTicket, paired_ms: u64, active: bool, flags: Flags) -> PairedNode {
     PairedNode {
         device: t.device.to_string(),
         name: t.name.clone(),
@@ -42,7 +42,18 @@ pub fn view(t: &PairingTicket, paired_ms: u64, active: bool) -> PairedNode {
         connect_url: t.connect_url.clone(),
         paired_ms,
         active,
+        own: flags.own,
+        claims_own: flags.claims_own,
+        enabled: flags.enabled,
     }
+}
+
+/// The ownership columns of a paired node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Flags {
+    pub own: Option<bool>,
+    pub claims_own: Option<bool>,
+    pub enabled: bool,
 }
 
 /// Parses a scanned code and checks that the node can be reached in some
@@ -130,7 +141,7 @@ mod tests {
         let t = ticket();
         let parsed = parse(&format!("  {}\n", t.to_uri())).unwrap();
         assert_eq!(parsed, t);
-        let v = view(&parsed, 5, true);
+        let v = view(&parsed, 5, true, Flags::default());
         assert_eq!(v.roles, vec![Role::Collection, Role::Compute]);
         assert_eq!(v.tls_sha256.as_deref(), Some(&"01".repeat(32)[..]));
         assert!(v.bridge && v.active);
