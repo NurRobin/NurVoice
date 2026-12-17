@@ -47,3 +47,19 @@ struct ZuordnungsBlatt: View {
         }
     }
 }
+
+/// Shows the sheet once at the start, not over the pairing sheet or the lock.
+struct ZuordnungsFrage: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    private var offen: Bool {
+        model.showOwnership && !model.showPairing && model.pendingPairingCode == nil && !model.lock.isLocked
+    }
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: Binding(get: { offen }, set: { model.showOwnership = $0 })) {
+            ZuordnungsBlatt()
+                .presentationDetents([.medium, .large])
+        }
+    }
+}
