@@ -380,13 +380,11 @@ impl NurVoiceCore {
         }
     }
 
-    /// Whether an item runs at the cloud: placed there, or from before
-    /// placement existed and marked so.
+    /// Whether an item runs at the cloud: it was placed there. The shown
+    /// `origin` is only a name; a machine of someone else may be called the
+    /// same, so it decides nothing.
     pub(crate) fn item_at_cloud(r: &Replica<SqliteStore>, it: &QueueItem) -> bool {
-        match Self::item_node(r, it.id) {
-            Some(n) => n == CLOUD_NODE,
-            None => it.origin.as_deref() == Some(CLOUD_ORIGIN),
-        }
+        Self::item_node(r, it.id).as_deref() == Some(CLOUD_NODE)
     }
 
     /// The audio seconds of an item: its recording's length, else its size.
@@ -440,9 +438,7 @@ impl NurVoiceCore {
     /// is left out for a while and the item is free for the next candidate.
     /// With the same job id, except after a try over the bridge.
     pub(crate) fn note_node_down(&self, r: &Replica<SqliteStore>, it: &mut QueueItem) {
-        let Some(node) = Self::item_node(r, it.id).or_else(|| {
-            (it.origin.as_deref() == Some(CLOUD_ORIGIN)).then(|| CLOUD_NODE.to_string())
-        }) else {
+        let Some(node) = Self::item_node(r, it.id) else {
             return;
         };
         let now = now_ms();

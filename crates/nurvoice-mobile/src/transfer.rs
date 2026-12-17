@@ -521,7 +521,6 @@ impl NurVoiceCore {
         Ok(match Self::item_node(r, it.id) {
             Some(n) if n == crate::place::CLOUD_NODE => ItemTarget::Cloud,
             Some(n) => self.ticket_for_in(r, &n)?.map_or(ItemTarget::None, ItemTarget::Node),
-            None if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) => ItemTarget::Cloud,
             None if needs_upload(it.stage) => ItemTarget::None,
             None => self.active_ticket_in(r)?.map_or(ItemTarget::None, ItemTarget::Node),
         })
@@ -593,7 +592,7 @@ impl NurVoiceCore {
         };
         let cfg = self.config();
         let device = r.device().to_string();
-        let is_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN);
+        let is_cloud = Self::item_at_cloud(r, it);
         let f = Self::files_in(r, it.id)?;
         if awaiting_result(it.stage) {
             return Ok(match it.via {
@@ -912,7 +911,7 @@ impl NurVoiceCore {
         // the cloud node does not honour the grant: not a failed job. Only
         // the node's own refusal counts (its fixed `param`), not any 401/403
         // a job may end with.
-        let is_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN);
+        let is_cloud = Self::item_at_cloud(r, it);
         if is_cloud
             && job.state == nurvoice_proto::api::JobState::Failed
             && let Some(e) = &job.error
@@ -1026,7 +1025,7 @@ impl NurVoiceCore {
                 it.job
             )));
         }
-        let node_key = if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) {
+        let node_key = if Self::item_at_cloud(r, it) {
             Self::cloud_bridge_key_in(r)
                 .ok_or_else(|| crypto("the cloud target is not set".into()))?
         } else {
@@ -1324,9 +1323,11 @@ impl NurVoiceCore {
         conditions: NetworkConditions,
     ) -> Result<Vec<QueueItem>, MobileError> {
         *self.conditions.lock().unwrap_or_else(|e| e.into_inner()) = Some(conditions.clone());
-        let paired = self.active_ticket().is_ok();
         let route_block = *self.last_block.lock().unwrap_or_else(|e| e.into_inner());
         let r = self.lock();
+        // a place of the user's: an own PC, or a foreign machine switched on.
+        // A node not answered for yet is none; the cloud reasons apply.
+        let paired = Self::has_own_place(&r);
         Self::settle_from_archive(&r)?;
         let rules = Self::rules_in(&r);
         let items: Vec<QueueItem> = {
@@ -2097,7 +2098,7 @@ impl NurVoiceCore {
                         // nothing there yet: a cloud job may be waiting for
                         // a new day, which its node says in a second
                         // object; else wait again
-                        let at_the_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN)
+                        let at_the_cloud = Self::item_at_cloud(&r, &it)
                             && awaiting_result(it.stage)
                             && it.retry_at_ms.is_none_or(|t| t <= now_ms());
                         match (at_the_cloud, self.config().connect_url) {
@@ -2121,7 +2122,7 @@ impl NurVoiceCore {
                         // none: the result is what is awaited
                         out.follow_up.extend(self.follow_poll(&r, &it, None)?);
                     }
-                    ("bup", false, 409) if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) => {
+                    ("bup", false, 409) if Self::item_at_cloud(&r, &it) => {
                         // The cloud mailbox never reuses a name: this job's own
                         // upload is there (or was taken already), so a new job
                         // id would run and bill it twice. Wait for the result.
@@ -2151,9 +2152,7 @@ impl NurVoiceCore {
                         it.attempts += 1;
                         it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
                     }
-                    ("bup", false, s)
-                        if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) =>
-                    {
+                    ("bup", false, s) if Self::item_at_cloud(&r, &it) => {
                         if needs_upload(it.stage) {
                             it.stage = QueueStage::Recorded;
                         }

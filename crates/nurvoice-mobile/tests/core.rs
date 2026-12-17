@@ -291,7 +291,8 @@ async fn background_transfers_bring_the_transcript() {
         .pair_own(ticket(srv.port, None), vec![])
         .await
         .unwrap();
-    assert!(paired.active && paired.roles.contains(&Role::Collection));
+    assert!(paired.roles.contains(&Role::Collection));
+    assert!(core.paired_nodes().unwrap()[0].active, "the answer 'my pc' makes it the active node");
     let route = core.clone().connect(vec![]).await.unwrap();
     assert_eq!(route.path, PathKind::Url);
     assert_eq!(route.node_name, "desk");
@@ -1397,6 +1398,8 @@ fn the_token_lives_in_the_secret_store_and_goes_with_unpair() {
         "no token in the database"
     );
     assert_eq!(core.paired_nodes().unwrap()[0].device, desk().to_string());
+    assert!(not_paired(&core), "not active until the user says it is their PC");
+    core.set_node_own(desk().to_string(), true).unwrap();
     assert!(!not_paired(&core));
     core.unpair(desk().to_string()).unwrap();
     assert_eq!(secrets.get(token_key()).unwrap(), None);
@@ -1460,6 +1463,7 @@ fn opening_moves_the_token_and_the_iroh_key_of_earlier_versions_into_the_store()
     assert_eq!(secrets.get(IROH_KEY.into()).unwrap(), Some(vec![5u8; 32]));
     assert!(!key_file.exists(), "the key file is gone");
     assert_eq!(stored_ticket(dir.path()).token, "");
+    core.set_node_own(desk().to_string(), true).unwrap();
     assert!(!not_paired(&core));
     assert_eq!(secrets.keys(), [IROH_KEY.to_string(), token_key()]);
     // the bridge reply key comes into the store when it is first needed

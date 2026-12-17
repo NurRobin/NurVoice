@@ -69,6 +69,20 @@ pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
     is_own_node(r, &id.to_string()) && (list.get(&id).is_none() || list.role_of(&id) == Some(DeviceRole::Full))
 }
 
+/// Whether the phone may talk to `node` about the device list: a paired
+/// node only when the user said it is their own PC; a device that is on the
+/// list and not paired has no word of the user against it.
+pub(crate) fn may_address(r: &Replica<SqliteStore>, node: &str) -> bool {
+    let row = conn(r)
+        .query_row("SELECT own FROM m_nodes WHERE device = ?1", [node], |row| row.get::<_, Option<bool>>(0))
+        .optional();
+    match row {
+        Ok(None) => true,
+        Ok(Some(own)) => own == Some(true),
+        Err(_) => false,
+    }
+}
+
 /// Whether the user said the node is their own PC. Nothing else makes it one.
 pub(crate) fn is_own_node(r: &Replica<SqliteStore>, node: &str) -> bool {
     conn(r)
@@ -154,6 +168,9 @@ struct PhoneHop<'a>(&'a NurVoiceCore);
 
 impl Hop for PhoneHop<'_> {
     async fn post(&self, device: DeviceId, path: &'static str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String> {
+        if !may_address(&self.0.lock(), &device.to_string()) {
+            return Err("not a device of the user".into());
+        }
         let link = self.0.link_to(&device.to_string()).await.map_err(|e| e.to_string())?;
         let me = self.0.lock().device();
         let a = link
@@ -414,9 +431,8 @@ impl NurVoiceCore {
                 .query_row("SELECT device FROM m_nodes WHERE own = 1 ORDER BY paired_ms DESC LIMIT 1", [], |row| row.get(0))
                 .optional()
                 .map_err(storage)?;
-            if let Some(next) = next {
-                store::kv_set(db, "active_node", Some(&next)).map_err(storage)?;
-            }
+            // without an own PC left nothing is active
+            store::kv_set(db, "active_node", next.as_deref()).map_err(storage)?;
         }
         let enabled: bool = Self::flags_in(&r, device).enabled;
         if !enabled {
@@ -428,7 +444,18 @@ impl NurVoiceCore {
         Ok(())
     }
 
-    fn paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
+    /// Whether an own PC is paired, or a foreign machine whose switch is on.
+    pub(crate) fn has_own_place(r: &Replica<SqliteStore>) -> bool {
+        conn(r)
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM m_nodes WHERE own = 1 OR (own = 0 AND enabled = 1))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
         let db = conn(r);
         let Ok(mut st) = db.prepare("SELECT device FROM m_nodes ORDER BY paired_ms") else {
             return Vec::new();
@@ -464,7 +491,7 @@ impl NurVoiceCore {
         let r = self.lock();
         let list = list_in(&r);
         let me = r.device();
-        let active = store::kv_get(conn(&r), "active_node").map_err(storage)?;
+        let active = Self::active_device_in(&r);
         let mut out: Vec<DeviceInfo> = Vec::new();
         for n in Self::paired_devices(&r) {
             let Some((t, _)) = Self::stored_ticket_for(&r, &n)? else { continue };
@@ -534,11 +561,13 @@ impl NurVoiceCore {
             }
         }
         if own {
-            // the newest own PC with an archive takes over the sync when the
-            // one that does it now is someone else's machine
+            // an own PC takes the sync when none does, or when the one that
+            // does has no archive and this one has
             let r = self.lock();
-            let active = store::kv_get(conn(&r), "active_node").map_err(storage)?;
-            if !active.as_deref().is_some_and(|a| Self::is_own_node(&r, a)) {
+            let t = Self::stored_ticket_for(&r, &device)?;
+            if let Some((t, _)) = t
+                && Self::takes_active_place(&r, &t)?
+            {
                 store::kv_set(conn(&r), "active_node", Some(&device)).map_err(storage)?;
                 drop(r);
                 self.forget_route();
@@ -604,7 +633,16 @@ impl NurVoiceCore {
                 let report = connect_new(&PhoneHop(&this), &list, new, me).await;
                 IntroduceReport {
                     linked: report.linked.iter().map(|(a, _)| name_of(*a)).collect(),
-                    failed: report.failed.iter().map(|(a, _, _)| name_of(*a)).collect(),
+                    // a machine the user said is not theirs is left alone, not failed
+                    failed: {
+                        let r = this.lock();
+                        report
+                            .failed
+                            .iter()
+                            .filter(|(a, _, _)| may_address(&r, &a.to_string()))
+                            .map(|(a, _, _)| name_of(*a))
+                            .collect()
+                    },
                 }
             })
             .await
@@ -801,7 +839,8 @@ mod tests {
         let core = core_in(dir.path());
         let node = NODE.to_string();
         core.store_pairing(&review_ticket(), None).unwrap();
-        assert!(core.paired_nodes().unwrap()[0].active, "a new pairing is active until the user answers");
+        assert!(!core.paired_nodes().unwrap()[0].active, "a new pairing is not active until the user says it is theirs");
+        assert!(matches!(core.active_ticket(), Err(MobileError::NotPaired)));
         // the node's entry is on the list the phone holds
         let key = SigningKey::from_bytes(&[9; 32]);
         let mut list = DeviceList::new();
@@ -817,6 +856,7 @@ mod tests {
         assert!(!row.listed, "someone else's machine is not listed, whatever the list says");
         assert_eq!((row.own, row.enabled), (Some(false), false));
         assert!(core.set_active_node(node.clone()).is_err(), "it never takes the sync");
+        assert!(core.paired_nodes().unwrap().iter().all(|n| !n.active), "nobody is active without an own PC");
         // it is a place only with its row on
         assert!(core.placement().unwrap().is_empty());
         core.set_node_enabled(node, true).unwrap();
@@ -833,10 +873,125 @@ mod tests {
         mine.name = "desk".into();
         core.store_pairing(&mine, None).unwrap();
         core.set_node_own(other.to_string(), true).unwrap();
-        // a foreign node is paired later and takes the active place until it is answered
+        // a node paired later does not take the place, answered or not
         core.store_pairing(&review_ticket(), None).unwrap();
-        assert_eq!(core.paired_nodes().unwrap().iter().find(|n| n.active).unwrap().device, NODE.to_string());
+        assert_eq!(core.paired_nodes().unwrap().iter().find(|n| n.active).unwrap().device, other.to_string());
         core.set_node_own(NODE.to_string(), false).unwrap();
         assert_eq!(core.paired_nodes().unwrap().iter().find(|n| n.active).unwrap().device, other.to_string());
+        // the active one turns foreign: nothing is active, no own PC is left
+        core.set_node_own(other.to_string(), false).unwrap();
+        assert!(core.paired_nodes().unwrap().iter().all(|n| !n.active));
+        assert!(matches!(core.active_ticket(), Err(MobileError::NotPaired)));
+        // the first own PC takes the place
+        core.set_node_own(NODE.to_string(), true).unwrap();
+        assert_eq!(core.paired_nodes().unwrap().iter().find(|n| n.active).unwrap().device, NODE.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_not_answered_for_is_not_active_even_when_it_was_kept_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        core.store_pairing(&review_ticket(), None).unwrap();
+        // what an upgrade leaves: the active key points at a node with no answer
+        store::kv_set(conn(&core.lock()), "active_node", Some(&NODE.to_string())).unwrap();
+        assert!(core.paired_nodes().unwrap().iter().all(|n| !n.active));
+        assert!(matches!(core.active_ticket(), Err(MobileError::NotPaired)));
+        assert!(!core.is_active(NODE));
+        assert!(matches!(core.clone().send_to_clipboard("x".into()).await, Err(MobileError::NotPaired)));
+        assert!(matches!(core.clone().set_push_handle(Some("h".into()), None).await, Err(MobileError::NotPaired)));
+        assert!(matches!(
+            core.clone().fetch_audio("0".repeat(64), dir.path().to_string_lossy().into_owned(), None).await,
+            Err(_)
+        ));
+        // sync has nothing to do and no error
+        assert_eq!(core.clone().sync_now().await.unwrap().rounds, 0);
+        core.set_node_own(NODE.to_string(), true).unwrap();
+        assert!(core.active_ticket().is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_own_pc_with_an_archive_takes_the_place_of_one_that_only_computes() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let other = DeviceId::from_bytes([7; 16]);
+        let mut compute = review_ticket();
+        compute.device = other;
+        compute.roles = Roles::COMPUTE;
+        core.store_pairing(&compute, None).unwrap();
+        core.set_node_own(other.to_string(), true).unwrap();
+        assert!(core.is_active(other));
+        core.store_pairing(&review_ticket(), None).unwrap();
+        core.set_node_own(NODE.to_string(), true).unwrap();
+        assert!(core.is_active(NODE), "it has the archive");
+        // and one that computes only does not take it back
+        let third = DeviceId::from_bytes([6; 16]);
+        let mut t = compute.clone();
+        t.device = third;
+        core.store_pairing(&t, None).unwrap();
+        core.set_node_own(third.to_string(), true).unwrap();
+        assert!(core.is_active(NODE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_the_user_said_is_not_theirs_is_never_addressed_for_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let node = NODE.to_string();
+        core.store_pairing(&review_ticket(), None).unwrap();
+        assert!(!may_address(&core.lock(), &node), "not answered for yet");
+        core.set_node_own(node.clone(), false).unwrap();
+        assert!(!may_address(&core.lock(), &node));
+        let hop = PhoneHop(&core);
+        assert!(hop.post(NODE, DEVICES, Vec::new()).await.is_err());
+        core.set_node_own(node.clone(), true).unwrap();
+        assert!(may_address(&core.lock(), &node));
+        // a device that is on the list and not paired is not held against
+        assert!(may_address(&core.lock(), &DeviceId::from_bytes([1; 16]).to_string()));
+    }
+
+    fn queued(core: &Arc<NurVoiceCore>, dir: &std::path::Path) -> crate::QueueItem {
+        use crate::{RecordingKind, TrackRole};
+        let rec = core.create_recording(RecordingKind::Memo, 1_000, 1_000, None).unwrap();
+        let f = dir.join("a.m4a");
+        std::fs::write(&f, "hello").unwrap();
+        core.add_audio(rec.clone(), f.to_string_lossy().into_owned(), "audio/mp4".into(), TrackRole::Mic, 0).unwrap();
+        core.enqueue_transcription(rec, false, None).unwrap()[0].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_foreign_machine_called_cloud_is_not_the_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let mut t = review_ticket();
+        t.name = "cloud".into();
+        core.store_pairing(&t, None).unwrap();
+        core.set_node_own(NODE.to_string(), false).unwrap();
+        core.set_node_enabled(NODE.to_string(), true).unwrap();
+        let mut it = queued(&core, dir.path());
+        let r = core.lock();
+        // placed on the machine, which shows under its name
+        NurVoiceCore::set_item_node(&r, it.id, Some(&NODE.to_string()));
+        it.origin = Some(core.place_name(&r, &NODE.to_string()));
+        assert_eq!(it.origin.as_deref(), Some("cloud"));
+        assert!(!NurVoiceCore::item_at_cloud(&r, &it));
+        assert!(matches!(core.item_target(&r, &it).unwrap(), crate::transfer::ItemTarget::Node(_)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_jobs_say_why_while_no_own_pc_or_switched_on_machine_is_there() {
+        use crate::{BlockReason, NetworkConditions, NetworkKind};
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        core.store_pairing(&review_ticket(), None).unwrap();
+        queued(&core, dir.path());
+        let wifi = || NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+        // not answered for: the cloud's reason, the cloud being off
+        assert_eq!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::NotPaired));
+        // someone else's machine with its row off is no place either
+        core.set_node_own(NODE.to_string(), false).unwrap();
+        assert_eq!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::NotPaired));
+        // its row on: the job waits for its route, not for a pairing
+        core.set_node_enabled(NODE.to_string(), true).unwrap();
+        assert_ne!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::NotPaired));
     }
 }
