@@ -96,6 +96,25 @@ pub struct CloudTicket {
     object: String,
     /// The ledger nonce of the record this request created; none for a retry.
     nonce: Option<String>,
+    /// What the record is made of, to write it anew if it is gone by the
+    /// time the bridge has stored the upload.
+    bucket: BucketId,
+    ip_tag: String,
+    size: u64,
+}
+
+/// How long an upload of the largest allowed object may run in the bridge:
+/// grace period, time at the minimum rate, one idle period. Without a
+/// minimum rate nothing bounds it but the record's lifetime.
+fn pending_secs(b: &crate::config::BridgeConfig, bucket_bytes: u64, ttl_s: i64) -> i64 {
+    if b.min_upload_bytes_per_second == 0 {
+        return ttl_s;
+    }
+    let s = b
+        .upload_grace_secs
+        .saturating_add(bucket_bytes / b.min_upload_bytes_per_second)
+        .saturating_add(crate::bridge::UPLOAD_IDLE.as_secs());
+    i64::try_from(s).unwrap_or(i64::MAX)
 }
 
 fn fail(code: ErrorCode, msg: &str) -> Failure {
@@ -186,6 +205,7 @@ impl Gate {
             cfg.limits.max_tracked,
         )?;
         gate.ledger_ttl_s = i64::try_from(cfg.bridge.ttl_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+        gate.cloud_limits.pending_s = pending_secs(&cfg.bridge, g.cloud_bucket_max_bytes, gate.ledger_ttl_s);
         Ok(gate)
     }
 
@@ -226,6 +246,7 @@ impl Gate {
                 ip_bytes: g.cloud_max_bytes_per_ip,
                 min_charge: CLOUD_MIN_CHARGE,
                 ttl_s: 72 * 3600,
+                pending_s: 900,
             },
             ledger_ttl_s: 72 * 3600,
             new_buckets: RateLimiter::new(
@@ -490,13 +511,20 @@ impl Gate {
         let full = |msg: &str, retry: u32| {
             Failure(nurvoice_proto::api::ApiError::new(ErrorCode::RateLimited, msg).with_retry(retry))
         };
+        let ticket = |nonce| CloudTicket {
+            object: object.to_string(),
+            nonce,
+            bucket: bucket.clone(),
+            ip_tag: tag.clone(),
+            size,
+        };
         match self
             .store
             .cloud_reserve(&bucket, &tag, object, size, &limits, now)
             .map_err(Failure::from)?
         {
-            CloudReserve::Reserved(nonce) => Ok(CloudTicket { object: object.to_string(), nonce: Some(nonce) }),
-            CloudReserve::Known => Ok(CloudTicket { object: object.to_string(), nonce: None }),
+            CloudReserve::Reserved(nonce) => Ok(ticket(Some(nonce))),
+            CloudReserve::Known => Ok(ticket(None)),
             CloudReserve::Pending => Err(full("this upload is still arriving; try again shortly", 30)),
             CloudReserve::Conflict => Err(fail(ErrorCode::Conflict, "this object name is taken")),
             CloudReserve::TooLarge => Err(fail(
@@ -528,10 +556,13 @@ impl Gate {
         }
     }
 
-    /// The bridge stored the upload: its record is finished.
+    /// The bridge stored the upload: its record is finished (and written
+    /// anew if another request replaced and released it meanwhile). A retry
+    /// of a known object changes nothing.
     pub fn cloud_put_stored(&self, ticket: CloudTicket) {
-        if let Some(nonce) = &ticket.nonce
-            && let Err(e) = self.store.cloud_commit(&ticket.object, nonce)
+        if ticket.nonce.is_some()
+            && let Err(e) =
+                self.store.cloud_commit(&ticket.bucket, &ticket.ip_tag, &ticket.object, ticket.size, now_s())
         {
             tracing::warn!("cloud ledger: {e:#}");
         }

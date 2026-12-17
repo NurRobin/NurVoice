@@ -400,7 +400,9 @@ mod bridge_routes {
             if r.is_ok() {
                 gate.cloud_put_stored(ticket);
             } else {
-                gate.cloud_put_failed(ticket, bridge_of(&s).holds(&mailbox, &object));
+                bridge_of(&s).while_holding(&mailbox, &object, |holds| {
+                    gate.cloud_put_failed(ticket, holds);
+                });
             }
         }
         r

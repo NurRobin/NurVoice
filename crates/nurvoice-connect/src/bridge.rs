@@ -39,7 +39,7 @@ use crate::limit::IpKey;
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const TMP_PREFIX: &str = ".tmp-";
 /// An upload that sends nothing for this long is dropped.
-const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+pub(crate) const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// The gateway's X25519 key in the store directory: mailbox owners compute
 /// their access proof against it.
 const KEY_FILE: &str = "gateway.key";
@@ -687,6 +687,13 @@ impl Bridge {
     /// Whether an object is stored under this name.
     pub fn holds(&self, mailbox: &str, object: &str) -> bool {
         Self::check_names(mailbox, Some(object)).is_ok() && self.dir.join(mailbox).join(object).exists()
+    }
+
+    /// Runs `f` with whether an object is stored under this name, while no
+    /// upload can land: the answer holds until `f` returns.
+    pub fn while_holding<R>(&self, mailbox: &str, object: &str, f: impl FnOnce(bool) -> R) -> R {
+        let _files = self.files();
+        f(self.holds(mailbox, object))
     }
 
     fn too_large(&self) -> Failure {

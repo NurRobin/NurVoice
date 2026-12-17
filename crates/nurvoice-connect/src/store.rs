@@ -17,9 +17,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// A gate key unused for this long is forgotten (its owner attests again).
 pub const GATE_KEY_IDLE_MS: i64 = 90 * 86_400_000;
 
-/// How long a record whose upload never reported back blocks its name.
-const PENDING_MAX_S: i64 = 900;
-
 /// Characters of a handle: 128 random bits in base32.
 pub const HANDLE_LEN: usize = 26;
 
@@ -76,6 +73,9 @@ pub struct CloudLimits {
     pub min_charge: u64,
     /// Records older than this are dropped (the bridge deletes by then).
     pub ttl_s: i64,
+    /// How long a record whose upload never reported back blocks its name;
+    /// at least as long as the longest upload the bridge lets run.
+    pub pending_s: i64,
 }
 
 pub struct GateKeyRow {
@@ -523,7 +523,8 @@ impl Store {
         let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        tx.execute("DELETE FROM cloud_puts WHERE at <= ?1", params![now_s - l.ttl_s])?;
+        // the bridge keeps an object while its age is not above the TTL
+        tx.execute("DELETE FROM cloud_puts WHERE at < ?1", params![now_s - l.ttl_s])?;
         if size > l.bucket_bytes {
             return Ok(CloudReserve::TooLarge);
         }
@@ -548,7 +549,7 @@ impl Store {
             if done == 1 {
                 return Ok(CloudReserve::Known);
             }
-            if now_s - at < PENDING_MAX_S {
+            if now_s - at < l.pending_s {
                 return Ok(CloudReserve::Pending);
             }
             // an upload that never reported back (a crash) does not hold the name
@@ -592,14 +593,31 @@ impl Store {
         Ok(())
     }
 
-    /// The upload is stored: the record is finished and a retry is `Known`.
-    /// Only for the request that holds the record's nonce.
-    pub fn cloud_commit(&self, object: &str, nonce: &str) -> anyhow::Result<()> {
+    /// The bridge stored the object: its record is finished and counts from
+    /// now on, like the bridge's own object. Written whatever request holds
+    /// the record, and created from the given data when it is gone (a slow
+    /// upload outlived its pending record), so a stored object is never
+    /// left without its charge.
+    pub fn cloud_commit(
+        &self,
+        bucket: &BucketId,
+        ip: &str,
+        object: &str,
+        size: u64,
+        now_s: i64,
+    ) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE cloud_puts SET done = 1 WHERE object = ?1 AND nonce = ?2 AND nonce != ''",
-            params![object, nonce],
+        let n = conn.execute(
+            "UPDATE cloud_puts SET done = 1, at = ?2 WHERE object = ?1",
+            params![object, now_s],
         )?;
+        if n == 0 {
+            conn.execute(
+                "INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at, nonce, done)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 1)",
+                params![object, bucket.anchor.as_str(), bucket.bucket.as_str(), ip, size as i64, now_s],
+            )?;
+        }
         Ok(())
     }
 
@@ -782,12 +800,12 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
         let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
-        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 2, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 2, ip_bytes: 1000, min_charge: 10, ttl_s: 1000, pending_s: 900 };
         let t = 5000;
-        let CloudReserve::Reserved(n1) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
+        let CloudReserve::Reserved(_) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
             panic!("o1 reserves")
         };
-        s.cloud_commit("o1", &n1).unwrap();
+        s.cloud_commit(&a, "ip1", "o1", 40, t).unwrap();
         // a retry of the same object is no second charge
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
         assert!(matches!(s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
@@ -817,7 +835,7 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
         let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
-        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000, pending_s: 900 };
         let t = 5000;
         let CloudReserve::Reserved(n) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
             panic!("o1 reserves")
@@ -832,9 +850,7 @@ mod tests {
         s.cloud_release("o1", "").unwrap();
         s.cloud_release("o1", "wrong").unwrap();
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
-        s.cloud_commit("o1", "wrong").unwrap();
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
-        s.cloud_commit("o1", &n).unwrap();
+        s.cloud_commit(&a, "ip1", "o1", 40, t).unwrap();
         // finished: a retry is known, from another address too (network change)
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
         assert_eq!(s.cloud_reserve(&a, "ip2", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
@@ -855,7 +871,7 @@ mod tests {
         // "known" while A can still fail and release the record
         let s = Store::open_in_memory().unwrap();
         let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
-        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000, pending_s: 900 };
         let t = 5000;
         let CloudReserve::Reserved(n) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
             panic!("o1 reserves")
@@ -868,7 +884,7 @@ mod tests {
         // an upload that never reported back does not hold the name for ever
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + 10).unwrap(), CloudReserve::Pending);
         assert!(matches!(
-            s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + PENDING_MAX_S).unwrap(),
+            s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + l.pending_s).unwrap(),
             CloudReserve::Reserved(_)
         ));
     }
@@ -877,7 +893,7 @@ mod tests {
     fn reusing_an_object_name_does_not_reset_the_consumption() {
         let s = Store::open_in_memory().unwrap();
         let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
-        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 100, min_charge: 10, ttl_s: 1000 };
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 100, min_charge: 10, ttl_s: 1000, pending_s: 900 };
         let t = 5000;
         assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t).unwrap(), CloudReserve::Reserved(_)));
         s.cloud_gone("o1").unwrap();
@@ -885,7 +901,52 @@ mod tests {
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t).unwrap(), CloudReserve::Conflict);
         assert_eq!(s.cloud_reserve(&a, "ip1", "o2", 60, &l, t).unwrap(), CloudReserve::IpFull);
         // after the TTL the record is gone and the name is free again
-        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t + 1000).unwrap(), CloudReserve::Reserved(_)));
+        // the record lives as long as the bridge keeps an object: age above the TTL
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t + 1000).unwrap(), CloudReserve::Conflict);
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t + 1001).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn a_slow_upload_still_counts_after_another_request_replaced_and_released_its_record() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000, pending_s: 900 };
+        let t = 5000;
+        let CloudReserve::Reserved(n1) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
+            panic!("o1 reserves")
+        };
+        // B replaces the stale pending record and then gives up
+        let CloudReserve::Reserved(n2) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + 900).unwrap() else {
+            panic!("o1 is replaced")
+        };
+        assert_ne!(n1, n2);
+        s.cloud_release("o1", &n2).unwrap();
+        // A finishes: the object is stored and must be charged
+        s.cloud_commit(&a, "ip1", "o1", 40, t + 950).unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + 960).unwrap(), CloudReserve::Known);
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o2", 61, &l, t + 960).unwrap(), CloudReserve::BucketFull);
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o2", 60, &l, t + 960).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn a_commit_with_another_requests_record_still_writes_it_and_sets_the_time() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000, pending_s: 900 };
+        let t = 5000;
+        let CloudReserve::Reserved(_) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
+            panic!("o1 reserves")
+        };
+        // the commit knows no nonce: it finishes the record, and `at` is now
+        s.cloud_commit(&a, "ip1", "o1", 40, t + 800).unwrap();
+        let row: (i64, i64) = s
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT done, at FROM cloud_puts WHERE object = 'o1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(row, (1, t + 800));
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + 1500).unwrap(), CloudReserve::Known);
     }
 
     #[test]
