@@ -24,6 +24,8 @@ struct Tokens {
     revoked: Mutex<Vec<DeviceId>>,
     offered: Mutex<Vec<(String, DeviceId, [u8; 32])>>,
     bound: Mutex<Vec<(String, DeviceId)>>,
+    /// Devices this node holds a bound token of.
+    held: Mutex<Vec<DeviceId>>,
 }
 
 impl Introductions for Tokens {
@@ -38,6 +40,9 @@ impl Introductions for Tokens {
     fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String> {
         self.bound.lock().unwrap().push((client.into(), device));
         Ok(())
+    }
+    fn bound_devices(&self) -> Result<Vec<DeviceId>, String> {
+        Ok(self.held.lock().unwrap().clone())
     }
 }
 
@@ -448,4 +453,43 @@ async fn a_met_entry_removes_nobody_until_this_node_countersigned_it() {
     assert_eq!(l.get(&peer.id).unwrap().admission.map(|a| a.by), Some(pc));
     assert!(l.live(&victim.id).is_none());
     assert_eq!(toks.revoked.lock().unwrap().as_slice(), [victim.id]);
+}
+
+/// A list from before countersignatures: every entry signed by its device, none vouched for.
+fn legacy_rows(seeds: &[u8]) -> Arc<MemoryRows> {
+    use nurvoice_node::DeviceRows;
+    let rows = Arc::new(MemoryRows::default());
+    let mut all = Vec::new();
+    for (i, s) in seeds.iter().enumerate() {
+        let mut l = DeviceList::new();
+        l.announce_self(new_device(*s, DeviceRole::Full), &key(*s), 10 + i as u64).unwrap();
+        all.extend(l.records().cloned());
+    }
+    rows.save(&all).unwrap();
+    rows
+}
+
+#[tokio::test]
+async fn loading_a_legacy_list_countersigns_what_this_node_holds_a_token_of_and_the_removal_spreads() {
+    let toks = Arc::new(Tokens::default());
+    let (b, c) = (new_device(6, DeviceRole::Full), new_device(7, DeviceRole::Full));
+    toks.held.lock().unwrap().extend([b.id, c.id]);
+    let rows = legacy_rows(&[9, 6, 7]);
+    let book = DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(key(9)), rows, toks).unwrap();
+    let pc = DeviceId::from_bytes(PC);
+    let l = book.snapshot();
+    assert_eq!(l.get(&b.id).unwrap().admission.map(|a| a.by), Some(pc));
+    assert_eq!(l.get(&c.id).unwrap().admission.map(|a| a.by), Some(pc));
+    assert!(l.is_member(&pc), "the node that took the others in is the founder");
+    // the old device b removes c; a second replica and a phone-like one take it
+    let mut by_b = l.clone();
+    by_b.remove(c.id, &key(6), b.id, now_ms()).unwrap();
+    for mut replica in [l.clone(), DeviceList::from_records(l.records().cloned())] {
+        assert_eq!(replica.merge_from(Some(b.id), by_b.records().cloned()).removed, [c.id]);
+    }
+    // without the migration the same removal is not taken
+    use nurvoice_node::DeviceRows;
+    let mut old = DeviceList::from_records(legacy_rows(&[9, 6, 7]).load().unwrap());
+    assert!(old.merge_from(Some(b.id), by_b.records().cloned()).rejected >= 1);
+    assert!(old.live(&c.id).is_some());
 }

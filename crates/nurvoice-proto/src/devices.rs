@@ -17,6 +17,11 @@
 //!   unsigned until the device signs it (same key, same `added_at`); an entry
 //!   stored before signatures existed keeps its key the same way. An arriving
 //!   record with another key for a known device is ignored.
+//! - **Founder**: the entry with a valid signature of its own that took
+//!   others in without a countersignature itself (smallest `added_at`, then
+//!   smallest id) counts as a member: nobody took the first device in, and a
+//!   list from before countersignatures has none either. Everyone else needs
+//!   one, and an entry that took nobody in is no founder.
 //! - **Body** (name, role, ticket): last writer wins by `(updated, by)`;
 //!   `updated` is capped at the local clock plus [`FUTURE_SLACK_MS`] when it
 //!   arrives, so no writer can win for good with a time far ahead.
@@ -316,10 +321,10 @@ impl DeviceRecord {
         }
     }
 
-    /// May admit devices and remove them: live, signed by itself and
-    /// countersigned. A device that only introduced itself is none of this
-    /// until a member took it in.
-    pub fn is_member(&self) -> bool {
+    /// Live, signed by itself and countersigned. A device that only
+    /// introduced itself is none of this until a member took it in; the
+    /// founder is the exception, see [`DeviceList::is_member`].
+    fn is_countersigned(&self) -> bool {
         self.is_live() && self.origin_valid() && self.admission.is_some()
     }
 
@@ -506,6 +511,36 @@ impl DeviceList {
         self.live(id).map(|r| r.body.role)
     }
 
+    /// The founder of the list: among the entries with a valid signature of
+    /// their own and no countersignature, the one that took others in (or is
+    /// the only entry), by the smallest `added_at` and then the smallest id, so
+    /// every replica of the same records names the same device. Nobody took
+    /// the first device in, and a list from before countersignatures has none.
+    /// An entry that took nobody in is no founder, whatever date it claims:
+    /// `added_at` is the device's own word.
+    fn founder(&self) -> Option<DeviceId> {
+        let admitters: std::collections::BTreeSet<DeviceId> =
+            self.records.values().filter_map(|r| r.admission.map(|a| a.by)).collect();
+        let entries = self.records.values().filter(|r| !r.is_placeholder()).count();
+        self.records
+            .values()
+            .filter(|r| !r.is_placeholder() && r.origin_valid() && r.admission.is_none())
+            .filter(|r| entries == 1 || admitters.contains(&r.id))
+            .min_by_key(|r| (r.added_at, r.id))
+            .map(|r| r.id)
+    }
+
+    fn member(&self, r: &DeviceRecord) -> bool {
+        r.is_countersigned() || (r.is_live() && r.origin_valid() && self.founder() == Some(r.id))
+    }
+
+    /// May admit devices and remove them: live, signed by itself and
+    /// countersigned, or the founder of the list. A device that only
+    /// introduced itself is none of this until a member took it in.
+    pub fn is_member(&self, id: &DeviceId) -> bool {
+        self.records.get(id).is_some_and(|r| self.member(r))
+    }
+
     fn liveness(&self) -> BTreeMap<DeviceId, bool> {
         self.records.iter().map(|(i, r)| (*i, r.is_live())).collect()
     }
@@ -562,7 +597,7 @@ impl DeviceList {
         }
         // judged against the list as the entries left it, so no removal of this
         // message changes who may bring the others
-        let from_member = sender.filter(|s| self.records.get(s).is_some_and(DeviceRecord::is_member));
+        let from_member = sender.filter(|s| self.is_member(s));
         for rec in &records {
             let Some(t) = rec.tomb else { continue };
             let came = from_member.is_some_and(|s| if s == t.by { t.at.abs_diff(now) <= TOMB_SLACK_MS } else { true });
@@ -605,7 +640,7 @@ impl DeviceList {
         }
         let by = self.records.get(&adm.by)?;
         // a removed member's countersignature is not taken (what is stored stays)
-        Some(by.is_member() && verify_message(&by.key, &admission_message(rec.id, &rec.key, rec.added_at, adm.by), &adm.sig))
+        Some(self.member(by) && verify_message(&by.key, &admission_message(rec.id, &rec.key, rec.added_at, adm.by), &adm.sig))
     }
 
     /// One entry. `from`: `(sender, now)` of a message from another device;
@@ -1569,11 +1604,11 @@ mod tests {
         assert!(r.rejected >= 1 && x.get(&d.id).is_none(), "{r:?}");
         // from d itself its first entry is taken, but nobody took it in
         take(&mut x, &d, &src);
-        assert!(x.get(&d.id).is_some_and(|r| r.admission.is_none() && !r.is_member()));
+        assert!(x.get(&d.id).is_some_and(|r| r.admission.is_none()) && !x.is_member(&d.id));
         // a replica that had d's entry first keeps it when a is removed, and when it comes again
         let mut y = base.clone();
         take(&mut y, &c, &src);
-        assert!(y.get(&d.id).is_some_and(DeviceRecord::is_member));
+        assert!(y.is_member(&d.id));
         take(&mut y, &b, &rb);
         assert!(y.live(&a.id).is_none() && y.live(&d.id).is_some());
         assert!(!take(&mut y, &c, &src).changed);
@@ -1594,7 +1629,7 @@ mod tests {
         fl.announce_self(f.clone(), &fk, 20).unwrap();
         let mut x = base.clone();
         take(&mut x, &f, &fl);
-        assert!(x.live(&f.id).is_some_and(|r| !r.is_member()));
+        assert!(x.live(&f.id).is_some() && !x.is_member(&f.id));
         // f takes e in, and a member passes it on
         let mut fe = fl.clone();
         fe.announce(e.clone(), f.id, &fk, 21).unwrap();
@@ -1607,9 +1642,54 @@ mod tests {
         assert!(x.live(&b.id).is_some());
         // a member countersigns f: now both work
         x.countersign(f.id, a.id, &ak).unwrap();
-        assert!(x.get(&f.id).is_some_and(DeviceRecord::is_member));
+        assert!(x.is_member(&f.id));
         assert!(take(&mut x, &c, &fe).added.contains(&e.id));
         assert_eq!(x.merge_at(Some(f.id), [evil], NOW).removed, [b.id]);
     }
 
+
+    #[test]
+    fn a_founder_without_a_countersignature_removes_a_device_and_the_removal_spreads() {
+        // the founder wrote the list before countersignatures existed
+        let (mut f_list, f, fk) = own(1, 10);
+        let (b, bk) = dev(2, DeviceRole::Full);
+        f_list.announce(b.clone(), f.id, &fk, 20).unwrap();
+        f_list.announce_self(b.clone(), &bk, 21).unwrap();
+        assert!(f_list.get(&f.id).is_some_and(|r| r.admission.is_none()));
+        assert!(f_list.is_member(&f.id) && f_list.is_member(&b.id) && !f_list.is_member(&DeviceId::from_bytes([9; 16])));
+        // a second replica and a phone-like replica hold the same list
+        let mut second = f_list.clone();
+        let mut third = DeviceList::new();
+        take(&mut third, &f, &f_list);
+        assert!(third.is_member(&f.id));
+        // the founder removes b
+        let mut gone = f_list.clone();
+        gone.remove(b.id, &fk, f.id, NOW).unwrap();
+        assert_eq!(take(&mut second, &f, &gone).removed, [b.id]);
+        assert_eq!(take(&mut third, &f, &gone).removed, [b.id]);
+        assert!(second.live(&b.id).is_none() && third.live(&b.id).is_none());
+    }
+
+    #[test]
+    fn the_founder_took_others_in_and_ties_go_to_the_smallest_id() {
+        let (mut l, a, ak) = own(5, 10);
+        let (x, _) = dev(6, DeviceRole::Full);
+        l.announce(x.clone(), a.id, &ak, 11).unwrap();
+        assert_eq!(l.founder(), Some(a.id));
+        // an entry of its own with an early date that took nobody in is no founder
+        let (e, ek) = dev(7, DeviceRole::Full);
+        let mut from_e = DeviceList::new();
+        from_e.announce_self(e.clone(), &ek, 1).unwrap();
+        take(&mut l, &e, &from_e);
+        assert!(l.get(&e.id).is_some_and(|r| r.added_at == 1));
+        assert_eq!(l.founder(), Some(a.id));
+        assert!(!l.is_member(&e.id) && l.is_member(&a.id));
+        // two that took others in at the same time: the smaller id
+        let (mut m, c, ck) = own(3, 10);
+        m.announce(dev(8, DeviceRole::Full).0, c.id, &ck, 11).unwrap();
+        let (mut n, d, dk) = own(4, 10);
+        n.announce(dev(9, DeviceRole::Full).0, d.id, &dk, 11).unwrap();
+        let both = DeviceList::from_records(m.records().chain(n.records()).cloned());
+        assert_eq!(both.founder(), Some(c.id));
+    }
 }

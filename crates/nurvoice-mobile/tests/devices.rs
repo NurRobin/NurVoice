@@ -347,3 +347,28 @@ async fn the_answer_of_a_node_the_list_marks_compute_only_is_not_taken() {
     assert!(devices.iter().all(|d| d.name != "attic"), "what a compute-only node lists is not taken: {devices:?}");
     pc.task.abort();
 }
+
+/// The node wrote its list before countersignatures existed (it has none for itself):
+/// what it removes still reaches the phone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_by_a_node_without_a_countersignature_reaches_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    list_the_phone(&pc, &core);
+    let other = DeviceId::from_bytes([4; 16]);
+    let other_key = SigningKey::from_bytes(&[4; 32]);
+    scanned(
+        &pc,
+        NewDevice { id: other, key: other_key.verifying_key().to_bytes(), name: "garage".into(), role: DeviceRole::Full, ticket: String::new() },
+        &other_key,
+    );
+    assert!(pc.book.snapshot().get(&PC).is_some_and(|r| r.admission.is_none()));
+    core.clone().sync_devices().await.unwrap();
+    assert!(core.devices().unwrap().iter().any(|d| d.name == "garage"));
+    pc.book.remove(other, &pc_key(), now_ms()).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    assert!(core.devices().unwrap().iter().all(|d| d.name != "garage"), "the phone took the removal");
+    pc.task.abort();
+}

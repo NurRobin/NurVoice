@@ -483,6 +483,13 @@ impl nurvoice_node::Introductions for PairedTokens {
         Ok(names.len())
     }
 
+    fn bound_devices(&self) -> Result<Vec<DeviceId>, String> {
+        let db = self.db();
+        let mut st = db.prepare("SELECT DISTINCT device FROM paired_clients WHERE device IS NOT NULL").map_err(|e| e.to_string())?;
+        let ids = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        Ok(ids.filter_map(|d| d.ok().and_then(|d| DeviceId::parse(&d).ok())).collect())
+    }
+
     fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String> {
         self.db()
             .execute(

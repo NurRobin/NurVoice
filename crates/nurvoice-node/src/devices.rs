@@ -66,6 +66,12 @@ pub trait Introductions: Send + Sync + 'static {
     /// Binds the token of client `client` to `device` when it has none yet;
     /// a bound token is a desktop ([`PairKind::Desktop`]).
     fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String>;
+
+    /// The devices this node holds a bound token of (every pairing bound to a
+    /// device id).
+    fn bound_devices(&self) -> Result<Vec<DeviceId>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// Who answered a list message of this node: the device this node expects
@@ -132,7 +138,25 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        Ok(Self { me, key, list: Mutex::new(list), rows, tokens })
+        let book = Self { me, key, list: Mutex::new(list), rows, tokens };
+        book.migrate()?;
+        Ok(book)
+    }
+
+    /// A list from before countersignatures has entries nobody vouched for,
+    /// whose removals the others would not take. This node vouches for every
+    /// live, self-signed entry it holds a bound token of, and signs its own
+    /// start if that is missing.
+    fn migrate(&self) -> Result<(), String> {
+        let bound = self.tokens.bound_devices()?;
+        let mut l = self.lock();
+        for d in bound.into_iter().filter(|d| *d != self.me) {
+            let open = l.live(&d).is_some_and(|r| r.origin_valid() && r.admission.is_none());
+            if open && let Ok(report) = l.countersign(d, self.me, &self.key) {
+                self.settle(&l, &report).map_err(|e| e.message)?;
+            }
+        }
+        self.sign_own_start(&mut l).map_err(|e| e.message)
     }
 
     pub fn device(&self) -> DeviceId {

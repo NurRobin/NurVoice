@@ -274,12 +274,17 @@ impl NurVoiceCore {
                 let mut list = list_in(&r);
                 let takes_part = list.get(&node_id).is_none() || list.role_of(&node_id) == Some(DeviceRole::Full);
                 if answer.device == node_id && takes_part {
-                    let mut report = list.merge_from(Some(node_id), answer.records.clone());
-                    // the phone paired with this node, so it takes the node in itself: with
+                    // the phone paired with this node, so it takes the node in itself, before
+                    // and after the merge (the node's entry may only arrive with it): with
                     // that, what the node vouched for (this phone's entry) and signed counts
-                    if let Ok(key) = self.device_signing_key()
-                        && list.countersign(node_id, r.device(), &key).is_ok_and(|c| c.changed)
-                    {
+                    let key = self.device_signing_key().ok();
+                    let vouch = |list: &mut DeviceList| {
+                        key.as_ref()
+                            .is_some_and(|k| list.countersign(node_id, r.device(), k).is_ok_and(|c| c.changed))
+                    };
+                    vouch(&mut list);
+                    let mut report = list.merge_from(Some(node_id), answer.records.clone());
+                    if vouch(&mut list) {
                         let again = list.merge_from(Some(node_id), answer.records);
                         report.removed.extend(again.removed);
                     }
