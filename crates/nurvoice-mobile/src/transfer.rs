@@ -936,6 +936,13 @@ impl NurVoiceCore {
             let started = Timing::load(conn(r), it.id).started_ms();
             Self::learn_cloud(r, &job, started, it.size);
         }
+        // behind a router (or another PC the node placed the job on) the job
+        // names the node that ran it
+        if !is_cloud
+            && let Some(name) = job.node.and_then(|n| self.device_name_of(r, n))
+        {
+            it.origin = Some(name);
+        }
         let stage = apply_job(it, &job);
         it.retry_at_ms = None;
         it.wait_reason = None;

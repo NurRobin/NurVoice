@@ -345,7 +345,11 @@ async fn background_transfers_bring_the_transcript() {
     );
     let after_late_preview = core.recording(rec.clone()).unwrap().unwrap();
     assert_eq!(after_late_preview.transcripts.len(), 2);
-    assert_eq!(after_late_preview.transcript.unwrap().model, "fake-large");
+    let shown = after_late_preview.transcript.unwrap();
+    assert_eq!(shown.model, "fake-large");
+    // every transcript shows where it was made: the PC's name, none for the preview
+    assert_eq!(shown.place.as_deref(), Some("desk"));
+    assert!(after_late_preview.transcripts.iter().filter(|t| t.preview).all(|t| t.place.is_none()));
     // the transcript's uid comes from the job, as on the node
     let job = Uid::parse(&items[0].job).unwrap();
     assert_eq!(

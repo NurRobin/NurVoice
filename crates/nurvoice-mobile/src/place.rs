@@ -610,6 +610,7 @@ impl NurVoiceCore {
                 for id in Self::unplaced(&r) {
                     let Ok(mut it) = Self::item_in(&r, id) else { continue };
                     if this.place_item(&r, &mut it) {
+                        Self::save_item(&r, &it)?;
                         placed += 1;
                     }
                 }
@@ -627,7 +628,7 @@ impl NurVoiceCore {
         let now = now_ms();
         let cloud_on = Self::cloud_enabled_in(&r);
         let cands = self.candidates_in(&r, 0, self.cloud_usable(&r), now);
-        let minute = |c: &Candidate| c.best(60.0, None);
+        let minute = |c: &Candidate| c.best_ignoring_reach(60.0);
         let mut out = Vec::new();
         for n in Self::compute_nodes_in(&r) {
             let Some(c) = cands.iter().find(|c| c.id == n.device) else { continue };
@@ -750,5 +751,51 @@ mod tests {
         assert_eq!(c.path.latency_s, CLOUD_PATH_S);
         assert_eq!(c.speed.samples, 0);
         assert_eq!(c.speed.model_class, ModelClass::WhisperLarge);
+    }
+
+    fn replica() -> Replica<SqliteStore> {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        store::migrate(&mut db).unwrap();
+        Replica::open(SqliteStore::new(db).unwrap()).unwrap()
+    }
+
+    fn done_job(audio_s: f64, created: u64, started: u64, finished: u64) -> nurvoice_proto::api::Job {
+        serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001", "state": "done", "class": "own",
+            "created_ms": created, "started_ms": started, "finished_ms": finished,
+            "result": {"task": "transcribe", "language": "de", "duration": audio_s, "text": "x", "segments": []}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_cloud_learns_its_speed_and_way_from_its_last_job() {
+        let r = replica();
+        // nothing yet: the assumption
+        assert_eq!(stats_in(&r).cloud.speed.rate, CLOUD_RATE);
+        let now = now_ms();
+        // 100 s of audio computed in 2 s (50x), 3 s on the way in all
+        let job = done_job(100.0, now - 2_500, now - 2_000, now);
+        NurVoiceCore::learn_cloud(&r, &job, Some(now - 5_500), 40_000);
+        let c = stats_in(&r).cloud;
+        assert!((c.speed.rate - 50.0).abs() < 0.5, "{}", c.speed.rate);
+        assert_eq!(c.speed.samples, 1);
+        // 5.5 s on the phone, 2.5 s at the node
+        assert!((c.path.latency_s - 3.0).abs() < 0.2, "{}", c.path.latency_s);
+        // a faster run smooths in, it does not replace
+        let job = done_job(100.0, now - 1_100, now - 1_000, now);
+        NurVoiceCore::learn_cloud(&r, &job, Some(now - 4_000), 40_000);
+        let c = stats_in(&r).cloud;
+        assert!(c.speed.rate > 50.0 && c.speed.rate < 100.0, "{}", c.speed.rate);
+        assert_eq!(c.speed.samples, 2);
+    }
+
+    #[test]
+    fn a_failed_job_or_one_without_a_run_teaches_nothing() {
+        let r = replica();
+        let mut job = done_job(100.0, 1, 2, 3);
+        job.result = None;
+        NurVoiceCore::learn_cloud(&r, &job, Some(1), 1);
+        assert_eq!(stats_in(&r).cloud.speed.samples, 0);
     }
 }

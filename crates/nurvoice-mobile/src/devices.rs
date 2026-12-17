@@ -140,6 +140,41 @@ impl Hop for PhoneHop<'_> {
 }
 
 impl NurVoiceCore {
+    /// The name of a device: a paired node's, else the list's.
+    pub(crate) fn device_name_of(&self, r: &Replica<SqliteStore>, id: DeviceId) -> Option<String> {
+        Self::stored_ticket_for(r, &id.to_string())
+            .ok()
+            .flatten()
+            .map(|(t, _)| t.name)
+            .or_else(|| list_in(r).live(&id).map(|rec| rec.body.name.clone()))
+    }
+
+    /// Where a transcript was made. The device that stamped it ran it (a
+    /// PC files its own results); one the phone stamped itself came back
+    /// from the job it sent, whose item knows the place.
+    pub(crate) fn transcript_place(
+        &self,
+        r: &Replica<SqliteStore>,
+        recording: &str,
+        t: &nurvoice_sync::state::Transcript,
+    ) -> Option<String> {
+        if t.model == crate::app::PREVIEW_MODEL {
+            return None;
+        }
+        if t.hlc.device != r.device() {
+            return self.device_name_of(r, t.hlc.device);
+        }
+        conn(r)
+            .query_row(
+                "SELECT origin FROM m_queue WHERE recording = ?1
+                   AND stage IN ('transcribed', 'summarized') AND origin IS NOT NULL
+                 ORDER BY updated_ms DESC LIMIT 1",
+                [recording],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
     fn device_name_in(r: &Replica<SqliteStore>) -> String {
         store::kv_get(conn(r), KV_NAME)
             .ok()

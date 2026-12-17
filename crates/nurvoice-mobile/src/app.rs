@@ -1147,8 +1147,10 @@ impl NurVoiceCore {
         id: Uid,
         t: &nurvoice_sync::state::Transcript,
         s: &RecordingState,
+        place: Option<String>,
     ) -> TranscriptView {
         TranscriptView {
+            place,
             id: id.to_string(),
             model: t.model.clone(),
             preview: t.model == PREVIEW_MODEL,
@@ -1954,10 +1956,10 @@ impl NurVoiceCore {
             note_conflicts: Self::note_versions(&s),
             transcript: s
                 .shown_transcript()
-                .map(|(tid, t)| Self::transcript_view(tid, t, &s)),
+                .map(|(tid, t)| Self::transcript_view(tid, t, &s, self.transcript_place(&r, &id, t))),
             transcripts: transcripts
                 .into_iter()
-                .map(|(tid, t)| Self::transcript_view(*tid, t, &s))
+                .map(|(tid, t)| Self::transcript_view(*tid, t, &s, self.transcript_place(&r, &id, t)))
                 .collect(),
             latest_summary: s.latest_summary().map(|(sid, x)| SummaryView {
                 id: sid.to_string(),

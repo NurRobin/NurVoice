@@ -420,6 +420,9 @@ pub struct TranscriptView {
     pub language: Option<String>,
     pub text: String,
     pub segments: Vec<SegmentView>,
+    /// Where it was made: the name of the device that ran it, or `"cloud"`;
+    /// `None` for the phone's own preview and when it is not known.
+    pub place: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
