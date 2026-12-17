@@ -232,6 +232,12 @@ async fn an_upload_goes_over_the_bridge_and_its_transcript_comes_back() {
         ..ticket
     };
     core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    // the node answered as the user's own when it was last reachable (a token
+    // that came with the ticket says nothing; `/health` does)
+    rusqlite::Connection::open(data.path().join("nurvoice.db"))
+        .unwrap()
+        .execute("UPDATE m_nodes SET own = 1", [])
+        .unwrap();
     assert!(core.clone().connect(vec![]).await.is_err());
 
     let rec = core.create_recording(RecordingKind::Memo, 1_000, 1_000, Some("ios".into())).unwrap();

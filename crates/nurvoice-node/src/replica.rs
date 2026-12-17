@@ -173,15 +173,24 @@ impl BlobStore for MemoryBlobs {
 /// Pieces handed to [`BlobStore::append`] and read by `GET`.
 const CHUNK: usize = 1 << 20;
 
-fn own_only(c: &Caller) -> Result<(), Failure> {
-    if c.own() {
-        Ok(())
-    } else {
-        Err(Failure::new(
+/// Sync and blobs are for the user's own devices, and not for one the
+/// device list marks removed or compute-only (it gets no archive).
+fn own_only(s: &Shared, c: &Caller) -> Result<(), Failure> {
+    if !c.own() {
+        return Err(Failure::new(
             ErrorCode::Forbidden,
             "this token may not sync",
-        ))
+        ));
     }
+    if let (Some(book), Some(client)) = (&s.devices, c.client())
+        && !book.may_sync(client)
+    {
+        return Err(Failure::new(
+            ErrorCode::Forbidden,
+            "this device takes no part in sync",
+        ));
+    }
+    Ok(())
 }
 
 fn device_header(h: &HeaderMap) -> Result<Option<DeviceId>, Failure> {
@@ -224,7 +233,7 @@ pub(crate) async fn post_sync(
     headers: HeaderMap,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<SyncResponse>, Failure> {
-    own_only(&caller)?;
+    own_only(&s, &caller)?;
     crate::auth::local_json(&caller, &headers)?;
     let store = sync_store(&s)?;
     let body = body.map_err(|e| {
@@ -285,7 +294,7 @@ pub(crate) async fn head_blob(
     Auth(caller): Auth,
     Path(hash): Path<String>,
 ) -> Result<Response, Failure> {
-    own_only(&caller)?;
+    own_only(&s, &caller)?;
     let store = blob_store(&s)?;
     let hash = parse_hash(&hash)?;
     let stat = store.stat(&hash).await?;
@@ -315,7 +324,7 @@ pub(crate) async fn put_blob(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Failure> {
-    own_only(&caller)?;
+    own_only(&s, &caller)?;
     let store = blob_store(&s)?;
     let hash = parse_hash(&hash)?;
     let offset = u64_header(&headers, UPLOAD_OFFSET)?.unwrap_or(0);
@@ -410,7 +419,7 @@ pub(crate) async fn get_blob(
     Path(hash): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
-    own_only(&caller)?;
+    own_only(&s, &caller)?;
     let store = Arc::clone(blob_store(&s)?);
     let hash = parse_hash(&hash)?;
     let len = match store.stat(&hash).await? {

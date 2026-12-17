@@ -226,6 +226,9 @@ impl std::error::Error for RedeemError {}
 #[derive(Clone, Debug)]
 pub struct Redeemed {
     pub token: String,
+    /// What the node said of the client: one of the user's own devices or
+    /// not; `None` from a node that does not say.
+    pub own: Option<bool>,
     pub kind: PathKind,
     pub route: Route,
 }
@@ -575,17 +578,57 @@ impl Selector {
         attempt: &str,
         lan: &[Found],
     ) -> Result<Redeemed, RedeemError> {
+        self.redeem_with(target, code, Some(attempt), None, lan).await
+    }
+
+    /// [`Self::redeem_as`] with the proof of the caller's device key: the
+    /// node binds the token to the device and lists it (an ordinary code of
+    /// an own device). A lost answer is recovered by the same attempt.
+    pub async fn redeem_as_proved(
+        &self,
+        target: &NodeTarget,
+        code: &str,
+        attempt: &str,
+        proof: nurvoice_proto::devices::RedeemProof,
+        lan: &[Found],
+    ) -> Result<Redeemed, RedeemError> {
+        self.redeem_with(target, code, Some(attempt), Some(proof), lan).await
+    }
+
+    /// Redeems an introduction code: the device key signs `proof`
+    /// ([`nurvoice_proto::devices::RedeemProof::sign`]), which is what binds
+    /// the code to this device. No repeat after a lost answer: the issuer
+    /// is asked for a new code.
+    pub async fn redeem_proved(
+        &self,
+        target: &NodeTarget,
+        code: &str,
+        proof: nurvoice_proto::devices::RedeemProof,
+        lan: &[Found],
+    ) -> Result<Redeemed, RedeemError> {
+        self.redeem_with(target, code, None, Some(proof), lan).await
+    }
+
+    async fn redeem_with(
+        &self,
+        target: &NodeTarget,
+        code: &str,
+        attempt: Option<&str>,
+        proof: Option<nurvoice_proto::devices::RedeemProof>,
+        lan: &[Found],
+    ) -> Result<Redeemed, RedeemError> {
         let (cands, mut attempts) = self.candidates(target, lan);
         let body = serde_json::to_vec(&RedeemRequest {
             code: code.trim().to_string(),
-            attempt: Some(attempt.to_string()),
+            attempt: attempt.map(str::to_string),
+            proof,
         })
         .map_err(|e| RedeemError::Rejected(e.to_string()))?;
         let mut tried_iroh = false;
         for (kind, route) in cands {
             tried_iroh |= kind == PathKind::Iroh;
             match self.redeem_on(kind, &route, &body).await {
-                Ok(token) => return Ok(Redeemed { token, kind, route }),
+                Ok((token, own)) => return Ok(Redeemed { token, own, kind, route }),
                 Err(NotRedeemed::Rejected(m)) => return Err(RedeemError::Rejected(m)),
                 Err(NotRedeemed::Failed(failure)) => {
                     log::debug!("redeem over {route} failed: {failure:?}");
@@ -611,7 +654,7 @@ impl Selector {
         kind: PathKind,
         route: &Route,
         body: &[u8],
-    ) -> Result<String, NotRedeemed> {
+    ) -> Result<(String, Option<bool>), NotRedeemed> {
         let req = hyper::Request::post(PAIR_REDEEM)
             .header(CONTENT_TYPE, "application/json")
             .body(crate::full(body.to_vec()))
@@ -636,7 +679,7 @@ impl Selector {
 }
 
 /// What the answer to `POST /v1/pair/redeem` means.
-fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<String, NotRedeemed> {
+fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<(String, Option<bool>), NotRedeemed> {
     let message = || {
         serde_json::from_slice::<ErrorBody>(body)
             .map(|b| b.error.message)
@@ -644,7 +687,7 @@ fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<String, NotRedeeme
     };
     match status {
         StatusCode::OK => match serde_json::from_slice::<RedeemAnswer>(body) {
-            Ok(a) if !a.token.is_empty() => Ok(a.token),
+            Ok(a) if !a.token.is_empty() => Ok((a.token, a.own)),
             _ => Err(NotRedeemed::Failed(Failure::Protocol(
                 "not a pairing answer".into(),
             ))),
@@ -776,6 +819,7 @@ mod tests {
             version: "0.1.0".into(),
             roles: Roles::COMPUTE,
             device,
+            own: None,
             former_devices: Vec::new(),
             name: None,
             model: None,
@@ -784,6 +828,7 @@ mod tests {
             running: None,
             dictation_active: false,
             hosts: Vec::new(),
+            speeds: Vec::new(),
         };
         serde_json::to_vec(&h).unwrap()
     }
@@ -927,14 +972,16 @@ mod tests {
     fn redeem_answers_are_classified() {
         let ok = serde_json::to_vec(&RedeemAnswer {
             token: "tok".into(),
+            own: Some(false),
         })
         .unwrap();
         assert_eq!(
             classify_redeem(StatusCode::OK, &ok).ok(),
-            Some("tok".to_string())
+            Some(("tok".to_string(), Some(false)))
         );
         let empty = serde_json::to_vec(&RedeemAnswer {
             token: String::new(),
+            own: None,
         })
         .unwrap();
         assert!(matches!(

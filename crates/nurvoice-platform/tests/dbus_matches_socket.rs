@@ -28,7 +28,7 @@ impl Handler for Fake {
         Ok(match req {
             Request::Ping => Response::Pong(Pong { protocol: VERSION, daemon: "test".into(), pid: 42 }),
             Request::List { limit, .. } => Response::Recordings(json!([{"id": 1, "kind": "memo", "limit": limit}])),
-            Request::TranscribeNow { .. } | Request::Retranscribe { .. } | Request::Shutdown => Response::Done,
+            Request::TranscribeNow { .. } | Request::SetShare { .. } | Request::Retranscribe { .. } | Request::Shutdown => Response::Done,
             Request::Timeline { .. } => Response::Timeline(json!([{"reason":"saved", "at_ms":5}])),
             Request::Transcripts { id } => Response::Transcripts(json!([{"recording": id, "text": "hallo"}])),
             Request::CaptureHotkey { .. } => Response::Hotkey("ctrl+alt+y".into()),

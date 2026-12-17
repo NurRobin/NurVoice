@@ -227,6 +227,9 @@ async fn the_phone_takes_the_home_network_first() {
     assert!(ticket.token.is_empty() && ticket.pairing_code.is_some(), "a one-time code, no token");
     let core = phone(data.path(), &relay_url);
     let paired = core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    for n in core.paired_nodes().unwrap() {
+        core.set_node_own(n.device, true).unwrap();
+    }
     assert_eq!(paired.device, ticket.device.to_string());
     let again = phone(&data.path().join("second"), &relay_url);
     assert!(again.clone().pair(ticket.to_uri(), vec![]).await.is_err(), "the ticket works once");
@@ -362,6 +365,9 @@ async fn the_phone_remembers_the_home_address_per_network() {
     };
     let core = open();
     core.clone().pair(ticket.to_uri(), vec![lan.clone()]).await.unwrap();
+    for n in core.paired_nodes().unwrap() {
+        core.set_node_own(n.device, true).unwrap();
+    }
     let route = core.clone().connect(vec![lan]).await.unwrap();
     assert_eq!(route.path, PathKind::HomeNetwork, "{route:?}");
     drop(core);
@@ -411,6 +417,9 @@ async fn through_relay(relay: &RelayUrl) {
 
     let core = phone(data.path(), relay);
     core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    for n in core.paired_nodes().unwrap() {
+        core.set_node_own(n.device, true).unwrap();
+    }
     let route = core.clone().connect(vec![]).await.unwrap();
     assert_eq!(route.path, PathKind::Iroh, "{route:?}");
     assert_eq!(route.base_url, None, "no URL for background transfers over iroh");

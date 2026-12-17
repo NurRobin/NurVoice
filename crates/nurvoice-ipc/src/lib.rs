@@ -264,6 +264,11 @@ impl Client {
         expect!(self.call(&Request::Transcripts { id })?, Response::Transcripts(v) => v)
     }
 
+    /// Marks a recording local or shared for sync between own devices.
+    pub fn set_share(&mut self, id: i64, mark: Option<nurvoice_base::ipc::ShareMark>) -> Result<()> {
+        expect!(self.call(&Request::SetShare { id, mark })?, Response::Done => ())
+    }
+
     pub fn transcribe_now(&mut self, id: Option<i64>) -> Result<()> {
         expect!(self.call(&Request::TranscribeNow { id })?, Response::Done => ())
     }

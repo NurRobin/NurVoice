@@ -51,6 +51,23 @@ impl DeviceId {
     pub fn new() -> Self {
         Self(uuid::Uuid::new_v4())
     }
+
+    const SHADOW_TAG: &'static [u8; 9] = b"nv-local-";
+
+    /// The origin under which a device stamps the ops of recordings it keeps
+    /// to itself. Its log is never offered to a peer, so it has no gaps to
+    /// explain and nothing of the recording leaves the device.
+    pub fn local_shadow(&self) -> DeviceId {
+        let mut b = [0u8; 16];
+        b[..9].copy_from_slice(Self::SHADOW_TAG);
+        b[9..].copy_from_slice(&self.as_bytes()[..7]);
+        Self::from_bytes(b)
+    }
+
+    /// True for an id made by [`DeviceId::local_shadow`].
+    pub fn is_local_shadow(&self) -> bool {
+        self.as_bytes()[..9] == Self::SHADOW_TAG[..]
+    }
 }
 
 // --- hybrid logical clock ---------------------------------------------------

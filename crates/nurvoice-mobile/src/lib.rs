@@ -18,6 +18,9 @@
 //!   ticket URLs, iroh, through `nurvoice-net` ([`pairing`], [`net`]);
 //! - end-to-end encryption for the NurVoice Connect bridge ([`bridge`]);
 //! - the cloud as a target without pairing: grant, switch, state ([`cloud`]);
+//! - where a job goes: the fastest of the own nodes and the cloud by
+//!   measured speed ([`place`]), and the device list that ties the own
+//!   devices together ([`devices`]);
 //! - Apple's on-device transcript as a version with model `ios-speech`,
 //!   markers, audio retention ("not on this device" is not a delete) and
 //!   the storage overview.
@@ -28,8 +31,10 @@
 pub mod app;
 pub mod bridge;
 pub mod cloud;
+pub mod devices;
 pub mod net;
 pub mod pairing;
+pub mod place;
 pub mod queue;
 pub mod secrets;
 pub mod store;
@@ -40,6 +45,8 @@ pub mod upload;
 
 pub use crate::app::{NurVoiceCore, PREVIEW_MODEL, preview_pairing};
 pub use crate::cloud::*;
+pub use crate::devices::{DeviceInfo, DevicesReport, IntroduceReport, RemoveReport};
+pub use crate::place::{DeviceRoleKind, PlaceCandidate, PlaceKind};
 pub use crate::secrets::{SecretError, SecretStore};
 pub use crate::transfer::{AUDIO_FETCH_LIMIT, FetchProgress};
 pub use crate::types::*;

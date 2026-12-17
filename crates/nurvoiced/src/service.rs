@@ -53,6 +53,8 @@ pub enum Ev {
     /// A new version with these parameters, by another model if given.
     Retranscribe(i64, AsrParams, Option<ChildSpec>),
     JobDone { id: i64, short: bool, result: Result<String, String> },
+    /// The speech model was loaded into memory (by whatever asked for it).
+    ModelLoaded,
     /// A locally imported memo has both audio and a transcript.
     FileKept { id: i64, forced: bool },
     /// The transcript of dictation `id`, whose text went out before it was
@@ -512,6 +514,16 @@ fn typed(text: &str) -> std::borrow::Cow<'_, str> {
     text.chars().filter(|&c| !bad(c)).map(|c| if breaks(c) { '\n' } else { c }).collect::<String>().into()
 }
 
+/// A transcript that another device made, as it is taken in here: its text
+/// and each segment's cleaned by [`typed`], so what a peer sends back reads
+/// as a local text does.
+fn clean_placed(t: &mut nurvoice_base::asr_proto::Transcript) {
+    t.text = typed(&t.text).into_owned();
+    for seg in &mut t.segments {
+        seg.text = typed(&seg.text).into_owned();
+    }
+}
+
 /// Pause between setting the clipboard and the paste keys.
 const PASTE_MARGIN_MS: u64 = 10;
 
@@ -606,6 +618,7 @@ impl Worker {
                     st.asr_model = Some(spec.model_name());
                     st.asr_caps = p.caps();
                     st.asr_error = None;
+                    let _ = self.events.send(Ev::ModelLoaded);
                 }
                 Err(e) => st.asr_error = Some(format!("{e:#}")),
             }
@@ -851,9 +864,16 @@ impl Worker {
             true => self.transcribe_by_voice(&format!("gespräch {id}"), &samples, &spec, params, abort.as_ref())?,
             false => None,
         };
+        let mut placed_model = None;
         let mut raw = match voiced {
             Some(t) => t,
-            None => self.asr_for(&spec)?.transcribe(&samples, params, abort.as_ref())?,
+            None => match self.place(id, &spec, &samples, params, short, abort.as_ref())? {
+                Some((t, m)) => {
+                    placed_model = Some(m).filter(|m| !m.is_empty());
+                    t
+                }
+                None => self.run_local(&spec, &samples, params, abort.as_ref())?,
+            },
         };
         let dropped = drop_unheard(&mut raw, &samples);
         if dropped > 0 {
@@ -872,9 +892,61 @@ impl Worker {
                 thread::sleep(Duration::from_millis(ms));
             }
         }
+        let model = placed_model.unwrap_or(model);
         self.archive.add_transcript(id, &model, params, &raw, &text)?;
         log::info!("transcribed {id} ({:.1} s audio) in {:.2?}", samples.len() as f32 / RATE as f32, raw.elapsed);
         Ok(text)
+    }
+
+    /// A faster device of the user does the job when the placement says so
+    /// ([`crate::place`]): its transcript and the model it ran. `None`: run
+    /// it here. A hotkey dictation goes only when `node.place_dictation` is
+    /// not off (the text comes back, is cleaned by [`typed`] as a local one
+    /// is when pasted, and is typed here), and never audio the share mode
+    /// keeps on this PC. A dictation goes only to a peer whose key the route
+    /// proves and the list has as a full member; see [`crate::place`].
+    fn place(
+        &mut self,
+        id: i64,
+        spec: &ChildSpec,
+        samples: &[f32],
+        params: &AsrParams,
+        short: bool,
+        abort: Option<&AbortSignal>,
+    ) -> Result<Option<(nurvoice_base::asr_proto::Transcript, String)>> {
+        if (short && self.cfg.node.place_dictation == Some(false)) || !self.archive.may_place(id) {
+            return Ok(None);
+        }
+        let Some(placer) = crate::place::installed() else { return Ok(None) };
+        let model = spec.model_name();
+        let job = crate::place::PlaceJob {
+            samples,
+            params,
+            model: &model,
+            short,
+            loaded: self.asr.as_ref().is_some_and(|(s, ..)| s == spec),
+            abort,
+        };
+        Ok(match placer.place(&job)? {
+            crate::place::Placement::Local => None,
+            crate::place::Placement::Remote(mut p) => {
+                log::info!("transcribed on {} in {:.2?}", p.node, p.transcript.elapsed);
+                // text from another device is cleaned like any text that is pasted here
+                clean_placed(&mut p.transcript);
+                Some((p.transcript, p.model))
+            }
+        })
+    }
+
+    /// The transcription on this PC, which also teaches the placement how
+    /// fast it is.
+    fn run_local(&mut self, spec: &ChildSpec, samples: &[f32], params: &AsrParams, abort: Option<&AbortSignal>) -> Result<nurvoice_base::asr_proto::Transcript> {
+        let cold = self.asr.as_ref().is_none_or(|(s, ..)| s != spec);
+        let raw = self.asr_for(spec)?.transcribe(samples, params, abort)?;
+        if let Some(book) = crate::place::local_speeds() {
+            book.record_own(&spec.model_name(), samples.len() as f64 / RATE as f64, raw.elapsed.as_secs_f64(), cold, nurvoice_sync::now_ms());
+        }
+        Ok(raw)
     }
 
     /// One track as segments with its raw text and the time it took: whole,
@@ -1298,6 +1370,8 @@ impl Service {
         let watch = Some(hub.archive_watch());
         let open = || Archive::open(&root).map(|a| a.watched(watch.clone()));
         let archive = open()?;
+        // before anything records: what a new recording does about leaving this device
+        archive.set_share_mode(cfg.node.share.unwrap_or_default());
         archive.remove_partial_tracks();
         let status = hub.status_handle();
         let (jobs_tx, jobs_rx) = channel();
@@ -1742,6 +1816,12 @@ impl Service {
                 self.forced.remove(&id);
                 // counts as a running queued job so the scheduler does not start a second one
                 self.queued_running.get_or_insert(id);
+            }
+            Ev::ModelLoaded => {
+                // the node rates its speed once the model is warm, not only after a job it ran
+                if let Some(n) = &self.node {
+                    n.model_ready();
+                }
             }
             Ev::FileKept { id, forced } => {
                 self.vault_refresh(id);
@@ -2908,6 +2988,88 @@ mod tests {
         let timeline = archive.timeline(row.id).unwrap();
         assert_eq!(timeline.events().last().unwrap().reason, Reason::Failed);
         assert_eq!(archive.row(row.id, true).unwrap().unwrap().status, Status::Failed);
+    }
+
+    /// Counts the jobs the placement was asked about for one model.
+    struct CountingPlacer(&'static str, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::place::Placer for CountingPlacer {
+        fn place(&self, job: &crate::place::PlaceJob<'_>) -> Result<crate::place::Placement> {
+            if job.model == self.0 {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(crate::place::Placement::Local)
+        }
+    }
+
+    #[test]
+    fn the_audio_goes_to_a_peer_only_when_the_share_mode_lets_it_leave_and_a_dictation_only_unless_switched_off() {
+        use crate::config::ShareMode;
+        use nurvoice_base::ipc::ShareMark;
+        let model = "placement-by-share-test";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::place::install(Some(Arc::new(CountingPlacer(model, calls.clone()))), None);
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let status = SharedStatus::default();
+        let hub = Hub::new(status.clone(), Default::default(), Default::default(), None);
+        let (events, _rx) = channel();
+        let mut worker = Worker {
+            active: None, transcribing: false,
+            cfg: Config::default(), archive: archive.another().unwrap(), replacer: Replacer::new(&[]).unwrap(),
+            asr: None, background: false, events, status, hub, long_job: AbortSignal::default(), delivered: false,
+            dictating: Arc::new(AtomicBool::new(false)),
+        };
+        let spec = ChildSpec { model: dir.path().join(format!("{model}.bin")), ..worker.cfg.asr_child() };
+        let asked = |w: &mut Worker, id: i64, short: bool| {
+            let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+            let params = AsrParams::default();
+            assert!(w.place(id, &spec, &[0.1; 320], &params, short, None).unwrap().is_none());
+            calls.load(std::sync::atomic::Ordering::SeqCst) > before
+        };
+        let memo = |mark: Option<ShareMark>| {
+            let r = archive.reserve_recording(Kind::Memo, 1, &[]).unwrap();
+            if mark.is_some() {
+                archive.set_share(r.id, mark).unwrap();
+            }
+            r.id
+        };
+
+        // the mode is not applied yet: nothing leaves
+        let unknown = memo(None);
+        assert!(!asked(&mut worker, unknown, false), "unknown mode");
+        archive.set_share_mode(ShareMode::Blacklist);
+        let (plain, local) = (memo(None), memo(Some(ShareMark::Local)));
+        assert!(asked(&mut worker, plain, false), "blacklist, no mark: it may leave");
+        assert!(!asked(&mut worker, local, false), "marked local");
+        assert!(asked(&mut worker, plain, true), "a hotkey dictation may go as well");
+        assert!(!asked(&mut worker, local, true), "but not one marked local");
+        worker.cfg.node.place_dictation = Some(false);
+        assert!(!asked(&mut worker, plain, true), "node.place_dictation = false keeps dictations here");
+        assert!(asked(&mut worker, plain, false), "and does not touch the other jobs");
+        worker.cfg.node.place_dictation = None;
+        assert!(asked(&mut worker, 9999, false), "no row: the default of the mode");
+        archive.set_share_mode(ShareMode::Whitelist);
+        let (plain, shared) = (memo(None), memo(Some(ShareMark::Shared)));
+        assert!(!asked(&mut worker, plain, false), "whitelist, no mark");
+        assert!(!asked(&mut worker, 9999, false), "whitelist: a dictation without a row stays");
+        assert!(asked(&mut worker, shared, false), "marked shared");
+        assert!(asked(&mut worker, shared, true), "a dictation marked shared goes too");
+        assert!(!asked(&mut worker, plain, true), "and one without the mark does not, under the whitelist");
+        crate::place::install(None, None);
+    }
+
+    #[test]
+    fn the_text_a_peer_sends_back_is_cleaned_like_a_local_one_before_it_is_typed() {
+        use nurvoice_base::asr_proto::{Segment, Transcript};
+        let raw = "ls\u{1b}[201~\nrm -rf x\u{7}\u{202e}\tend\u{2028}ok";
+        let mut t = Transcript { text: raw.into(), segments: vec![Segment::new(0, 1, raw)], elapsed: Duration::from_secs(1) };
+        clean_placed(&mut t);
+        // what a local text keeps (line break, tab) stays; escape, bell, direction marks go
+        let want = "ls[201~\nrm -rf x\tend\nok";
+        assert_eq!(t.text, want);
+        assert_eq!(t.segments[0].text, want);
+        assert_eq!(typed(&t.text), want, "and typing it changes nothing more");
     }
 
     #[test]

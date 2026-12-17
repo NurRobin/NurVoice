@@ -129,6 +129,7 @@ fn run() -> Result<()> {
     };
     let service = service.with_node(node.as_ref().map(|n| n.node().clone()));
     if let Some(n) = &node {
+        n.install_placement();
         hub.watch_net(n.net().clone());
     }
     let fwd = tx.clone();

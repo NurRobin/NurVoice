@@ -26,6 +26,7 @@ pub mod auth;
 pub mod backend;
 pub mod bridge;
 pub mod config;
+pub mod devices;
 pub mod error;
 pub mod cloud;
 pub mod format;
@@ -34,6 +35,7 @@ pub mod push;
 mod queue;
 pub mod replica;
 mod server;
+pub mod speed;
 pub mod usage;
 
 #[cfg(feature = "apns")]
@@ -46,7 +48,7 @@ pub mod replica_sync;
 pub mod tls;
 
 pub use auth::{
-    Caller, ClientInfo, ClientLimits, LocalAccess, Owner, Peer, StaticTokens, TokenStore,
+    Caller, ClientInfo, ClientLimits, LocalAccess, Owner, PairKind, Peer, StaticTokens, TokenStore,
     RequestLine, authenticate, authenticate_request, authenticate_with, restrict_request,
 };
 pub use backend::{
@@ -54,6 +56,7 @@ pub use backend::{
     RecordingForgetter, TranscribeJob, Transcriber,
 };
 pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit, Period};
+pub use devices::{DeviceBook, DeviceRows, Introductions, MemoryRows, ListPeer};
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};
@@ -61,6 +64,7 @@ pub use push::PushBook;
 pub use queue::{QueueStats, Submission};
 pub use replica::{BlobStat, BlobStore, MemoryBlobs, SyncCaller, SyncStore};
 pub use server::{Node, NodeBuilder, StreamListener};
+pub use speed::SpeedBook;
 pub use usage::AudioUsage;
 
 #[cfg(feature = "net")]

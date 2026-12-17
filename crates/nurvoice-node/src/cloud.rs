@@ -351,6 +351,7 @@ impl Cloud {
             id: format!("cloud:{}", g.device_key),
             own: false,
             device: None,
+            kind: crate::auth::PairKind::App,
             push: Vec::new(),
             archive: false,
             register_push: false,

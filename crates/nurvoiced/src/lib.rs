@@ -11,6 +11,7 @@ pub mod ipc;
 pub mod netstate;
 pub mod node;
 pub mod notes;
+pub mod place;
 pub use nurvoice_base::opusfile;
 pub mod replace;
 pub mod service;

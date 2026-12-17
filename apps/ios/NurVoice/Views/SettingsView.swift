@@ -37,7 +37,7 @@ struct SettingsView: View {
                     switch ziel {
                     case .seite(let s): s.ansicht
                     case .geraet(let device):
-                        if let node = model.nodes.first(where: { $0.device == device }) { NodeDetail(node: node) }
+                        if let node = model.allNodes.first(where: { $0.device == device }) { NodeDetail(node: node) }
                     case .konflikte: ConflictsView()
                     }
                 }
@@ -349,22 +349,26 @@ private struct GeraeteSeite: View {
 
     var body: some View {
         EinstellungsSeite(.geraete) {
-            SeitenAbschnitt("pcs", rechts: model.nodes.isEmpty ? nil : "\(model.nodes.count)")
-            ForEach(model.nodes, id: \.device) { node in
-                NavigationLink(value: EinstellungsZiel.geraet(node.device)) {
-                    EZeile(node.name, hinweis: node.active ? String(localized: "active") : nil) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13))
-                            .foregroundStyle(T.faint)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .buttonStyle(.zeile)
+            let sections = DeviceSections(model.devices) { $0.ownership }
+            let eigene = sections.own.count + sections.unasked.count
+            SeitenAbschnitt("pcs", rechts: eigene == 0 ? nil : "\(eigene)")
+            ForEach(sections.own, id: \.id) { device in
+                GeraeteZeile(device: device)
+            }
+            ForEach(sections.unasked, id: \.id) { device in
+                ZuordnungsZeile(device: device)
             }
             Taste(String(localized: "pair pc"), art: model.nodes.isEmpty ? .primary : .normal, symbol: "qrcode") {
                 model.showPairing = true
             }
             .padding(.top, 14)
+
+            if !sections.foreign.isEmpty {
+                SeitenAbschnitt(String(localized: "other machines"))
+                ForEach(sections.foreign, id: \.id) { device in
+                    FremdeZeile(device: device)
+                }
+            }
 
             if model.cloudOffered {
                 SeitenAbschnitt("cloud")
@@ -415,6 +419,130 @@ private struct GeraeteSeite: View {
     }
 }
 
+/// Changes whose machine a paired node is, after a confirmation; the
+/// confirmation names the new answer. Becoming the user's own PC starts the
+/// list exchange (`AppModel.setOwnership`); the other way only leaves the
+/// machine out here, the other devices keep their list.
+private struct ZuordnungAendern: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let device: DeviceInfo
+    @Binding var ziel: Ownership?
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(titel, isPresented: Binding(get: { ziel != nil }, set: { if !$0 { ziel = nil } }),
+                                   titleVisibility: .visible) {
+            if let neu = ziel, OwnershipChange(from: device.ownership, to: neu) != nil {
+                Button(neu == .mine ? String(localized: "my pc") : String(localized: "someone else’s machine")) {
+                    Task { await model.setOwnership(device.id, neu) }
+                }
+            }
+        }
+    }
+
+    private var titel: String {
+        ziel == .mine ? String(localized: "Make \(device.name) my pc?")
+            : String(localized: "Make \(device.name) someone else’s machine?")
+    }
+}
+
+/// A paired PC that was not asked about yet (a pairing from before the
+/// question, or one left unanswered): the two answers right in the row.
+private struct ZuordnungsZeile: View {
+    @Environment(AppModel.self) private var model
+    let device: DeviceInfo
+
+    var body: some View {
+        EZeile(device.name) {
+            HStack(spacing: 14) {
+                Button("my pc") { Task { await model.setOwnership(device.id, .mine) } }
+                    .buttonStyle(.textknopf)
+                Button("someone else’s machine") { Task { await model.setOwnership(device.id, .foreign) } }
+                    .buttonStyle(.textknopf)
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Someone else's machine (a tester's, an app review's): treated like the
+/// cloud. It takes single jobs only while its own switch is on; it is never
+/// on the device list and gets no archive or sync. The (i) says who sees what.
+private struct FremdeZeile: View {
+    @Environment(AppModel.self) private var model
+    let device: DeviceInfo
+    @State private var ziel: Ownership?
+
+    var body: some View {
+        let line = device.line
+        EZeile(line.name, hinweis: line.hint, info: Erklaerung.fremderRechner) {
+            HStack(spacing: 12) {
+                if let number = line.number { Wert(number) }
+                Toggle(isOn: Binding(get: { device.enabled },
+                                     set: { on in Task { await model.setNodeEnabled(device.id, on) } })) { EmptyView() }
+                    .toggleStyle(.schalter)
+                    .fixedSize()
+                    .accessibilityLabel(line.name)
+            }
+        }
+        .opacity(line.dimmed ? 0.6 : 1)
+        .contextMenu {
+            Button { ziel = .mine } label: { Label("my pc", systemImage: "desktopcomputer") }
+            Button(role: .destructive) { model.perform { try $0.unpair(device: device.id) } } label: {
+                Label("unpair", systemImage: "trash")
+            }
+        }
+        .accessibilityAction(named: Text("my pc")) { ziel = .mine }
+        .modifier(ZuordnungAendern(device: device, ziel: $ziel))
+    }
+}
+
+/// A device of the user: its name, the quiet word for a narrow role and
+/// the number measured for it. Dimmed while it cannot take a job. Pushes
+/// the page of a paired PC; the context menu removes the device for all.
+private struct GeraeteZeile: View {
+    @Environment(AppModel.self) private var model
+    let device: DeviceInfo
+    @State private var confirmRemove = false
+    @State private var ziel: Ownership?
+
+    var body: some View {
+        let line = device.line
+        let zeile = EZeile(line.name, hinweis: line.hint ?? (device.active ? String(localized: "active") : nil)) {
+            HStack(spacing: 8) {
+                if let number = line.number { Wert(number) }
+                if device.paired {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(T.faint)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        Group {
+            if device.paired {
+                NavigationLink(value: EinstellungsZiel.geraet(device.id)) { zeile }
+                    .buttonStyle(.zeile)
+            } else {
+                zeile
+            }
+        }
+        .opacity(line.dimmed ? 0.45 : 1)
+        .contextMenu {
+            if device.paired {
+                Button { ziel = .foreign } label: { Label("someone else’s machine", systemImage: "person.crop.circle.badge.questionmark") }
+            }
+            Button(role: .destructive) { confirmRemove = true } label: {
+                Label("remove", systemImage: "trash")
+            }
+        }
+        .accessibilityAction(named: Text("remove")) { confirmRemove = true }
+        .modifier(ZuordnungAendern(device: device, ziel: $ziel))
+        .confirmationDialog("Remove \(device.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { Task { await model.removeDevice(device) } }
+        }
+    }
+}
+
 /// The cloud rows: the switch and the state in a word, under it the
 /// subscription with its price from the store, and the key that deletes
 /// what the server keeps. Off means nothing leaves the own devices. The
@@ -426,12 +554,15 @@ private struct CloudZeile: View {
     var body: some View {
         let line = model.cloudLine
         EZeile("cloud", hinweis: line.word(), info: Erklaerung.cloud(processor: model.cloud.processor)) {
-            Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
-                                 set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
-                .toggleStyle(.schalter)
-                .fixedSize()
-                .disabled(line.kind == .unavailable)
-                .accessibilityLabel("cloud")
+            HStack(spacing: 12) {
+                if let number = model.cloudNumber { Wert(number) }
+                Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
+                                     set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
+                    .toggleStyle(.schalter)
+                    .fixedSize()
+                    .disabled(line.kind == .unavailable)
+                    .accessibilityLabel("cloud")
+            }
         }
         if let t = model.abonnementZeile {
             EZeile(String(localized: "subscription"), hinweis: [t.introText, t.priceText].compactMap { $0 }.joined(separator: " · "),
@@ -462,6 +593,7 @@ struct NodeDetail: View {
     @Environment(\.dismiss) private var dismiss
     let node: PairedNode
     @State private var confirmUnpair = false
+    @State private var confirmRemove = false
 
     var body: some View {
         EinstellungsSeite(kopf: node.active ? String(localized: "\(node.name) · active") : node.name, titel: node.name) {
@@ -496,7 +628,7 @@ struct NodeDetail: View {
             }
 
             SeitenAbschnitt(String(localized: "actions"))
-            if !node.active {
+            if !node.active && node.own == true {
                 EZeile(String(localized: "use as active pc")) {
                     Button("use") {
                         model.perform { try $0.setActiveNode(device: node.device) }
@@ -508,6 +640,18 @@ struct NodeDetail: View {
             EZeile(String(localized: "unpair")) {
                 Button("unpair") { confirmUnpair = true }
                     .buttonStyle(.textknopf(.warnung))
+            }
+            if let device = model.devices.first(where: { $0.id == node.device }) {
+                EZeile(String(localized: "remove")) {
+                    Button("remove") { confirmRemove = true }
+                        .buttonStyle(.textknopf(.warnung))
+                }
+                .confirmationDialog("Remove \(node.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                    Button("Remove", role: .destructive) {
+                        Task { await model.removeDevice(device) }
+                        dismiss()
+                    }
+                }
             }
         }
         .confirmationDialog("Unpair \(node.name)?", isPresented: $confirmUnpair, titleVisibility: .visible) {

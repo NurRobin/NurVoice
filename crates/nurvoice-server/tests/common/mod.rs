@@ -146,6 +146,15 @@ pub struct FakeNode {
 
 impl FakeNode {
     pub async fn start(engine: Arc<Fake>, device_byte: u8) -> Self {
+        Self::start_measured(engine, device_byte, None).await
+    }
+
+    /// A node whose measured rate is `rate` audio seconds per second.
+    pub async fn start_measured(engine: Arc<Fake>, device_byte: u8, rate: Option<f64>) -> Self {
+        let speeds = Arc::new(nurvoice_node::SpeedBook::in_memory());
+        if let Some(rate) = rate {
+            speeds.record_benchmark("fake", rate * 10.0, 10.0, 1);
+        }
         let device = DeviceId::from_bytes([device_byte; 16]);
         let mut cfg = NodeConfig::new(device, engine.name.clone(), Roles::COMPUTE);
         // stands in for a node on the router's own machine as well, which
@@ -156,6 +165,7 @@ impl FakeNode {
                 StaticTokens::new().with(ROUTER_TOKEN, ClientInfo::own("router")),
             ))
             .transcriber(engine.clone())
+            .speeds(speeds)
             .build();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();

@@ -16,10 +16,10 @@
 //! kept. They are checked here, the one way in for HTTP and bridge uploads.
 
 use nurvoice_proto::timeline::Reason;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::FutureExt;
 use nurvoice_proto::api::{
@@ -34,6 +34,7 @@ use crate::backend::{
 };
 use crate::config::{Identity, NodeConfig};
 use crate::notify::Notifier;
+use crate::speed::{BENCH_SECONDS, BENCH_WAV, SpeedBook};
 use crate::usage::{AudioMeter, AudioUsage};
 
 pub(crate) fn now_ms() -> u64 {
@@ -121,6 +122,9 @@ struct State {
     dictations: usize,
     /// The daemon reports a hotkey dictation outside the queue.
     dictation_hold: bool,
+    /// The speed benchmark runs (cancelled for a dictation): no job starts
+    /// meanwhile.
+    bench: Option<CancelToken>,
     seq: u64,
     batch: u64,
     /// Final jobs in the order they ended, for pruning. Without the jobs
@@ -130,9 +134,12 @@ struct State {
 }
 
 /// Numbers for `/health`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QueueStats {
     pub queued: u32,
+    /// Audio seconds waiting or running, estimated from upload sizes
+    /// (a running job counts for what is left of it).
+    pub queued_audio_s: f64,
     pub running: Option<JobClass>,
     pub dictation_active: bool,
 }
@@ -152,6 +159,10 @@ pub(crate) struct Queue {
     notifier: Option<Arc<Notifier>>,
     usage: Arc<AudioUsage>,
     cloud: Option<Arc<crate::cloud::Cloud>>,
+    speeds: Arc<SpeedBook>,
+    /// Run the benchmark once per model that has no rate yet.
+    bench: bool,
+    bench_tried: Mutex<HashSet<String>>,
     rt: tokio::runtime::Handle,
 }
 
@@ -182,6 +193,8 @@ impl Queue {
         notifier: Option<Arc<Notifier>>,
         usage: Arc<AudioUsage>,
         cloud: Option<Arc<crate::cloud::Cloud>>,
+        speeds: Arc<SpeedBook>,
+        bench: bool,
         rt: tokio::runtime::Handle,
     ) -> Self {
         Self {
@@ -199,8 +212,15 @@ impl Queue {
             notifier,
             usage,
             cloud,
+            speeds,
+            bench,
+            bench_tried: Mutex::default(),
             rt,
         }
+    }
+
+    pub(crate) fn speeds(&self) -> &SpeedBook {
+        &self.speeds
     }
 
     pub(crate) fn usage(&self) -> &AudioUsage {
@@ -557,8 +577,23 @@ impl Queue {
 
     pub(crate) fn stats(&self) -> QueueStats {
         let st = self.lock();
+        let queued_audio_s = st
+            .jobs
+            .values()
+            .filter(|e| e.job.class != JobClass::Dictation)
+            .filter_map(|e| {
+                let work = e.work.as_ref()?;
+                let left = match e.job.state {
+                    JobState::Queued => 1.0,
+                    JobState::Running => 1.0 - f64::from(work.progress.get().unwrap_or(0.0)),
+                    _ => return None,
+                };
+                Some(left * self.speeds.estimate_audio_s(work.audio.bytes.len()))
+            })
+            .sum();
         QueueStats {
             queued: st.pending.len() as u32,
+            queued_audio_s,
             running: st
                 .jobs
                 .values()
@@ -712,6 +747,10 @@ impl Queue {
     }
 
     fn preempt(&self, st: &mut State) {
+        // the benchmark always gives way
+        if let Some(b) = &st.bench {
+            b.cancel();
+        }
         let Some(from) = self.preempt_from else {
             return;
         };
@@ -810,7 +849,10 @@ impl Queue {
             while let Some(&(class, seq, id)) = st.pending.first() {
                 let dictation = class == JobClass::Dictation;
                 if !dictation
-                    && (st.dictations > 0 || st.dictation_hold || st.running >= self.concurrency)
+                    && (st.dictations > 0
+                        || st.dictation_hold
+                        || st.bench.is_some()
+                        || st.running >= self.concurrency)
                 {
                     break;
                 }
@@ -846,6 +888,98 @@ impl Queue {
             });
         self.finish(id, &work, &cancel, res);
         self.pump();
+        self.bench_if_due();
+    }
+
+    /// The model is in memory now (it was loaded, or downloaded and loaded),
+    /// whether a job of this queue did it or not: the benchmark is due when
+    /// the node has no rate for it and nothing runs. One call per such event,
+    /// no timer.
+    pub(crate) fn model_ready(self: &Arc<Self>) {
+        self.bench_if_due();
+    }
+
+    /// Once the model of a node without a measured rate is warm and the
+    /// queue is idle, rates it on the built-in clip. At most once per model
+    /// and process; never on a timer: after a job ended, or when the model
+    /// was loaded ([`Self::model_ready`]).
+    fn bench_if_due(self: &Arc<Self>) {
+        if !self.bench {
+            return;
+        }
+        let Some(model) = self.transcriber.status().model else { return };
+        if !model.loaded || !self.speeds.needs_benchmark(&model.name) {
+            return;
+        }
+        if !self
+            .bench_tried
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(model.name.clone())
+        {
+            return;
+        }
+        let cancel = CancelToken::new();
+        {
+            let mut st = self.lock();
+            let idle = st.running == 0
+                && st.pending.is_empty()
+                && st.dictations == 0
+                && !st.dictation_hold
+                && st.bench.is_none();
+            if !idle {
+                // the next job that ends tries again
+                self.bench_tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&model.name);
+                return;
+            }
+            st.bench = Some(cancel.clone());
+        }
+        let q = Arc::clone(self);
+        self.rt.spawn(async move {
+            let done = q.benchmark(&model.name, cancel).await;
+            if !done {
+                // a dictation came in or the engine failed: later again
+                q.bench_tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&model.name);
+            }
+            q.lock().bench = None;
+            q.pump();
+        });
+    }
+
+    /// `true` when it ran through.
+    async fn benchmark(&self, model: &str, cancel: CancelToken) -> bool {
+        let id = JobId::new();
+        let job = TranscribeJob {
+            id,
+            class: JobClass::Foreign,
+            batch: 0,
+            request: TranscriptionRequest { language: Some("en".into()), ..Default::default() },
+            audio: Audio::new(bytes::Bytes::from_static(BENCH_WAV), None, Some("audio/wav".into())),
+            source: None,
+            progress: Progress::for_job(id),
+            client: None,
+            meter: None,
+        };
+        let t0 = Instant::now();
+        let res = AssertUnwindSafe(self.transcriber.transcribe(&job, cancel))
+            .catch_unwind()
+            .await;
+        let compute_s = t0.elapsed().as_secs_f64();
+        match res {
+            Ok(Ok(_)) => {
+                log::info!("speed benchmark {model}: {BENCH_SECONDS:.0} s of audio in {compute_s:.2} s");
+                self.speeds.record_benchmark(model, BENCH_SECONDS, compute_s, now_ms());
+                true
+            }
+            Ok(Err(e)) => {
+                log::info!("speed benchmark {model}: {e}");
+                false
+            }
+            Err(_) => {
+                log::warn!("speed benchmark {model}: the engine panicked");
+                false
+            }
+        }
     }
 
     async fn transcribe(
@@ -853,7 +987,10 @@ impl Queue {
         work: &TranscribeJob,
         cancel: CancelToken,
     ) -> Result<TranscriptionVerbose, ApiError> {
+        let loaded_before = self.transcriber.status().model.map(|m| m.loaded);
+        let started = Instant::now();
         let mut r = self.transcriber.transcribe(work, cancel).await?;
+        self.learn(work, r.duration, started.elapsed().as_secs_f64(), loaded_before);
         r.job_id = Some(work.id);
         if work.request.archive || work.request.recording.is_some() {
             match &self.archive {
@@ -874,6 +1011,16 @@ impl Queue {
             }
         }
         Ok(r)
+    }
+
+    /// Counts the engine's time of one finished job (not the wait, not the
+    /// archive) into the measured speed of the model that did it.
+    fn learn(&self, work: &TranscribeJob, audio_s: f64, compute_s: f64, loaded_before: Option<bool>) {
+        let Some(model) = self.transcriber.status().model else { return };
+        self.speeds.note_size(work.audio.bytes.len(), audio_s);
+        // without a status before the job, assume a warm model
+        let cold = loaded_before == Some(false);
+        self.speeds.record(&model.name, audio_s, compute_s, cold, now_ms());
     }
 
     fn finish(

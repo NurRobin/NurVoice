@@ -108,6 +108,7 @@ struct RootView: View {
                 .interactiveDismissDisabled(model.radioMic.isStreaming)
         }
         .modifier(KaufFragen())
+        .modifier(ZuordnungsFrage())
         .alert("Couldn’t open the archive", isPresented: Binding(
             get: { model.openError != nil },
             set: { if !$0 { model.openError = nil } }

@@ -96,3 +96,20 @@ nurvoice-server --config server.toml tester list
 ```
 
 Run it as the user the server runs as: while the server cannot read `testers.toml` (written by another user, or broken by hand), no tester gets in. `systemctl reload nurvoice-server` (SIGHUP) makes a running server look at the table at once. Testers need a server whose one role is worker. A tester is a foreign client: it transcribes and gets pushes, but cannot sync, add to recordings or archive, and its jobs run in the lowest class under its client id. A router would hand its jobs to other nodes without these limits.
+
+## Device list: who belongs to it
+
+Two PCs that are paired with each other over the LAN or a URL only (TCP) do not end up on each other's device list. Only a transport that proves the peer's key (iroh) lets a PC take the other's entry, and even then the entry is known but not listed until a member countersigns it (a scan, a pairing, or the peer coming in with its own token). Until then no code is redeemed for it and no job goes there; its entries from `meet` are still synced (`peer_syncs`) but are given no jobs. To bring two PCs onto one list, pair them over iroh, or scan one with the other's phone.
+
+A removed device stays removed. Nothing lifts a removal, not even the device itself; to use it again, give it a new device id and take it in by a scan or a pairing.
+
+## Rolling back to an older build
+
+A build with the device list (archive schema 12 to 14: device list, shares, pairing kinds) migrates the archive on its first start. From this build on, a build that is older than the archive's schema refuses to start (`this archive was written by a newer NurVoice`) instead of running on rows it does not understand. Builds from before this check do not have it and cannot be changed afterwards: they start on a migrated archive without a word. Before you start one of those on it:
+
+1. Stop the new build. Keep a copy of `nurvoice.db` and the node directory.
+2. Remove the shadow ops: operations under the device's local shadow origin belong to recordings marked local, which the older build does not know to keep back and would offer to a peer. Either delete those ops from the sync log or do not roll back a device that holds local recordings.
+3. Check the marks and roles: recordings with `share` or `exposed = 0` in `recordings`, and the `role` of every device in `device_list` (an older build ignores `compute_only` and would send archive data to such a device). Set them right by hand first.
+4. Tokens that were bound to a device stay valid for the older build, which does not look at the list: remove the ones of devices you removed (`nurvoicectl unpair`).
+
+To go forward again, start the new build; it takes the archive as it is.

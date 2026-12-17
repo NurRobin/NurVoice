@@ -188,7 +188,7 @@ impl NurVoiceCore {
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    fn cloud_enabled_in(r: &Replica<SqliteStore>) -> bool {
+    pub(crate) fn cloud_enabled_in(r: &Replica<SqliteStore>) -> bool {
         store::kv_get(conn(r), KV_ENABLED).ok().flatten().as_deref() == Some("1")
     }
 
@@ -548,11 +548,11 @@ impl NurVoiceCore {
             let db = conn(r);
             let mut st = db
                 .prepare(
-                    "SELECT id FROM m_queue WHERE origin = ?1 AND wait_reason = 'trial_used'
+                    "SELECT id FROM m_queue WHERE node = ?1 AND wait_reason = 'trial_used'
                        AND stage IN ('recorded', 'uploading', 'waiting')",
                 )
                 .map_err(storage)?;
-            st.query_map([CLOUD_ORIGIN], |row| row.get(0))
+            st.query_map([crate::place::CLOUD_NODE], |row| row.get(0))
                 .map_err(storage)?
                 .collect::<Result<_, _>>()
                 .map_err(storage)?

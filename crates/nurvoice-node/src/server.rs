@@ -26,7 +26,7 @@ use nurvoice_proto::api::{
     TranscriptionVerbose, form,
 };
 use nurvoice_proto::endpoints::{
-    BLOBS_PREFIX, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, SYNC,
+    BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
     TRANSCRIPTIONS, PUSH, job_path,
 };
 use serde::Deserialize;
@@ -53,6 +53,7 @@ pub(crate) struct Shared {
     pub(crate) queue: Arc<Queue>,
     pub(crate) sync: Option<Arc<dyn SyncStore>>,
     pub(crate) blobs: Option<Arc<dyn BlobStore>>,
+    pub(crate) devices: Option<Arc<crate::devices::DeviceBook>>,
     pub(crate) push: Option<Arc<crate::push::PushBook>>,
     pub(crate) has_engine: bool,
     pub(crate) identity: Arc<dyn Identity>,
@@ -189,6 +190,7 @@ impl Shared {
         let s = self;
         let stats = s.queue.stats();
         let backend = s.queue.transcriber().status();
+        let backend_model = backend.model.clone();
         let mut roles = s.cfg.roles;
         if !s.has_engine {
             roles = Roles(roles.0 & !Roles::COMPUTE.0);
@@ -198,6 +200,7 @@ impl Shared {
             version: s.cfg.version.clone(),
             roles,
             device: Some(s.identity.device()),
+            own: None,
             former_devices: s.identity.former(),
             name: Some(s.cfg.name.clone()),
             model: backend.model,
@@ -206,6 +209,11 @@ impl Shared {
             running: stats.running,
             dictation_active: stats.dictation_active,
             hosts: Vec::new(),
+            speeds: if s.has_engine {
+                s.queue.speeds().report(backend_model.as_ref(), stats.queued_audio_s)
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -259,12 +267,15 @@ pub struct NodeBuilder {
     archive: Option<Arc<dyn ArchiveHook>>,
     sync: Option<Arc<dyn SyncStore>>,
     blobs: Option<Arc<dyn BlobStore>>,
+    devices: Option<Arc<crate::devices::DeviceBook>>,
     notifier: Option<Notifier>,
     push: Option<Arc<crate::push::PushBook>>,
     usage: Option<Arc<crate::usage::AudioUsage>>,
     runtime: Option<tokio::runtime::Handle>,
     identity: Option<Arc<dyn Identity>>,
     cloud: Option<Arc<Cloud>>,
+    speeds: Option<Arc<crate::speed::SpeedBook>>,
+    benchmark: bool,
 }
 
 impl NodeBuilder {
@@ -290,6 +301,12 @@ impl NodeBuilder {
     /// Serves `/v1/blobs/{hash}`; without it the path answers 404.
     pub fn blobs(mut self, b: Arc<dyn BlobStore>) -> Self {
         self.blobs = Some(b);
+        self
+    }
+    /// Serves `/v1/devices` and `/v1/pair/introduce`; without it both
+    /// answer 404 (a compute-only node, or one before the device list).
+    pub fn devices(mut self, d: Arc<crate::devices::DeviceBook>) -> Self {
+        self.devices = Some(d);
         self
     }
     pub fn notifier(mut self, n: Notifier) -> Self {
@@ -323,6 +340,18 @@ impl NodeBuilder {
         self.cloud = Some(c);
         self
     }
+    /// Where the measured speed per model is kept (`/health` reports it);
+    /// default: in memory, so a restart measures anew.
+    pub fn speeds(mut self, s: Arc<crate::speed::SpeedBook>) -> Self {
+        self.speeds = Some(s);
+        self
+    }
+    /// Rates a model that has no measured rate on a built-in clip, once,
+    /// when it is warm and the queue idle (after a job ended). Default off.
+    pub fn benchmark(mut self, on: bool) -> Self {
+        self.benchmark = on;
+        self
+    }
     /// The runtime jobs run on; default: the one `build` is called in.
     pub fn runtime(mut self, h: tokio::runtime::Handle) -> Self {
         self.runtime = Some(h);
@@ -349,6 +378,8 @@ impl NodeBuilder {
             notifier,
             self.usage.unwrap_or_default(),
             self.cloud.clone(),
+            self.speeds.unwrap_or_default(),
+            self.benchmark,
             rt,
         ));
         if let Some(archive) = self.archive {
@@ -364,6 +395,7 @@ impl NodeBuilder {
             queue,
             sync: self.sync,
             blobs: self.blobs,
+            devices: self.devices,
             push: self.push,
             has_engine,
             cloud: self.cloud,
@@ -400,12 +432,15 @@ impl Node {
             archive: None,
             sync: None,
             blobs: None,
+            devices: None,
             notifier: None,
             push: None,
             usage: None,
             runtime: None,
             identity: None,
             cloud: None,
+            speeds: None,
+            benchmark: false,
         }
     }
 
@@ -483,6 +518,14 @@ impl Node {
     /// yield. Report `false` when it is done.
     pub fn set_dictation_active(&self, active: bool) {
         self.shared.queue.set_dictation_active(active);
+    }
+
+    /// The engine has its model in memory (a load that no job of this node
+    /// caused, such as the daemon's own dictation or a download that was
+    /// loaded): the speed benchmark runs now when the node has no rate for
+    /// that model yet and the queue is empty, instead of after the next job.
+    pub fn model_ready(&self) {
+        self.shared.queue.model_ready();
     }
 
     /// The full health report (what an authorized caller gets).
@@ -664,6 +707,7 @@ where
 fn router(shared: Arc<Shared>) -> Router {
     let upload_limit = DefaultBodyLimit::max(shared.cfg.max_upload_bytes);
     let sync_limit = DefaultBodyLimit::max(shared.cfg.max_sync_bytes);
+    let sync_limit_small = DefaultBodyLimit::max(256 * 1024);
     Router::new()
         .route(HEALTH, get(health))
         .route(TRANSCRIPTIONS, post(transcriptions).layer(upload_limit))
@@ -680,6 +724,8 @@ fn router(shared: Arc<Shared>) -> Router {
                 .head(replica::head_blob)
                 .put(replica::put_blob),
         )
+        .route(DEVICES, post(crate::devices::post_devices).layer(sync_limit_small))
+        .route(PAIR_INTRODUCE, post(crate::devices::post_introduce).layer(DefaultBodyLimit::max(4096)))
         .route(
             PUSH,
             put(crate::push::put_push).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -694,18 +740,18 @@ fn router(shared: Arc<Shared>) -> Router {
 }
 
 async fn health(State(s): State<Arc<Shared>>, parts: Parts) -> Result<Json<Health>, Failure> {
-    let full = match authenticate_with(
+    let (full, own) = match authenticate_with(
         &*s.tokens,
         s.local_access(),
         parts.extensions.get::<Peer>(),
         &parts.headers,
     ) {
-        Ok(_) => true,
+        Ok(caller) => (true, caller.client().map(|c| c.own)),
         // the public answer would read as "token not accepted"
         Err(e) if e.code == ErrorCode::Busy => return Err(Failure(e)),
-        Err(_) => false,
+        Err(_) => (false, None),
     };
-    let h = s.health();
+    let h = Health { own, ..s.health() };
     Ok(Json(if full {
         h
     } else {

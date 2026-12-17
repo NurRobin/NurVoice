@@ -34,11 +34,12 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use nurvoice_node::{
-    ArchiveHook, ArchiveItem, BoxFuture, CancelToken, ClientInfo, NetHandler, Node, NodeConfig, Peer, TokenStore,
+    ArchiveHook, ArchiveItem, BoxFuture, CancelToken, ClientInfo, NetHandler, Node, NodeConfig, PairKind, Peer, TokenStore,
     TranscribeJob, Transcriber,
 };
+use nurvoice_proto::devices::{AcceptRequest, DeviceRole, NewDevice, RedeemProof};
 use nurvoice_proto::api::{ApiError, ClipboardRequest, ErrorBody, ErrorCode, Roles, Segment as ApiSegment, TranscriptionJson, TranscriptionVerbose};
-use nurvoice_proto::endpoints::PAIR_REDEEM;
+use nurvoice_proto::endpoints::{PAIR_ACCEPT, PAIR_REDEEM};
 use nurvoice_proto::pairing::{PairingTicket, REDEEM_REPEAT_SECS, RedeemAnswer, RedeemRequest};
 use nurvoice_proto::sync::{BlobHash, DeviceId, Uid};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -115,6 +116,26 @@ pub struct PairedTokens {
     recent: Mutex<Vec<Redeemed>>,
 }
 
+/// A `pairing_codes` row: name, own, expiry, bound device, bound key.
+type CodeRow = (String, bool, i64, Option<String>, Option<String>);
+
+/// What redeeming with a device's proof needs: the proof, this node's own
+/// id (the proof names its issuer) and what the list says of the device.
+pub struct Bind<'a> {
+    pub proof: &'a nurvoice_proto::devices::RedeemProof,
+    pub issuer: DeviceId,
+    /// For a code bound to a device: the list still has it.
+    pub live: &'a dyn Fn(&DeviceId) -> bool,
+    /// For an ordinary own code redeemed by a phone: the device may take a
+    /// token bound to its id (not on the list yet, or live with this key;
+    /// never removed).
+    pub free: &'a dyn Fn(&DeviceId, &[u8; 32]) -> bool,
+}
+
+/// A redeemed code: the client's name, the token and the device the token
+/// is bound to.
+type Redeem = (String, bool, String, Option<DeviceId>);
+
 /// A code redeemed with an attempt id: who may repeat it, until when, and
 /// the token it gave last (a repeat replaces exactly that pairing).
 struct Redeemed {
@@ -123,6 +144,8 @@ struct Redeemed {
     name: String,
     own: bool,
     token_sha256: String,
+    /// The device the token was bound to by a proof (a phone).
+    device: Option<DeviceId>,
     until: i64,
 }
 
@@ -176,7 +199,7 @@ impl PairedTokens {
     pub fn add(&self, name: &str, own: bool, device: Option<DeviceId>) -> Result<String> {
         let token = {
             let _repeats = self.forget_repeats(name);
-            insert_token(&self.db(), name, own, device)?
+            insert_token(&self.db(), name, own, device, kind_of(device))?
         };
         self.client_gone(name, false);
         Ok(token)
@@ -200,6 +223,23 @@ impl PairedTokens {
         Ok(code)
     }
 
+    /// A code for the one device `target` (key `key`): redeemable only with
+    /// a proof signed by that key ([`Self::redeem_bound_at`]).
+    pub fn offer_bound_until(&self, name: &str, target: DeviceId, key: [u8; 32], expires_at: i64) -> Result<String> {
+        let _repeats = self.forget_repeats(name);
+        let code = new_token();
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM pairing_codes WHERE name = ?1 OR expires_at <= unixepoch()", [name])?;
+        tx.execute(
+            "INSERT INTO pairing_codes (code_sha256, name, own, expires_at, created_at, target_device, target_key)
+             VALUES (?1, ?2, 1, ?3, unixepoch(), ?4, ?5)",
+            params![BlobHash::of(code.as_bytes()).to_string(), name, expires_at, target.to_string(), nurvoice_proto::pairing::fingerprint_hex(&key)],
+        )?;
+        tx.commit()?;
+        Ok(code)
+    }
+
     /// [`Self::offer_until`] for `valid_for` from now; also returns the expiry.
     pub fn offer(&self, name: &str, own: bool, valid_for: Duration) -> Result<(String, i64)> {
         let expires_at = unix_now() + i64::try_from(valid_for.as_secs()).unwrap_or(i64::MAX / 2);
@@ -211,12 +251,12 @@ impl PairedTokens {
     /// that name. None for a code that is unknown, used or expired, without
     /// saying which. A code works once; expired ones go on the way.
     pub fn redeem_at(&self, code: &str, now: i64) -> Result<Option<(String, String)>> {
-        let out = self.redeem_code_at(code, now)?;
+        let out = self.redeem_code_at(code, None, now)?;
         if let Some((name, ..)) = &out {
             // an earlier pairing of the name ended with this one
             self.client_gone(name, false);
         }
-        Ok(out.map(|(name, _, token)| (name, token)))
+        Ok(out.map(|(name, _, token, _)| (name, token)))
     }
 
     /// [`Self::redeem_at`] with the client's `attempt` id. The same code
@@ -233,8 +273,27 @@ impl PairedTokens {
     /// `recent`, then the database, everywhere), so an unpairing cannot
     /// fall between them.
     pub fn redeem_attempt_at(&self, code: &str, attempt: Option<&str>, now: i64) -> Result<Option<(String, String)>> {
+        Ok(self.redeem_proved_at(code, attempt, None, now)?.map(|(name, token, _)| (name, token)))
+    }
+
+    /// [`Self::redeem_attempt_at`] with the proof of a device in `bind`: a
+    /// code bound to a device needs it; an ordinary own code binds the
+    /// token to the proving device when the list lets it (then the third
+    /// value is that device). A wrong proof leaves the code as it is; a
+    /// code whose device was removed meanwhile is gone.
+    pub fn redeem_proved_at(
+        &self,
+        code: &str,
+        attempt: Option<&str>,
+        bind: Option<&Bind<'_>>,
+        now: i64,
+    ) -> Result<Option<(String, String, Option<DeviceId>)>> {
         let Some(attempt) = attempt.map(str::trim).filter(|a| a.len() >= 32) else {
-            return self.redeem_at(code, now);
+            let out = self.redeem_code_at(code, bind, now)?;
+            if let Some((name, ..)) = &out {
+                self.client_gone(name, false);
+            }
+            return Ok(out.map(|(name, _, token, device)| (name, token, device)));
         };
         let code_sha256 = BlobHash::of(code.trim().as_bytes()).to_string();
         let attempt_sha256 = BlobHash::of(attempt.as_bytes()).to_string();
@@ -252,11 +311,11 @@ impl PairedTokens {
                         |row| row.get(0),
                     )?;
                     if same {
-                        let token = insert_token(&tx, &r.name, r.own, None)?;
+                        let token = insert_token(&tx, &r.name, r.own, r.device, PairKind::App)?;
                         tx.commit()?;
                         r.token_sha256 = BlobHash::of(token.as_bytes()).to_string();
                         log::info!("pairing of {:?} redeemed again by the same client (its first answer got lost)", r.name);
-                        Some((r.name.clone(), token))
+                        Some((r.name.clone(), token, r.device))
                     } else {
                         drop(tx);
                         recent.remove(i);
@@ -264,8 +323,8 @@ impl PairedTokens {
                     }
                 }
                 None => {
-                    let got = self.redeem_code_at(code, now)?;
-                    if let Some((name, own, token)) = &got {
+                    let got = self.redeem_code_at(code, bind, now)?;
+                    if let Some((name, own, token, device)) = &got {
                         if recent.len() >= REDEEM_REPEAT_KEEP {
                             recent.remove(0);
                         }
@@ -275,14 +334,15 @@ impl PairedTokens {
                             name: name.clone(),
                             own: *own,
                             token_sha256: BlobHash::of(token.as_bytes()).to_string(),
+                            device: *device,
                             until: now + REDEEM_REPEAT_SECS as i64,
                         });
                     }
-                    got.map(|(name, _, token)| (name, token))
+                    got.map(|(name, _, token, device)| (name, token, device))
                 }
             }
         };
-        if let Some((name, _)) = &out {
+        if let Some((name, ..)) = &out {
             // an earlier pairing of the name ended with this one
             self.client_gone(name, false);
         }
@@ -291,7 +351,7 @@ impl PairedTokens {
 
     /// The redeem itself: name, own, token. Takes only the database lock;
     /// the caller tells [`Self::client_gone`].
-    fn redeem_code_at(&self, code: &str, now: i64) -> Result<Option<(String, bool, String)>> {
+    fn redeem_code_at(&self, code: &str, bind: Option<&Bind<'_>>, now: i64) -> Result<Option<Redeem>> {
         let hash = BlobHash::of(code.trim().as_bytes()).to_string();
         let mut db = self.db();
         // a code nobody offered costs one read: no write lock on the
@@ -303,16 +363,51 @@ impl PairedTokens {
         // read again inside the transaction: of two callers with the
         // same code only one finds it
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let row: Option<(String, bool, i64)> = tx
-            .query_row("SELECT name, own, expires_at FROM pairing_codes WHERE code_sha256 = ?1", [&hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let row: Option<CodeRow> = tx
+            .query_row("SELECT name, own, expires_at, target_device, target_key FROM pairing_codes WHERE code_sha256 = ?1", [&hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?;
+        let mut device = None;
+        // the token of a phone that proved its key: an app token with a device
+        let mut phone = false;
+        if let (Some((_, true, _, None, None)), Some(b)) = (&row, bind) {
+            // an ordinary own code with a proof: the proof must hold; the
+            // token takes the device id only when the list lets it, else
+            // it is the plain app token it always was
+            if !b.proof.verify(b.issuer, code.trim()) {
+                return Ok(None);
+            }
+            if (b.free)(&b.proof.device, &b.proof.key) {
+                device = Some(b.proof.device);
+                phone = true;
+            }
+        }
+        if let Some((.., Some(target), Some(key))) = &row {
+            // bound to one device: only that device's proof opens it, and
+            // only while the list still has the device (a tombstone beats
+            // an introduction). A wrong proof leaves the code as it is.
+            let proved = bind.filter(|b| {
+                b.proof.device.to_string() == *target
+                    && nurvoice_proto::pairing::fingerprint_hex(&b.proof.key) == *key
+                    && b.proof.verify(b.issuer, code.trim())
+            });
+            let Some(b) = proved else { return Ok(None) };
+            if (b.live)(&b.proof.device) {
+                device = Some(b.proof.device);
+            }
+            if device.is_none() {
+                tx.execute("DELETE FROM pairing_codes WHERE code_sha256 = ?1", [&hash])?;
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
         tx.execute("DELETE FROM pairing_codes WHERE code_sha256 = ?1 OR expires_at <= ?2", params![hash, now])?;
         let out = match row {
-            Some((name, own, expires_at)) if expires_at > now => {
-                let token = insert_token(&tx, &name, own, None)?;
-                Some((name, own, token))
+            Some((name, own, expires_at, ..)) if expires_at > now => {
+                let kind = if phone { PairKind::App } else { kind_of(device) };
+                let token = insert_token(&tx, &name, own, device, kind)?;
+                Some((name, own, token, device))
             }
             _ => None,
         };
@@ -361,6 +456,51 @@ impl PairedTokens {
     }
 }
 
+impl nurvoice_node::Introductions for PairedTokens {
+    fn offer_bound(&self, name: &str, target: DeviceId, key: [u8; 32], valid_for: Duration) -> Result<String, String> {
+        let expires_at = unix_now() + i64::try_from(valid_for.as_secs()).unwrap_or(i64::MAX / 2);
+        self.offer_bound_until(name, target, key, expires_at).map_err(|e| format!("{e:#}"))
+    }
+
+    fn revoke(&self, device: DeviceId) -> Result<usize, String> {
+        let names: Vec<String> = {
+            let db = self.db();
+            let r: rusqlite::Result<Vec<String>> = (|| {
+                db.execute("DELETE FROM pairing_codes WHERE target_device = ?1", [device.to_string()])?;
+                // the device stops being a sync peer here; a running round is
+                // stopped by the peer sync, which asks the list again
+                db.execute("DELETE FROM linked_peers WHERE key = ?1", [device.to_string()])?;
+                // by the device id only: a name is whatever the pairing chose
+                let mut st = db.prepare("SELECT name FROM paired_clients WHERE device = ?1")?;
+                let names = st.query_map(params![device.to_string()], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(names)
+            })();
+            r.map_err(|e| e.to_string())?
+        };
+        for n in &names {
+            self.remove(n).map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(names.len())
+    }
+
+    fn bound_devices(&self) -> Result<Vec<DeviceId>, String> {
+        let db = self.db();
+        let mut st = db.prepare("SELECT DISTINCT device FROM paired_clients WHERE device IS NOT NULL").map_err(|e| e.to_string())?;
+        let ids = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        Ok(ids.filter_map(|d| d.ok().and_then(|d| DeviceId::parse(&d).ok())).collect())
+    }
+
+    fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String> {
+        self.db()
+            .execute(
+                "UPDATE paired_clients SET device = ?2, kind = 'desktop' WHERE name = ?1 AND device IS NULL",
+                params![client, device.to_string()],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl TokenStore for PairedTokens {
     fn authenticate(&self, token: &str) -> Option<ClientInfo> {
         self.lookup(token).unwrap_or_else(|e| {
@@ -371,33 +511,34 @@ impl TokenStore for PairedTokens {
 
     fn lookup(&self, token: &str) -> Result<Option<ClientInfo>, String> {
         let hash = BlobHash::of(token.as_bytes()).to_string();
-        let row: Option<(String, bool, Option<String>)> = self
+        let row: Option<(String, bool, Option<String>, String)> = self
             .db()
-            .query_row("SELECT name, own, device FROM paired_clients WHERE token_sha256 = ?1", [hash], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            .query_row("SELECT name, own, device, kind FROM paired_clients WHERE token_sha256 = ?1", [hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some((name, ..)) = &row {
             self.seen.seen(name, || self.db());
         }
-        Ok(row.map(|(name, own, device)| ClientInfo {
+        Ok(row.map(|(name, own, device, kind)| ClientInfo {
             device: device.and_then(|d| DeviceId::parse(&d).ok()),
+            kind: PairKind::parse(&kind),
             ..if own { ClientInfo::own(name) } else { ClientInfo::foreign(name) }
         }))
     }
 
     fn find_by_token_hash(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
-        let rows: Vec<(String, String, bool, Option<String>)> = {
+        let rows: Vec<(String, String, bool, Option<String>, String)> = {
             let db = self.db();
-            let mut st = match db.prepare("SELECT token_sha256, name, own, device FROM paired_clients") {
+            let mut st = match db.prepare("SELECT token_sha256, name, own, device, kind FROM paired_clients") {
                 Ok(st) => st,
                 Err(e) => {
                     log::warn!("token lookup: {e}");
                     return None;
                 }
             };
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .and_then(|rows| rows.collect())
                 .unwrap_or_else(|e| {
                     log::warn!("token lookup: {e}");
@@ -409,19 +550,26 @@ impl TokenStore for PairedTokens {
             self.seen.seen(name, || self.db());
         }
         found
-            .map(|(_, name, own, device)| ClientInfo {
+            .map(|(_, name, own, device, kind)| ClientInfo {
                 device: device.and_then(|d| DeviceId::parse(&d).ok()),
+                kind: PairKind::parse(&kind),
                 ..if own { ClientInfo::own(name) } else { ClientInfo::foreign(name) }
             })
     }
 }
 
-fn insert_token(db: &Connection, name: &str, own: bool, device: Option<DeviceId>) -> Result<String> {
+/// A pairing bound to a device is a desktop; one without is an app (a phone
+/// paired by QR code).
+fn kind_of(device: Option<DeviceId>) -> PairKind {
+    if device.is_some() { PairKind::Desktop } else { PairKind::App }
+}
+
+fn insert_token(db: &Connection, name: &str, own: bool, device: Option<DeviceId>, kind: PairKind) -> Result<String> {
     let token = new_token();
     db.execute("DELETE FROM paired_clients WHERE name = ?1", [name])?;
     db.execute(
-        "INSERT INTO paired_clients (token_sha256, name, own, device, created_at) VALUES (?1, ?2, ?3, ?4, unixepoch())",
-        params![BlobHash::of(token.as_bytes()).to_string(), name, own, device.map(|d| d.to_string())],
+        "INSERT INTO paired_clients (token_sha256, name, own, device, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
+        params![BlobHash::of(token.as_bytes()).to_string(), name, own, device.map(|d| d.to_string()), kind.as_str()],
     )?;
     Ok(token)
 }
@@ -436,6 +584,153 @@ fn new_token() -> String {
     b.extend_from_slice(DeviceId::new().as_bytes());
     b.extend_from_slice(DeviceId::new().as_bytes());
     nurvoice_proto::base32::encode(&b).to_ascii_lowercase()
+}
+
+// ------------------------------------------------------------- device list
+
+/// The device list in the archive database.
+pub struct SqlRows {
+    db: Mutex<Connection>,
+}
+
+impl SqlRows {
+    pub fn open(archive_root: &Path) -> Result<Self> {
+        let db = Connection::open(archive_root.join("nurvoice.db"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        Ok(Self { db: Mutex::new(db) })
+    }
+}
+
+impl nurvoice_node::DeviceRows for SqlRows {
+    fn load(&self) -> Result<Vec<nurvoice_proto::devices::DeviceRecord>, String> {
+        let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = db.prepare("SELECT json FROM device_list").map_err(|e| e.to_string())?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for j in rows {
+            // a row that does not read is dropped, never silently
+            match j.map_err(|e| e.to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string())) {
+                Ok(rec) => out.push(rec),
+                Err(e) => log::warn!("device list: a stored record was dropped: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn save(&self, records: &[nurvoice_proto::devices::DeviceRecord]) -> Result<(), String> {
+        let mut db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        for r in records {
+            let json = serde_json::to_string(r).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO device_list (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = ?2", params![r.id.to_string(), json])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+}
+
+/// Peers this node was introduced to at runtime (`/v1/pair/accept`), kept
+/// beside the `[[node.peers]]` of the configuration; they sync from the next
+/// start on.
+fn linked_peers(root: &Path) -> Result<Vec<PeerSettings>> {
+    let db = Connection::open(root.join("nurvoice.db"))?;
+    let mut st = db.prepare("SELECT key, json FROM linked_peers ORDER BY key")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows
+        .filter_map(|r| {
+            let (key, json) = r.ok()?;
+            let mut p: PeerSettings = serde_json::from_str(&json).ok()?;
+            // the row's key is the device; older rows have it only there
+            p.device = DeviceId::parse(&key).ok();
+            Some(p)
+        })
+        .collect())
+}
+
+fn store_linked_peer(root: &Path, device: DeviceId, peer: &PeerSettings) -> Result<()> {
+    let db = Connection::open(root.join("nurvoice.db"))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute(
+        "INSERT INTO linked_peers (key, json) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET json = ?2",
+        params![device.to_string(), serde_json::to_string(peer)?],
+    )?;
+    Ok(())
+}
+
+/// What `/v1/pair/accept` needs: the list, the device key and the way out.
+struct LinkCtx {
+    book: Arc<nurvoice_node::DeviceBook>,
+    key: Arc<nurvoice_proto::grant::SigningKey>,
+    root: PathBuf,
+    p2p: std::sync::OnceLock<nurvoice_net::p2p::P2p>,
+}
+
+impl LinkCtx {
+    /// Redeems the issuer's introduction code with this device's key and
+    /// keeps the issuer as a peer. Only the code comes from the request: the
+    /// way to the issuer is its own entry on the list, and the node that
+    /// answers there must be the one holding the key of that entry.
+    async fn accept(&self, caller: Option<&ClientInfo>, ticket: &str) -> Result<(), ApiError> {
+        let t: PairingTicket = ticket.trim().parse().map_err(|e| api_error(ErrorCode::BadRequest, format!("ticket: {e}")))?;
+        let Some(code) = t.pairing_code.clone() else {
+            return Err(api_error(ErrorCode::BadRequest, "the ticket carries no code"));
+        };
+        if let Some(c) = caller {
+            self.book.check_member(c)?;
+        }
+        if self.book.removed_self() {
+            return Err(api_error(ErrorCode::Forbidden, "this device is removed"));
+        }
+        // only a device of the list, not removed: a new device comes by scan
+        let rec = self
+            .book
+            .live_record(&t.device)
+            .filter(|r| r.body.role == DeviceRole::Full)
+            .ok_or_else(|| api_error(ErrorCode::Forbidden, "that device is not on the list"))?;
+        let target = issuer_ticket(&rec, &code)?;
+        let proof = RedeemProof::sign(&self.key, self.book.device(), rec.id, &code);
+        let mut peer = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(target, self.p2p.get().cloned(), Some(proof)))
+            .await
+            .map_err(|_| api_error(ErrorCode::Busy, "no answer from the other device in time"))?
+            .map_err(|e| api_error(ErrorCode::Busy, format!("{e:#}")))?;
+        if !route_is_key(&peer, &rec.key) {
+            return Err(api_error(ErrorCode::Forbidden, "the answering node does not hold the key of that device"));
+        }
+        peer.device = Some(rec.id);
+        store_linked_peer(&self.root, rec.id, &peer).map_err(|e| api_error(ErrorCode::Internal, format!("{e:#}")))?;
+        log::info!("introduced to device {}; it syncs with this one from the next start", rec.id);
+        Ok(())
+    }
+}
+
+/// The ticket to redeem an introduction with, made from the issuer's entry on
+/// the list. Only an iroh route at the entry's own key shows that whoever
+/// answers holds that device's key; a URL or a certificate pin in a list
+/// entry says nothing about it, so none is used.
+fn issuer_ticket(rec: &nurvoice_proto::devices::DeviceRecord, code: &str) -> Result<PairingTicket, ApiError> {
+    let listed: PairingTicket =
+        rec.body.ticket.parse().map_err(|_| api_error(ErrorCode::BadRequest, "the list holds no usable ticket of that device"))?;
+    let iroh = listed
+        .iroh
+        .clone()
+        .filter(|i| i.endpoint_id == rec.key && listed.device == rec.id)
+        .ok_or_else(|| api_error(ErrorCode::Forbidden, "the list holds no iroh route to the key of that device"))?;
+    Ok(PairingTicket {
+        addrs: Vec::new(),
+        tls_sha256: None,
+        token: String::new(),
+        pairing_code: Some(code.to_string()),
+        iroh: Some(iroh),
+        bridge_key: None,
+        connect_url: None,
+        ..listed
+    })
+}
+
+/// Whether `peer` is reached over iroh at the endpoint `key`.
+fn route_is_key(peer: &PeerSettings, key: &[u8; 32]) -> bool {
+    let Some(id) = peer.iroh.as_deref() else { return false };
+    nurvoice_net::iroh::EndpointId::from_bytes(key).is_ok_and(|k| k.to_string() == id.trim())
 }
 
 // ------------------------------------------------------------------ engine
@@ -823,6 +1118,8 @@ struct DaemonHandler {
     /// `NodeConfig::local_without_token`, the same for the daemon's path.
     local_without_token: bool,
     redeems: Arc<RedeemGate>,
+    /// The device list side; none on a compute-only node.
+    link: Option<Arc<LinkCtx>>,
 }
 
 /// Who tries a pairing code: an address (IPv6 by /64) or an iroh endpoint.
@@ -918,8 +1215,11 @@ impl nurvoice_net::server::Handler for DaemonHandler {
             let this = self.clone();
             Box::pin(async move { this.clipboard(req).await.unwrap_or_else(error_response) })
         } else if req.uri().path() == PAIR_REDEEM && req.method() == hyper::Method::POST {
-            let (tokens, gate) = (self.tokens.clone(), self.redeems.clone());
-            Box::pin(async move { redeem(tokens, gate, req).await.unwrap_or_else(error_response) })
+            let (tokens, gate, link) = (self.tokens.clone(), self.redeems.clone(), self.link.clone());
+            Box::pin(async move { redeem(tokens, gate, link, req).await.unwrap_or_else(error_response) })
+        } else if req.uri().path() == PAIR_ACCEPT && req.method() == hyper::Method::POST {
+            let this = self.clone();
+            Box::pin(async move { this.accept(req).await.unwrap_or_else(error_response) })
         } else {
             let node = self.node.clone();
             Box::pin(async move { node.call(req).await })
@@ -931,7 +1231,7 @@ impl nurvoice_net::server::Handler for DaemonHandler {
 /// `POST /v1/pair/redeem`: the one call without a token. The answer to a
 /// code that is unknown, used or expired is the same in each case. Not for
 /// web pages: the code comes from a QR code, never from a browser.
-async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
+async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<Arc<LinkCtx>>, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
     let h = req.headers();
     if h.contains_key(hyper::header::ORIGIN) || h.contains_key("sec-fetch-site") || h.contains_key("sec-fetch-mode") {
         return Err(api_error(ErrorCode::Forbidden, "a web page cannot pair"));
@@ -947,14 +1247,42 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, req: Request<I
         .map_err(|e| api_error(ErrorCode::PayloadTooLarge, format!("pairing body: {e}")))?
         .to_bytes();
     let r: RedeemRequest = serde_json::from_slice(&body).map_err(|e| api_error(ErrorCode::BadRequest, format!("pairing body: {e}")))?;
-    let got = tokio::task::spawn_blocking(move || tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()))
+    let got = tokio::task::spawn_blocking(move || match (&r.proof, &link) {
+        (Some(proof), Some(link)) => {
+            let (book, book2) = (link.book.clone(), link.book.clone());
+            let live = move |d: &DeviceId| book.may_redeem(d);
+            let free = move |d: &DeviceId, k: &[u8; 32]| book2.may_bind(d, k);
+            let bind = Bind { proof, issuer: link.book.device(), live: &live, free: &free };
+            let got = tokens.redeem_proved_at(&r.code, r.attempt.as_deref(), Some(&bind), unix_now())?;
+            if let Some((name, _, Some(device))) = &got {
+                // a phone listed by the node that paired it: the entry is
+                // the node's own write until the phone signs it
+                let d = NewDevice { id: *device, key: proof.key, name: name.clone(), role: DeviceRole::Full, ticket: String::new() };
+                if let Err(e) = link.book.adopt(d, nurvoice_sync::now_ms()) {
+                    log::warn!("the device list did not take {name:?}: {}", e.message);
+                }
+            }
+            Ok(got.map(|(name, token, _)| {
+                let own = tokens.authenticate(&token).map(|c| c.own);
+                (name, token, own)
+            }))
+        }
+        // a proof with no device list here proves nothing: a code bound to
+        // a device is worthless, an ordinary one is redeemed as before
+        _ => tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()).map(|got| {
+            got.map(|(name, token)| {
+                let own = tokens.authenticate(&token).map(|c| c.own);
+                (name, token, own)
+            })
+        }),
+    })
         .await
         .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
         .map_err(|e| api_error(ErrorCode::Internal, format!("{e:#}")))?;
     match got {
-        Some((name, token)) => {
+        Some((name, token, own)) => {
             log::info!("pairing of {name:?} redeemed");
-            Ok(json_response(StatusCode::OK, &RedeemAnswer { token }))
+            Ok(json_response(StatusCode::OK, &RedeemAnswer { token, own }))
         }
         None => {
             log::debug!("a pairing code was turned down");
@@ -1015,6 +1343,24 @@ impl DaemonHandler {
             .map_err(|_| api_error(ErrorCode::Busy, "no text in time"))?
             .map_err(|e| api_error(ErrorCode::Internal, e))?;
         Ok(json_response(StatusCode::OK, &TranscriptionJson { text }))
+    }
+
+    /// `POST /v1/pair/accept`: see [`nurvoice_proto::endpoints::PAIR_ACCEPT`].
+    async fn accept(self, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
+        let caller = self.caller(&req)?;
+        let Some(link) = self.link.clone() else {
+            return Err(api_error(ErrorCode::Forbidden, "this device takes no part in the device list"));
+        };
+        let body = tokio::time::timeout(REDEEM_BODY_TIMEOUT, http_body_util::Limited::new(req.into_body(), 16 << 10).collect())
+            .await
+            .map_err(|_| api_error(ErrorCode::BadRequest, "body: not received in time"))?
+            .map_err(|e| api_error(ErrorCode::PayloadTooLarge, format!("body: {e}")))?
+            .to_bytes();
+        let r: AcceptRequest = serde_json::from_slice(&body).map_err(|e| api_error(ErrorCode::BadRequest, format!("body: {e}")))?;
+        link.accept(caller.as_ref(), &r.ticket).await?;
+        let mut resp = Response::new(nurvoice_net::full(Vec::new()));
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        Ok(resp)
     }
 
     async fn clipboard(self, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
@@ -1135,6 +1481,12 @@ pub struct NodeHost {
     name: String,
     roles: Roles,
     tokens: Arc<PairedTokens>,
+    /// The device list; none on a compute-only node.
+    book: Option<Arc<nurvoice_node::DeviceBook>>,
+    signing: Arc<nurvoice_proto::grant::SigningKey>,
+    /// Sends own jobs to a faster device; none without peers.
+    placer: Option<crate::place::PeerPlacer>,
+    speeds: Arc<nurvoice_node::SpeedBook>,
     reachable: Reachable,
     urls: Vec<String>,
     /// The public half of the bridge key, while the bridge is on.
@@ -1175,6 +1527,8 @@ impl NodeHost {
         let urls = s.urls.clone();
         let root = opts.archive_root.clone();
         let archive = Archive::open(&root)?.watched(opts.watch.clone());
+        // before anything is reserved or projected: a recording made while the mode is unknown stays here
+        archive.set_share_mode(s.share.unwrap_or_default());
         // changes from peers that a crash or a broken round left out of the rows
         match archive.project_pending() {
             Ok(c) if !c.is_empty() => {
@@ -1190,8 +1544,21 @@ impl NodeHost {
         std::fs::create_dir_all(&key_dir)?;
         let identity = Arc::new(ArchiveIdentity::open(&archive, key_dir.join("device-ids"))?);
         let name = s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(host_name);
-        let roles = Roles::COLLECTION | Roles::COMPUTE;
+        let compute_only = s.role == Some(DeviceRole::ComputeOnly);
+        let roles = if compute_only { Roles::COMPUTE } else { Roles::COLLECTION | Roles::COMPUTE };
         let tokens = Arc::new(PairedTokens::open(&root)?);
+        // the device key exists before iroh does: the device list and the
+        // proofs of introductions use it, and iroh keeps the same identity
+        let device_key = nurvoice_net::keys::load_or_create_secret_key(&key_dir.join("iroh.key")).context("node: device key")?;
+        let signing = Arc::new(nurvoice_net::keys::signing_key(&device_key));
+        let book = if compute_only {
+            None
+        } else {
+            Some(Arc::new(
+                nurvoice_node::DeviceBook::open(device, signing.clone(), Arc::new(SqlRows::open(&root)?), tokens.clone()).map_err(|e| anyhow!("node: device list: {e}"))?,
+            ))
+        };
+        let link = book.as_ref().map(|b| Arc::new(LinkCtx { book: b.clone(), key: signing.clone(), root: root.clone(), p2p: Default::default() }));
         let local = parse_addrs(&s.bind)?;
         let tls = parse_addrs(&s.tls_bind)?;
         for a in &local {
@@ -1209,10 +1576,25 @@ impl NodeHost {
         };
         let bridge_key = bridge.as_ref().map(|(_, k)| k.public());
         let connect_url = s.connect_url().map(str::to_string);
-        let peers = s.peers.iter().map(|p| remote_of(p, &relays)).collect::<Result<Vec<_>>>()?;
-        let net = crate::netstate::NetBoard::new(s.peers.iter().map(|p| p.iroh.clone().unwrap_or_else(|| p.url.clone())).collect());
+        // a compute-only node syncs with nobody, whatever the configuration says
+        let mut peer_settings = if compute_only { Vec::new() } else { s.peers.clone() };
+        if !compute_only {
+            for p in linked_peers(&root)? {
+                if !peer_settings.contains(&p) {
+                    peer_settings.push(p);
+                }
+            }
+        }
+        // a peer that stands for a device of the list is a peer only while the
+        // list has that device live with the full role
+        if let Some(b) = &book {
+            retain_listed(&mut peer_settings, b);
+        }
+        let idents: Vec<Option<nurvoice_node::ListPeer>> = peer_settings.iter().map(peer_ident).collect();
+        let peers = peer_settings.iter().map(|p| remote_of(p, &relays)).collect::<Result<Vec<_>>>()?;
+        let net = crate::netstate::NetBoard::new(peer_settings.iter().map(|p| p.iroh.clone().unwrap_or_else(|| p.url.clone())).collect());
         let net2 = net.clone();
-        if let Some(p) = s.peers.iter().find(|p| p.iroh.is_some()) {
+        if let Some(p) = peer_settings.iter().find(|p| p.iroh.is_some()) {
             anyhow::ensure!(s.iroh, "node: peer {:?} is reached over iroh, but iroh is off", p.iroh.as_deref().unwrap_or_default());
         }
 
@@ -1222,6 +1604,25 @@ impl NodeHost {
         let daemon = opts.daemon.clone();
         let engine = opts.engine.clone();
         let tokens2 = tokens.clone();
+        let (book2, link2) = (book.clone(), link.clone());
+        // own jobs may run on a faster peer (crate::place); one speed book for node and worker
+        let speeds = Arc::new(nurvoice_node::SpeedBook::open(&key_dir.join("speeds.json")));
+        let placer = (!compute_only && !peers.is_empty() && s.place != Some(false)).then(|| {
+            let live = book.clone().map(|b| {
+                let idents = idents.clone();
+                Arc::new(move |i: usize| match idents.get(i) {
+                    Some(Some(id)) => b.peer_listed(*id),
+                    _ => true,
+                }) as crate::place::PeerLive
+            });
+            // a dictation goes only to a key of a full member of the list
+            let members = book.clone().map(|b| Arc::new(move |k: &[u8; 32]| b.is_full_member_key(k)) as crate::place::KeyMember);
+            crate::place::PeerPlacer::new_gated(peers.clone(), speeds.clone(), live, members)
+        });
+        let placer2 = placer.clone();
+        let speeds2 = speeds.clone();
+        let device_key2 = device_key.clone();
+        let signing2 = signing.clone();
         let watch = opts.watch.clone();
         let cfg_name = name.clone();
         let identity2 = identity.clone();
@@ -1258,14 +1659,23 @@ impl NodeHost {
                     let sync = ArchiveSync::new(archive.reopen()?, on_remote.clone());
                     let mut b = Node::builder(cfg)
                         .tokens(tokens2.clone())
-                        .archive(Arc::new(ArchiveStore::new(archive.reopen()?, daemon.clone())))
-                        .sync(Arc::new(sync.clone()))
-                        .blobs(Arc::new(sync))
                         .notifier(notifier)
                         .push_book(push)
+                        .speeds(speeds2.clone())
+                        .benchmark(true)
                         .identity(identity2);
                     if let Some(e) = engine {
                         b = b.transcriber(e);
+                    }
+                    // a compute-only node has no archive and no sync to serve
+                    if !compute_only {
+                        b = b
+                            .archive(Arc::new(ArchiveStore::new(archive.reopen()?, daemon.clone())))
+                            .sync(Arc::new(sync.clone()))
+                            .blobs(Arc::new(sync));
+                    }
+                    if let Some(book) = &book2 {
+                        b = b.devices(book.clone());
                     }
                     let node = b.build();
                     // a pairing that ends takes its push targets and jobs along
@@ -1290,6 +1700,7 @@ impl NodeHost {
                         daemon: daemon.clone(),
                         local_without_token: s.local_without_token,
                         redeems: Arc::default(),
+                        link: link2.clone(),
                     };
                     let mut reach = Reachable::default();
                     for a in local {
@@ -1307,13 +1718,15 @@ impl NodeHost {
                     }
                     let mut p2p = None;
                     if s.iroh {
-                        let key = nurvoice_net::keys::load_or_create_secret_key(&key_dir.join("iroh.key"))?;
-                        let mut pc = nurvoice_net::p2p::P2pConfig::new(key);
+                        let mut pc = nurvoice_net::p2p::P2pConfig::new(device_key2.clone());
                         pc.accept = true;
                         pc.relays = relays;
                         pc.direct = !s.iroh_relay_only;
                         let p = nurvoice_net::p2p::P2p::bind(pc).await?;
                         reach.iroh = Some(p.ticket_addr());
+                        if let Some(l) = &link2 {
+                            let _ = l.p2p.set(p.clone());
+                        }
                         let (p2, h) = (p.clone(), handler.clone());
                         tokio::spawn(async move { p2.serve(h).await });
                         tokio::spawn(crate::netstate::watch_relay(p.clone(), net2.clone()));
@@ -1353,10 +1766,14 @@ impl NodeHost {
                     _ => None,
                 };
                 net2.set_lan(_announcer.is_some(), lan_addrs(&reach.tls, &s));
+                if let Some(p) = &placer2 {
+                    p.attach(tokio::runtime::Handle::current(), nurvoice_net::client::Client::new(p2p.clone()));
+                }
                 let _ = ready_tx.send(Ok((node, reach, p2p.clone(), handle)));
                 if !peers.is_empty() {
                     let timing = (Duration::from_secs(s.sync_delay_secs), Duration::from_secs(s.peer_retry_secs.max(1)));
-                    tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone()));
+                    let lists = book2.clone().map(|book| ListLink { book, key: signing2.clone(), idents });
+                    tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone(), lists));
                 }
                 let _ = stop_rx.await;
                 if let Some(p) = p2p {
@@ -1372,7 +1789,11 @@ impl NodeHost {
             if opts.settings.bonjour { ", announced" } else { "" },
             if reachable.iroh.is_some() { "on" } else { "off" }
         );
-        Ok(Self { node, identity, name, roles, tokens, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) })
+        let host = Self { node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
+        if let Err(e) = host.announce_self() {
+            log::warn!("node: writing the own entry of the device list: {e}");
+        }
+        Ok(host)
     }
 
     /// What the node's connections do (home network, relay, bridge, push, peers).
@@ -1412,20 +1833,70 @@ impl NodeHost {
         anyhow::ensure!(!client.is_empty(), "the client needs a name");
         anyhow::ensure!(!valid_for.is_zero(), "a pairing ticket must be valid for some time");
         anyhow::ensure!(valid_for <= PAIRING_VALID_MAX, "a pairing ticket is valid for at most 24 hours");
+        // a compute-only node knows no own devices: whoever pairs is a foreign client
+        let own = own && self.book.is_some();
         let (code, expires_at) = self.tokens.offer(client, own, valid_for)?;
-        let ticket = PairingTicket {
+        let ticket = PairingTicket { pairing_code: Some(code), ..self.list_ticket() };
+        Ok((ticket, expires_at))
+    }
+
+    /// This node's ticket without token and code: the addresses and keys the
+    /// device list keeps so that other devices can reach it.
+    pub fn list_ticket(&self) -> PairingTicket {
+        PairingTicket {
             device: nurvoice_node::Identity::device(&*self.identity),
             name: self.name.clone(),
             roles: self.roles,
             addrs: self.urls.clone(),
             token: String::new(),
-            pairing_code: Some(code),
+            pairing_code: None,
             tls_sha256: self.reachable.tls_sha256,
             iroh: self.reachable.iroh.clone(),
             bridge_key: self.bridge_key,
             connect_url: self.connect_url.clone(),
-        };
-        Ok((ticket, expires_at))
+        }
+    }
+
+    /// Hands the placement of own jobs to this process's worker
+    /// ([`crate::place::install`]); the daemon's main calls it once.
+    pub fn install_placement(&self) {
+        crate::place::install(
+            self.placer.clone().map(|p| Arc::new(p) as Arc<dyn crate::place::Placer>),
+            Some(self.speeds.clone()),
+        );
+    }
+
+    /// The device list, unless this node is compute-only.
+    pub fn devices(&self) -> Option<&Arc<nurvoice_node::DeviceBook>> {
+        self.book.as_ref()
+    }
+
+    /// Writes this node's entry in the device list (also the migration of a
+    /// node that was paired before the list existed).
+    pub fn announce_self(&self) -> Result<()> {
+        let Some(book) = &self.book else { return Ok(()) };
+        let t = self.list_ticket();
+        book.announce_self(
+            NewDevice {
+                id: t.device,
+                key: self.signing.verifying_key().to_bytes(),
+                name: self.name.clone(),
+                role: DeviceRole::Full,
+                ticket: t.encode(),
+            },
+            &self.signing,
+            unix_now() as u64 * 1000,
+        )
+        .map_err(|e| anyhow!("{}", e.message))
+    }
+
+    /// Removes a device from the list: its tokens here end at once and the
+    /// tombstone travels to the other devices with the next list exchange.
+    pub fn remove_device(&self, id: DeviceId) -> Result<()> {
+        let book = self.book.as_ref().ok_or_else(|| anyhow!("this node takes no part in the device list"))?;
+        book.remove(id, &self.signing, unix_now() as u64 * 1000).map_err(|e| anyhow!("{}", e.message))?;
+        self.net.sync_now();
+        Ok(())
     }
 
     /// Pairs this node as a client of another one from that node's ticket
@@ -1436,11 +1907,17 @@ impl NodeHost {
     pub fn redeem_peer(&self, ticket: &str) -> Result<PeerSettings> {
         let t: PairingTicket = ticket.trim().parse().map_err(|e| anyhow!("{e}"))?;
         let p2p = self.p2p.clone();
+        // the proof of this device's key binds the token the issuer hands out
+        // to this device, so the issuer lists it and a removal reaches it
+        let proof = match (&self.book, t.pairing_code.as_deref()) {
+            (Some(book), Some(code)) => Some(RedeemProof::sign(&self.signing, book.device(), t.device, code)),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel();
         self.rt.spawn(async move {
             // ends here, not behind the caller's back: a code redeemed after
             // the caller gave up would be an answer nobody reads
-            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p))
+            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p, proof))
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("no answer from the other node in time; the same ticket may be tried again")));
             let _ = tx.send(r);
@@ -1452,7 +1929,7 @@ impl NodeHost {
 /// How long [`NodeHost::redeem_peer`] waits in all.
 const PEER_PAIRING_WAIT: Duration = Duration::from_secs(90);
 
-async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>) -> Result<PeerSettings> {
+async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>, proof: Option<RedeemProof>) -> Result<PeerSettings> {
     use nurvoice_net::client::Route;
     use nurvoice_net::route::{NodeTarget, Selector};
     let target = NodeTarget::from_ticket(&t, &nurvoice_net::relay::n0_relays()).map_err(|e| anyhow!("{e}"))?;
@@ -1468,7 +1945,12 @@ async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>)
         Some(code) => {
             // a fresh attempt per run: the TOML entry printed by an earlier
             // run stays good, a run that lost its answer needs a new ticket
-            let r = selector.redeem(&target, code, &lan).await.map_err(|e| anyhow!("{e}"))?;
+            let r = match proof {
+                // an introduction: the code is bound to this device's key
+                Some(proof) => selector.redeem_proved(&target, code, proof, &lan).await,
+                None => selector.redeem(&target, code, &lan).await,
+            }
+            .map_err(|e| anyhow!("{e}"))?;
             (r.token, r.route)
         }
         None if !t.token.is_empty() => {
@@ -1582,6 +2064,42 @@ fn remote_of(p: &PeerSettings, own_relays: &nurvoice_net::relay::RelayPolicy) ->
     Ok(Remote { route: nurvoice_net::client::Route::Tcp(route), token: p.token.clone() })
 }
 
+/// Drops the peers that stand for a device (or an iroh key) the list does
+/// not have live with the full role, see [`nurvoice_node::DeviceBook::peer_syncs`].
+fn retain_listed(peers: &mut Vec<PeerSettings>, book: &nurvoice_node::DeviceBook) {
+    peers.retain(|p| peer_ident(p).is_none_or(|id| book.peer_syncs(id)));
+}
+
+/// Who a peer is on the device list: the device it was made for, else the
+/// iroh endpoint id it is reached at (that is the device key).
+fn peer_ident(p: &PeerSettings) -> Option<nurvoice_node::ListPeer> {
+    use nurvoice_node::ListPeer;
+    if let Some(d) = p.device {
+        return Some(ListPeer::Device(d));
+    }
+    let id: nurvoice_net::iroh::EndpointId = p.iroh.as_deref()?.trim().parse().ok()?;
+    Some(ListPeer::Key(*id.as_bytes()))
+}
+
+/// What the peer sync needs of the device list: the list, this node's key,
+/// and who each peer is on it.
+struct ListLink {
+    book: Arc<nurvoice_node::DeviceBook>,
+    key: Arc<nurvoice_proto::grant::SigningKey>,
+    idents: Vec<Option<nurvoice_node::ListPeer>>,
+}
+
+impl ListLink {
+    /// A peer that stands for a device or a listed key is synced with only
+    /// while the list has it live with the full role.
+    fn syncs_with(&self, i: usize) -> bool {
+        match self.idents.get(i) {
+            Some(Some(id)) => self.book.peer_syncs(*id),
+            _ => true,
+        }
+    }
+}
+
 /// Syncs with the configured peers after local changes: waits for a change,
 /// lets `delay` pass so changes in a row go together, then one sync per
 /// peer. At start once, for what changed while the daemon was off. A failed
@@ -1590,6 +2108,7 @@ fn remote_of(p: &PeerSettings, own_relays: &nurvoice_net::relay::RelayPolicy) ->
 /// other devices (a phone that went through the swarm cache), which start
 /// the next round; it ends when the peer is gone and comes back with the
 /// next good round.
+#[allow(clippy::too_many_arguments)]
 async fn peer_sync(
     root: PathBuf,
     watch: Option<crate::archive::Watch>,
@@ -1598,7 +2117,9 @@ async fn peer_sync(
     p2p: Option<nurvoice_net::p2p::P2p>,
     on_remote: OnRemote,
     net: Arc<crate::netstate::NetBoard>,
+    lists: Option<ListLink>,
 ) {
+    let lists = lists.map(Arc::new);
     let archive = match Archive::open(&root) {
         Ok(a) => Arc::new(Mutex::new(a.watched(watch))),
         Err(e) => return log::error!("peer sync: {e:#}"),
@@ -1630,6 +2151,20 @@ async fn peer_sync(
         tokio::time::sleep(delay).await;
         failed = false;
         for (i, (p, waiter)) in peers.iter().zip(waiters.iter_mut()).enumerate() {
+            if let Some(l) = &lists {
+                if !l.syncs_with(i) {
+                    // removed from the list: no round, and no waiting there either
+                    if let Some(w) = waiter.take() {
+                        w.abort();
+                    }
+                    continue;
+                }
+                // the list goes first: a token from before the list is bound by it, and
+                // removals and new devices travel the same way
+                if let Err(e) = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await {
+                    log::debug!("device list with {}: {e:#}", p.route);
+                }
+            }
             let r = crate::sync::sync_with(&archive, &client, p).await;
             net.peer_round(i, r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
             match r {
@@ -1658,6 +2193,7 @@ async fn peer_sync(
                             p.clone(),
                             nudge.clone(),
                             rounds.subscribe(),
+                            lists.clone().map(|l| Box::new(move || l.syncs_with(i)) as Box<dyn Fn() -> bool + Send>),
                         )));
                     }
                 }
@@ -1719,10 +2255,14 @@ async fn wait_at_peer(
     peer: Remote,
     nudge: Arc<tokio::sync::Notify>,
     mut rounds: tokio::sync::watch::Receiver<u64>,
+    still_peer: Option<Box<dyn Fn() -> bool + Send>>,
 ) {
     let state = || crate::sync::on_archive(&archive, |a| a.version_vector().map(|v| (a.device(), v)));
     let mut pace = PollPace::default();
     loop {
+        if still_peer.as_ref().is_some_and(|f| !f()) {
+            return;
+        }
         let (device, have) = match state().await {
             Ok(s) => s,
             Err(e) => return log::warn!("waiting at {}: {e:#}", peer.route),
@@ -1881,6 +2421,67 @@ mod tests {
         }
     }
 
+    /// A proof of `seed`'s device key for `code` at `issuer`, and what a
+    /// list that has `listed` (device ids with their keys) says of it.
+    fn proved(
+        t: &PairedTokens,
+        (code, attempt): (&str, Option<&str>),
+        seed: u8,
+        issuer: DeviceId,
+        known: Option<(bool, [u8; 32])>,
+        now: i64,
+    ) -> Option<(String, String, Option<DeviceId>)> {
+        let key = nurvoice_proto::grant::SigningKey::from_bytes(&[seed; 32]);
+        let proof = RedeemProof::sign(&key, DeviceId::from_bytes([seed; 16]), issuer, code);
+        let live = |_: &DeviceId| false;
+        let free = |_: &DeviceId, k: &[u8; 32]| known.is_none_or(|(live, key)| live && key == *k);
+        let bind = Bind { proof: &proof, issuer, live: &live, free: &free };
+        t.redeem_proved_at(code, attempt, Some(&bind), now).unwrap()
+    }
+
+    #[test]
+    fn an_own_code_redeemed_with_a_proof_binds_the_token_to_the_phone() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let issuer = DeviceId::from_bytes([1; 16]);
+        let phone = DeviceId::from_bytes([5; 16]);
+        let phone_key = nurvoice_proto::grant::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes();
+
+        // a proof for another code, or by a key that does not match, leaves the code good
+        let code = t.offer_until("iphone", true, now + 600).unwrap();
+        let other = RedeemProof::sign(&nurvoice_proto::grant::SigningKey::from_bytes(&[5; 32]), phone, issuer, "another code");
+        let (live, free) = (|_: &DeviceId| false, |_: &DeviceId, _: &[u8; 32]| true);
+        let bad = Bind { proof: &other, issuer, live: &live, free: &free };
+        assert_eq!(t.redeem_proved_at(&code, None, Some(&bad), now).unwrap(), None);
+
+        // a good one: an app token with the phone's device id
+        let attempt = "a".repeat(32);
+        let (name, token, device) = proved(&t, (&code, Some(&attempt)), 5, issuer, None, now).expect("redeemed");
+        assert_eq!((name.as_str(), device), ("iphone", Some(phone)));
+        let c = t.authenticate(&token).unwrap();
+        assert_eq!((c.device, c.kind, c.own), (Some(phone), PairKind::App, true));
+
+        // the answer got lost: the repeat gets a token for the same device
+        let (_, again, device) = proved(&t, (&code, Some(&attempt)), 5, issuer, None, now + 5).expect("the same client again");
+        assert_eq!(device, Some(phone));
+        assert!(t.authenticate(&token).is_none());
+        assert_eq!(t.authenticate(&again).unwrap().device, Some(phone));
+
+        // a device the list has with another key, or removed: the plain app token it always was
+        let code = t.offer_until("ipad", true, now + 600).unwrap();
+        let (_, token, device) = proved(&t, (&code, None), 6, issuer, Some((true, phone_key)), now).expect("redeemed");
+        assert_eq!(device, None);
+        let c = t.authenticate(&token).unwrap();
+        assert_eq!((c.device, c.kind), (None, PairKind::App));
+
+        // a foreign client (a tester) is never bound, whatever it proves
+        let code = t.offer_until("tester", false, now + 600).unwrap();
+        let (_, token, device) = proved(&t, (&code, None), 7, issuer, None, now).expect("redeemed");
+        assert_eq!(device, None);
+        let c = t.authenticate(&token).unwrap();
+        assert!(!c.own && c.device.is_none());
+    }
+
     #[test]
     fn an_expired_pairing_code_is_turned_down_and_gone() {
         let (_dir, t) = token_store();
@@ -1893,6 +2494,200 @@ mod tests {
         assert_eq!(t.redeem_at(&code, expires_at + 1).unwrap(), None);
         assert!(t.list().unwrap().is_empty());
         assert_eq!(t.redeem_at("unknown", now).unwrap(), None);
+    }
+
+    /// The old revoke also took every unbound token that carried the name
+    /// of the entry, and a name is chosen by whoever pairs.
+    #[test]
+    fn removing_a_device_never_strikes_a_token_by_its_name_and_ends_it_as_a_sync_peer() {
+        use nurvoice_node::Introductions;
+        let (dir, t) = token_store();
+        let victim = DeviceId::from_bytes([5; 16]);
+        let bound = t.add("tablet", true, Some(victim)).unwrap();
+        // a token without a device whose name the attacker chose to be the one on the list
+        let by_name = t.add("dev5 05050505", true, None).unwrap();
+        let peer = PeerSettings { iroh: Some("x".into()), token: "t".into(), ..Default::default() };
+        store_linked_peer(dir.path(), victim, &peer).unwrap();
+        store_linked_peer(dir.path(), DeviceId::from_bytes([6; 16]), &peer).unwrap();
+        assert_eq!(linked_peers(dir.path()).unwrap().len(), 2);
+
+        assert_eq!(t.revoke(victim).unwrap(), 1);
+        assert!(t.authenticate(&bound).is_none(), "the bound token is struck");
+        assert!(t.authenticate(&by_name).is_some(), "a name strikes nothing");
+        let left = linked_peers(dir.path()).unwrap();
+        assert_eq!(left.len(), 1, "the removed device is no sync peer any more");
+        assert_eq!(left[0].device, Some(DeviceId::from_bytes([6; 16])), "the row's key is the device");
+    }
+
+    #[test]
+    fn a_pairing_is_an_app_unless_a_device_binds_it_and_unpair_ends_an_unbound_one() {
+        use nurvoice_node::Introductions;
+        let (_dir, t) = token_store();
+        let phone = t.add("iphone", true, None).unwrap();
+        let desk = t.add("desk", true, Some(DeviceId::from_bytes([5; 16]))).unwrap();
+        let old = t.add("old", true, None).unwrap();
+        assert_eq!(t.authenticate(&phone).unwrap().kind, PairKind::App);
+        assert_eq!(t.authenticate(&desk).unwrap().kind, PairKind::Desktop);
+        assert_eq!(t.authenticate(&old).unwrap().kind, PairKind::App);
+        // binding makes it a desktop
+        t.bind_device("old", DeviceId::from_bytes([6; 16])).unwrap();
+        let c = t.authenticate(&old).unwrap();
+        assert_eq!((c.kind, c.device), (PairKind::Desktop, Some(DeviceId::from_bytes([6; 16]))));
+        // a code bound to a device gives a desktop, a plain code an app
+        let now = unix_now();
+        let code = t.offer_until("ipad", true, now + 60).unwrap();
+        let (_, tok) = t.redeem_at(&code, now).unwrap().unwrap();
+        assert_eq!(t.authenticate(&tok).unwrap().kind, PairKind::App);
+        // an unbound token is ended by its client id
+        assert!(t.remove("iphone").unwrap());
+        assert!(t.authenticate(&phone).is_none());
+    }
+
+    #[test]
+    fn rows_from_before_the_kind_column_are_apps() {
+        let dir = tempfile::tempdir().unwrap();
+        Archive::open(dir.path()).unwrap();
+        {
+            let db = Connection::open(dir.path().join("nurvoice.db")).unwrap();
+            // a row as it was written before migration 14 (no kind given)
+            db.execute(
+                "INSERT INTO paired_clients (token_sha256, name, own, device, created_at) VALUES (?1, 'legacy', 1, NULL, 1)",
+                [BlobHash::of(b"tok").to_string()],
+            )
+            .unwrap();
+        }
+        let t = PairedTokens::open(dir.path()).unwrap();
+        assert_eq!(t.authenticate("tok").unwrap().kind, PairKind::App);
+    }
+
+    fn listed(key: [u8; 32], ticket: &PairingTicket) -> nurvoice_proto::devices::DeviceRecord {
+        let k = nurvoice_proto::grant::SigningKey::from_bytes(&key);
+        let mut l = nurvoice_proto::devices::DeviceList::new();
+        let d = NewDevice { id: ticket.device, key: k.verifying_key().to_bytes(), name: "a".into(), role: DeviceRole::Full, ticket: ticket.encode() };
+        l.announce_self(d, &k, 1).unwrap();
+        l.get(&ticket.device).unwrap().clone()
+    }
+
+    fn ticket_with(device: DeviceId, iroh: Option<[u8; 32]>) -> PairingTicket {
+        PairingTicket {
+            device,
+            name: "a".into(),
+            roles: nurvoice_proto::api::Roles::COLLECTION | nurvoice_proto::api::Roles::COMPUTE,
+            addrs: vec!["http://list.example:1".into()],
+            token: String::new(),
+            pairing_code: None,
+            tls_sha256: Some([4; 32]),
+            iroh: iroh.map(|endpoint_id| nurvoice_proto::pairing::IrohAddr { endpoint_id, relays: vec![] }),
+            bridge_key: None,
+            connect_url: None,
+        }
+    }
+
+    #[test]
+    fn the_ticket_of_an_introduction_is_the_list_entry_with_the_code_and_only_iroh_at_its_key() {
+        let issuer = DeviceId::from_bytes([1; 16]);
+        let key = nurvoice_proto::grant::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
+        let rec = listed([3; 32], &ticket_with(issuer, Some(key)));
+        let t = issuer_ticket(&rec, "the-code").unwrap();
+        assert_eq!(t.pairing_code.as_deref(), Some("the-code"));
+        assert!(t.addrs.is_empty() && t.tls_sha256.is_none(), "no URL and no pin from an entry anyone may write");
+        assert_eq!(t.iroh.unwrap().endpoint_id, key);
+        // the entry names no iroh route, or one at another key: nothing is tried
+        for iroh in [None, Some([9; 32])] {
+            let rec = listed([3; 32], &ticket_with(issuer, iroh));
+            assert!(issuer_ticket(&rec, "c").is_err(), "{iroh:?}");
+        }
+        // an entry that carries the ticket of another device
+        let mut rec = listed([3; 32], &ticket_with(issuer, Some(key)));
+        rec.id = DeviceId::from_bytes([2; 16]);
+        assert!(issuer_ticket(&rec, "c").is_err());
+    }
+
+    #[test]
+    fn a_route_shows_the_key_only_when_it_is_iroh_at_that_endpoint() {
+        let key = nurvoice_proto::grant::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
+        let id = nurvoice_net::iroh::EndpointId::from_bytes(&key).unwrap().to_string();
+        let iroh = |i: &str| PeerSettings { iroh: Some(i.into()), ..Default::default() };
+        assert!(route_is_key(&iroh(&id), &key));
+        assert!(!route_is_key(&iroh(&id), &[7; 32]), "another key");
+        assert!(!route_is_key(&PeerSettings { url: "https://x".into(), fingerprint: Some("00".repeat(32)), ..Default::default() }, &key), "a pinned URL proves no key");
+    }
+
+    #[test]
+    fn a_peer_made_for_a_device_is_synced_with_only_while_the_list_has_it_live() {
+        use nurvoice_node::{DeviceBook, ListPeer, MemoryRows};
+        struct NoTokens;
+        impl nurvoice_node::Introductions for NoTokens {
+            fn offer_bound(&self, _: &str, _: DeviceId, _: [u8; 32], _: Duration) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn revoke(&self, _: DeviceId) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn bind_device(&self, _: &str, _: DeviceId) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let me = DeviceId::from_bytes([1; 16]);
+        let key = Arc::new(nurvoice_proto::grant::SigningKey::from_bytes(&[1; 32]));
+        let book = Arc::new(DeviceBook::open(me, key.clone(), Arc::new(MemoryRows::default()), Arc::new(NoTokens)).unwrap());
+        book.announce_self(NewDevice { id: me, key: key.verifying_key().to_bytes(), name: "me".into(), role: DeviceRole::Full, ticket: String::new() }, &key, 1).unwrap();
+        let (b, c) = (DeviceId::from_bytes([2; 16]), DeviceId::from_bytes([3; 16]));
+        for d in [b, c] {
+            let k = nurvoice_proto::grant::SigningKey::from_bytes(&[d.as_bytes()[0]; 32]);
+            book.announce(NewDevice { id: d, key: k.verifying_key().to_bytes(), name: "x".into(), role: DeviceRole::Full, ticket: String::new() }, 1).unwrap();
+        }
+        let link = ListLink { book: book.clone(), key: key.clone(), idents: vec![Some(ListPeer::Device(b)), Some(ListPeer::Device(c)), None] };
+        assert!(link.syncs_with(0) && link.syncs_with(1) && link.syncs_with(2));
+        book.remove(c, &key, 5).unwrap();
+        assert!(link.syncs_with(0) && !link.syncs_with(1), "a removed device is skipped before the next round");
+        assert!(link.syncs_with(2), "a peer of the configuration that names no device is not the list's business");
+        // at start: the same rule
+        let mut peers = vec![
+            PeerSettings { device: Some(b), url: "http://b".into(), ..Default::default() },
+            PeerSettings { device: Some(c), url: "http://c".into(), ..Default::default() },
+            PeerSettings { url: "http://d".into(), ..Default::default() },
+        ];
+        retain_listed(&mut peers, &book);
+        assert_eq!(peers.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(), ["http://b", "http://d"]);
+    }
+
+    #[test]
+    fn a_peer_known_by_its_key_is_skipped_once_its_entry_is_removed_or_compute_only() {
+        use nurvoice_node::{DeviceBook, ListPeer, MemoryRows};
+        struct NoTokens;
+        impl nurvoice_node::Introductions for NoTokens {
+            fn offer_bound(&self, _: &str, _: DeviceId, _: [u8; 32], _: Duration) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn revoke(&self, _: DeviceId) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn bind_device(&self, _: &str, _: DeviceId) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let me = DeviceId::from_bytes([1; 16]);
+        let sk = |n: u8| nurvoice_proto::grant::SigningKey::from_bytes(&[n; 32]);
+        let book = Arc::new(DeviceBook::open(me, Arc::new(sk(1)), Arc::new(MemoryRows::default()), Arc::new(NoTokens)).unwrap());
+        book.announce_self(NewDevice { id: me, key: sk(1).verifying_key().to_bytes(), name: "me".into(), role: DeviceRole::Full, ticket: String::new() }, &sk(1), 1).unwrap();
+        let (b, c, cpu) = (DeviceId::from_bytes([2; 16]), DeviceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
+        for (d, role) in [(b, DeviceRole::Full), (c, DeviceRole::Full), (cpu, DeviceRole::ComputeOnly)] {
+            let k = sk(d.as_bytes()[0]).verifying_key().to_bytes();
+            book.announce(NewDevice { id: d, key: k, name: "x".into(), role, ticket: String::new() }, 1).unwrap();
+        }
+        let key_of = |n: u8| ListPeer::Key(sk(n).verifying_key().to_bytes());
+        let link = ListLink {
+            book: book.clone(),
+            key: Arc::new(sk(1)),
+            idents: vec![Some(key_of(2)), Some(key_of(3)), Some(key_of(4)), Some(key_of(77))],
+        };
+        // live full entry: yes; compute-only entry: no; a key the list never heard of: the configuration's business
+        assert!(link.syncs_with(0) && link.syncs_with(1) && !link.syncs_with(2) && link.syncs_with(3));
+        book.remove(c, &sk(1), 5).unwrap();
+        assert!(link.syncs_with(0) && !link.syncs_with(1), "a removed entry stops the peer reached by its key");
+        assert!(link.syncs_with(3));
+        assert!(!book.peer_listed(key_of(3)) && book.peer_listed(key_of(77)));
     }
 
     #[test]

@@ -119,6 +119,29 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE m_queue ADD COLUMN origin TEXT;",
     // Why a waiting cloud job waits (the node's `param`).
     "ALTER TABLE m_queue ADD COLUMN wait_reason TEXT;",
+    // Where a job was placed: a node's device id or "cloud"; NULL until placed.
+    "ALTER TABLE m_queue ADD COLUMN node TEXT;",
+    // Whether a paired node took this phone as one of the user's own
+    // devices: 1 own, 0 foreign (a tester, app review), NULL not known yet.
+    // A node that is not known as own is no place for a job while the cloud
+    // is off; the next contact fills it in.
+    "ALTER TABLE m_nodes ADD COLUMN own INTEGER;",
+    // `own` is now only what the user chose (1 mine, 0 someone else's, NULL
+    // not asked yet). Until now it held what the node said of itself, which
+    // proves nothing (nothing kept says a pairing came from the user's own
+    // QR code), so that word moves to `claims_own` and stays a suggestion;
+    // `own` starts empty and the app asks once on the devices page.
+    // `enabled` is the switch of a foreign machine (off until turned on).
+    "ALTER TABLE m_nodes ADD COLUMN claims_own INTEGER;
+     UPDATE m_nodes SET claims_own = own, own = NULL;
+     ALTER TABLE m_nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0;",
+    // A job ran at the cloud when `node` says so; the shown name `origin`
+    // may be any machine's name. Jobs from before placement that only had
+    // the name are marked now. Jobs not sent yet that sit on a node the
+    // user has not answered for are placed again.
+    "UPDATE m_queue SET node = 'cloud' WHERE node IS NULL AND origin = 'cloud';
+     UPDATE m_queue SET node = NULL WHERE stage = 'recorded'
+         AND node IN (SELECT device FROM m_nodes WHERE own IS NULL);",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -297,6 +320,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (false, None, "failed".into()));
+    }
+
+    #[test]
+    fn pairings_from_before_keep_the_nodes_word_as_a_claim_and_are_asked_again() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let last = MIGRATIONS.len() - 2;
+        for step in &MIGRATIONS[..last] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute("INSERT INTO m_meta VALUES ('schema', ?1)", [last.to_string()]).unwrap();
+        // a node that took the phone as own, one that says it is not (a tester or
+        // review ticket), and one that never answered
+        for (device, own) in [("mine", Some(1)), ("tester", Some(0)), ("silent", None)] {
+            db.execute(
+                "INSERT INTO m_nodes (device, ticket, paired_ms, own) VALUES (?1, 't', 0, ?2)",
+                rusqlite::params![device, own],
+            )
+            .unwrap();
+        }
+        migrate(&mut db).unwrap();
+        let rows: Vec<(String, Option<i64>, Option<i64>, i64)> = db
+            .prepare("SELECT device, own, claims_own, enabled FROM m_nodes ORDER BY device")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("mine".into(), None, Some(1), 0),
+                ("silent".into(), None, None, 0),
+                ("tester".into(), None, Some(0), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cloud_is_the_node_not_the_name_and_unasked_nodes_lose_their_unsent_jobs() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let last = MIGRATIONS.len() - 1;
+        for step in &MIGRATIONS[..last] {
+            db.execute_batch(step).unwrap();
+        }
+        db.execute("INSERT INTO m_meta VALUES ('schema', ?1)", [last.to_string()]).unwrap();
+        db.execute("INSERT INTO m_nodes (device, ticket, paired_ms) VALUES ('silent', 't', 0)", []).unwrap();
+        db.execute("INSERT INTO m_nodes (device, ticket, paired_ms, own) VALUES ('mine', 't', 0, 1)", []).unwrap();
+        // (job, stage, node, origin)
+        for (job, stage, node, origin) in [
+            ("old-cloud", "waiting", None, Some("cloud")),
+            ("unsent-silent", "recorded", Some("silent"), Some("pc")),
+            ("sent-silent", "waiting", Some("silent"), Some("pc")),
+            ("unsent-mine", "recorded", Some("mine"), Some("pc")),
+        ] {
+            db.execute(
+                "INSERT INTO m_queue (job, recording, hash, mime, size, stage, created_ms, updated_ms, node, origin)
+                 VALUES (?1, ?1, 'h', 'audio/mp4', 1, ?2, 0, 0, ?3, ?4)",
+                rusqlite::params![job, stage, node, origin],
+            )
+            .unwrap();
+        }
+        migrate(&mut db).unwrap();
+        let nodes: Vec<(String, Option<String>)> = db
+            .prepare("SELECT job, node FROM m_queue ORDER BY job")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                ("old-cloud".into(), Some("cloud".into())),
+                ("sent-silent".into(), Some("silent".into())),
+                ("unsent-mine".into(), Some("mine".into())),
+                ("unsent-silent".into(), None),
+            ]
+        );
     }
 
     #[test]

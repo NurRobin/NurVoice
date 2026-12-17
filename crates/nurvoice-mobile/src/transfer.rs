@@ -281,6 +281,14 @@ pub(crate) fn api_message(body: &[u8]) -> String {
         .unwrap_or_else(|_| String::from_utf8_lossy(body).chars().take(200).collect())
 }
 
+/// Where an item's job is, as the plans see it.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ItemTarget {
+    Cloud,
+    Node(PairingTicket),
+    None,
+}
+
 impl NurVoiceCore {
     pub(crate) fn item_in(r: &Replica<SqliteStore>, id: i64) -> Result<QueueItem, MobileError> {
         conn(r)
@@ -343,7 +351,7 @@ impl NurVoiceCore {
         Ok(())
     }
 
-    fn staging(&self, name: &str) -> PathBuf {
+    pub(crate) fn staging(&self, name: &str) -> PathBuf {
         self.dirs.staging.join(name)
     }
 
@@ -503,6 +511,71 @@ impl NurVoiceCore {
         })
     }
 
+    /// Where an item goes or went: its placed node, the cloud, or (an item
+    /// from before placement) the active node.
+    pub(crate) fn item_target(
+        &self,
+        r: &Replica<SqliteStore>,
+        it: &QueueItem,
+    ) -> Result<ItemTarget, MobileError> {
+        Ok(match Self::item_node(r, it.id) {
+            Some(n) if n == crate::place::CLOUD_NODE => ItemTarget::Cloud,
+            Some(n) => self.ticket_for_in(r, &n)?.map_or(ItemTarget::None, ItemTarget::Node),
+            None if needs_upload(it.stage) => ItemTarget::None,
+            None => self.active_ticket_in(r)?.map_or(ItemTarget::None, ItemTarget::Node),
+        })
+    }
+
+    /// The way an item's node is reached now, for the plan.
+    fn route_of_node(&self, r: &Replica<SqliteStore>, device: &str) -> Option<RouteInfo> {
+        if Self::stored_ticket_in(r).ok().flatten().is_some_and(|(t, _)| t.device.to_string() == device) {
+            return self.route();
+        }
+        self.link_of_in(r, device).map(|l| l.info)
+    }
+
+    /// Where the result of a direct upload to `device` is asked for.
+    fn result_base_of(&self, r: &Replica<SqliteStore>, device: &str) -> Option<(String, Option<String>)> {
+        if Self::stored_ticket_in(r).ok().flatten().is_some_and(|(t, _)| t.device.to_string() == device) {
+            return self.result_base();
+        }
+        self.link_of_in(r, device)
+            .and_then(|l| l.info.base_url.map(|b| (b, l.info.pinned_sha256)))
+    }
+
+    /// The ticket (without token) of the node an item's job went to.
+    fn node_ticket_of(
+        r: &Replica<SqliteStore>,
+        it: &QueueItem,
+    ) -> Result<Option<PairingTicket>, MobileError> {
+        let found = match Self::item_node(r, it.id) {
+            Some(n) if n != crate::place::CLOUD_NODE => Self::stored_ticket_for(r, &n)?,
+            Some(_) => None,
+            None => Self::stored_ticket_in(r)?,
+        };
+        Ok(found.map(|(t, _)| t))
+    }
+
+    /// A way to the node an item was placed on, found now when needed; an
+    /// item without a place gets one first.
+    async fn link_for_item(&self, item: i64) -> Result<crate::net::Link, MobileError> {
+        let node = {
+            let r = self.lock();
+            let mut it = Self::item_in(&r, item)?;
+            if needs_upload(it.stage) && Self::item_node(&r, item).is_none() && self.place_item(&r, &mut it) {
+                Self::save_item(&r, &it)?;
+            }
+            Self::item_node(&r, item)
+        };
+        match node {
+            Some(n) if n == crate::place::CLOUD_NODE => {
+                Err(invalid("this job goes to the cloud, which takes it through the bridge"))
+            }
+            Some(n) => self.link_to(&n).await,
+            None => self.current_link().await,
+        }
+    }
+
     /// Plans the background transfer for one item, or says why there is none.
     /// With a paired node (`ticket`) the item goes there, as ever; without
     /// one it goes to the cloud when `cloud` is there.
@@ -513,10 +586,13 @@ impl NurVoiceCore {
         ticket: Option<&PairingTicket>,
         cloud: Option<&crate::cloud::CloudRoute>,
     ) -> Result<Option<TransferRequest>, MobileError> {
-        let route = self.route();
+        let route = match ticket {
+            Some(t) => self.route_of_node(r, &t.device.to_string()),
+            None => self.route(),
+        };
         let cfg = self.config();
         let device = r.device().to_string();
-        let is_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN);
+        let is_cloud = Self::item_at_cloud(r, it);
         let f = Self::files_in(r, it.id)?;
         if awaiting_result(it.stage) {
             return Ok(match it.via {
@@ -531,9 +607,9 @@ impl NurVoiceCore {
                         .transpose()?
                 }
                 _ => match ticket {
-                    Some(t) => self.result_base().and_then(|(b, pin)| {
-                        self.result_poll(&b, pin, &t.token, &device, it, None)
-                    }),
+                    Some(t) => self
+                        .result_base_of(r, &t.device.to_string())
+                        .and_then(|(b, pin)| self.result_poll(&b, pin, &t.token, &device, it, None)),
                     None => None,
                 },
             });
@@ -637,15 +713,14 @@ impl NurVoiceCore {
                 not_before_ms: None,
             }));
         }
-        it.blocked = Some(
-            self.last_block
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or(match route {
-                    Some(_) => BlockReason::ForegroundOnly,
-                    None => BlockReason::NodeOffline,
-                }),
-        );
+        let active = self.is_active_in(r, ticket.device);
+        let known = active
+            .then(|| *self.last_block.lock().unwrap_or_else(|e| e.into_inner()))
+            .flatten();
+        it.blocked = Some(known.unwrap_or(match route {
+            Some(_) => BlockReason::ForegroundOnly,
+            None => BlockReason::NodeOffline,
+        }));
         Ok(None)
     }
 
@@ -736,6 +811,12 @@ impl NurVoiceCore {
             return Ok(Vec::new());
         };
         if !rules.sync_audio || !route.roles.contains(&Role::Collection) {
+            return Ok(Vec::new());
+        }
+        // not to a node the list marks removed or compute-only
+        if let Some((t, _)) = Self::stored_ticket_in(r)?
+            && !crate::devices::takes_archive_in(r, t.device)
+        {
             return Ok(Vec::new());
         }
         let want: Vec<BlobHash> = store::kv_get(conn(r), "want_blobs")
@@ -830,7 +911,7 @@ impl NurVoiceCore {
         // the cloud node does not honour the grant: not a failed job. Only
         // the node's own refusal counts (its fixed `param`), not any 401/403
         // a job may end with.
-        let is_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN);
+        let is_cloud = Self::item_at_cloud(r, it);
         if is_cloud
             && job.state == nurvoice_proto::api::JobState::Failed
             && let Some(e) = &job.error
@@ -856,6 +937,17 @@ impl NurVoiceCore {
         // the authenticated station report was still missing in that case.
         if matches!(it.stage, QueueStage::Transcribed | QueueStage::Summarized) {
             return Ok(());
+        }
+        if is_cloud && job.state == nurvoice_proto::api::JobState::Done {
+            let started = Timing::load(conn(r), it.id).started_ms();
+            Self::learn_cloud(r, &job, started, it.size);
+        }
+        // behind a router (or another PC the node placed the job on) the job
+        // names the node that ran it
+        if !is_cloud
+            && let Some(name) = job.node.and_then(|n| self.device_name_of(r, n))
+        {
+            it.origin = Some(name);
         }
         let stage = apply_job(it, &job);
         it.retry_at_ms = None;
@@ -933,12 +1025,12 @@ impl NurVoiceCore {
                 it.job
             )));
         }
-        let node_key = if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) {
+        let node_key = if Self::item_at_cloud(r, it) {
             Self::cloud_bridge_key_in(r)
                 .ok_or_else(|| crypto("the cloud target is not set".into()))?
         } else {
-            Self::stored_ticket_in(r)?
-                .and_then(|(t, _)| t.bridge_key)
+            Self::node_ticket_of(r, it)?
+                .and_then(|t| t.bridge_key)
                 .ok_or_else(|| crypto("the paired node has no bridge key".into()))?
         };
         let plain = match kind {
@@ -986,10 +1078,12 @@ impl NurVoiceCore {
                 .map(|u| self.bridge_result(r, &u, it, not_before))
                 .transpose()?,
             _ => {
-                let Some((base, pin)) = self.result_base() else {
+                let ItemTarget::Node(t) = self.item_target(r, it)? else {
                     return Ok(None);
                 };
-                let t = self.active_ticket_in(r)?.ok_or(MobileError::NotPaired)?;
+                let Some((base, pin)) = self.result_base_of(r, &t.device.to_string()) else {
+                    return Ok(None);
+                };
                 self.result_poll(
                     &base,
                     pin,
@@ -1184,8 +1278,12 @@ impl NurVoiceCore {
         it.blocked = None;
         Self::save_item(&r, &it)?;
         let device = r.device();
+        let link = match Self::item_node(&r, item) {
+            Some(n) if n == crate::place::CLOUD_NODE => None,
+            Some(n) => self.link_of_in(&r, &n),
+            None => self.link.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        };
         drop(r);
-        let link = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let (true, Some(link), Ok(job)) = (on_node, link, JobId::parse(&it.job)) {
             let path = nurvoice_proto::endpoints::job_path(&job);
             runtime().spawn(async move {
@@ -1225,9 +1323,11 @@ impl NurVoiceCore {
         conditions: NetworkConditions,
     ) -> Result<Vec<QueueItem>, MobileError> {
         *self.conditions.lock().unwrap_or_else(|e| e.into_inner()) = Some(conditions.clone());
-        let paired = self.active_ticket().is_ok();
         let route_block = *self.last_block.lock().unwrap_or_else(|e| e.into_inner());
         let r = self.lock();
+        // a place of the user's: an own PC, or a foreign machine switched on.
+        // A node not answered for yet is none; the cloud reasons apply.
+        let paired = Self::has_own_place(&r);
         Self::settle_from_archive(&r)?;
         let rules = Self::rules_in(&r);
         let items: Vec<QueueItem> = {
@@ -1242,19 +1342,16 @@ impl NurVoiceCore {
                 .collect::<Result<_, _>>()
                 .map_err(storage)?
         };
-        // with no node, the cloud's state decides what a job that still has
-        // to travel waits for
-        let cloud = if paired {
-            None
-        } else {
-            Some(self.cloud_status(&r, (now_ms() / 1000) as i64)?.0)
-        };
+        // with no node, or for a job placed at the cloud, the cloud's state
+        // decides what the job that still has to travel waits for
+        let cloud = self.cloud_status(&r, (now_ms() / 1000) as i64)?.0;
         let now = now_ms();
         let mut out = Vec::new();
         for mut it in items {
-            it.blocked = if let Some(cloud) = &cloud {
+            let at_cloud = Self::item_at_cloud(&r, &it);
+            it.blocked = if at_cloud || !paired {
                 if needs_upload(it.stage) {
-                    match Self::cloud_block(cloud) {
+                    match Self::cloud_block(&cloud) {
                         None => queue::rule_block(&it, &rules, &conditions).or(
                             // told to wait: stays so until its time
                             (it.blocked == Some(BlockReason::CloudWaiting)
@@ -1263,7 +1360,7 @@ impl NurVoiceCore {
                         ),
                         some => some,
                     }
-                } else if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) {
+                } else if at_cloud {
                     // already at the cloud: only its result is awaited, or
                     // its node said it waits for a new day
                     if conditions.network == NetworkKind::None {
@@ -1326,13 +1423,8 @@ impl NurVoiceCore {
         };
         let items = self.evaluate_queue(conditions.clone())?;
         let r = self.lock();
-        // no node: the cloud takes jobs when the switch is on and a grant
-        // is there; a paired node keeps its jobs (the cloud is not asked)
-        let cloud = if ticket.is_none() {
-            self.cloud_status(&r, (now_ms() / 1000) as i64)?.1
-        } else {
-            None
-        };
+        // the cloud takes jobs when the switch is on and a grant is there
+        let cloud = self.cloud_status(&r, (now_ms() / 1000) as i64)?.1;
         let rules = Self::rules_in(&r);
         let now = now_ms();
         let in_flight = self.planned.busy(&in_flight, now);
@@ -1353,13 +1445,22 @@ impl NurVoiceCore {
             if it.blocked.is_some_and(queue::needs_user) {
                 continue;
             }
+            let before = it.clone();
+            // the fastest place that is there now: an own node or the cloud
+            if needs_upload(it.stage) && !self.place_item(&r, &mut it) {
+                if it != before {
+                    Self::save_item(&r, &it)?;
+                }
+                continue;
+            }
+            let target = self.item_target(&r, &it)?;
             // a try that has to wait goes to the session with its start
             // time, so it runs then even when nothing else wakes the app
             let later = it.retry_at_ms.filter(|t| *t > now);
             // A cloud put is signed for five minutes: one that has to wait
             // is planned by the next pump after its time, not handed to the
             // session now.
-            if later.is_some() && ticket.is_none() && needs_upload(it.stage) {
+            if later.is_some() && matches!(target, ItemTarget::Cloud) && needs_upload(it.stage) {
                 continue;
             }
             if needs_upload(it.stage) && queue::rule_block(&it, &rules, &conditions).is_some() {
@@ -1368,8 +1469,12 @@ impl NurVoiceCore {
             if conditions.network == NetworkKind::None {
                 continue;
             }
-            let before = it.clone();
-            let mut planned = self.plan_item(&r, &mut it, ticket.as_ref(), cloud.as_ref())?;
+            let (node, to_cloud) = match &target {
+                ItemTarget::Node(t) => (Some(t), None),
+                ItemTarget::Cloud => (None, cloud.as_ref()),
+                ItemTarget::None => (None, None),
+            };
+            let mut planned = self.plan_item(&r, &mut it, node, to_cloud)?;
             if let Some(at) = later {
                 if let Some(p) = planned.as_mut() {
                     p.not_before_ms = Some(at);
@@ -1439,7 +1544,12 @@ impl NurVoiceCore {
         if matches!(it.stage, QueueStage::Cancelled | QueueStage::Transcribed | QueueStage::Summarized) {
             return Ok(Some(it));
         }
-        if needs_upload(it.stage) {
+        let failed_node = needs_upload(it.stage)
+            .then(|| Self::item_node(&r, id))
+            .flatten()
+            .filter(|n| n != crate::place::CLOUD_NODE);
+        let was_upload = needs_upload(it.stage);
+        if was_upload {
             it.stage = QueueStage::Recorded;
         }
         update(conn(&r), &it.recording, |t| t.mark(Reason::Retry));
@@ -1451,10 +1561,22 @@ impl NurVoiceCore {
         } else {
             BlockReason::NodeOffline
         });
+        if was_upload && matches!(kind, "up" | "bup") {
+            // the place did not answer: the same job goes to the next
+            // candidate at once, if there is one
+            self.note_node_down(&r, &mut it);
+            if !pin_mismatch && self.choose_cached(&r, &it).is_some() {
+                it.retry_at_ms = None;
+                it.blocked = None;
+            }
+        }
         Self::save_item(&r, &it)?;
         drop(r);
         // the route is stale; the next connect finds a new one
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(n) = failed_node {
+            self.drop_link(&n);
+        }
         Ok(Some(it))
     }
 
@@ -1649,7 +1771,7 @@ impl NurVoiceCore {
     }
 
     async fn upload_now_inner(&self, item: i64) -> Result<QueueItem, MobileError> {
-        let link = self.current_link().await?;
+        let link = self.link_for_item(item).await?;
         let (it, f, audio) = {
             let r = self.lock();
             let it = Self::item_in(&r, item)?;
@@ -1828,7 +1950,7 @@ impl NurVoiceCore {
     }
 
     async fn poll_inner(&self, item: i64, wait_s: u32) -> Result<TransferOutcome, MobileError> {
-        let link = self.current_link().await?;
+        let link = self.link_for_item(item).await?;
         let it = Self::item_in(&self.lock(), item)?;
         let job = JobId::parse(&it.job).map_err(invalid)?;
         let device = self.lock().device();
@@ -1902,9 +2024,18 @@ impl NurVoiceCore {
                 }
                 if ok && matches!(kind, "up" | "bup") && !it.node_confirmed && !settled {
                     let mut timing = Timing::load(conn(&r), id);
+                    let started = timing.started_ms();
                     let fallback = self.upload_station(it.via, None);
                     update(conn(&r), &it.recording, |t| timing.uploaded(t, fallback));
                     timing.save(conn(&r), id);
+                    // the time the bytes took teaches the way to the node
+                    if let (true, Some(from), Some(node)) =
+                        (kind == "up", started, Self::item_node(&r, id))
+                        && let Some(link) = self.link_of_in(&r, &node)
+                    {
+                        let secs = now_ms().saturating_sub(from) as f64 / 1000.0;
+                        Self::learn_upload(&r, &node, link.info.path, it.size, secs);
+                    }
                 }
                 match (kind, ok, status) {
                     ("up", true, _) => {
@@ -1967,7 +2098,7 @@ impl NurVoiceCore {
                         // nothing there yet: a cloud job may be waiting for
                         // a new day, which its node says in a second
                         // object; else wait again
-                        let at_the_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN)
+                        let at_the_cloud = Self::item_at_cloud(&r, &it)
                             && awaiting_result(it.stage)
                             && it.retry_at_ms.is_none_or(|t| t <= now_ms());
                         match (at_the_cloud, self.config().connect_url) {
@@ -1991,7 +2122,7 @@ impl NurVoiceCore {
                         // none: the result is what is awaited
                         out.follow_up.extend(self.follow_poll(&r, &it, None)?);
                     }
-                    ("bup", false, 409) if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) => {
+                    ("bup", false, 409) if Self::item_at_cloud(&r, &it) => {
                         // The cloud mailbox never reuses a name: this job's own
                         // upload is there (or was taken already), so a new job
                         // id would run and bill it twice. Wait for the result.
@@ -2021,9 +2152,7 @@ impl NurVoiceCore {
                         it.attempts += 1;
                         it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
                     }
-                    ("bup", false, s)
-                        if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) =>
-                    {
+                    ("bup", false, s) if Self::item_at_cloud(&r, &it) => {
                         if needs_upload(it.stage) {
                             it.stage = QueueStage::Recorded;
                         }
@@ -2034,6 +2163,10 @@ impl NurVoiceCore {
                     (_, _, s) => {
                         if needs_upload(it.stage) {
                             it.stage = QueueStage::Recorded;
+                            if matches!(kind, "up" | "bup") && matches!(s, 500 | 502 | 504) {
+                                // the place is broken: the next candidate
+                                self.note_node_down(&r, &mut it);
+                            }
                         }
                         if matches!(kind, "up" | "res") && matches!(s, 401 | 403) {
                             // the node no longer takes the token: every item

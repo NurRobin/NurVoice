@@ -54,6 +54,13 @@ pub struct PairedNode {
     pub paired_ms: u64,
     /// The node the app talks to.
     pub active: bool,
+    /// What the user chose: `Some(true)` their own PC, `Some(false)` someone
+    /// else's machine, `None` not asked yet (nothing flows to it until then).
+    pub own: Option<bool>,
+    /// What the node said of itself; only a suggestion for the choice.
+    pub claims_own: Option<bool>,
+    /// The switch of a machine that is not the user's own.
+    pub enabled: bool,
 }
 
 /// A node found by the app's Bonjour browse (`NWBrowser` for
@@ -420,6 +427,9 @@ pub struct TranscriptView {
     pub language: Option<String>,
     pub text: String,
     pub segments: Vec<SegmentView>,
+    /// Where it was made: the name of the device that ran it, or `"cloud"`;
+    /// `None` for the phone's own preview and when it is not known.
+    pub place: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -532,7 +542,7 @@ pub struct SearchHit {
     pub field: String,
 }
 
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
 pub struct SyncReport {
     pub rounds: u32,
     pub sent_ops: u64,

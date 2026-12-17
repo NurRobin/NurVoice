@@ -331,6 +331,23 @@ const MIGRATIONS: &[&str] = &[
      );",
     "ALTER TABLE recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
     "ALTER TABLE recordings ADD COLUMN phone_offset_ms INTEGER;",
+    // 12: the device list (nurvoice_proto::devices, one JSON record per
+    // device), pairing codes bound to the key of one listed device, and the
+    // peers this node was introduced to at runtime
+    "CREATE TABLE device_list (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+     ALTER TABLE pairing_codes ADD COLUMN target_device TEXT;
+     ALTER TABLE pairing_codes ADD COLUMN target_key TEXT;
+     CREATE TABLE linked_peers (key TEXT PRIMARY KEY, json TEXT NOT NULL);",
+    // 13: what leaves this device: the mark of a recording (local/shared) and
+    // whether its uid is in the log shared with the other devices
+    "ALTER TABLE recordings ADD COLUMN share TEXT;
+     ALTER TABLE recordings ADD COLUMN exposed INTEGER NOT NULL DEFAULT 1;",
+    // 14: what a pairing is, 'app' (a QR-paired phone, may sync without a
+    // device) or 'desktop' (bound to a device of the list). Rows from before
+    // cannot be told apart (a desktop paired by QR looks like a phone), so
+    // they are 'app': they keep syncing unbound until they bind or are
+    // removed with `nurvoicectl unpair`.
+    "ALTER TABLE paired_clients ADD COLUMN kind TEXT NOT NULL DEFAULT 'app';",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an
@@ -391,6 +408,13 @@ fn json_list(v: Option<String>) -> Vec<String> {
 /// `fresh`: the database file did not exist before this start.
 fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // an archive a newer build migrated is not run by an older one: its rows
+    // (shares, roles, bound tokens) would be read with rules that do not know them
+    anyhow::ensure!(
+        version <= MIGRATIONS.len() as i64,
+        "this archive was written by a newer NurVoice (schema {version}, this build knows {}); update the program, or see the rollback notes in deploy/review/README.md",
+        MIGRATIONS.len()
+    );
     for (i, step) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = db.transaction()?;
         tx.execute_batch(step).with_context(|| format!("archive migration {}", i + 1))?;
@@ -416,8 +440,13 @@ fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
         tx.commit()?;
         log::info!("archive migrated to version {}", i + 1);
     }
+    // the schema this archive needs, for tools that read the file; the check above is the guard
+    db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [SCHEMA_VERSION_KEY, &MIGRATIONS.len().to_string()])?;
     Ok(())
 }
+
+/// Meta key of the newest schema step this archive has had.
+const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Recordings transcribed before titles existed get the first words of their latest transcript.
 fn backfill_titles(db: &Connection) -> Result<()> {
@@ -523,6 +552,7 @@ impl Archive {
             a.stations(id, &[Station::now(Reason::Recovered), Station::now(Reason::Queued)]);
             a.set_status(id, Status::Queued)?;
         }
+        a.load_local_only()?;
         // ops a crash or an error left out of the sync log
         a.flush_outbox(&mut crate::sync::lock(&a.replica));
         Ok(a)
@@ -622,11 +652,13 @@ impl Archive {
     fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station]) -> Result<Reserved> {
         let created = now();
         let duration_ms = samples as i64 * 1000 / RATE as i64;
-        let id = self.synced_insert(uid, |a| {
+        // whether it leaves the device is known before its first op
+        let exposed = self.exposed_by_mode(None);
+        let id = self.synced_insert(uid, !exposed, |a| {
             a.db.execute(
-                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6)",
-                params![kind.as_str(), project_id, created, duration_ms, uid.to_string(), serde_json::to_string(events)?],
+                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline, exposed)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6, ?7)",
+                params![kind.as_str(), project_id, created, duration_ms, uid.to_string(), serde_json::to_string(events)?, exposed],
             )?;
             Ok(a.db.last_insert_rowid())
         }, |rep, now_ms, _| crate::sync::op_created(rep, uid, kind, created, duration_ms, now_ms))?;
@@ -1948,6 +1980,7 @@ mod tests {
             serde_json::to_value(&rows).unwrap()
         };
         let a = Archive::open(&dir).unwrap();
+        a.set_share_mode(Default::default());
         let v: i64 = a.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
         let rows = a.list(10).unwrap();
@@ -2005,6 +2038,62 @@ mod tests {
         assert_eq!(theirs, ours);
         std::fs::remove_dir_all(dir).ok();
         std::fs::remove_dir_all(other_dir).ok();
+    }
+
+    fn tmp_archive(tag: &str) -> (PathBuf, Archive) {
+        let dir = std::env::temp_dir().join(format!("nurvoice-archive-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Archive::open(&dir).unwrap();
+        (dir, a)
+    }
+
+    /// The mode used to be a default that applied from the first line: a
+    /// dictation reserved before the node read its setting left the device.
+    #[test]
+    fn a_recording_made_before_the_share_mode_is_known_stays_on_the_device() {
+        let (dir, a) = tmp_archive("mode-unknown");
+        assert_eq!(a.share_mode(), None, "nobody applied a mode yet");
+        let r = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
+        let uid = crate::sync::synced_uid(&a.db, r.id).unwrap().unwrap();
+        assert!(!a.share_of(r.id).unwrap().1, "not offered");
+        assert!(lock(&a.replica).is_kept_local(&uid), "its ops go under the shadow origin");
+        // once the mode is applied, new recordings follow it
+        a.set_share_mode(crate::config::ShareMode::Blacklist);
+        let r2 = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
+        assert!(a.share_of(r2.id).unwrap().1);
+        assert!(!lock(&a.replica).is_kept_local(&crate::sync::synced_uid(&a.db, r2.id).unwrap().unwrap()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A second open of the archive (another thread, the worker) used to
+    /// replace what the replica keeps local by what the rows say, and a
+    /// recording whose row was not there yet was forgotten.
+    #[test]
+    fn opening_the_archive_again_never_forgets_a_recording_kept_local() {
+        let (dir, a) = tmp_archive("keep-local");
+        let uid = crate::sync::new_uid();
+        lock(&a.replica).keep_local(uid, true);
+        // no row for it yet
+        let again = Archive::open(&dir).unwrap();
+        assert!(lock(&again.replica).is_kept_local(&uid));
+        again.load_local_only().unwrap();
+        assert!(lock(&a.replica).is_kept_local(&uid));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The decision to keep a recording local is made inside the hold that
+    /// inserts it, whatever the replica said before.
+    #[test]
+    fn the_local_decision_is_applied_in_the_hold_that_inserts_the_recording() {
+        let (dir, a) = tmp_archive("insert-hold");
+        let (stays, leaves) = (crate::sync::new_uid(), crate::sync::new_uid());
+        lock(&a.replica).keep_local(leaves, true);
+        for (uid, local) in [(stays, true), (leaves, false)] {
+            a.synced_insert(uid, local, |_| Ok(()), |_, _, _| Ok(())).unwrap();
+        }
+        assert!(lock(&a.replica).is_kept_local(&stays));
+        assert!(!lock(&a.replica).is_kept_local(&leaves));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -2247,6 +2336,21 @@ mod tests {
     }
 
     /// The schema as it was before migrations existed (up to a3d294f).
+    #[test]
+    fn an_archive_from_a_newer_schema_is_not_opened_and_every_start_marks_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open(dir.path()).unwrap();
+        assert_eq!(a.meta(SCHEMA_VERSION_KEY).unwrap(), Some(MIGRATIONS.len().to_string()));
+        drop(a);
+        // a later build migrated one step further
+        Connection::open(dir.path().join("nurvoice.db")).unwrap().pragma_update(None, "user_version", MIGRATIONS.len() as i64 + 1).unwrap();
+        let err = Archive::open(dir.path()).err().expect("an older build must not run on it").to_string();
+        assert!(err.contains("newer NurVoice"), "{err}");
+        // and the file was left as it was
+        let v: i64 = Connection::open(dir.path().join("nurvoice.db")).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, MIGRATIONS.len() as i64 + 1);
+    }
+
     const OLD_SCHEMA: &str = r#"
 CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
 INSERT INTO projects (id, name, created_at) VALUES (1, 'Inbox', 0);

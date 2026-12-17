@@ -37,6 +37,16 @@ use crate::ai::{AiConfig, AiTestResult, Secret};
 use crate::meeting::{AudioApp, MeetingDefaults, MeetingLevels, MeetingSource, MeetingStatus};
 use crate::ports::InputDevice;
 
+/// Whether a recording may leave this device for the user's other devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMark {
+    /// Only on this device (also after it was shared: the others drop it).
+    Local,
+    /// Offered to the others (also in the whitelist mode).
+    Shared,
+}
+
 /// Bumped on any incompatible change of `Request` or `Response`.
 pub const VERSION: u32 = 1;
 
@@ -80,6 +90,15 @@ pub enum Request {
     },
     /// Transcript versions of one recording.
     Transcripts { id: i64 },
+    /// Marks a recording local or shared for sync between the user's own
+    /// devices, or back to the default of the daemon's mode (`None`). Works
+    /// afterwards too: sharing sends it to the others, keeping it local
+    /// removes it there. Only on the device that made the recording.
+    SetShare {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<ShareMark>,
+    },
     /// Local, content-free station history, in Unix milliseconds.
     Timeline { id: i64 },
     /// Waits for the next chord on the grabbed keyboards and returns it instead

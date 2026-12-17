@@ -140,6 +140,9 @@ pub struct Replica<S: Store> {
     store: S,
     clock: HlcClock,
     retired: Option<Retired>,
+    /// Recordings this device keeps to itself: their ops are stamped under
+    /// the device's local shadow origin, which is never offered to a peer.
+    local_only: BTreeSet<Uid>,
 }
 
 impl<S: Store> Replica<S> {
@@ -173,6 +176,7 @@ impl<S: Store> Replica<S> {
             store,
             clock,
             retired: meta.retired,
+            local_only: BTreeSet::new(),
         })
     }
 
@@ -231,6 +235,8 @@ impl<S: Store> Replica<S> {
     /// equal to the peers' copies count, so the peers send the rest again.
     pub fn version_vector(&self) -> Result<VersionVector, S::Error> {
         let mut vv = self.store.version_vector()?;
+        // what is kept local does not exist for a peer
+        vv.0.retain(|d, _| !d.is_local_shadow());
         if let Some(r) = self.retired {
             if r.checked == 0 {
                 vv.0.remove(&r.origin);
@@ -392,6 +398,49 @@ impl<S: Store> Replica<S> {
         self.store.set_blob_state(hash, None)
     }
 
+    // --- what stays on this device ---------------------------------------------
+
+    /// Declares the recordings that stay on this device. Their ops (made
+    /// from now on) go under the shadow origin and no peer is ever offered
+    /// them; ops already in the shared log stay as they are.
+    pub fn set_local_only(&mut self, uids: impl IntoIterator<Item = Uid>) {
+        self.local_only = uids.into_iter().collect();
+    }
+
+    /// Keeps `recording` to this device (or stops doing so for later ops).
+    pub fn keep_local(&mut self, recording: Uid, local: bool) {
+        if local {
+            self.local_only.insert(recording);
+        } else {
+            self.local_only.remove(&recording);
+        }
+    }
+
+    pub fn is_kept_local(&self, recording: &Uid) -> bool {
+        self.local_only.contains(recording)
+    }
+
+    /// The origin this device stamps `recording` with.
+    fn origin_for(&self, recording: Uid) -> DeviceId {
+        if self.local_only.contains(&recording) {
+            self.device().local_shadow()
+        } else {
+            self.device()
+        }
+    }
+
+    /// True when the first op of `recording` came from this device (shared
+    /// or shadow log): it is this device's to give out or keep back.
+    pub fn made_here(&self, recording: Uid) -> Result<bool, S::Error> {
+        let me = self.device();
+        Ok(self
+            .store
+            .ops_of(recording)?
+            .iter()
+            .find(|o| matches!(o.body, OpBody::RecordingCreated { .. }))
+            .is_some_and(|o| o.origin() == me || o.origin().is_local_shadow()))
+    }
+
     // --- local changes -------------------------------------------------------
 
     /// Records a local change: stamps it, appends it to the log and merges
@@ -411,15 +460,17 @@ impl<S: Store> Replica<S> {
         floor: Option<Hlc>,
     ) -> Result<Op, S::Error> {
         self.atomically(|r| {
-            let seq = r.store.version_vector()?.get(&r.device()) + 1;
+            let origin = r.origin_for(recording);
+            let seq = r.store.version_vector()?.get(&origin) + 1;
             let mut hlc = r.clock.now(wall_ms);
+            hlc.device = origin;
             if let Some(f) = floor.filter(|f| *f >= hlc) {
                 // the value the editor replaces carries a stamp from a clock
                 // too far ahead to follow: this op goes just above that one
                 // alone, the clock itself stays
                 hlc = match f.counter.checked_add(1) {
-                    Some(c) => Hlc { ms: f.ms, counter: c, device: r.device() },
-                    None => Hlc { ms: f.ms + 1, counter: 0, device: r.device() },
+                    Some(c) => Hlc { ms: f.ms, counter: c, device: origin },
+                    None => Hlc { ms: f.ms + 1, counter: 0, device: origin },
                 };
             }
             let op = Op {

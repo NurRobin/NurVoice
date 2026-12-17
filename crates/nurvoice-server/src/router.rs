@@ -52,6 +52,7 @@ use nurvoice_proto::endpoints::{
     WANTS_SPEAKERS, job_path, job_result_path,
 };
 use nurvoice_proto::pairing::parse_hex32;
+use nurvoice_proto::placement::{self, Candidate, CandidateKind, NodeSpeed};
 use nurvoice_proto::sync::DeviceId;
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -193,6 +194,9 @@ struct Sender {
     auth: Option<HeaderValue>,
     /// A gespräch ([`WANTS_HEADER`]): a node with speaker separation first.
     speakers: bool,
+    /// Audio seconds the upload probably holds, from its size: the router
+    /// places the job while the body still arrives.
+    audio_s: f64,
 }
 
 impl Sender {
@@ -210,10 +214,16 @@ impl Sender {
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
             .any(|w| w.trim().eq_ignore_ascii_case(WANTS_SPEAKERS));
+        let audio_s = headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(placement::UNKNOWN_AUDIO_S, |n| (n / placement::BYTES_PER_AUDIO_S).max(1.0));
         Sender {
             foreign: !caller.own(),
             auth,
             speakers,
+            audio_s,
         }
     }
 }
@@ -601,8 +611,8 @@ impl Router {
             .collect()
     }
 
-    /// 0 free, 1 has a queue, 2 dictating; `None`: do not send.
-    fn tier(&self, i: usize, h: &Health) -> Option<u8> {
+    /// 0 free of a dictation, 1 dictating; `None`: do not send.
+    fn eligible(&self, i: usize, h: &Health) -> Option<u8> {
         if !h.roles.contains(Roles::COMPUTE) {
             return None;
         }
@@ -610,38 +620,69 @@ impl Router {
         let dictating = h.dictation_active || h.running == Some(JobClass::Dictation);
         if q >= self.0.cfg.max_queue {
             None
-        } else if dictating {
-            Some(2)
-        } else if q == 0 && h.running.is_none() {
-            Some(0)
         } else {
-            Some(1)
+            Some(u8::from(dictating))
         }
     }
 
-    /// The best node in configuration order, `/health` asked in parallel.
-    /// With `speakers` (a gespräch) a node that can tell voices apart goes
-    /// before any that cannot, whatever its load; one without still takes
-    /// the job when no other can.
+    /// How the node looks to [`placement::choose`]: what it measured, or a
+    /// slow guess for a model it has not measured yet or a node that
+    /// reports nothing. Jobs placed since its `/health` count as waiting.
+    fn candidate(&self, i: usize, h: &Health, audio_s: f64) -> Candidate {
+        let sent = f64::from(self.seen(i).sent);
+        let mut speeds: Vec<NodeSpeed> = h
+            .speeds
+            .iter()
+            .map(NodeSpeed::from_report)
+            .collect();
+        if speeds.is_empty() {
+            // an older node: its waiting jobs have no length, count them as this one
+            let model = h.model.as_ref();
+            speeds.push(NodeSpeed {
+                queued_audio_s: f64::from(h.queue_len) * audio_s,
+                ..NodeSpeed::assumed(model.map_or("unknown", |m| m.name.as_str()), model.is_none_or(|m| m.loaded))
+            });
+        }
+        for s in &mut speeds {
+            s.queued_audio_s += sent * audio_s;
+        }
+        Candidate {
+            id: i.to_string(),
+            kind: CandidateKind::Own,
+            reachable: true,
+            path_s: 0.0,
+            speeds,
+        }
+    }
+
+    /// The node that finishes `audio_s` of audio first, `/health` asked in
+    /// parallel: the best model class first, then the earliest expected
+    /// finish ([`placement::choose`]). With `speakers` (a gespräch) a node
+    /// that can tell voices apart goes before any that cannot, and a node
+    /// busy with a dictation after any that is not; such a node still
+    /// takes the job when no other can.
     async fn choose(
         &self,
         exclude: &HashSet<usize>,
         speakers: bool,
+        audio_s: f64,
     ) -> Option<(usize, Option<Route>)> {
         let probes = (0..self.0.slots.len())
             .filter(|i| !exclude.contains(i))
             .map(|i| async move { (i, self.health_of(i, false).await) });
-        let mut best: Option<((bool, u8), usize, Option<Route>)> = None;
-        for (i, seen) in join_all(probes).await {
-            let Some((h, route)) = seen else { continue };
-            if let Some(t) = self.tier(i, &h) {
-                let rank = (speakers && !h.speakers(), t);
-                if best.as_ref().is_none_or(|b| rank < b.0) {
-                    best = Some((rank, i, route));
-                }
+        let mut seen = Vec::new();
+        for (i, got) in join_all(probes).await {
+            let Some((h, route)) = got else { continue };
+            if let Some(t) = self.eligible(i, &h) {
+                seen.push(((speakers && !h.speakers(), t), self.candidate(i, &h, audio_s), route));
             }
         }
-        let (_, i, route) = best?;
+        let best = seen.iter().map(|s| s.0).min()?;
+        let field: Vec<Candidate> =
+            seen.iter().filter(|s| s.0 == best).map(|s| s.1.clone()).collect();
+        let (id, _) = placement::choose(&field, audio_s, None, true)?;
+        let i: usize = id.parse().ok()?;
+        let route = seen.into_iter().find(|s| s.1.id == id)?.2;
         // a remote node's health is reused for `health_ttl`, so jobs placed
         // meanwhile are counted on top; the node in the process is asked
         // live every time and its queue already holds them
@@ -788,7 +829,7 @@ impl Router {
         tried_fallback: &mut bool,
     ) -> Result<Placement, Fail> {
         loop {
-            let (pick, route) = match self.choose(exclude, sender.speakers).await {
+            let (pick, route) = match self.choose(exclude, sender.speakers, sender.audio_s).await {
                 Some((i, route)) => (Pick::Slot(i), route),
                 None if !*tried_fallback && fallback.is_some() => {
                     *tried_fallback = true;

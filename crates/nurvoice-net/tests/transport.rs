@@ -67,6 +67,7 @@ impl Node {
                     version: "test".into(),
                     roles: Roles::COMPUTE,
                     device: Some(self.device),
+                    own: None,
                     former_devices: Vec::new(),
                     name: Some("testnode".into()),
                     model: None,
@@ -75,6 +76,7 @@ impl Node {
                     running: None,
                     dictation_active: false,
                     hosts: Vec::new(),
+                    speeds: Vec::new(),
                 };
                 json(StatusCode::OK, &if authorized { h } else { h.public() })
             }

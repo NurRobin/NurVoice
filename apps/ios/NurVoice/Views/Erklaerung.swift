@@ -25,6 +25,7 @@ enum Erklaerung {
     static var relay: String { String(localized: "Helps to set up the encrypted iroh connection when iPhone and PC can’t reach each other directly. It only forwards encrypted packets.") }
     static var weg: String { String(localized: "Home network: iPhone and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted.") }
     static var kiZusammenfassung: String { String(localized: "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPhone sends nothing to outside services for this.") }
+    static var fremderRechner: String { String(localized: "Its operator sees sound and text while a job is processed.") }
     /// The cloud's (i): who computes (the grant's processor), what is kept.
     /// The beta machine keeps its own wording.
     static func cloud(processor: String?) -> String {

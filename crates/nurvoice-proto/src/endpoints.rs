@@ -55,6 +55,15 @@ pub const PUSH: &str = "/v1/push";
 /// — trades the one-time code of a pairing ticket for the client's own
 /// device token. Needs no token; the code is good for one call.
 pub const PAIR_REDEEM: &str = "/v1/pair/redeem";
+/// POST: [`crate::devices::IntroduceRequest`] ->
+/// [`crate::devices::IntroduceAnswer`] — an own device asks this node for a
+/// one-time code that only another device of the list can redeem (with a
+/// [`crate::devices::RedeemProof`] in [`PAIR_REDEEM`]). Own tokens only.
+pub const PAIR_INTRODUCE: &str = "/v1/pair/introduce";
+/// POST: [`crate::devices::AcceptRequest`] -> 204 — an own device hands this
+/// node the ticket of another device with an introduction code; the node
+/// redeems it with its device key and syncs with that device from then on.
+pub const PAIR_ACCEPT: &str = "/v1/pair/accept";
 /// POST: [`crate::api::ClipboardRequest`] -> 204 — puts the text on the
 /// node's clipboard. Only nurvoiced answers it (not part of protocol v1),
 /// and only for the token of one of the user's own devices.
@@ -64,6 +73,10 @@ pub const CLIPBOARD: &str = "/v1/clipboard";
 
 /// POST: [`crate::sync::SyncRequest`] -> [`crate::sync::SyncResponse`].
 pub const SYNC: &str = "/v1/sync";
+/// POST: [`crate::devices::DevicesMessage`] -> [`crate::devices::DevicesMessage`]
+/// — the device list: the caller sends its list, the answer is the joined
+/// one. Own tokens only; a device with the role compute-only takes no part.
+pub const DEVICES: &str = "/v1/devices";
 /// Prefix of `/v1/blobs/{hash}`: HEAD (size received so far in
 /// [`UPLOAD_OFFSET`]), GET (with `Range`), PUT (resumable, see
 /// [`UPLOAD_OFFSET`]).

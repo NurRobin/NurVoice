@@ -17,9 +17,10 @@ struct PairingSheet: View {
 /// Pairing with a node as the modem: the display says what it sees (the
 /// camera, then the PC's name and the code big, then LINK OK) and the lamp
 /// row POWER · CAMERA · CODE · LINK · VERIFIED lights up step by step; a
-/// failure turns the lamp where it hung orange. Three steps: scan the QR
+/// failure turns the lamp where it hung orange. Four steps: scan the QR
 /// code the PC shows (or type the code), compare the code with the PC's,
-/// then the notification permission. The ticket carries the addresses,
+/// say whose machine it is (the machine's own word only preselects), then
+/// the notification permission. The ticket carries the addresses,
 /// the certificate fingerprint, the iroh id and a one-time code the core
 /// trades at the PC for this phone's own token; no account is involved.
 struct PairingView: View {
@@ -28,12 +29,15 @@ struct PairingView: View {
     @Environment(\.haptikAn) private var haptikAn
     let initialCode: String?
 
-    enum Schritt: Int { case scannen = 0, vergleichen, mitteilungen, fertig }
+    enum Schritt: Int { case scannen = 0, vergleichen, zuordnung, mitteilungen, fertig }
+    private static let schritte = 4
 
     @State private var schritt = Self.ersterSchritt
     @State private var code = ""
     @State private var preview: PairedNode?
     @State private var paired: PairedNode?
+    /// The answer to "whose machine?"; the node's word preselects it.
+    @State private var zuordnung: Ownership = .unasked
     @State private var error: String?
     /// The lamp where the last attempt failed.
     @State private var fehlerBei: ModemLampen.Stand?
@@ -59,6 +63,7 @@ struct PairingView: View {
                 switch schritt {
                 case .scannen: scannen
                 case .vergleichen: vergleichen
+                case .zuordnung: zuordnen
                 case .mitteilungen, .fertig: EmptyView()
                 }
             }
@@ -76,11 +81,12 @@ struct PairingView: View {
                     .disabled(pairing)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                let n = min(schritt.rawValue, 2)
+                let gesamt = Self.schritte
+                let n = min(schritt.rawValue, gesamt - 1)
                 HStack(spacing: 10) {
-                    Band(fertig: n, jetzt: schritt == .fertig ? nil : n, gesamt: 3)
-                    Anzeige("\(min(schritt.rawValue + 1, 3))/3", .s, farbe: T.muted,
-                            gesprochen: String(localized: "Step \(min(schritt.rawValue + 1, 3)) of 3"))
+                    Band(fertig: n, jetzt: schritt == .fertig ? nil : n, gesamt: gesamt)
+                    Anzeige("\(n + 1)/\(gesamt)", .s, farbe: T.muted,
+                            gesprochen: String(localized: "Step \(n + 1) of \(gesamt)"))
                 }
                 .padding(.horizontal, 6)
             }
@@ -97,6 +103,13 @@ struct PairingView: View {
                 paired = SampleData.node
                 schritt = .fertig
             }
+            if SampleData.active == .zuordnung {
+                var node = SampleData.node
+                node.own = nil
+                paired = node
+                zuordnung = Ownership.suggested(claimsOwn: node.claimsOwn)
+                schritt = .zuordnung
+            }
             #endif
             if let c = initialCode, preview == nil {
                 code = c
@@ -109,6 +122,7 @@ struct PairingView: View {
         #if DEBUG
         if SampleData.active == .koppeln { return .vergleichen }
         if SampleData.active == .gekoppelt { return .fertig }
+        if SampleData.active == .zuordnung { return .zuordnung }
         #endif
         return .scannen
     }
@@ -122,7 +136,7 @@ struct PairingView: View {
             return ModemLampen.reihe(an: .strom, wartet: fehlerBei == nil ? .kamera : nil, fehlerBei: fehlerBei)
         case .vergleichen:
             return ModemLampen.reihe(an: .code, wartet: fehlerBei == nil ? .link : nil, fehlerBei: fehlerBei)
-        case .mitteilungen, .fertig:
+        case .zuordnung, .mitteilungen, .fertig:
             return ModemLampen.reihe(an: .geprueft)
         }
     }
@@ -146,6 +160,9 @@ struct PairingView: View {
             case .vergleichen:
                 if let node = preview {
                     PagerZeile(node.name, groesse: 22)
+                    if node.computeOnly {
+                        Beschriftung(String(localized: "computes only"), farbe: T.ink).padding(.top, 4)
+                    }
                     if let fp = node.tlsSha256, let g = Self.gruppen(fp) {
                         VStack(alignment: .leading, spacing: 0) {
                             Text(verbatim: "\(g[0]) \(g[1])")
@@ -170,6 +187,11 @@ struct PairingView: View {
                             .accessibilityAddTraits(.isHeader)
                     }
                 }
+            case .zuordnung:
+                PagerZeile(paired?.name ?? "pc", groesse: 22)
+                Beschriftung(String(localized: "whose machine?"), farbe: T.ink)
+                    .padding(.top, 8)
+                    .accessibilityAddTraits(.isHeader)
             case .mitteilungen, .fertig:
                 PagerZeile("link ok", groesse: 46, farbe: T.gruen)
                 Beschriftung("\(paired?.name ?? "pc") · \(model.route?.wort ?? String(localized: "paired"))", farbe: T.ink)
@@ -266,6 +288,18 @@ struct PairingView: View {
         }
     }
 
+    // MARK: step 3: whose machine
+
+    /// "my pc" or "someone else's machine". What the machine says of itself
+    /// only preselects; nothing is sent to it before this is answered.
+    private var zuordnen: some View {
+        Optionen(String(localized: "whose machine?"), auswahl: $zuordnung, optionen: [
+            (Ownership.mine, String(localized: "my pc")),
+            (Ownership.foreign, String(localized: "someone else’s machine")),
+        ])
+        .padding(.top, 4)
+    }
+
     private func detailZeile(_ label: String, _ wert: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Beschriftung(label)
@@ -292,6 +326,10 @@ struct PairingView: View {
                 Button("code doesn’t match") { verwerfen() }
                     .buttonStyle(.textknopf(.warnung))
                     .disabled(pairing)
+            case .zuordnung:
+                Taste(pairing ? String(localized: "pairing …") : String(localized: "continue"), art: .primary, breit: true,
+                      hoehe: 47) { antworten() }
+                    .disabled(zuordnung == .unasked || pairing)
             case .mitteilungen:
                 Taste(String(localized: "allow notifications"), art: .primary, breit: true, hoehe: 47) {
                     Task {
@@ -372,14 +410,35 @@ struct PairingView: View {
             switch await model.pair(code: code, askNotifications: false) {
             case .success(let node):
                 paired = node
-                let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
-                weiter(status == .notDetermined ? .mitteilungen : .fertig)
+                // a PC paired before keeps the answer it has; a new one is asked
+                if node.own != nil {
+                    zuordnung = Ownership(own: node.own)
+                    await antwortenUndWeiter(node)
+                } else {
+                    zuordnung = Ownership.suggested(claimsOwn: node.claimsOwn)
+                    weiter(.zuordnung)
+                }
             case .failure(let e):
                 error = userMessage(e)
                 fehlerBei = .link
                 melde(.fehler)
             }
         }
+    }
+
+    private func antworten() {
+        guard let node = paired, zuordnung != .unasked else { return }
+        pairing = true
+        Task {
+            defer { pairing = false }
+            await antwortenUndWeiter(node)
+        }
+    }
+
+    private func antwortenUndWeiter(_ node: PairedNode) async {
+        await model.setOwnership(node.device, zuordnung, introduce: true)
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        weiter(status == .notDetermined ? .mitteilungen : .fertig)
     }
 
     private func rollen(_ node: PairedNode) -> String {

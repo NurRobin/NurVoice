@@ -67,12 +67,16 @@ struct FilmFlimmern: View {
 ///   cloudwartet    the collection with cloud items: waiting, daily limit, at the cloud, done
 ///   cloudabo       settings page 01 geräte with the cloud and the subscription offered (price, free month)
 ///   cloudprobe     the collection with a job that waits for a subscription: "wartet" and the key "cloud"
+///   verteilung     settings page 01 geräte with the measured numbers: four PCs (one computes only,
+///                  one out of reach, one still measuring), two foreign machines (one switched on,
+///                  one off) and the cloud on with its number
+///   zuordnung      the pairing question: my pc or someone else's machine, preselected by the node's word
 enum SampleData: String {
     case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
-         cloudgeraete, cloudwartet, cloudabo, cloudprobe
+         cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 
@@ -163,7 +167,7 @@ enum SampleData: String {
         return ([.vorab, .pcfertig, .detailvorab, .detailwartet].contains(self)) && !Self.pcDa
     }
 
-    var paired: Bool { self != .erststart && self != .koppeln && self != .gekoppelt }
+    var paired: Bool { self != .erststart && self != .koppeln && self != .gekoppelt && self != .zuordnung }
     var recording: Bool {
         [.aufnahme, .sammlung, .gehalten, .gespraechlaeuft, .gespraechFehler].contains(self)
             || (self == .stadiumAblauf && Self.filmSchritt == 0)
@@ -176,16 +180,34 @@ enum SampleData: String {
         addrs: ["https://192.0.2.20:7473"],
         tlsSha256: "a3f92c710b4e99d2c3b71e05f8a2d64417c9e0b2a6f1d3e8b5c4a7f0e9d2c1b3",
         irohId: "k7xq3mnd8r2v5p1h6w4c9t0y", relays: [], bridge: false, connectUrl: nil,
-        pairedMs: ms(daysAgo: 30, 10, 0), active: true)
+        pairedMs: ms(daysAgo: 30, 10, 0), active: true, own: true, claimsOwn: true, enabled: false)
 
     static let nas = PairedNode(
         device: "dev-nas", name: "nas", roles: [.router], addrs: ["https://192.0.2.5:7473"],
-        tlsSha256: nil, irohId: nil, relays: [], bridge: true, connectUrl: nil, pairedMs: ms(daysAgo: 30, 10, 5), active: false)
+        tlsSha256: nil, irohId: nil, relays: [], bridge: true, connectUrl: nil, pairedMs: ms(daysAgo: 30, 10, 5), active: false,
+        own: true, claimsOwn: true, enabled: false)
 
     static let laptop = PairedNode(
         device: "dev-laptop", name: "laptop", roles: [.collection, .compute], addrs: ["https://192.0.2.31:7473"],
         tlsSha256: nil, irohId: "p2c8w1nq6t4z0m3k5r7v9x2b", relays: [], bridge: false, connectUrl: nil,
-        pairedMs: ms(daysAgo: 12, 9, 0), active: false)
+        pairedMs: ms(daysAgo: 12, 9, 0), active: false, own: true, claimsOwn: true, enabled: false)
+
+    static let gaming = PairedNode(
+        device: "dev-gaming", name: "gaming-pc", roles: [.compute], addrs: ["https://192.0.2.44:7473"],
+        tlsSha256: nil, irohId: nil, relays: [], bridge: false, connectUrl: nil,
+        pairedMs: ms(daysAgo: 5, 20, 0), active: false, own: true, claimsOwn: true, enabled: false)
+
+    /// Someone else's machines: a tester's node whose row is on, a review
+    /// node that says it is the user's own while the user said otherwise.
+    static let tester = PairedNode(
+        device: "dev-tester", name: "tester-node", roles: [.compute], addrs: ["https://192.0.2.60:7473"],
+        tlsSha256: nil, irohId: nil, relays: [], bridge: false, connectUrl: nil,
+        pairedMs: ms(daysAgo: 3, 11, 0), active: false, own: false, claimsOwn: false, enabled: true)
+
+    static let fremd = PairedNode(
+        device: "dev-fremd", name: "review-node", roles: [.compute], addrs: ["https://192.0.2.61:7473"],
+        tlsSha256: nil, irohId: nil, relays: [], bridge: false, connectUrl: nil,
+        pairedMs: ms(daysAgo: 2, 15, 0), active: false, own: false, claimsOwn: true, enabled: false)
 
     /// The scenes of a phone that uses the cloud and has no PC.
     var nurCloud: Bool { self == .cloudgeraete || self == .cloudwartet || self == .cloudabo || self == .cloudprobe }
@@ -195,7 +217,7 @@ enum SampleData: String {
                                        freeIntro: (1, .month))
 
     var cloud: CloudSnapshot {
-        guard nurCloud else { return CloudSnapshot() }
+        guard nurCloud || self == .verteilung else { return CloudSnapshot() }
         let until = Int64(Date().addingTimeInterval(24 * 86_400).timeIntervalSince1970)
         return CloudSnapshot(enabled: true, state: .valid(expiresAt: until), grantClass: self == .cloudabo || self == .cloudprobe ? "trial" : "beta",
                              processor: self == .cloudabo || self == .cloudprobe ? "groq" : "media")
@@ -203,7 +225,33 @@ enum SampleData: String {
 
     var nodes: [PairedNode] {
         guard paired, !nurCloud else { return [] }
+        if self == .verteilung { return [Self.node, Self.gaming, Self.laptop, Self.nas, Self.tester, Self.fremd] }
         return mitErgebnis ? [Self.node, Self.laptop, Self.nas] : [Self.node, Self.nas]
+    }
+
+    /// The user's devices with the number measured for each.
+    var devices: [DeviceInfo] {
+        func info(_ n: PairedNode, computeOnly: Bool = false, reachable: Bool = true, minute: Double?) -> DeviceInfo {
+            DeviceInfo(id: n.device, name: n.name, role: computeOnly ? .computeOnly : .full, paired: true,
+                       active: n.active, listed: n.own == true, reachable: reachable, measuring: minute == nil,
+                       rate: minute.map { 60 / $0 }, minuteS: minute, own: n.own, claimsOwn: n.claimsOwn, enabled: n.enabled)
+        }
+        if self == .verteilung {
+            return [info(Self.node, minute: 3),
+                    info(Self.gaming, computeOnly: true, minute: 1),
+                    info(Self.laptop, minute: nil),
+                    info(Self.nas, reachable: false, minute: 22),
+                    info(Self.tester, computeOnly: true, minute: 6),
+                    info(Self.fremd, reachable: false, minute: nil)]
+        }
+        return nodes.map { info($0, minute: $0.device == Self.node.device ? 3 : nil) }
+    }
+
+    /// The places a job may go: the cloud, when it is on.
+    var places: [PlaceCandidate] {
+        guard cloud.enabled else { return [] }
+        return [PlaceCandidate(id: "cloud", name: "cloud", kind: .cloud, role: .full, reachable: true,
+                               measuring: false, rate: 50, minuteS: 2)]
     }
 
     /// The collection scenes about the way to the PC.
@@ -307,9 +355,9 @@ enum SampleData: String {
         ]
         let text = segmente.map(\.text).joined(separator: " ")
         let neu = TranscriptView(id: "t2", model: "whisper turbo q8", preview: false, language: "de", text: text,
-                                 segments: segmente)
+                                 segments: segmente, place: "werkstatt-pc")
         let vorab = TranscriptView(id: "t1", model: "ios-speech", preview: true, language: "de", text: text,
-                                   segments: segmente)
+                                   segments: segmente, place: nil)
         let nurVorab = self.nurVorab
         return RecordingDetail(
             summary: s, source: "ios", language: "de", notes: nil, noteConflicts: [],
@@ -338,10 +386,10 @@ enum SampleData: String {
                         model: vorab ? "ios-speech" : "whisper turbo q8", stage: vorab ? .transcribing : .transcribed)
         let pc = TranscriptView(id: "t-v", model: "whisper turbo q8", preview: false, language: "de", text: text,
                                 segments: [SegmentView(startMs: 0, endMs: 18_000, text: text, speaker: nil,
-                                                       speakerName: nil)])
+                                                       speakerName: nil)], place: "werkstatt-pc")
         let iphone = TranscriptView(id: "t-v0", model: "ios-speech", preview: true, language: "de", text: roh,
                                     segments: [SegmentView(startMs: 0, endMs: 18_000, text: roh, speaker: nil,
-                                                           speakerName: nil)])
+                                                           speakerName: nil)], place: nil)
         return RecordingDetail(summary: s, source: "ios", language: "de", notes: nil, noteConflicts: [],
                                transcript: vorab ? iphone : pc, transcripts: vorab ? [iphone] : [pc, iphone],
                                latestSummary: nil, markers: [], tracks: [], speakerNames: [:], keepAudio: false)

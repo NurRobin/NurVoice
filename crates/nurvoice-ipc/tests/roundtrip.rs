@@ -26,7 +26,7 @@ impl Handler for Fake {
         Ok(match req {
             Request::Ping => Response::Pong(Pong { protocol: VERSION, daemon: "test".into(), pid: 7 }),
             Request::List { limit, .. } => Response::Recordings(json!([{"id": 1, "limit": limit}])),
-            Request::TranscribeNow { .. } => Response::Done,
+            Request::TranscribeNow { .. } | Request::SetShare { .. } => Response::Done,
             Request::TranscribeFile { language, model, .. } => Response::Transcription {
                 text: "hello".into(),
                 language: language.unwrap_or_else(|| "auto".into()),

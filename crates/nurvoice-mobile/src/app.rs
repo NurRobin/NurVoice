@@ -88,6 +88,9 @@ pub struct NurVoiceCore {
     pub(crate) cfg: Mutex<CoreConfig>,
     pub(crate) db: Mutex<Replica<SqliteStore>>,
     pub(crate) link: Mutex<Option<Link>>,
+    /// Ways to the paired nodes that are not the active one, found when a
+    /// job is placed ([`crate::place`]); the active node's is `link`.
+    pub(crate) others: Mutex<HashMap<String, Link>>,
     /// What the app's last Bonjour browse found, for route choices the core
     /// makes on its own (after a failed transfer, before a sync).
     pub(crate) lan_seen: Mutex<Vec<LanService>>,
@@ -206,23 +209,50 @@ impl NurVoiceCore {
             .unwrap_or_default()
     }
 
+    /// The ownership columns of a paired node (all empty for an unknown one).
+    pub(crate) fn flags_in(r: &Replica<SqliteStore>, device: &str) -> pairing::Flags {
+        conn(r)
+            .query_row(
+                "SELECT own, claims_own, enabled FROM m_nodes WHERE device = ?1",
+                [device],
+                |row| Ok(pairing::Flags { own: row.get(0)?, claims_own: row.get(1)?, enabled: row.get(2)? }),
+            )
+            .unwrap_or_default()
+    }
+
+    /// The node the app syncs with: the one kept as active, and only while
+    /// the user said it is their own PC. A node not answered yet, or someone
+    /// else's, is never active.
+    pub(crate) fn active_device_in(r: &Replica<SqliteStore>) -> Option<String> {
+        store::kv_get(conn(r), KV_ACTIVE)
+            .ok()
+            .flatten()
+            .filter(|d| crate::devices::is_own_node(r, d))
+    }
+
     /// The active node's ticket as `m_nodes` keeps it: without the token.
     pub(crate) fn stored_ticket_in(
         r: &Replica<SqliteStore>,
     ) -> Result<Option<(PairingTicket, Option<VersionVector>)>, MobileError> {
-        let db = conn(r);
-        let active = store::kv_get(db, KV_ACTIVE).map_err(storage)?;
-        let row: Option<(String, Option<String>)> = match active {
-            Some(d) => db
-                .query_row(
-                    "SELECT ticket, server_have FROM m_nodes WHERE device = ?1",
-                    [d],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(storage)?,
-            None => None,
-        };
+        match Self::active_device_in(r) {
+            Some(d) => Self::stored_ticket_for(r, &d),
+            None => Ok(None),
+        }
+    }
+
+    /// The ticket of the paired node `device` as `m_nodes` keeps it.
+    pub(crate) fn stored_ticket_for(
+        r: &Replica<SqliteStore>,
+        device: &str,
+    ) -> Result<Option<(PairingTicket, Option<VersionVector>)>, MobileError> {
+        let row: Option<(String, Option<String>)> = conn(r)
+            .query_row(
+                "SELECT ticket, server_have FROM m_nodes WHERE device = ?1",
+                [device],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?;
         Ok(match row {
             Some((t, have)) => Some((
                 pairing::parse_stored(&t).map_err(invalid)?,
@@ -238,9 +268,25 @@ impl NurVoiceCore {
         &self,
         r: &Replica<SqliteStore>,
     ) -> Result<Option<PairingTicket>, MobileError> {
-        let Some((mut t, _)) = Self::stored_ticket_in(r)? else {
+        let Some((t, _)) = Self::stored_ticket_in(r)? else {
             return Ok(None);
         };
+        self.with_token(t)
+    }
+
+    /// The ticket of the paired node `device` with its token.
+    pub(crate) fn ticket_for_in(
+        &self,
+        r: &Replica<SqliteStore>,
+        device: &str,
+    ) -> Result<Option<PairingTicket>, MobileError> {
+        let Some((t, _)) = Self::stored_ticket_for(r, device)? else {
+            return Ok(None);
+        };
+        self.with_token(t)
+    }
+
+    fn with_token(&self, mut t: PairingTicket) -> Result<Option<PairingTicket>, MobileError> {
         let device = t.device.to_string();
         let cached = self.token_cache().get(&device).cloned();
         let token = match cached {
@@ -596,7 +642,7 @@ impl NurVoiceCore {
         t: &PairingTicket,
         code: &str,
         lan: &[LanService],
-    ) -> Result<String, MobileError> {
+    ) -> Result<(String, Option<bool>), MobileError> {
         let target = NodeTarget::from_ticket(t, &self.default_relays()?).map_err(invalid)?;
         let selector = self.selector_for(target.iroh.is_some()).await?;
         let found: Vec<_> = lan.iter().filter_map(net::found).collect();
@@ -608,12 +654,18 @@ impl NurVoiceCore {
             b.extend_from_slice(code.trim().as_bytes());
             BlobHash::of(&b).to_string()
         });
-        let redeemed = match &attempt {
-            Some(a) => selector.redeem_as(&target, code, a, &found).await,
-            None => selector.redeem(&target, code, &found).await,
+        // the proof of this phone's device key: the node binds the token to
+        // the device and puts the phone on its list
+        let proof = self.device_signing_key().ok().map(|k| {
+            nurvoice_proto::devices::RedeemProof::sign(&k, self.lock().device(), t.device, code)
+        });
+        let redeemed = match (&attempt, proof) {
+            (Some(a), Some(p)) => selector.redeem_as_proved(&target, code, a, p, &found).await,
+            (Some(a), None) => selector.redeem_as(&target, code, a, &found).await,
+            (None, _) => selector.redeem(&target, code, &found).await,
         };
         match redeemed {
-            Ok(r) => Ok(r.token),
+            Ok(r) => Ok((r.token, r.own)),
             Err(RedeemError::Rejected(m)) => Err(MobileError::InvalidInput {
                 message: format!(
                     "the pairing code was used already or has expired; show a new one on the PC ({m})"
@@ -631,10 +683,22 @@ impl NurVoiceCore {
     /// a token keeps that), then stores the node and makes it active.
     async fn pair_inner(&self, code: &str, lan: &[LanService]) -> Result<PairedNode, MobileError> {
         let mut t = pairing::parse(code).map_err(invalid)?;
+        let mut claim = None;
         if let Some(c) = t.pairing_code.take() {
-            t.token = self.redeem_code(&t, &c, lan).await?;
+            (t.token, claim) = self.redeem_code(&t, &c, lan).await?;
         }
-        self.store_pairing(&t)
+        self.store_pairing(&t, claim)?;
+        if claim.is_none() {
+            // a token that came with the ticket does not say whose node this is:
+            // ask once, now that the node is there
+            self.learn_own(t.device.to_string(), lan.to_vec()).await;
+        }
+        // the answer carries what the node claims; whose machine it is, is
+        // for the user to say ([`NurVoiceCore::set_node_own`])
+        self.paired_nodes()?
+            .into_iter()
+            .find(|n| n.device == t.device.to_string())
+            .ok_or_else(|| invalid("the pairing was not kept"))
     }
 
     /// The app's bridge reply key; an error while the secret store cannot
@@ -649,7 +713,10 @@ impl NurVoiceCore {
 
     /// Keeps a paired node: the ticket without its token in `m_nodes`, the
     /// token in the secret store; the node becomes the active one.
-    fn store_pairing(&self, t: &PairingTicket) -> Result<PairedNode, MobileError> {
+    /// `claim`: what the node said of itself when the code was redeemed (a
+    /// token that came with the ticket says nothing; the first `/health`
+    /// does). It is a suggestion only: whose node it is, is the user's choice.
+    pub(crate) fn store_pairing(&self, t: &PairingTicket, claim: Option<bool>) -> Result<PairedNode, MobileError> {
         let now = now_ms();
         let r = self.lock();
         // A code for a device that is paired already may renew its token and
@@ -677,16 +744,36 @@ impl NurVoiceCore {
             .insert(t.device.to_string(), t.token.clone());
         let db = conn(&r);
         db.execute(
-            "INSERT INTO m_nodes (device, ticket, paired_ms) VALUES (?1, ?2, ?3)
+            "INSERT INTO m_nodes (device, ticket, paired_ms, claims_own) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(device) DO UPDATE SET ticket = excluded.ticket,
-                 paired_ms = excluded.paired_ms",
-            params![t.device.to_string(), pairing::stored_form(t), now as i64],
+                 paired_ms = excluded.paired_ms, claims_own = coalesce(excluded.claims_own, claims_own)",
+            params![t.device.to_string(), pairing::stored_form(t), now as i64, claim],
         )
         .map_err(storage)?;
-        store::kv_set(db, KV_ACTIVE, Some(&t.device.to_string())).map_err(storage)?;
+        // only an own PC is the active node: a new pairing is not asked about
+        // yet, and `set_node_own(true)` gives it the place
+        let flags = Self::flags_in(&r, &t.device.to_string());
+        let mut takes = false;
+        if flags.own == Some(true) && Self::takes_active_place(&r, t)? {
+            store::kv_set(conn(&r), KV_ACTIVE, Some(&t.device.to_string())).map_err(storage)?;
+            takes = true;
+        }
+        let active = Self::active_device_in(&r).as_deref() == Some(&t.device.to_string());
         drop(r);
-        self.forget_route();
-        Ok(pairing::view(t, now, true))
+        if takes {
+            self.forget_route();
+        }
+        Ok(pairing::view(t, now, active, flags))
+    }
+
+    /// Whether the own node `t` takes the active place: nothing is active,
+    /// or the active node has no archive and `t` has one.
+    pub(crate) fn takes_active_place(r: &Replica<SqliteStore>, t: &PairingTicket) -> Result<bool, MobileError> {
+        let collects = |t: &PairingTicket| t.roles.contains(nurvoice_proto::api::Roles::COLLECTION);
+        Ok(match Self::stored_ticket_in(r)? {
+            None => true,
+            Some((a, _)) => a.device == t.device || (!collects(&a) && collects(t)),
+        })
     }
 
     /// The home network addresses of the active node that worked before in
@@ -749,6 +836,27 @@ impl NurVoiceCore {
 
     pub(crate) async fn select_route(&self, lan: Vec<LanService>) -> Result<Link, MobileError> {
         let ticket = self.active_ticket()?;
+        self.select_route_to(ticket, lan).await
+    }
+
+    /// Whether `device` is the node the app syncs with.
+    pub(crate) fn is_active(&self, device: DeviceId) -> bool {
+        self.is_active_in(&self.lock(), device)
+    }
+
+    pub(crate) fn is_active_in(&self, r: &Replica<SqliteStore>, device: DeviceId) -> bool {
+        Self::active_device_in(r).as_deref() == Some(&device.to_string())
+    }
+
+    /// Finds the way to the node `ticket` names. The way is kept as that
+    /// node's link; for the active node it is also the route the rest of
+    /// the core uses and its failure marks the open uploads.
+    pub(crate) async fn select_route_to(
+        &self,
+        ticket: PairingTicket,
+        lan: Vec<LanService>,
+    ) -> Result<Link, MobileError> {
+        let active = self.is_active(ticket.device);
         let target = NodeTarget::from_ticket(&ticket, &self.default_relays()?).map_err(invalid)?;
         let selector = self.selector_for(target.iroh.is_some()).await?;
         let lan = if lan.is_empty() {
@@ -768,6 +876,7 @@ impl NurVoiceCore {
         {
             found.push(known);
         }
+        let key = ticket.device.to_string();
         match selector.select(&target, &found).await {
             Ok(sel) => {
                 if sel.kind == nurvoice_net::route::PathKind::Lan {
@@ -779,6 +888,15 @@ impl NurVoiceCore {
                     target,
                     info: net::route_info(&sel, now_ms()),
                 };
+                // it answered: no earlier failure counts against it
+                crate::place::with_stats(&self.lock(), |s| s.nodes.entry(key.clone()).or_default().ok_ms = now_ms());
+                if !active {
+                    self.others
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, link.clone());
+                    return Ok(link);
+                }
                 *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(link.clone());
                 if let Some(base) = &link.info.base_url {
                     *self.last_direct.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -790,17 +908,69 @@ impl NurVoiceCore {
                 Ok(link)
             }
             Err(u) => {
-                *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let reason = block_for_cause(u.cause);
-                *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
-                self.update_route_blocks(None, Some(reason))?;
-                Err(MobileError::Unreachable {
+                let err = MobileError::Unreachable {
                     reason,
                     message: u.cause.to_string(),
                     attempts: u.attempts.iter().map(net::attempt_text).collect(),
-                })
+                };
+                if !active {
+                    self.others
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return Err(err);
+                }
+                *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                self.update_route_blocks(None, Some(reason))?;
+                Err(err)
             }
         }
+    }
+
+    /// The way to `device` as it stands: the active link or a kept one.
+    pub(crate) fn link_of(&self, device: &str) -> Option<Link> {
+        let r = self.lock();
+        self.link_of_in(&r, device)
+    }
+
+    /// [`Self::link_of`] for a caller that holds the database already.
+    pub(crate) fn link_of_in(&self, r: &Replica<SqliteStore>, device: &str) -> Option<Link> {
+        let active = Self::active_device_in(r);
+        if active.as_deref() == Some(device) {
+            return self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
+        self.others
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device)
+            .cloned()
+    }
+
+    fn is_active_str(&self, device: &str) -> bool {
+        Self::active_device_in(&self.lock()).as_deref() == Some(device)
+    }
+
+    /// The way to `device`, found now when none is kept.
+    pub(crate) async fn link_to(&self, device: &str) -> Result<Link, MobileError> {
+        if let Some(l) = self.link_of(device) {
+            return Ok(l);
+        }
+        let ticket = {
+            let r = self.lock();
+            self.ticket_for_in(&r, device)?
+        }
+        .ok_or(MobileError::NotPaired)?;
+        self.select_route_to(ticket, Vec::new()).await
+    }
+
+    /// A kept way to `device` is no good any more.
+    pub(crate) fn drop_link(&self, device: &str) {
+        if self.is_active_str(device) {
+            *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.others.lock().unwrap_or_else(|e| e.into_inner()).remove(device);
     }
 
     /// Marks open uploads with the route's state: the cause when the node
@@ -831,13 +1001,19 @@ impl NurVoiceCore {
 
     /// Another node is active now (paired, chosen, unpaired): nothing of
     /// the old one's way may be used.
-    fn forget_route(&self) {
+    pub(crate) fn forget_route(&self) {
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.others.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.last_direct.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// The way to the active node. Only an own PC has one: the clipboard,
+    /// the push handle, audio fetches and the sync all come through here.
     pub(crate) async fn current_link(&self) -> Result<Link, MobileError> {
+        if Self::active_device_in(&self.lock()).is_none() {
+            return Err(MobileError::NotPaired);
+        }
         let cur = self.link.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match cur {
             Some(l) => Ok(l),
@@ -846,8 +1022,21 @@ impl NurVoiceCore {
     }
 
     async fn sync_inner(&self) -> Result<SyncReport, MobileError> {
+        // someone else's machine (or one not asked about yet) has no archive
+        // to sync with; it is not even contacted for it
+        let nobody_active = {
+            let r = self.lock();
+            Self::active_device_in(&r).is_none() && !Self::paired_devices(&r).is_empty()
+        };
+        if nobody_active {
+            return Ok(SyncReport::default());
+        }
         let link = self.current_link().await?;
         let mut device = self.lock().device();
+        // a node that only computes has no archive: nothing to sync with
+        let takes_archive = crate::devices::takes_archive_in(&self.lock(), link.target.device);
+        let archive = takes_archive
+            && (link.info.roles.contains(&Role::Collection) || link.info.roles.contains(&Role::Router));
         let mut report = SyncReport {
             rounds: 0,
             sent_ops: 0,
@@ -861,6 +1050,9 @@ impl NurVoiceCore {
             clock_skewed: 0,
             unconfirmed_stubs: 0,
         };
+        if !archive {
+            return Ok(report);
+        }
         let mut changed: BTreeSet<Uid> = BTreeSet::new();
         let mut want: Vec<BlobHash> = Vec::new();
         let mut snapshots = Vec::new();
@@ -985,7 +1177,7 @@ impl NurVoiceCore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if rules.sync_audio && link.info.roles.contains(&Role::Collection) {
+        if rules.sync_audio && takes_archive && link.info.roles.contains(&Role::Collection) {
             for (hash, file) in files {
                 let Some((path, size)) = file else {
                     report.blobs_unavailable += 1;
@@ -1023,8 +1215,10 @@ impl NurVoiceCore {
         id: Uid,
         t: &nurvoice_sync::state::Transcript,
         s: &RecordingState,
+        place: Option<String>,
     ) -> TranscriptView {
         TranscriptView {
+            place,
             id: id.to_string(),
             model: t.model.clone(),
             preview: t.model == PREVIEW_MODEL,
@@ -1113,7 +1307,7 @@ impl From<&UploadRules> for RulesJson {
 #[uniffi::export]
 pub fn preview_pairing(code: String) -> Result<PairedNode, MobileError> {
     let t = pairing::parse(&code).map_err(invalid)?;
-    Ok(pairing::view(&t, 0, false))
+    Ok(pairing::view(&t, 0, false, pairing::Flags::default()))
 }
 
 #[uniffi::export]
@@ -1153,6 +1347,7 @@ impl NurVoiceCore {
             cfg: Mutex::new(config),
             db: Mutex::new(replica),
             link: Mutex::new(None),
+            others: Mutex::new(HashMap::new()),
             lan_seen: Mutex::new(Vec::new()),
             last_block: Mutex::new(None),
             p2p: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1234,9 +1429,9 @@ impl NurVoiceCore {
     pub fn paired_nodes(&self) -> Result<Vec<PairedNode>, MobileError> {
         let r = self.lock();
         let db = conn(&r);
-        let active = store::kv_get(db, KV_ACTIVE).map_err(storage)?;
+        let active = Self::active_device_in(&r);
         let mut st = db
-            .prepare("SELECT device, ticket, paired_ms FROM m_nodes ORDER BY paired_ms")
+            .prepare("SELECT device, ticket, paired_ms, own, claims_own, enabled FROM m_nodes ORDER BY paired_ms")
             .map_err(storage)?;
         let rows = st
             .query_map([], |r| {
@@ -1244,17 +1439,19 @@ impl NurVoiceCore {
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    pairing::Flags { own: r.get(3)?, claims_own: r.get(4)?, enabled: r.get(5)? },
                 ))
             })
             .map_err(storage)?;
         let mut out = Vec::new();
         for row in rows {
-            let (device, ticket, at) = row.map_err(storage)?;
+            let (device, ticket, at, flags) = row.map_err(storage)?;
             if let Ok(t) = pairing::parse_stored(&ticket) {
                 out.push(pairing::view(
                     &t,
                     at as u64,
                     active.as_deref() == Some(&device),
+                    flags,
                 ));
             }
         }
@@ -1263,6 +1460,9 @@ impl NurVoiceCore {
 
     pub fn set_active_node(&self, device: String) -> Result<(), MobileError> {
         let r = self.lock();
+        if !crate::devices::is_own_node(&r, &device) {
+            return Err(invalid("only a PC of the user's own syncs"));
+        }
         let n: i64 = conn(&r)
             .query_row(
                 "SELECT count(*) FROM m_nodes WHERE device = ?1",
@@ -1292,16 +1492,36 @@ impl NurVoiceCore {
         db.execute("DELETE FROM m_nodes WHERE device = ?1", [&device])
             .map_err(storage)?;
         if store::kv_get(db, KV_ACTIVE).map_err(storage)?.as_deref() == Some(&device) {
-            let next: Option<String> = db
-                .query_row(
-                    "SELECT device FROM m_nodes ORDER BY paired_ms DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(storage)?;
+            let rest: Vec<(String, String)> = {
+                // only an own PC takes the place: someone else's machine never syncs
+                let mut st = db
+                    .prepare("SELECT device, ticket FROM m_nodes WHERE own = 1 ORDER BY paired_ms DESC")
+                    .map_err(storage)?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(storage)?
+                    .collect::<Result<_, _>>()
+                    .map_err(storage)?
+            };
+            // the newest node that has an archive, else the newest
+            let next = rest
+                .iter()
+                .find(|(_, t)| {
+                    pairing::parse_stored(t)
+                        .is_ok_and(|t| t.roles.contains(nurvoice_proto::api::Roles::COLLECTION))
+                })
+                .or(rest.first())
+                .map(|(d, _)| d.clone());
             store::kv_set(db, KV_ACTIVE, next.as_deref()).map_err(storage)?;
         }
+        // jobs not sent yet that were placed there are placed again
+        db.execute(
+            "UPDATE m_queue SET node = NULL WHERE node = ?1 AND stage = 'recorded'",
+            [&device],
+        )
+        .map_err(storage)?;
+        crate::place::with_stats(&r, |s| {
+            s.nodes.remove(&device);
+        });
         drop(r);
         self.forget_route();
         Ok(())
@@ -1348,6 +1568,7 @@ impl NurVoiceCore {
     /// endpoint so nothing keeps waking the phone.
     pub async fn suspend(self: Arc<Self>) {
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.others.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let this = self.clone();
         let _ = runtime()
             .spawn(async move {
@@ -1809,10 +2030,10 @@ impl NurVoiceCore {
             note_conflicts: Self::note_versions(&s),
             transcript: s
                 .shown_transcript()
-                .map(|(tid, t)| Self::transcript_view(tid, t, &s)),
+                .map(|(tid, t)| Self::transcript_view(tid, t, &s, self.transcript_place(&r, &id, t))),
             transcripts: transcripts
                 .into_iter()
-                .map(|(tid, t)| Self::transcript_view(*tid, t, &s))
+                .map(|(tid, t)| Self::transcript_view(*tid, t, &s, self.transcript_place(&r, &id, t)))
                 .collect(),
             latest_summary: s.latest_summary().map(|(sid, x)| SummaryView {
                 id: sid.to_string(),

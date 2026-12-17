@@ -230,6 +230,34 @@ pub struct NodeSettings {
     /// and the node long-polls its mailbox there for uploads the phone
     /// could not send directly. Unset: on whenever `connect_url` is set.
     pub bridge: Option<bool>,
+    /// What this PC is in the user's group of devices: `full` (the default,
+    /// archive and sync) or `compute_only`: it computes jobs for others and
+    /// takes neither archive nor sync, in both directions. Its tickets
+    /// carry only the compute role, and clients pair as foreign ones.
+    pub role: Option<nurvoice_proto::devices::DeviceRole>,
+    /// What this PC gives to the user's other devices: `blacklist` (the
+    /// default) offers every recording but those marked local, `whitelist`
+    /// only those marked shared. Each recording can be marked at any time
+    /// (`nurvoicectl share`); the mode decides for new ones.
+    pub share: Option<ShareMode>,
+    /// Own jobs (recordings, dictations) go to the fastest of this PC and
+    /// its peers, by their measured speed. Unset: on whenever peers exist;
+    /// `false` keeps every job here.
+    pub place: Option<bool>,
+    /// Whether a hotkey dictation may go to a faster peer too (when `place`
+    /// is on and the share mode lets the audio leave). Unset: on. The text
+    /// still lands in the window of this PC. A peer takes it only when it is
+    /// clearly faster, and only for as long as this PC would take itself.
+    pub place_dictation: Option<bool>,
+}
+
+/// See [`NodeSettings::share`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMode {
+    #[default]
+    Blacklist,
+    Whitelist,
 }
 
 impl NodeSettings {
@@ -288,6 +316,10 @@ impl Default for NodeSettings {
             peer_retry_secs: 300,
             notify: NotifySettings::default(),
             bridge: None,
+            role: None,
+            share: None,
+            place: None,
+            place_dictation: None,
         }
     }
 }
@@ -307,6 +339,11 @@ pub struct PeerSettings {
     /// SHA-256 of its certificate, 64 hex digits.
     pub fingerprint: Option<String>,
     pub token: String,
+    /// The device id of the peer on the device list. Its list answers are
+    /// taken only from this device, and only while the list has it live
+    /// with the full role; a peer without it (reached over iroh) is known
+    /// by its endpoint id instead. Set for peers made by an introduction.
+    pub device: Option<nurvoice_proto::sync::DeviceId>,
 }
 
 impl Default for Config {

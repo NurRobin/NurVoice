@@ -90,9 +90,11 @@ impl std::error::Error for ParseError {}
 pub mod api;
 pub mod base32;
 pub mod connect;
+pub mod devices;
 pub mod endpoints;
 pub mod grant;
 pub mod pairing;
+pub mod placement;
 pub mod sync;
 pub mod timeline;
 

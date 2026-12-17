@@ -551,6 +551,22 @@ fileprivate struct FfiConverterFloat: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterDouble: FfiConverterPrimitive {
+    typealias FfiType = Double
+    typealias SwiftType = Double
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Double {
+        return try lift(readDouble(&buf))
+    }
+
+    public static func write(_ value: Double, into buf: inout [UInt8]) {
+        writeDouble(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -1157,6 +1173,80 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * Sets who the cloud is (or `None`). See [`CloudTarget`].
      */
     func setCloudTarget(target: CloudTarget?) throws 
+    
+    /**
+     * The name this phone has on the list; `iphone` until the app sets one.
+     */
+    func deviceName()  -> String
+    
+    /**
+     * The devices of the user: every live device on the list (this phone
+     * not) and every paired node, with name, role and the measured number
+     * for it. Reads what is kept; no network.
+     */
+    func devices() throws  -> [DeviceInfo]
+    
+    /**
+     * After a scan: links the new device `device` with every other device
+     * of the list that is listed with a ticket and has the full role (each
+     * of them issues a one-time code, the new one redeems it). Never
+     * fails for a device that cannot be reached; those are in `failed`.
+     */
+    func introduceNew(device: String) async throws  -> IntroduceReport
+    
+    /**
+     * Removes a device of the user: a tombstone signed with the phone's
+     * key goes to every other node, which end the device's pairing; the
+     * phone forgets its token for the device too. Removing is final: the
+     * device comes back only as a new entry (a new device id) that a scan takes in.
+     */
+    func removeDevice(device: String) async throws  -> RemoveReport
+    
+    /**
+     * Sets the name this phone has on the list. It is written to the list
+     * with the next exchange.
+     */
+    func setDeviceName(name: String) throws 
+    
+    /**
+     * The switch of a machine that is not the user's own (off until the
+     * user turns it on). Off: jobs not sent yet go to another place.
+     */
+    func setNodeEnabled(device: String, enabled: Bool) throws 
+    
+    /**
+     * The user's answer to "my PC or someone else's machine" for a paired
+     * node. Only `true` lets the node join the list, be countersigned, sync
+     * and hear of removals; `false` makes it a machine like the cloud: it
+     * takes jobs only while its row is on ([`Self::set_node_enabled`]).
+     * Changing it afterwards removes nothing from the other devices' list;
+     * the phone only stops treating the node as part of it. After `true`
+     * call `sync_devices`.
+     */
+    func setNodeOwn(device: String, own: Bool) throws 
+    
+    /**
+     * Brings the phone's device list level with every paired node (each
+     * exchange also carries the proof that binds the phone's token to
+     * its device, which a node takes once an own device has listed the
+     * phone). Call it with every sync.
+     */
+    func syncDevices() async throws  -> DevicesReport
+    
+    /**
+     * Reads the speed and the way of the paired nodes, when a job waits
+     * for a place (never otherwise), and places the waiting jobs. Returns
+     * how many were placed. Call it before `next_transfers`; the cloud is
+     * not asked.
+     */
+    func placeJobs(lan: [LanService]) async throws  -> UInt32
+    
+    /**
+     * The places a job may go now with the number measured for each:
+     * every paired node that can compute and, when its switch is on, the
+     * cloud. Reads what is kept; no network.
+     */
+    func placement() throws  -> [PlaceCandidate]
     
     func previewStation(recording: String, step: PreviewStep) 
     
@@ -2154,6 +2244,180 @@ open func setCloudTarget(target: CloudTarget?)throws   {try rustCallWithError(Ff
 }
 }
     
+    /**
+     * The name this phone has on the list; `iphone` until the app sets one.
+     */
+open func deviceName() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_device_name(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The devices of the user: every live device on the list (this phone
+     * not) and every paired node, with name, role and the measured number
+     * for it. Reads what is kept; no network.
+     */
+open func devices()throws  -> [DeviceInfo]  {
+    return try  FfiConverterSequenceTypeDeviceInfo.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_devices(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * After a scan: links the new device `device` with every other device
+     * of the list that is listed with a ticket and has the full role (each
+     * of them issues a one-time code, the new one redeems it). Never
+     * fails for a device that cannot be reached; those are in `failed`.
+     */
+open func introduceNew(device: String)async throws  -> IntroduceReport  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_introduce_new(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(device)
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeIntroduceReport_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * Removes a device of the user: a tombstone signed with the phone's
+     * key goes to every other node, which end the device's pairing; the
+     * phone forgets its token for the device too. Removing is final: the
+     * device comes back only as a new entry (a new device id) that a scan takes in.
+     */
+open func removeDevice(device: String)async throws  -> RemoveReport  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_remove_device(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(device)
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeRemoveReport_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * Sets the name this phone has on the list. It is written to the list
+     * with the next exchange.
+     */
+open func setDeviceName(name: String)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_device_name(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The switch of a machine that is not the user's own (off until the
+     * user turns it on). Off: jobs not sent yet go to another place.
+     */
+open func setNodeEnabled(device: String, enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_node_enabled(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(device),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The user's answer to "my PC or someone else's machine" for a paired
+     * node. Only `true` lets the node join the list, be countersigned, sync
+     * and hear of removals; `false` makes it a machine like the cloud: it
+     * takes jobs only while its row is on ([`Self::set_node_enabled`]).
+     * Changing it afterwards removes nothing from the other devices' list;
+     * the phone only stops treating the node as part of it. After `true`
+     * call `sync_devices`.
+     */
+open func setNodeOwn(device: String, own: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_node_own(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(device),
+        FfiConverterBool.lower(own),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Brings the phone's device list level with every paired node (each
+     * exchange also carries the proof that binds the phone's token to
+     * its device, which a node takes once an own device has listed the
+     * phone). Call it with every sync.
+     */
+open func syncDevices()async throws  -> DevicesReport  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_sync_devices(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeDevicesReport_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * Reads the speed and the way of the paired nodes, when a job waits
+     * for a place (never otherwise), and places the waiting jobs. Returns
+     * how many were placed. Call it before `next_transfers`; the cloud is
+     * not asked.
+     */
+open func placeJobs(lan: [LanService])async throws  -> UInt32  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_place_jobs(
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeLanService.lower(lan)
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_u32,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_u32,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_u32,
+            liftFunc: FfiConverterUInt32.lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * The places a job may go now with the number measured for each:
+     * every paired node that can compute and, when its switch is on, the
+     * cloud. Reads what is kept; no network.
+     */
+open func placement()throws  -> [PlaceCandidate]  {
+    return try  FfiConverterSequenceTypePlaceCandidate.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_placement(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func previewStation(recording: String, step: PreviewStep)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_preview_station(
@@ -3116,6 +3380,268 @@ public func FfiConverterTypeCoreConfig_lower(_ value: CoreConfig) -> RustBuffer 
 }
 
 
+/**
+ * A device of the list as the app shows it.
+ */
+public struct DeviceInfo: Equatable, Hashable {
+    /**
+     * The device id.
+     */
+    public var id: String
+    public var name: String
+    public var role: DeviceRoleKind
+    /**
+     * The phone holds a token for it (it can send jobs there).
+     */
+    public var paired: Bool
+    /**
+     * The node the app syncs with.
+     */
+    public var active: Bool
+    /**
+     * On the list (as opposed to paired only).
+     */
+    public var listed: Bool
+    /**
+     * Can take a job now.
+     */
+    public var reachable: Bool
+    /**
+     * No measurement behind the numbers yet.
+     */
+    public var measuring: Bool
+    /**
+     * Audio seconds per compute second.
+     */
+    public var rate: Double?
+    /**
+     * Seconds until a minute of audio is transcribed there.
+     */
+    public var minuteS: Double?
+    /**
+     * What the user chose for a paired node: `Some(true)` their own PC,
+     * `Some(false)` someone else's machine, `None` not asked yet. A device
+     * that is only on the list is always the user's.
+     */
+    public var own: Bool?
+    /**
+     * What the node said of itself; only the suggestion for the choice.
+     */
+    public var claimsOwn: Bool?
+    /**
+     * The switch of a machine that is not the user's own.
+     */
+    public var enabled: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The device id.
+         */id: String, name: String, role: DeviceRoleKind, 
+        /**
+         * The phone holds a token for it (it can send jobs there).
+         */paired: Bool, 
+        /**
+         * The node the app syncs with.
+         */active: Bool, 
+        /**
+         * On the list (as opposed to paired only).
+         */listed: Bool, 
+        /**
+         * Can take a job now.
+         */reachable: Bool, 
+        /**
+         * No measurement behind the numbers yet.
+         */measuring: Bool, 
+        /**
+         * Audio seconds per compute second.
+         */rate: Double?, 
+        /**
+         * Seconds until a minute of audio is transcribed there.
+         */minuteS: Double?, 
+        /**
+         * What the user chose for a paired node: `Some(true)` their own PC,
+         * `Some(false)` someone else's machine, `None` not asked yet. A device
+         * that is only on the list is always the user's.
+         */own: Bool?, 
+        /**
+         * What the node said of itself; only the suggestion for the choice.
+         */claimsOwn: Bool?, 
+        /**
+         * The switch of a machine that is not the user's own.
+         */enabled: Bool) {
+        self.id = id
+        self.name = name
+        self.role = role
+        self.paired = paired
+        self.active = active
+        self.listed = listed
+        self.reachable = reachable
+        self.measuring = measuring
+        self.rate = rate
+        self.minuteS = minuteS
+        self.own = own
+        self.claimsOwn = claimsOwn
+        self.enabled = enabled
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DeviceInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeviceInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceInfo {
+        return
+            try DeviceInfo(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                role: FfiConverterTypeDeviceRoleKind.read(from: &buf), 
+                paired: FfiConverterBool.read(from: &buf), 
+                active: FfiConverterBool.read(from: &buf), 
+                listed: FfiConverterBool.read(from: &buf), 
+                reachable: FfiConverterBool.read(from: &buf), 
+                measuring: FfiConverterBool.read(from: &buf), 
+                rate: FfiConverterOptionDouble.read(from: &buf), 
+                minuteS: FfiConverterOptionDouble.read(from: &buf), 
+                own: FfiConverterOptionBool.read(from: &buf), 
+                claimsOwn: FfiConverterOptionBool.read(from: &buf), 
+                enabled: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DeviceInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterTypeDeviceRoleKind.write(value.role, into: &buf)
+        FfiConverterBool.write(value.paired, into: &buf)
+        FfiConverterBool.write(value.active, into: &buf)
+        FfiConverterBool.write(value.listed, into: &buf)
+        FfiConverterBool.write(value.reachable, into: &buf)
+        FfiConverterBool.write(value.measuring, into: &buf)
+        FfiConverterOptionDouble.write(value.rate, into: &buf)
+        FfiConverterOptionDouble.write(value.minuteS, into: &buf)
+        FfiConverterOptionBool.write(value.own, into: &buf)
+        FfiConverterOptionBool.write(value.claimsOwn, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceInfo_lift(_ buf: RustBuffer) throws -> DeviceInfo {
+    return try FfiConverterTypeDeviceInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceInfo_lower(_ value: DeviceInfo) -> RustBuffer {
+    return FfiConverterTypeDeviceInfo.lower(value)
+}
+
+
+/**
+ * What [`NurVoiceCore::sync_devices`] found.
+ */
+public struct DevicesReport: Equatable, Hashable {
+    /**
+     * Nodes whose list was brought level.
+     */
+    public var reached: UInt32
+    /**
+     * Nodes that turned the phone away: its token is bound to no device
+     * of their list (yet), or the node takes no part.
+     */
+    public var refused: UInt32
+    /**
+     * Nodes without a device list.
+     */
+    public var noList: UInt32
+    /**
+     * Nodes that did not answer.
+     */
+    public var unreachable: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Nodes whose list was brought level.
+         */reached: UInt32, 
+        /**
+         * Nodes that turned the phone away: its token is bound to no device
+         * of their list (yet), or the node takes no part.
+         */refused: UInt32, 
+        /**
+         * Nodes without a device list.
+         */noList: UInt32, 
+        /**
+         * Nodes that did not answer.
+         */unreachable: UInt32) {
+        self.reached = reached
+        self.refused = refused
+        self.noList = noList
+        self.unreachable = unreachable
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DevicesReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDevicesReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DevicesReport {
+        return
+            try DevicesReport(
+                reached: FfiConverterUInt32.read(from: &buf), 
+                refused: FfiConverterUInt32.read(from: &buf), 
+                noList: FfiConverterUInt32.read(from: &buf), 
+                unreachable: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DevicesReport, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.reached, into: &buf)
+        FfiConverterUInt32.write(value.refused, into: &buf)
+        FfiConverterUInt32.write(value.noList, into: &buf)
+        FfiConverterUInt32.write(value.unreachable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDevicesReport_lift(_ buf: RustBuffer) throws -> DevicesReport {
+    return try FfiConverterTypeDevicesReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDevicesReport_lower(_ value: DevicesReport) -> RustBuffer {
+    return FfiConverterTypeDevicesReport.lower(value)
+}
+
+
 public struct FreedSpace: Equatable, Hashable {
     public var files: UInt32
     public var bytes: UInt64
@@ -3346,6 +3872,75 @@ public func FfiConverterTypeHttpHeader_lift(_ buf: RustBuffer) throws -> HttpHea
 #endif
 public func FfiConverterTypeHttpHeader_lower(_ value: HttpHeader) -> RustBuffer {
     return FfiConverterTypeHttpHeader.lower(value)
+}
+
+
+/**
+ * What [`NurVoiceCore::introduce_new`] did.
+ */
+public struct IntroduceReport: Equatable, Hashable {
+    /**
+     * Names of the devices the new one is linked with now.
+     */
+    public var linked: [String]
+    /**
+     * Names of the devices it could not be linked with.
+     */
+    public var failed: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Names of the devices the new one is linked with now.
+         */linked: [String], 
+        /**
+         * Names of the devices it could not be linked with.
+         */failed: [String]) {
+        self.linked = linked
+        self.failed = failed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension IntroduceReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIntroduceReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IntroduceReport {
+        return
+            try IntroduceReport(
+                linked: FfiConverterSequenceString.read(from: &buf), 
+                failed: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: IntroduceReport, into buf: inout [UInt8]) {
+        FfiConverterSequenceString.write(value.linked, into: &buf)
+        FfiConverterSequenceString.write(value.failed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroduceReport_lift(_ buf: RustBuffer) throws -> IntroduceReport {
+    return try FfiConverterTypeIntroduceReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIntroduceReport_lower(_ value: IntroduceReport) -> RustBuffer {
+    return FfiConverterTypeIntroduceReport.lower(value)
 }
 
 
@@ -3908,6 +4503,19 @@ public struct PairedNode: Equatable, Hashable {
      * The node the app talks to.
      */
     public var active: Bool
+    /**
+     * What the user chose: `Some(true)` their own PC, `Some(false)` someone
+     * else's machine, `None` not asked yet (nothing flows to it until then).
+     */
+    public var own: Bool?
+    /**
+     * What the node said of itself; only a suggestion for the choice.
+     */
+    public var claimsOwn: Bool?
+    /**
+     * The switch of a machine that is not the user's own.
+     */
+    public var enabled: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -3930,7 +4538,17 @@ public struct PairedNode: Equatable, Hashable {
          */connectUrl: String?, pairedMs: UInt64, 
         /**
          * The node the app talks to.
-         */active: Bool) {
+         */active: Bool, 
+        /**
+         * What the user chose: `Some(true)` their own PC, `Some(false)` someone
+         * else's machine, `None` not asked yet (nothing flows to it until then).
+         */own: Bool?, 
+        /**
+         * What the node said of itself; only a suggestion for the choice.
+         */claimsOwn: Bool?, 
+        /**
+         * The switch of a machine that is not the user's own.
+         */enabled: Bool) {
         self.device = device
         self.name = name
         self.roles = roles
@@ -3942,6 +4560,9 @@ public struct PairedNode: Equatable, Hashable {
         self.connectUrl = connectUrl
         self.pairedMs = pairedMs
         self.active = active
+        self.own = own
+        self.claimsOwn = claimsOwn
+        self.enabled = enabled
     }
 
     
@@ -3970,7 +4591,10 @@ public struct FfiConverterTypePairedNode: FfiConverterRustBuffer {
                 bridge: FfiConverterBool.read(from: &buf), 
                 connectUrl: FfiConverterOptionString.read(from: &buf), 
                 pairedMs: FfiConverterUInt64.read(from: &buf), 
-                active: FfiConverterBool.read(from: &buf)
+                active: FfiConverterBool.read(from: &buf), 
+                own: FfiConverterOptionBool.read(from: &buf), 
+                claimsOwn: FfiConverterOptionBool.read(from: &buf), 
+                enabled: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -3986,6 +4610,9 @@ public struct FfiConverterTypePairedNode: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.connectUrl, into: &buf)
         FfiConverterUInt64.write(value.pairedMs, into: &buf)
         FfiConverterBool.write(value.active, into: &buf)
+        FfiConverterOptionBool.write(value.own, into: &buf)
+        FfiConverterOptionBool.write(value.claimsOwn, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
     }
 }
 
@@ -4002,6 +4629,119 @@ public func FfiConverterTypePairedNode_lift(_ buf: RustBuffer) throws -> PairedN
 #endif
 public func FfiConverterTypePairedNode_lower(_ value: PairedNode) -> RustBuffer {
     return FfiConverterTypePairedNode.lower(value)
+}
+
+
+/**
+ * One place a job may go, with the number the app shows.
+ */
+public struct PlaceCandidate: Equatable, Hashable {
+    /**
+     * The node's device id, or `"cloud"`.
+     */
+    public var id: String
+    public var name: String
+    public var kind: PlaceKind
+    public var role: DeviceRoleKind
+    /**
+     * Can take a job now.
+     */
+    public var reachable: Bool
+    /**
+     * No measurement behind the numbers yet.
+     */
+    public var measuring: Bool
+    /**
+     * Audio seconds per compute second of its best model.
+     */
+    public var rate: Double?
+    /**
+     * Seconds until a minute of audio is transcribed there, all in
+     * (wait, load, compute, way).
+     */
+    public var minuteS: Double?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The node's device id, or `"cloud"`.
+         */id: String, name: String, kind: PlaceKind, role: DeviceRoleKind, 
+        /**
+         * Can take a job now.
+         */reachable: Bool, 
+        /**
+         * No measurement behind the numbers yet.
+         */measuring: Bool, 
+        /**
+         * Audio seconds per compute second of its best model.
+         */rate: Double?, 
+        /**
+         * Seconds until a minute of audio is transcribed there, all in
+         * (wait, load, compute, way).
+         */minuteS: Double?) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.role = role
+        self.reachable = reachable
+        self.measuring = measuring
+        self.rate = rate
+        self.minuteS = minuteS
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PlaceCandidate: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePlaceCandidate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PlaceCandidate {
+        return
+            try PlaceCandidate(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterTypePlaceKind.read(from: &buf), 
+                role: FfiConverterTypeDeviceRoleKind.read(from: &buf), 
+                reachable: FfiConverterBool.read(from: &buf), 
+                measuring: FfiConverterBool.read(from: &buf), 
+                rate: FfiConverterOptionDouble.read(from: &buf), 
+                minuteS: FfiConverterOptionDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PlaceCandidate, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterTypePlaceKind.write(value.kind, into: &buf)
+        FfiConverterTypeDeviceRoleKind.write(value.role, into: &buf)
+        FfiConverterBool.write(value.reachable, into: &buf)
+        FfiConverterBool.write(value.measuring, into: &buf)
+        FfiConverterOptionDouble.write(value.rate, into: &buf)
+        FfiConverterOptionDouble.write(value.minuteS, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaceCandidate_lift(_ buf: RustBuffer) throws -> PlaceCandidate {
+    return try FfiConverterTypePlaceCandidate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaceCandidate_lower(_ value: PlaceCandidate) -> RustBuffer {
+    return FfiConverterTypePlaceCandidate.lower(value)
 }
 
 
@@ -4405,6 +5145,75 @@ public func FfiConverterTypeRecordingSummary_lift(_ buf: RustBuffer) throws -> R
 #endif
 public func FfiConverterTypeRecordingSummary_lower(_ value: RecordingSummary) -> RustBuffer {
     return FfiConverterTypeRecordingSummary.lower(value)
+}
+
+
+/**
+ * What [`NurVoiceCore::remove_device`] did.
+ */
+public struct RemoveReport: Equatable, Hashable {
+    /**
+     * The device was on the list, so a signed tombstone was written.
+     */
+    public var listed: Bool
+    /**
+     * Nodes that took the tombstone in.
+     */
+    public var told: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The device was on the list, so a signed tombstone was written.
+         */listed: Bool, 
+        /**
+         * Nodes that took the tombstone in.
+         */told: UInt32) {
+        self.listed = listed
+        self.told = told
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RemoveReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRemoveReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RemoveReport {
+        return
+            try RemoveReport(
+                listed: FfiConverterBool.read(from: &buf), 
+                told: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RemoveReport, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.listed, into: &buf)
+        FfiConverterUInt32.write(value.told, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRemoveReport_lift(_ buf: RustBuffer) throws -> RemoveReport {
+    return try FfiConverterTypeRemoveReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRemoveReport_lower(_ value: RemoveReport) -> RustBuffer {
+    return FfiConverterTypeRemoveReport.lower(value)
 }
 
 
@@ -5220,19 +6029,29 @@ public struct TranscriptView: Equatable, Hashable {
     public var language: String?
     public var text: String
     public var segments: [SegmentView]
+    /**
+     * Where it was made: the name of the device that ran it, or `"cloud"`;
+     * `None` for the phone's own preview and when it is not known.
+     */
+    public var place: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(id: String, model: String, 
         /**
          * `ios-speech`: Apple's on-device preview, replaced by the PC's.
-         */preview: Bool, language: String?, text: String, segments: [SegmentView]) {
+         */preview: Bool, language: String?, text: String, segments: [SegmentView], 
+        /**
+         * Where it was made: the name of the device that ran it, or `"cloud"`;
+         * `None` for the phone's own preview and when it is not known.
+         */place: String?) {
         self.id = id
         self.model = model
         self.preview = preview
         self.language = language
         self.text = text
         self.segments = segments
+        self.place = place
     }
 
     
@@ -5256,7 +6075,8 @@ public struct FfiConverterTypeTranscriptView: FfiConverterRustBuffer {
                 preview: FfiConverterBool.read(from: &buf), 
                 language: FfiConverterOptionString.read(from: &buf), 
                 text: FfiConverterString.read(from: &buf), 
-                segments: FfiConverterSequenceTypeSegmentView.read(from: &buf)
+                segments: FfiConverterSequenceTypeSegmentView.read(from: &buf), 
+                place: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -5267,6 +6087,7 @@ public struct FfiConverterTypeTranscriptView: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.language, into: &buf)
         FfiConverterString.write(value.text, into: &buf)
         FfiConverterSequenceTypeSegmentView.write(value.segments, into: &buf)
+        FfiConverterOptionString.write(value.place, into: &buf)
     }
 }
 
@@ -6169,6 +6990,81 @@ public func FfiConverterTypeCloudState_lower(_ value: CloudState) -> RustBuffer 
 
 
 /**
+ * What a device does in the group of the user's devices.
+ */
+
+public enum DeviceRoleKind: Equatable, Hashable {
+    
+    /**
+     * Archive and sync.
+     */
+    case full
+    /**
+     * Computes jobs only: no archive, no sync.
+     */
+    case computeOnly
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension DeviceRoleKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeviceRoleKind: FfiConverterRustBuffer {
+    typealias SwiftType = DeviceRoleKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceRoleKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .full
+        
+        case 2: return .computeOnly
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: DeviceRoleKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .full:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .computeOnly:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceRoleKind_lift(_ buf: RustBuffer) throws -> DeviceRoleKind {
+    return try FfiConverterTypeDeviceRoleKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceRoleKind_lower(_ value: DeviceRoleKind) -> RustBuffer {
+    return FfiConverterTypeDeviceRoleKind.lower(value)
+}
+
+
+
+/**
  * Where a terminal failure occurred.
  */
 
@@ -6649,6 +7545,81 @@ public func FfiConverterTypePathKind_lift(_ buf: RustBuffer) throws -> PathKind 
 #endif
 public func FfiConverterTypePathKind_lower(_ value: PathKind) -> RustBuffer {
     return FfiConverterTypePathKind.lower(value)
+}
+
+
+
+/**
+ * What a place is for the app.
+ */
+
+public enum PlaceKind: Equatable, Hashable {
+    
+    /**
+     * A paired node of the user.
+     */
+    case own
+    /**
+     * The cloud.
+     */
+    case cloud
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension PlaceKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePlaceKind: FfiConverterRustBuffer {
+    typealias SwiftType = PlaceKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PlaceKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .own
+        
+        case 2: return .cloud
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PlaceKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .own:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .cloud:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaceKind_lift(_ buf: RustBuffer) throws -> PlaceKind {
+    return try FfiConverterTypePlaceKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaceKind_lower(_ value: PlaceKind) -> RustBuffer {
+    return FfiConverterTypePlaceKind.lower(value)
 }
 
 
@@ -7578,6 +8549,30 @@ fileprivate struct FfiConverterOptionFloat: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionDouble: FfiConverterRustBuffer {
+    typealias SwiftType = Double?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterDouble.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterDouble.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
     typealias SwiftType = Bool?
 
@@ -8035,6 +9030,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeDeviceInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [DeviceInfo]
+
+    public static func write(_ value: [DeviceInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeDeviceInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [DeviceInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [DeviceInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeDeviceInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeHostInfo: FfiConverterRustBuffer {
     typealias SwiftType = [HostInfo]
 
@@ -8202,6 +9222,31 @@ fileprivate struct FfiConverterSequenceTypePairedNode: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypePairedNode.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypePlaceCandidate: FfiConverterRustBuffer {
+    typealias SwiftType = [PlaceCandidate]
+
+    public static func write(_ value: [PlaceCandidate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePlaceCandidate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PlaceCandidate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PlaceCandidate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePlaceCandidate.read(from: &buf))
         }
         return seq
     }
@@ -8756,6 +9801,36 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_cloud_target() != 48307) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_device_name() != 10460) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_devices() != 10909) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_introduce_new() != 283) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 47350) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_name() != 54673) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_enabled() != 34854) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_own() != 44251) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_sync_devices() != 43901) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_place_jobs() != 62761) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_placement() != 50061) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_preview_station() != 42041) {
