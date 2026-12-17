@@ -192,8 +192,8 @@ pub enum CandidateKind {
     /// The rented cloud.
     Cloud,
     /// A node of someone else the phone is paired with as a client (a tester
-    /// or review node). It counts only when the cloud does: it is not the
-    /// user's machine.
+    /// or review node). It is not the user's machine: the caller lists it
+    /// only while its own switch is on.
     Foreign,
 }
 
@@ -249,7 +249,8 @@ pub fn choose(
 ) -> Option<(&str, f64)> {
     candidates
         .iter()
-        .filter(|c| cloud_enabled || c.kind == CandidateKind::Own)
+        // a foreign machine is a candidate only when the caller listed it (its own switch is on)
+        .filter(|c| cloud_enabled || c.kind != CandidateKind::Cloud)
         .filter_map(|c| c.best(audio_s, wanted_class).map(|(class, t)| (c, class, t)))
         .min_by(|a, b| {
             b.1.cmp(&a.1)
