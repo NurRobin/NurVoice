@@ -404,6 +404,22 @@ import FoundationNetworking
         #expect(!line(.notConfigured).isOn)
     }
 
+    @Test func onlyTheUnknownKeyAnswerMeansAttestAgain() {
+        func body(_ message: String) -> Data {
+            Data(#"{"error":{"message":"\#(message)","type":"x","code":"invalid_token"}}"#.utf8)
+        }
+        #expect(CloudWords.isUnknownKey(status: 401, body: body("unknown key")))
+        #expect(!CloudWords.isUnknownKey(status: 401, body: body("assertion counter did not advance")))
+        #expect(!CloudWords.isUnknownKey(status: 403, body: body("unknown key")))
+        #expect(!CloudWords.isUnknownKey(status: 401, body: Data("nonsense".utf8)))
+    }
+
+    @Test func aBlockIsShownUntilItsRetryIsDue() {
+        let nowMs = UInt64(now.timeIntervalSince1970 * 1000)
+        #expect(line(.refused(.blocked, retryAtMs: nowMs + 3_600_000)).kind == .blocked)
+        #expect(line(.refused(.blocked, retryAtMs: nowMs - 1)).kind == .waiting)
+    }
+
     @Test func noAppAttestMeansNotAvailable() {
         // the simulator: even a valid state is not offered
         #expect(line(.noGrant, attest: false).kind == .unavailable)

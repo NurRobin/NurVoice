@@ -6749,12 +6749,12 @@
         }
       }
     },
-    "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPhone and is not stored. The result waits encrypted at the go-between for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent." : {
+    "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPhone encrypted and waits at the go-between for up to 72 hours, stored in plain text nowhere. While it is processed, the machine sees sound and text in its memory. The result waits encrypted at the go-between for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In der Testphase gratis, später kostet es. In der Beta steht der Rechner beim Entwickler zu Hause. Der Ton verlässt dieses iPhone und wird nicht gespeichert. Das Ergebnis liegt höchstens 72 Stunden verschlüsselt beim Vermittler, bis das iPhone es abholt. Texte liegen nur auf deinen Geräten. Mit dem Einschalten stimmst du zu."
+            "value" : "In der Testphase gratis, später kostet es. In der Beta steht der Rechner beim Entwickler zu Hause. Der Ton verlässt dieses iPhone verschlüsselt und liegt höchstens 72 Stunden beim Vermittler, nirgends im Klartext gespeichert. Während der Verarbeitung sieht der Rechner Ton und Text im Arbeitsspeicher. Das Ergebnis liegt höchstens 72 Stunden verschlüsselt beim Vermittler, bis das iPhone es abholt. Texte liegen nur auf deinen Geräten. Mit dem Einschalten stimmst du zu."
           }
         }
       }

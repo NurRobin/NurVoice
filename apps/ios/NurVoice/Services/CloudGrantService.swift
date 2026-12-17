@@ -63,7 +63,7 @@ actor CloudGrantService {
         for _ in 0..<2 {
             guard let answer = await attempt(core: core, proofs: proofs) else { return state }
             state = answer.state
-            guard answer.usedAssertion, answer.status == 401 else { break }
+            guard answer.usedAssertion, answer.unknownKey else { break }
         }
         return state
     }
@@ -72,6 +72,8 @@ actor CloudGrantService {
         var state: CloudState
         var status: UInt16
         var usedAssertion: Bool
+        /// The gate's 401 for a key it does not know.
+        var unknownKey: Bool
     }
 
     /// One request. `nil`: not sent or not answered.
@@ -83,8 +85,9 @@ actor CloudGrantService {
                 deviceVerificationId: prepared.id, timestamp: prepared.timestamp)
             guard let (status, body, retry) = await Self.post(request) else { return nil }
             let state = try core.cloudGrantAnswer(status: status, body: body, retryAfterS: retry)
-            record(status: status)
-            return Answer(state: state, status: status, usedAssertion: !prepared.attesting)
+            let unknown = CloudWords.isUnknownKey(status: status, body: body)
+            record(status: status, unknownKey: unknown)
+            return Answer(state: state, status: status, usedAssertion: !prepared.attesting, unknownKey: unknown)
         } catch {
             return nil
         }
@@ -129,16 +132,17 @@ actor CloudGrantService {
     }
 
     /// What the gate's answer means for the key: accepted (2xx) makes it an
-    /// attested key; 401 means it does not know the key, so it is dropped
-    /// and a new one is attested next; any other answer keeps the state (an
-    /// attestation stays to be sent again).
-    private func record(status: UInt16) {
+    /// attested key; the 401 that says "unknown key" means the gate does not
+    /// know it, so it is dropped and a new one is attested next; any other
+    /// answer, other 401s included, keeps the state (an attestation stays
+    /// to be sent again).
+    private func record(status: UInt16, unknownKey: Bool) {
         if (200..<300).contains(status) {
             guard var s = load() else { return }
             s.attested = true
             s.pending = nil
             save(s)
-        } else if status == 401 {
+        } else if unknownKey {
             drop()
         }
     }

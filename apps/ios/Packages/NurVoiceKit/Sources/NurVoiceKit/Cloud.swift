@@ -67,8 +67,11 @@ public struct CloudLine: Equatable, Sendable {
         case .valid(let at), .expiresSoon(let at):
             kind = .active
             until = Date(timeIntervalSince1970: Double(at))
-        case .refused(.blocked, _):
-            kind = .blocked
+        case .refused(.blocked, let retry):
+            // a block is tried again after a day; once that is due it is no
+            // longer shown as a block
+            let due = retry.map { $0 <= UInt64(max(0, now.timeIntervalSince1970) * 1000) } ?? false
+            kind = due ? .waiting : .blocked
         case .refused(.later, let retry):
             kind = CloudWords.isDailyLimit(detail: nil, retryAtMs: retry, now: now) ? .dailyLimit : .waiting
         case .refused(.other, _):
@@ -93,6 +96,21 @@ public struct CloudLine: Equatable, Sendable {
 }
 
 public enum CloudWords {
+    /// The fixed message of the gate's 401 for an assertion by a key it does
+    /// not know (`MSG_UNKNOWN_KEY` in the protocol crate). Only this answer
+    /// makes the app attest a new key.
+    public static let unknownKeyMessage = "unknown key"
+
+    /// Whether the gate's answer is the 401 "unknown key" (its error body
+    /// `{"error":{"message":"unknown key",...}}`).
+    public static func isUnknownKey(status: UInt16, body: Data) -> Bool {
+        guard status == 401,
+              let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let error = json["error"] as? [String: Any],
+              let message = error["message"] as? String else { return false }
+        return message == unknownKeyMessage
+    }
+
     /// What a queue item's `origin` says for the cloud (the core's `CLOUD_ORIGIN`).
     public static let origin = "cloud"
 
