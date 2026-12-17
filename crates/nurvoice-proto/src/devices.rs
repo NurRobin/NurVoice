@@ -560,11 +560,19 @@ impl DeviceList {
     }
 
     /// Rebuilds a list from records this node stored (each checked). Entries
-    /// and tombstones from before signatures existed stay.
+    /// and tombstones from before signatures existed stay. A stored record
+    /// whose rejoin or origin does not hold loses only that part, never the
+    /// record: dropping it would drop a tombstone it carries.
     pub fn from_records(records: impl IntoIterator<Item = DeviceRecord>) -> Self {
         let mut l = Self::new();
         let mut report = MergeReport::default();
-        for rec in records {
+        for mut rec in records {
+            if rec.origin.is_some() && !rec.origin_valid() {
+                rec.origin = None;
+            }
+            if rec.rejoin.is_some() && !(rec.origin_valid() && rec.rejoin_valid() && rec.rejoin.as_ref().is_some_and(|r| r.epoch > 0)) {
+                rec.rejoin = None;
+            }
             l.merge_one(rec, true, &mut report);
         }
         l
@@ -954,5 +962,28 @@ mod tests {
         assert!(!p.verify(&public, d, DeviceId::from_bytes([2; 16])), "another receiver");
         assert!(!p.verify(&public, DeviceId::from_bytes([5; 16]), r), "another device");
         assert!(!p.verify(&key(5).verifying_key().to_bytes(), d, r), "another key");
+    }
+
+    #[test]
+    fn loading_keeps_a_stored_tombstone_whose_rejoin_does_not_hold() {
+        let (mut l, a, ak) = own(1, 10);
+        let (b, _) = dev(2, DeviceRole::Full);
+        // an unsigned entry (a scan), removed
+        l.announce(b.clone(), a.id, 11).unwrap();
+        l.remove(b.id, &ak, a.id, 20).unwrap();
+        let mut stored: Vec<DeviceRecord> = l.records().cloned().collect();
+        for r in &mut stored {
+            if r.id == b.id {
+                r.rejoin = Some(Rejoin { epoch: 1, at: 30, key: b.key, sig: [7; 64] });
+            }
+        }
+        let loaded = DeviceList::from_records(stored);
+        let rec = loaded.get(&b.id).expect("the record is kept");
+        assert!(rec.tomb.is_some() && rec.rejoin.is_none());
+        assert!(loaded.live(&b.id).is_none());
+        // a peer's record with the same shape is still turned away
+        let mut forged = l.get(&b.id).unwrap().clone();
+        forged.rejoin = Some(Rejoin { epoch: 1, at: 30, key: b.key, sig: [7; 64] });
+        assert_eq!(l.merge([forged]).rejected, 1);
     }
 }
