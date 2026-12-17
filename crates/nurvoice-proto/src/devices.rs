@@ -22,12 +22,19 @@
 //!   arrives, so no writer can win for good with a time far ahead.
 //! - **Tombstone**: removes the device. It is bound to a generation `epoch`:
 //!   the generation of the entry it removed, and signed by the removing
-//!   device over `(id, key, epoch, at, by)`. Whether it counts is a pure
-//!   function of all tombstones and entries seen, never of the order they
-//!   arrived in: it counts when its signer has a valid self-signed entry and
-//!   no earlier counting tombstone of its own (one that no rejoin lifted):
-//!   a device removed before cannot remove others afterwards. Tombstones
-//!   that do not count yet are kept and judged again at every merge.
+//!   device over `(id, key, epoch, at, by)`. A tombstone is taken when it
+//!   arrives and the signature holds, and then only by where it came from,
+//!   never by a time its signer states: (a) straight from its signer, who is
+//!   a live countersigned member here at that moment and whose `at` is within
+//!   [`TOMB_SLACK_MS`] of the local clock, or (b) passed on by a live
+//!   countersigned member as the tombstone that counts in its own list. A
+//!   taken tombstone counts for good, whatever becomes of its signer; one
+//!   that is not taken is dropped. A removed device therefore cannot remove
+//!   anyone, however it dates its tombstone. The set of taken tombstones only
+//!   grows and the one with the highest `(epoch, by, sig, at)` per record is
+//!   kept, so replicas that took the same ones agree. Two members who remove
+//!   each other are both removed wherever a live member passes on the one
+//!   that arrived second; a replica that heard only one directly keeps it.
 //! - **Rejoin**: a signature by the device's own key over a higher `epoch`.
 //!   Only that signed record lifts a tombstone; nobody else can write it,
 //!   so no later introduction or list write revives a removed device.
@@ -48,10 +55,11 @@ use crate::sync::DeviceId;
 pub const MAX_DEVICES: usize = 64;
 const MAX_NAME: usize = 100;
 const MAX_TICKET: usize = 2048;
-/// Removals kept per record besides the one that counts.
-const MAX_TOMBS: usize = 16;
 /// How far ahead of the local clock the `updated` of an arriving body may be.
 pub const FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
+/// How far from the local clock the `at` of a tombstone may be that comes
+/// straight from its signer.
+pub const TOMB_SLACK_MS: u64 = 10 * 60 * 1000;
 
 const REJOIN_LABEL: &[u8] = b"nurvoice-rejoin-v1\0";
 const ORIGIN_LABEL: &[u8] = b"nurvoice-origin-v1\0";
@@ -174,14 +182,10 @@ pub struct Tomb {
 }
 
 impl Tomb {
-    /// The order tombstones are judged in: time first, the rest breaks ties.
-    fn order(&self, id: DeviceId) -> (u64, DeviceId, DeviceId, u32, Option<[u8; 64]>) {
-        (self.at, self.by, id, self.epoch, self.sig)
-    }
-
-    /// The order the one that wins among several counting ones is picked in.
-    fn rank(&self) -> (u32, u64, DeviceId, Option<[u8; 64]>) {
-        (self.epoch, self.at, self.by, self.sig)
+    /// Which of several taken tombstones of a record is kept: the generation
+    /// first, then a fixed tie-break that no stated time takes part in.
+    fn rank(&self) -> (u32, DeviceId, Option<[u8; 64]>, u64) {
+        (self.epoch, self.by, self.sig, self.at)
     }
 }
 
@@ -223,13 +227,9 @@ pub struct DeviceRecord {
     pub admission: Option<Admission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejoin: Option<Rejoin>,
-    /// The removal that counts.
+    /// The removal that counts: the highest of those taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tomb: Option<Tomb>,
-    /// Removals signed by someone that do not count (yet) or were outranked,
-    /// kept so the verdict can be given again when more arrives.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub others: Vec<Tomb>,
 }
 
 /// What a record is checked for before it joins a list.
@@ -316,6 +316,13 @@ impl DeviceRecord {
         }
     }
 
+    /// May admit devices and remove them: live, signed by itself and
+    /// countersigned. A device that only introduced itself is none of this
+    /// until a member took it in.
+    pub fn is_member(&self) -> bool {
+        self.is_live() && self.origin_valid() && self.admission.is_some()
+    }
+
     /// Not removed, or removed and rejoined by the device itself since.
     pub fn is_live(&self) -> bool {
         match &self.tomb {
@@ -356,8 +363,7 @@ impl DeviceRecord {
             origin: None,
             admission: None,
             rejoin: None,
-            tomb: None,
-            others: vec![t],
+            tomb: Some(t),
         }
     }
 
@@ -401,8 +407,11 @@ impl DeviceRecord {
         }
     }
 
-    fn has_tomb(&self, t: &Tomb) -> bool {
-        self.tomb.as_ref() == Some(t) || self.others.contains(t)
+    /// Keeps `t` when it outranks the removal held.
+    fn take(&mut self, t: Tomb) {
+        if self.tomb.is_none_or(|c| c.rank() < t.rank()) {
+            self.tomb = Some(t);
+        }
     }
 }
 
@@ -502,7 +511,8 @@ impl DeviceList {
     }
 
     /// Joins records of unknown origin: nothing new is taken on trust, so a
-    /// device's own first entry is not taken either. See [`Self::merge_from`].
+    /// device's own first entry is not taken either, and no removal is. See
+    /// [`Self::merge_from`].
     pub fn merge(&mut self, records: impl IntoIterator<Item = DeviceRecord>) -> MergeReport {
         self.merge_from(None, records)
     }
@@ -511,8 +521,8 @@ impl DeviceList {
     /// that sent them (known from its token or its key). An entry that is new
     /// here must carry the device's own signature and the countersignature of
     /// a member on this list, or be the sender's own first entry; a record
-    /// with another key for a known device is ignored. Removals are judged by
-    /// [`Self::reevaluate`] over everything known. Entries go in first (and
+    /// with another key for a known device is ignored. A removal is taken by
+    /// where it came from, see the module text. Entries go in first (and
     /// again while an admitter arrives in the same message), removals after,
     /// so the order within `records` does not matter.
     pub fn merge_from(&mut self, sender: Option<DeviceId>, records: impl IntoIterator<Item = DeviceRecord>) -> MergeReport {
@@ -526,7 +536,7 @@ impl DeviceList {
         let mut report = MergeReport::default();
         let mut todo: Vec<DeviceRecord> = records
             .iter()
-            .map(|r| DeviceRecord { tomb: None, others: Vec::new(), ..r.clone() })
+            .map(|r| DeviceRecord { tomb: None, ..r.clone() })
             .collect();
         loop {
             let mut wait = Vec::new();
@@ -550,85 +560,39 @@ impl DeviceList {
             }
             todo = wait;
         }
+        // judged against the list as the entries left it, so no removal of this
+        // message changes who may bring the others
+        let from_member = sender.filter(|s| self.records.get(s).is_some_and(DeviceRecord::is_member));
         for rec in &records {
-            for t in rec.tomb.iter().chain(rec.others.iter().take(MAX_TOMBS)) {
-                self.take_tomb(rec, *t, &mut report);
-            }
+            let Some(t) = rec.tomb else { continue };
+            let came = from_member.is_some_and(|s| if s == t.by { t.at.abs_diff(now) <= TOMB_SLACK_MS } else { true });
+            self.take_tomb(rec, t, came, &mut report);
         }
-        self.reevaluate();
         report.changed = self.records != snapshot;
         report.set_liveness(&before, &self.records);
         report
     }
 
-    /// Keeps a removal that arrived when its signature holds, whether it
-    /// counts or not. One for a device nobody has a start of is kept as a
-    /// placeholder, so it is not lost when the device's own entry arrives.
-    fn take_tomb(&mut self, rec: &DeviceRecord, t: Tomb, report: &mut MergeReport) {
+    /// Takes a removal that arrived with a good provenance (`came`) and a
+    /// signature that holds. One for a device nobody has a start of is kept as
+    /// a placeholder, so it is not lost when the device's own entry arrives.
+    fn take_tomb(&mut self, rec: &DeviceRecord, t: Tomb, came: bool, report: &mut MergeReport) {
         let key = self.records.get(&rec.id).map_or(rec.key, |m| m.key);
         let signed = match (t.sig, self.records.get(&t.by)) {
-            (Some(sig), Some(by)) => verify_message(&by.key, &tomb_message(rec.id, &key, t.epoch, t.at, t.by), &sig),
+            (Some(sig), Some(by)) => by.origin_valid() && verify_message(&by.key, &tomb_message(rec.id, &key, t.epoch, t.at, t.by), &sig),
             _ => false,
         };
-        if !signed {
+        if !signed || !came {
             report.rejected += 1;
             return;
         }
         let room = self.records.len() < MAX_DEVICES;
         match self.records.get_mut(&rec.id) {
-            Some(mine) => {
-                if !mine.has_tomb(&t) && mine.others.len() < MAX_TOMBS {
-                    mine.others.push(t);
-                }
-            }
+            Some(mine) => mine.take(t),
             None if room && rec.check().is_ok() => {
                 self.records.insert(rec.id, DeviceRecord::placeholder(rec.id, key, t));
             }
             None => report.rejected += 1,
-        }
-    }
-
-    /// Whether the removal `t` of `id` counts, given the counting removals
-    /// that come before it in the order. Its signer must have a valid
-    /// self-signed entry and must not have been removed before, unless a
-    /// rejoin lifted that before `t.at`.
-    fn tomb_holds(&self, id: DeviceId, t: &Tomb, counting: &[(DeviceId, Tomb)]) -> bool {
-        let Some(sig) = t.sig else {
-            // from before signatures existed: only ever read from storage
-            return true;
-        };
-        let (Some(by), Some(x)) = (self.records.get(&t.by), self.records.get(&id)) else { return false };
-        if !by.origin_valid() || !verify_message(&by.key, &tomb_message(id, &x.key, t.epoch, t.at, t.by), &sig) {
-            return false;
-        }
-        let lifted = |u: &Tomb| by.rejoin_valid() && by.rejoin.as_ref().is_some_and(|r| r.epoch > u.epoch && r.at <= t.at);
-        !counting.iter().any(|(y, u)| *y == t.by && !lifted(u))
-    }
-
-    /// Judges every removal known, oldest first, and sets which one counts
-    /// per record. The verdict depends only on the records and removals
-    /// there are, so every replica that holds the same ones agrees.
-    fn reevaluate(&mut self) {
-        let mut all: Vec<(DeviceId, Tomb)> = Vec::new();
-        for r in self.records.values() {
-            all.extend(r.tomb.iter().chain(r.others.iter()).map(|t| (r.id, *t)));
-        }
-        all.sort_by_key(|(id, t)| t.order(*id));
-        all.dedup();
-        let mut counting: Vec<(DeviceId, Tomb)> = Vec::new();
-        for (id, t) in &all {
-            if self.tomb_holds(*id, t, &counting) {
-                counting.push((*id, *t));
-            }
-        }
-        for r in self.records.values_mut() {
-            let best = counting.iter().filter(|(id, _)| *id == r.id).map(|(_, t)| *t).max_by_key(Tomb::rank);
-            let mut rest: Vec<Tomb> = all.iter().filter(|(id, t)| *id == r.id && Some(*t) != best).map(|(_, t)| *t).collect();
-            if rest.len() > MAX_TOMBS {
-                rest.drain(..rest.len() - MAX_TOMBS);
-            }
-            r.tomb = best;
-            r.others = rest;
         }
     }
 
@@ -640,8 +604,8 @@ impl DeviceList {
             return Some(false);
         }
         let by = self.records.get(&adm.by)?;
-        let standing = !by.is_placeholder() && (by.is_live() || by.tomb.is_some_and(|t| t.at > rec.added_at));
-        Some(standing && verify_message(&by.key, &admission_message(rec.id, &rec.key, rec.added_at, adm.by), &adm.sig))
+        // a removed member's countersignature is not taken (what is stored stays)
+        Some(by.is_member() && verify_message(&by.key, &admission_message(rec.id, &rec.key, rec.added_at, adm.by), &adm.sig))
     }
 
     /// One entry. `from`: `(sender, now)` of a message from another device;
@@ -674,7 +638,7 @@ impl DeviceList {
         if let Some((sender, _)) = from
             && is_new
         {
-            let founder = rec.admission.is_none() && sender == Some(id);
+            let founder = sender == Some(id);
             if !rec.origin_valid() {
                 report.rejected += 1;
                 return Entry::Other;
@@ -691,9 +655,9 @@ impl DeviceList {
             }
             Some(mine) => {
                 // the removal that is known stays
-                let (tomb, others) = (mine.tomb, std::mem::take(&mut mine.others));
+                let tomb = mine.tomb;
                 rec.admission = rec.admission.filter(|_| admitted);
-                *mine = DeviceRecord { tomb, others, ..rec };
+                *mine = DeviceRecord { tomb, ..rec };
                 Entry::Inserted
             }
             None if full => {
@@ -716,7 +680,6 @@ impl DeviceList {
         let before = self.liveness();
         let mut report = MergeReport::default();
         self.merge_entry(rec, None, false, &mut report);
-        self.reevaluate();
         report.changed = self.records != snapshot;
         report.set_liveness(&before, &self.records);
         report
@@ -755,7 +718,6 @@ impl DeviceList {
             admission,
             rejoin: None,
             tomb: None,
-            others: Vec::new(),
         };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
@@ -794,7 +756,7 @@ impl DeviceList {
             let sig = sign_message(key, &origin_message(id, &key_bytes, added_at, &body));
             Origin { body: body.clone(), sig }
         });
-        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, rejoin: None, tomb: None, others: Vec::new() };
+        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, rejoin: None, tomb: None };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
         if r.rejected > 0 { Err(WriteError::Rejected(Reject::ListFull)) } else { Ok(r) }
@@ -802,23 +764,19 @@ impl DeviceList {
 
     /// Removes a device, signed by `by` with `key`: the tombstone beats
     /// every later write that is not the device's own rejoin. `by` needs a
-    /// valid self-signed entry on the list, or the removal would not count.
+    /// live entry of its own signing, or the others would not take it.
     pub fn remove(&mut self, id: DeviceId, key: &SigningKey, by: DeviceId, now_ms: u64) -> Result<MergeReport, WriteError> {
         self.check_signer(by, key)?;
+        if !self.records.get(&by).is_some_and(|r| r.is_live() && r.origin_valid()) {
+            return Err(WriteError::Rejected(Reject::BadSignature));
+        }
         let rec = self.records.get(&id).ok_or(WriteError::Unknown)?;
         let epoch = rec.generation();
         let sig = sign_message(key, &tomb_message(id, &rec.key, epoch, now_ms, by));
-        let t = Tomb { epoch, at: now_ms, by, sig: Some(sig) };
         let snapshot = self.records.clone();
         let before = self.liveness();
         if let Some(mine) = self.records.get_mut(&id) {
-            mine.others.push(t);
-        }
-        self.reevaluate();
-        // the removal counts, or a stronger one does
-        if self.records.get(&id).and_then(|r| r.tomb).is_none_or(|c| c.rank() < t.rank()) {
-            self.records = snapshot;
-            return Err(WriteError::Rejected(Reject::BadSignature));
+            mine.take(Tomb { epoch, at: now_ms, by, sig: Some(sig) });
         }
         let mut report = MergeReport { changed: self.records != snapshot, ..Default::default() };
         report.set_liveness(&before, &self.records);
@@ -863,7 +821,6 @@ impl DeviceList {
             }
             l.merge_entry(rec, None, false, &mut report);
         }
-        l.reevaluate();
         l
     }
 }
@@ -992,6 +949,24 @@ mod tests {
         (l, d, k)
     }
 
+    /// The local clock of the replicas in these tests; removals are stamped near it.
+    const NOW: u64 = 100;
+
+    /// `own`, plus a second member that countersigned the first: a root that may take others in.
+    fn rooted(seed: u8, now: u64) -> (DeviceList, NewDevice, SigningKey) {
+        let (mut l, a, ak) = own(seed, now);
+        let (h, hk) = dev(200, DeviceRole::Full);
+        l.announce(h.clone(), a.id, &ak, now + 1).unwrap();
+        l.announce_self(h.clone(), &hk, now + 2).unwrap();
+        l.countersign(a.id, h.id, &hk).unwrap();
+        (l, a, ak)
+    }
+
+    /// `l` takes the list `src` that `sender` sends it, at [`NOW`].
+    fn take(l: &mut DeviceList, sender: &NewDevice, src: &DeviceList) -> MergeReport {
+        l.merge_at(Some(sender.id), src.records().cloned(), NOW)
+    }
+
     #[test]
     fn a_tombstone_beats_a_later_write_and_only_the_device_lifts_it() {
         let (mut l, a, ak) = own(1, 10);
@@ -1008,7 +983,7 @@ mod tests {
         let mut forged = l.get(&b.id).unwrap().clone();
         forged.rejoin = Some(Rejoin { epoch: 1, at: 50, key: b.key, sig: [7; 64] });
         let r = l.merge([forged]);
-        assert_eq!(r.rejected, 1);
+        assert!(r.rejected >= 1);
         assert!(l.live(&b.id).is_none());
     }
 
@@ -1021,6 +996,7 @@ mod tests {
         l.announce(c.clone(), a.id, &ak, 12).unwrap();
         l.announce_self(b.clone(), &bk, 13).unwrap();
         l.announce_self(c.clone(), &ck, 14).unwrap();
+        l.countersign(a.id, b.id, &bk).unwrap();
         (l, [(a, ak), (b, bk), (c, ck)])
     }
 
@@ -1059,6 +1035,7 @@ mod tests {
     #[test]
     fn three_replicas_converge_in_any_order() {
         let (base, [(a, ak), (b, bk), (c, _)]) = trio();
+        let senders = [a.clone(), b.clone(), c.clone()];
         let (mut la, mut lb, lc) = (base.clone(), base.clone(), base.clone());
         la.remove(c.id, &ak, a.id, 20).unwrap();
         lb.remove(b.id, &bk, b.id, 21).unwrap();
@@ -1068,7 +1045,7 @@ mod tests {
         for order in orders(&[0usize, 1, 2]) {
             let mut x = base.clone();
             for i in order {
-                x.merge(all[i].records().cloned());
+                take(&mut x, &senders[i], &all[i]);
             }
             results.push(x);
         }
@@ -1080,81 +1057,19 @@ mod tests {
         assert!(results[0].live(&c.id).is_none());
         // joining again changes nothing
         let mut again = results[0].clone();
-        assert!(!again.merge(results[0].records().cloned()).changed);
+        assert!(!take(&mut again, &a, &results[0]).changed);
         let mut lc = lc;
-        lc.merge(results[0].records().cloned());
+        take(&mut lc, &a, &results[0]);
         assert!(lc.live(&c.id).is_none());
     }
 
-    /// The old rule counted a removal only if its signer was live when it arrived,
-    /// so with two members removing each other the verdict depended on who came first.
-    #[test]
-    fn two_members_removing_each_other_converge_in_every_order() {
-        let (base, [(a, ak), (b, bk), (c, ck)]) = trio();
-        let mut states = Vec::new();
-        for (from, by, key, at) in [(a.id, b.id, &ak, 20), (b.id, a.id, &bk, 21)] {
-            let mut l = base.clone();
-            l.remove(by, key, from, at).unwrap();
-            states.push(l);
-        }
-        // a third replica that removed `a` before either: its removal makes a's later one void
-        let mut third = base.clone();
-        third.remove(a.id, &ck, c.id, 19).unwrap();
-        states.push(third);
-        for subset in [vec![0, 1], vec![0, 1, 2]] {
-            let picked: Vec<DeviceList> = subset.iter().map(|i| states[*i].clone()).collect();
-            let mut results = Vec::new();
-            // every replica (it starts from its own state) takes the others in every order, twice
-            for start in 0..picked.len() {
-                for order in orders(&(0..picked.len()).collect::<Vec<_>>()) {
-                    let mut x = picked[start].clone();
-                    for _ in 0..2 {
-                        for i in &order {
-                            x.merge(picked[*i].records().cloned());
-                        }
-                    }
-                    results.push(x);
-                }
-            }
-            for r in &results {
-                assert_eq!(r, &results[0], "subset {subset:?}");
-            }
-            let r = &results[0];
-            if subset.len() == 2 {
-                // the earlier one counts: a removed b, so b's removal of a is void
-                assert!(r.live(&a.id).is_some() && r.live(&b.id).is_none());
-            } else {
-                // c removed a first: a's removal of b is void, b's of a stands
-                assert!(r.live(&a.id).is_none() && r.live(&b.id).is_some());
-            }
-        }
-    }
 
-    /// A removal that came while its signer was still unknown to count is kept and
-    /// counts as soon as the signer's entry is there, whatever came first.
-    #[test]
-    fn a_removal_that_did_not_count_yet_is_kept_and_judged_again() {
-        let (base, [(a, ak), (b, bk), (c, _)]) = trio();
-        let mut by_b = base.clone();
-        by_b.remove(c.id, &bk, b.id, 30).unwrap();
-        let mut by_a = base.clone();
-        by_a.remove(b.id, &ak, a.id, 25).unwrap();
-        // the receiver knows only a: b's removal of c has no signer it can check
-        let mut x = DeviceList::new();
-        x.merge_from(Some(a.id), base.records().filter(|r| r.id == a.id).cloned());
-        let r = x.merge(by_b.records().filter(|r| r.id == c.id).cloned());
-        assert!(r.rejected >= 1);
-        // everything else arrives; b was removed before it signed, so its removal of c never counts
-        x.merge(by_a.records().cloned());
-        x.merge(by_b.records().cloned());
-        assert!(x.live(&c.id).is_some() && x.live(&b.id).is_none());
-    }
 
     /// An entry that arrives in the same message as removals signed with its key
     /// removes nobody: without a member's countersignature it is not on the list at all.
     #[test]
     fn an_entry_smuggled_in_with_removals_removes_nobody() {
-        let (mut l, a, _ak) = own(1, 10);
+        let (mut l, a, _ak) = rooted(1, 10);
         let (b, bk) = dev(2, DeviceRole::Full);
         let (x, xk) = dev(7, DeviceRole::Full);
         let mut theirs = DeviceList::new();
@@ -1171,9 +1086,14 @@ mod tests {
             let t = Tomb { epoch: 0, at: 15, by: x.id, sig: Some(sign_message(&xk, &tomb_message(victim, &rec.key, 0, 15, x.id))) };
             msg.push(DeviceRecord { tomb: Some(t), ..rec });
         }
-        let r = l.merge(msg);
+        let r = l.merge(msg.clone());
         assert!(r.rejected >= 3, "{r:?}");
         assert!(l.live(&a.id).is_some() && l.live(&b.id).is_some() && l.get(&x.id).is_none());
+        // sent by x itself: its first entry is taken, but nobody took x in, so its removals are not
+        let r = l.merge_at(Some(x.id), msg, NOW);
+        assert!(r.rejected >= 2, "{r:?}");
+        assert!(l.get(&x.id).is_some_and(|r| r.admission.is_none()));
+        assert!(l.live(&a.id).is_some() && l.live(&b.id).is_some());
     }
 
     #[test]
@@ -1197,7 +1117,7 @@ mod tests {
 
     #[test]
     fn a_tombstone_vouches_for_the_key_it_saw() {
-        let (l, a, ak) = own(1, 10);
+        let (l, a, ak) = rooted(1, 10);
         let (c, _) = dev(3, DeviceRole::Full);
         // a member's signature over (c, its real key): not good for another key
         let mut seen = l.clone();
@@ -1209,13 +1129,13 @@ mod tests {
         let r = late.merge([forged]);
         assert!(r.rejected >= 1 && late.get(&c.id).is_none(), "{r:?}");
         // the real key is what the placeholder keeps
-        late.merge(seen.records().cloned());
+        take(&mut late, &a, &seen);
         assert_eq!(late.get(&c.id).unwrap().key, c.key);
     }
 
     #[test]
     fn a_rejoin_that_would_overflow_the_epoch_is_refused() {
-        let (mut l, a, ak) = own(1, 10);
+        let (mut l, a, ak) = rooted(1, 10);
         let (b, bk) = dev(2, DeviceRole::Full);
         l.announce(b.clone(), a.id, &ak, 11).unwrap();
         l.announce_self(b.clone(), &bk, 12).unwrap();
@@ -1225,8 +1145,7 @@ mod tests {
         t.epoch = u32::MAX;
         t.sig = Some(sign_message(&ak, &tomb_message(b.id, &b.key, t.epoch, t.at, a.id)));
         rec.tomb = Some(t);
-        rec.others.clear();
-        l.merge([rec]);
+        l.merge_at(Some(a.id), [rec], NOW);
         assert_eq!(l.rejoin(b.id, &bk, 30), Err(WriteError::Rejected(Reject::Malformed)));
     }
 
@@ -1283,7 +1202,7 @@ mod tests {
 
     #[test]
     fn a_new_entry_from_another_device_needs_its_own_signature_and_a_members_countersignature() {
-        let (mut l, a, ak) = own(1, 10);
+        let (mut l, a, ak) = rooted(1, 10);
         let (b, bk) = dev(2, DeviceRole::Full);
         // written by a scan: countersigned, but the device has not signed
         let mut scan = l.clone();
@@ -1332,7 +1251,7 @@ mod tests {
     /// An entry may come before the member that took it in, in one message.
     #[test]
     fn an_entry_waits_for_its_admitter_within_one_message() {
-        let (mut l, a, ak) = own(1, 10);
+        let (mut l, a, ak) = rooted(1, 10);
         let (b, bk) = dev(2, DeviceRole::Full);
         let (c, ck) = dev(3, DeviceRole::Full);
         let mut src = l.clone();
@@ -1370,7 +1289,7 @@ mod tests {
         // an entry with a start of its own and an old unsigned one: the signed start is taken
         let mut legacy = l0.clone();
         legacy.merge_entry(
-            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, rejoin: None, tomb: None, others: vec![] },
+            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, rejoin: None, tomb: None },
             None,
             false,
             &mut MergeReport::default(),
@@ -1384,7 +1303,7 @@ mod tests {
 
     #[test]
     fn a_tombstone_from_another_device_counts_only_when_a_live_member_signed_it() {
-        let (mut l, a, ak) = own(1, 10);
+        let (mut l, a, ak) = rooted(1, 10);
         let (b, bk) = dev(2, DeviceRole::Full);
         l.announce_self(b.clone(), &bk, 11).unwrap();
         let mut theirs = l.clone();
@@ -1408,7 +1327,7 @@ mod tests {
         assert!(l.live(&b.id).is_some());
         // a live member signed it
         theirs.remove(b.id, &ak, a.id, 40).unwrap();
-        let r = l.merge(theirs.records().cloned());
+        let r = take(&mut l, &a, &theirs);
         assert_eq!(r.removed, [b.id]);
         // a removal on an entry nobody signed yet is kept for when it comes
         let (c, ck) = dev(3, DeviceRole::Full);
@@ -1416,9 +1335,8 @@ mod tests {
         scan0.announce(c.clone(), a.id, &ak, 50).unwrap();
         let mut scan = scan0.clone();
         scan.remove(c.id, &ak, a.id, 51).unwrap();
-        let mut late = DeviceList::new();
-        late.announce_self(a.clone(), &ak, 10).unwrap();
-        late.merge(scan.records().cloned());
+        let (mut late, ..) = rooted(1, 10);
+        take(&mut late, &a, &scan);
         assert!(late.get(&c.id).is_some_and(|r| !r.is_live()));
         let mut own_c = scan0.clone();
         own_c.announce_self(c.clone(), &ck, 52).unwrap();
@@ -1429,7 +1347,7 @@ mod tests {
 
     #[test]
     fn a_placeholder_for_a_removed_entry_carries_no_body_and_a_rejoin_needs_a_signed_start() {
-        let (l, a, ak) = own(1, 10);
+        let (l, a, ak) = rooted(1, 10);
         let (c, ck) = dev(3, DeviceRole::Full);
         let mut scan = l.clone();
         let mut named = c.clone();
@@ -1440,7 +1358,7 @@ mod tests {
 
         // the removal of an entry nobody signed is kept, with nothing else of it
         let mut late = l.clone();
-        late.merge(scan.records().cloned());
+        take(&mut late, &a, &scan);
         let kept = late.get(&c.id).unwrap();
         assert!(!kept.is_live());
         assert_eq!((kept.body.name.as_str(), kept.body.ticket.as_str(), kept.body.role), ("", "", DeviceRole::ComputeOnly));
@@ -1490,6 +1408,208 @@ mod tests {
         // a peer's record with the same shape is still turned away
         let mut forged = l.get(&b.id).unwrap().clone();
         forged.rejoin = Some(Rejoin { epoch: 1, at: 30, key: b.key, sig: [7; 64] });
-        assert_eq!(l.merge([forged]).rejected, 1);
+        assert!(l.merge([forged]).rejected >= 1);
     }
+    /// `trio` and a fourth member, taken in by `a`.
+    fn quad() -> (DeviceList, [(NewDevice, SigningKey); 4]) {
+        let (mut l, [(a, ak), (b, bk), (c, ck)]) = trio();
+        let (d, dk) = dev(4, DeviceRole::Full);
+        l.announce(d.clone(), a.id, &ak, 15).unwrap();
+        l.announce_self(d.clone(), &dk, 16).unwrap();
+        (l, [(a, ak), (b, bk), (c, ck), (d, dk)])
+    }
+
+    /// `victim`'s record of `l` with a removal of it signed by `by`, stamped `at`.
+    fn removal_by(l: &DeviceList, victim: DeviceId, by: &(NewDevice, SigningKey), at: u64) -> DeviceRecord {
+        let rec = l.get(&victim).unwrap().clone();
+        let epoch = rec.generation();
+        let sig = sign_message(&by.1, &tomb_message(victim, &rec.key, epoch, at, by.0.id));
+        DeviceRecord { tomb: Some(Tomb { epoch, at, by: by.0.id, sig: Some(sig) }), ..rec }
+    }
+
+    #[test]
+    fn a_removed_device_removes_nobody_whatever_time_its_tombstone_states() {
+        let (base, [(a, ak), (b, _), (c, ck)]) = trio();
+        let mut la = base.clone();
+        la.remove(b.id, &ak, a.id, NOW).unwrap();
+        la.remove(c.id, &ak, a.id, NOW).unwrap();
+        let mut x = base.clone();
+        take(&mut x, &a, &la);
+        assert!(x.live(&b.id).is_none() && x.live(&c.id).is_none());
+        let c_dev = (c.clone(), ck);
+        // c signs a removal of a with a time before its own removal, and with a current one
+        for at in [1, NOW, NOW + 1] {
+            let evil = removal_by(&x, a.id, &c_dev, at);
+            // straight from c
+            let r = x.merge_at(Some(c.id), [evil.clone()], NOW);
+            assert!(r.rejected >= 1 && !r.changed, "{r:?}");
+            // passed on by another removed device
+            let r = x.merge_at(Some(b.id), [evil], NOW);
+            assert!(r.rejected >= 1 && !r.changed, "{r:?}");
+            assert!(x.live(&a.id).is_some());
+        }
+    }
+
+    /// Until a replica hears that a device was removed, that device is a member to it: what it
+    /// signs with a current time counts there (the thief of an unlocked device does harm until
+    /// it is removed), but a time that does not fit the local clock does not.
+    #[test]
+    fn a_tombstone_straight_from_its_signer_must_be_current() {
+        let (base, [(a, _), (b, _), (c, ck)]) = trio();
+        let later = 10 * TOMB_SLACK_MS;
+        let stale = removal_by(&base, b.id, &(c.clone(), ck.clone()), 1);
+        let mut y = base.clone();
+        let r = y.merge_at(Some(c.id), [stale], later);
+        assert!(r.rejected >= 1 && y.live(&b.id).is_some(), "{r:?}");
+        let fresh = removal_by(&base, b.id, &(c.clone(), ck), later - TOMB_SLACK_MS);
+        let r = y.merge_at(Some(c.id), [fresh.clone()], later);
+        assert_eq!(r.removed, [b.id]);
+        // a clock far ahead of the replica's does not fit either
+        let mut z = base.clone();
+        assert!(z.merge_at(Some(c.id), [fresh], later - 2 * TOMB_SLACK_MS - 1).rejected >= 1);
+        assert!(z.live(&b.id).is_some() && z.live(&a.id).is_some());
+    }
+
+    #[test]
+    fn a_tombstone_that_is_taken_counts_for_good_whatever_becomes_of_its_signer() {
+        let (base, [(a, ak), (b, bk), (c, _)]) = trio();
+        let mut la = base.clone();
+        la.remove(c.id, &ak, a.id, NOW).unwrap();
+        let mut lb = base.clone();
+        lb.remove(a.id, &bk, b.id, NOW + 1).unwrap();
+        // a's removal of c is taken while a is a member; removing a afterwards undoes nothing
+        let mut x = base.clone();
+        take(&mut x, &a, &la);
+        take(&mut x, &b, &lb);
+        assert!(x.live(&a.id).is_none() && x.live(&c.id).is_none() && x.live(&b.id).is_some());
+        assert!(!take(&mut x, &b, &lb).changed && !take(&mut x, &a, &la).changed);
+        // heard the other way round, a is gone before its tombstone arrives, and it is not taken
+        let mut y = base.clone();
+        take(&mut y, &b, &lb);
+        let r = take(&mut y, &a, &la);
+        assert!(r.rejected >= 1 && y.live(&c.id).is_some() && y.live(&a.id).is_none(), "{r:?}");
+    }
+
+    #[test]
+    fn a_tombstone_passed_on_by_a_member_arrives_everywhere_whatever_its_age() {
+        let (base, [(a, ak), (b, _), (c, _)]) = trio();
+        let mut la = base.clone();
+        la.remove(b.id, &ak, a.id, NOW).unwrap();
+        let later = 100 * TOMB_SLACK_MS;
+        // c took it from a, y from c, w from y: each hop a member's list in which it counts
+        let mut lc = base.clone();
+        take(&mut lc, &a, &la);
+        let mut y = base.clone();
+        let r = y.merge_at(Some(c.id), lc.records().cloned(), later);
+        assert_eq!(r.removed, [b.id], "{r:?}");
+        let mut w = base.clone();
+        let r = w.merge_at(Some(c.id), y.records().cloned(), later + 1);
+        assert_eq!(r.removed, [b.id], "{r:?}");
+        // straight from a that old, it would not be taken (its signer sends a time of its own)
+        let mut z = base.clone();
+        let r = z.merge_at(Some(a.id), la.records().cloned(), later);
+        assert!(r.rejected >= 1 && z.live(&b.id).is_some());
+        // and relaying needs a member: a removed device passing a valid tombstone on is nobody
+        let mut v = base.clone();
+        take(&mut v, &a, &la);
+        let by_a = removal_by(&base, c.id, &(a.clone(), ak), NOW);
+        let r = v.merge_at(Some(b.id), [by_a.clone()], NOW);
+        assert!(r.rejected >= 1 && v.live(&c.id).is_some(), "{r:?}");
+        assert_eq!(v.merge_at(Some(c.id), [by_a], NOW).removed, [c.id]);
+    }
+
+    /// The members that hear only one of two removals directly take the other from a member that
+    /// heard it first, so every replica that is in contact with both ends with both removed.
+    #[test]
+    fn two_members_removing_each_other_are_both_removed_where_a_live_member_passes_it_on() {
+        let (base, [(a, ak), (b, bk), (c, _), (d, _)]) = quad();
+        let mut ra = base.clone();
+        ra.remove(b.id, &ak, a.id, NOW).unwrap();
+        let mut rb = base.clone();
+        rb.remove(a.id, &bk, b.id, NOW + 1).unwrap();
+        for ((first, f), (second, s)) in [((&ra, &a), (&rb, &b)), ((&rb, &b), (&ra, &a))] {
+            let (mut lc, mut ld) = (base.clone(), base.clone());
+            take(&mut lc, f, first);
+            take(&mut ld, s, second);
+            // heard straight from the other one, whose signer is removed here: not taken
+            let mut again = lc.clone();
+            let r = take(&mut again, s, second);
+            assert!(r.rejected >= 1 && !r.changed, "{r:?}");
+            // c and d meet, in either order and as often as they like
+            for _ in 0..2 {
+                take(&mut lc, &d, &ld);
+                take(&mut ld, &c, &lc);
+            }
+            assert_eq!(lc, ld);
+            for l in [&lc, &ld] {
+                assert!(l.live(&a.id).is_none() && l.live(&b.id).is_none());
+                assert!(l.live(&c.id).is_some() && l.live(&d.id).is_some());
+            }
+            // nothing a or b sends brings either back
+            assert!(!take(&mut lc, &a, &ra).changed && !take(&mut lc, &b, &rb).changed);
+        }
+    }
+
+    #[test]
+    fn a_removed_member_takes_nobody_in_but_what_is_stored_stays() {
+        let (base, [(a, ak), (b, bk), (c, _)]) = trio();
+        let (d, dk) = dev(4, DeviceRole::Full);
+        // a takes d in with an entry dated before anything: the date plays no part
+        let mut src = base.clone();
+        src.announce(d.clone(), a.id, &ak, 1).unwrap();
+        src.announce_self(d.clone(), &dk, 2).unwrap();
+        assert_eq!(src.get(&d.id).unwrap().added_at, 1);
+        let mut rb = base.clone();
+        rb.remove(a.id, &bk, b.id, NOW).unwrap();
+        // a replica that heard a was removed before d's entry: not taken from a member
+        let mut x = base.clone();
+        take(&mut x, &b, &rb);
+        assert!(x.live(&a.id).is_none());
+        let r = take(&mut x, &c, &src);
+        assert!(r.rejected >= 1 && x.get(&d.id).is_none(), "{r:?}");
+        // from d itself its first entry is taken, but nobody took it in
+        take(&mut x, &d, &src);
+        assert!(x.get(&d.id).is_some_and(|r| r.admission.is_none() && !r.is_member()));
+        // a replica that had d's entry first keeps it when a is removed, and when it comes again
+        let mut y = base.clone();
+        take(&mut y, &c, &src);
+        assert!(y.get(&d.id).is_some_and(DeviceRecord::is_member));
+        take(&mut y, &b, &rb);
+        assert!(y.live(&a.id).is_none() && y.live(&d.id).is_some());
+        assert!(!take(&mut y, &c, &src).changed);
+        // in one message the entries go in before the removals
+        let mut z = base.clone();
+        let mut both: Vec<DeviceRecord> = src.records().cloned().collect();
+        both.extend(rb.records().cloned());
+        z.merge_at(Some(b.id), both, NOW);
+        assert!(z.live(&a.id).is_none() && z.live(&d.id).is_some());
+    }
+
+    #[test]
+    fn a_first_entry_may_neither_take_in_nor_remove_until_a_member_countersigned_it() {
+        let (base, [(a, ak), (b, _), (c, _)]) = trio();
+        let (f, fk) = dev(9, DeviceRole::Full);
+        let (e, ek) = dev(10, DeviceRole::Full);
+        let mut fl = DeviceList::new();
+        fl.announce_self(f.clone(), &fk, 20).unwrap();
+        let mut x = base.clone();
+        take(&mut x, &f, &fl);
+        assert!(x.live(&f.id).is_some_and(|r| !r.is_member()));
+        // f takes e in, and a member passes it on
+        let mut fe = fl.clone();
+        fe.announce(e.clone(), f.id, &fk, 21).unwrap();
+        fe.announce_self(e.clone(), &ek, 22).unwrap();
+        let r = take(&mut x, &c, &fe);
+        assert!(r.rejected >= 1 && x.get(&e.id).is_none(), "{r:?}");
+        // and f removes b, straight
+        let evil = removal_by(&x, b.id, &(f.clone(), fk.clone()), NOW);
+        assert!(x.merge_at(Some(f.id), [evil.clone()], NOW).rejected >= 1);
+        assert!(x.live(&b.id).is_some());
+        // a member countersigns f: now both work
+        x.countersign(f.id, a.id, &ak).unwrap();
+        assert!(x.get(&f.id).is_some_and(DeviceRecord::is_member));
+        assert!(take(&mut x, &c, &fe).added.contains(&e.id));
+        assert_eq!(x.merge_at(Some(f.id), [evil], NOW).removed, [b.id]);
+    }
+
 }
