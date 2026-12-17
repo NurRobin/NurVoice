@@ -146,13 +146,13 @@ async fn an_introduction_code_is_issued_only_for_a_listed_device_that_is_not_rem
 }
 
 #[tokio::test]
-async fn a_tombstone_from_a_peer_strikes_the_token_and_a_forged_rejoin_does_not_lift_it() {
+async fn a_tombstone_from_a_peer_strikes_the_token_and_a_self_signed_rejoin_does_not_lift_it() {
     let (node, book, toks) = setup();
     book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
     let victim = new_device(5, DeviceRole::Full);
     // the phone (the member whose token calls) is on the list
     book.announce(new_device(1, DeviceRole::Full), 100).unwrap();
-    // the node scanned the victim; the victim signed its own start (only such an entry can carry a rejoin)
+    // the node scanned the victim; the victim signed its own start
     book.announce(victim.clone(), 100).unwrap();
     let mut own = book.snapshot();
     own.announce_self(victim.clone(), &key(5), 101).unwrap();
@@ -170,18 +170,19 @@ async fn a_tombstone_from_a_peer_strikes_the_token_and_a_forged_rejoin_does_not_
     assert_eq!(toks.revoked.lock().unwrap().as_slice(), [victim.id], "its token is struck at once");
     assert!(book.snapshot().live(&victim.id).is_none());
 
-    // a rejoin that the device's key did not sign is turned down
-    let mut forged = book.snapshot().get(&victim.id).unwrap().clone();
-    forged.rejoin = Some(Rejoin { epoch: 1, at: 400, key: victim.key, sig: [3; 64] });
-    let msg = DevicesMessage { device: DeviceId::from_bytes(PHONE), records: vec![forged], bind: None };
-    call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &msg)).await;
-    assert!(book.snapshot().live(&victim.id).is_none());
-
-    // the device's own signature does
-    let mut mine = book.snapshot();
-    mine.rejoin(victim.id, &key(5), 500).unwrap();
-    call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &mine.message(DeviceId::from_bytes(PHONE)))).await;
-    assert!(book.snapshot().live(&victim.id).is_some());
+    // the device signs a rejoin for itself, as an older version allowed, and a member's list carries it
+    let victim_rec = book.snapshot().get(&victim.id).unwrap().clone();
+    let mut msg = serde_json::to_value(DevicesMessage { device: DeviceId::from_bytes(PHONE), records: vec![victim_rec], bind: None }).unwrap();
+    let mut signed = b"nurvoice-rejoin-v1\0".to_vec();
+    signed.extend_from_slice(victim.id.as_bytes());
+    signed.extend_from_slice(&victim.key);
+    signed.extend_from_slice(&1u32.to_be_bytes());
+    signed.extend_from_slice(&400u64.to_be_bytes());
+    let sig = nurvoice_proto::grant::sig_hex(&nurvoice_proto::grant::sign_message(&key(5), &signed));
+    msg["records"][0]["rejoin"] = serde_json::json!({ "epoch": 1, "at": 400, "key": nurvoice_proto::pairing::fingerprint_hex(&victim.key), "sig": sig });
+    let r = call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &msg)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(book.snapshot().live(&victim.id).is_none(), "nothing lifts a removal");
 }
 
 #[tokio::test]
@@ -444,11 +445,17 @@ async fn a_met_entry_removes_nobody_until_this_node_countersigned_it() {
     let mut theirs = book.snapshot();
     theirs.remove(victim.id, &key(5), peer.id, now_ms()).unwrap();
     let msg = theirs.message(peer.id);
-    book.absorb(ListPeer::Key(peer.key), msg.clone()).unwrap();
+    // known, not listed: no code is redeemed for it and no job goes there; its answer is read,
+    // but a removal of a device that is not a member's counts for nothing
+    let route = ListPeer::Key(peer.key);
+    assert!(book.peer_known(route) && !book.peer_listed(route) && book.peer_syncs(route), "no job, but the sync that brings the countersignature");
+    assert!(!book.may_redeem(&peer.id));
+    book.absorb(route, msg.clone()).unwrap();
     assert!(book.snapshot().live(&victim.id).is_some(), "the entry is not countersigned");
     // the peer comes in with its own token: this node countersigns it, and the removal counts
     let client = nurvoice_node::ClientInfo { device: Some(peer.id), ..nurvoice_node::ClientInfo::own("peer") };
     book.exchange(&client, msg).unwrap();
+    assert!(book.peer_listed(route) && book.may_redeem(&peer.id));
     let l = book.snapshot();
     assert_eq!(l.get(&peer.id).unwrap().admission.map(|a| a.by), Some(pc));
     assert!(l.live(&victim.id).is_none());

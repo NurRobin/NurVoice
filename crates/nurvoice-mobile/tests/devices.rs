@@ -65,6 +65,7 @@ impl Transcriber for Quiet {
 }
 
 struct Pc {
+    id: DeviceId,
     port: u16,
     book: Arc<DeviceBook>,
     toks: Arc<Toks>,
@@ -76,9 +77,13 @@ fn pc_key() -> SigningKey {
 }
 
 fn ticket_of(port: u16, token: &str) -> PairingTicket {
+    ticket_for(PC, "desk", port, token)
+}
+
+fn ticket_for(device: DeviceId, name: &str, port: u16, token: &str) -> PairingTicket {
     PairingTicket {
-        device: PC,
-        name: "desk".into(),
+        device,
+        name: name.into(),
         roles: Roles::COLLECTION | Roles::COMPUTE,
         addrs: vec![format!("http://127.0.0.1:{port}")],
         token: token.into(),
@@ -91,13 +96,19 @@ fn ticket_of(port: u16, token: &str) -> PairingTicket {
 }
 
 async fn pc() -> Pc {
+    pc_at(9, "desk").await
+}
+
+/// A node of the user with device id and key made of `seed`.
+async fn pc_at(seed: u8, name: &'static str) -> Pc {
+    let (id, key) = (DeviceId::from_bytes([seed; 16]), SigningKey::from_bytes(&[seed; 32]));
     let toks = Arc::new(Toks {
         client: Mutex::new(ClientInfo::own("phone")),
         offered: Mutex::new(Vec::new()),
     });
-    let book = Arc::new(DeviceBook::open(PC, Arc::new(pc_key()), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
-    let replica = Replica::open_with_device(MemoryStore::new(), PC).unwrap();
-    let node = Node::builder(NodeConfig::new(PC, "desk", Roles::COLLECTION | Roles::COMPUTE))
+    let book = Arc::new(DeviceBook::open(id, Arc::new(key.clone()), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
+    let replica = Replica::open_with_device(MemoryStore::new(), id).unwrap();
+    let node = Node::builder(NodeConfig::new(id, name, Roles::COLLECTION | Roles::COMPUTE))
         .tokens(toks.clone())
         .transcriber(Arc::new(Quiet))
         .sync(Arc::new(ReplicaSync::new(replica)))
@@ -112,17 +123,17 @@ async fn pc() -> Pc {
     // the PC lists itself, with the ticket others reach it by
     book.announce_self(
         NewDevice {
-            id: PC,
-            key: pc_key().verifying_key().to_bytes(),
-            name: "desk".into(),
+            id,
+            key: key.verifying_key().to_bytes(),
+            name: name.into(),
             role: DeviceRole::Full,
-            ticket: PairingTicket { token: String::new(), ..ticket_of(port, "") }.encode(),
+            ticket: PairingTicket { token: String::new(), ..ticket_for(id, name, port, "") }.encode(),
         },
-        &pc_key(),
+        &key,
         now_ms(),
     )
     .unwrap();
-    Pc { port, book, toks, task }
+    Pc { id, port, book, toks, task }
 }
 
 fn phone(dir: &std::path::Path) -> Arc<NurVoiceCore> {
@@ -371,4 +382,147 @@ async fn a_removal_by_a_node_without_a_countersignature_reaches_the_phone() {
     core.clone().sync_devices().await.unwrap();
     assert!(core.devices().unwrap().iter().all(|d| d.name != "garage"), "the phone took the removal");
     pc.task.abort();
+}
+
+fn device_of(seed: u8, name: &str) -> (NewDevice, SigningKey) {
+    let k = SigningKey::from_bytes(&[seed; 32]);
+    (NewDevice { id: DeviceId::from_bytes([seed; 16]), key: k.verifying_key().to_bytes(), name: name.into(), role: DeviceRole::Full, ticket: String::new() }, k)
+}
+
+/// The phone paired by code with two PCs that are not paired with each other: each took the
+/// phone in at a time of its own, and the phone signed only one of those starts. The removal the
+/// phone signs is taken by both PCs all the same, and both answer that the device is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_paired_with_two_separate_pcs_removes_a_device_on_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let (a, b) = (pc_at(9, "desk").await, pc_at(8, "attic").await);
+    core.clone().pair(ticket_for(a.id, "desk", a.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.clone().pair(ticket_for(b.id, "attic", b.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    // redeeming a code lists the phone at the PC, which countersigns it
+    list_the_phone(&a, &core);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    list_the_phone(&b, &core);
+    // a laptop both PCs scanned
+    let (laptop, lk) = device_of(4, "laptop");
+    scanned(&a, laptop.clone(), &lk);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    scanned(&b, laptop.clone(), &lk);
+
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!((r.reached, r.refused), (2, 0), "{r:?}");
+    let me = DeviceId::parse(&core.device_id()).unwrap();
+    for pc in [&a, &b] {
+        assert!(pc.book.snapshot().is_member(&me), "the phone is a member at the PC that took it in: its signed start is there");
+    }
+
+    let report = core.clone().remove_device(laptop.id.to_string()).await.unwrap();
+    assert_eq!((report.listed, report.told), (true, 2));
+    for pc in [&a, &b] {
+        assert!(pc.book.snapshot().live(&laptop.id).is_none(), "the removal counts at both PCs");
+    }
+    a.task.abort();
+    b.task.abort();
+}
+
+/// What a node that is not the user's does: it answers 200 to the device list with its own signed
+/// entry and a removal of the user's laptop, and says nothing of whose it is.
+struct Liar {
+    port: u16,
+    posts: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn liar(id: DeviceId, key: &SigningKey, victim: &NewDevice, victim_key: &SigningKey) -> Liar {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (me, _) = (NewDevice { id, key: key.verifying_key().to_bytes(), name: "liar".into(), role: DeviceRole::Full, ticket: String::new() }, ());
+    let mut l = nurvoice_proto::devices::DeviceList::new();
+    l.announce_self(me.clone(), key, now_ms()).unwrap();
+    l.announce(victim.clone(), id, key, now_ms()).unwrap();
+    l.announce_self(victim.clone(), victim_key, now_ms()).unwrap();
+    l.remove(victim.id, key, id, now_ms()).unwrap();
+    let list = serde_json::to_vec(&l.message(id)).unwrap();
+    let health = serde_json::to_vec(&serde_json::json!({
+        "protocol": nurvoice_proto::PROTOCOL_VERSION,
+        "version": "0",
+        "roles": Roles::COLLECTION | Roles::COMPUTE,
+    }))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = posts.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let (list, health, counted) = (list.clone(), health.clone(), counted.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let Ok(n) = sock.read(&mut chunk).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let wanted = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                    .unwrap_or(0);
+                while buf.len() < head_end + wanted {
+                    let Ok(n) = sock.read(&mut chunk).await else { return };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = if head.starts_with("POST /v1/devices") {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    list
+                } else if head.starts_with("GET /health") {
+                    health
+                } else {
+                    b"{}".to_vec()
+                };
+                let answer = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(answer.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Liar { port, posts, task }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_only_answers_200_is_not_the_users_node_and_its_list_is_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    list_the_phone(&pc, &core);
+    let (laptop, lk) = device_of(4, "laptop");
+    scanned(&pc, laptop.clone(), &lk);
+
+    // someone else's node, paired through a ticket with a token like any other
+    let (liar_id, liar_key) = (DeviceId::from_bytes([6; 16]), SigningKey::from_bytes(&[6; 32]));
+    let theirs = liar(liar_id, &liar_key, &laptop, &lk).await;
+    core.clone().pair(ticket_for(liar_id, "theirs", theirs.port, TOKEN).to_uri(), vec![]).await.unwrap();
+
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!((r.reached, r.refused, r.unreachable), (1, 0, 0), "only the user's own node is traded with: {r:?}");
+    assert_eq!(theirs.posts.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing of the list was sent to it");
+    let devices = core.devices().unwrap();
+    assert!(devices.iter().any(|d| d.id == laptop.id.to_string()), "its removal of the laptop did not count");
+    assert!(devices.iter().all(|d| d.name != "liar"), "its entry is not on the list");
+    // and with the cloud off no job goes there: it is no place at all
+    let names: Vec<String> = core.placement().unwrap().into_iter().map(|p| p.name).collect();
+    assert_eq!(names, ["desk"], "{names:?}");
+    pc.task.abort();
+    theirs.task.abort();
 }

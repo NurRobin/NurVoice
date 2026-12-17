@@ -25,28 +25,28 @@
 //! - **Body** (name, role, ticket): last writer wins by `(updated, by)`;
 //!   `updated` is capped at the local clock plus [`FUTURE_SLACK_MS`] when it
 //!   arrives, so no writer can win for good with a time far ahead.
-//! - **Tombstone**: removes the device. It is bound to a generation `epoch`:
-//!   the generation of the entry it removed, and signed by the removing
-//!   device over `(id, key, epoch, at, by)`. A tombstone is taken when it
-//!   arrives and the signature holds, and then only by where it came from,
-//!   never by a time its signer states: (a) straight from its signer, who is
-//!   a live countersigned member here at that moment and whose `at` is within
-//!   [`TOMB_SLACK_MS`] of the local clock, or (b) passed on by a live
-//!   countersigned member as the tombstone that counts in its own list. A
-//!   taken tombstone counts for good, whatever becomes of its signer; one
-//!   that is not taken is dropped. A removed device therefore cannot remove
-//!   anyone, however it dates its tombstone. The set of taken tombstones only
-//!   grows and the one with the highest `(epoch, by, sig, at)` per record is
-//!   kept, so replicas that took the same ones agree. Two members who remove
-//!   each other are both removed wherever a live member passes on the one
-//!   that arrived second; a replica that heard only one directly keeps it.
-//! - **Rejoin**: a signature by the device's own key over a higher `epoch`.
-//!   Only that signed record lifts a tombstone; nobody else can write it,
-//!   so no later introduction or list write revives a removed device.
-//!   (A new scan on a device that took a new device id is a new record.)
+//! - **Tombstone**: removes the device. It is signed by the removing device
+//!   over `(id, key, epoch, at, by)` and is taken when it arrives and the
+//!   signature holds, and then only by where it came from, never by a time its
+//!   signer states: (a) straight from its signer, who is a live countersigned
+//!   member here at that moment, or (b) passed on by a live countersigned
+//!   member as the tombstone that counts in its own list. No age is checked:
+//!   the sender being a member now is what protects against removed devices,
+//!   and nothing lifts a tombstone, so an old one stays true. A taken
+//!   tombstone counts for good, whatever becomes of its signer; one that is
+//!   not taken is dropped. A removed device therefore cannot remove anyone,
+//!   however it dates its tombstone. The set of taken tombstones only grows
+//!   and the one with the highest `(epoch, by, sig, at)` per record is kept,
+//!   so replicas that took the same ones agree. Two members who remove each
+//!   other are both removed wherever a live member passes on the one that
+//!   arrived second; a replica that heard only one directly keeps it.
+//! - **No rejoin**: nothing lifts a tombstone, neither a signature of the
+//!   device itself (a member would only sign it for itself) nor a later
+//!   write. A removed device comes back only as a new entry with a new device
+//!   id that a live member takes in by a scan or a pairing. (`epoch` of a
+//!   tombstone is always 0; it stays in the signed message for the format.)
 //!
-//! A record is live when it has no tombstone, or a valid rejoin whose `epoch`
-//! is above the tombstone's.
+//! A record is live when it has no tombstone.
 
 use std::collections::BTreeMap;
 
@@ -62,11 +62,7 @@ const MAX_NAME: usize = 100;
 const MAX_TICKET: usize = 2048;
 /// How far ahead of the local clock the `updated` of an arriving body may be.
 pub const FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
-/// How far from the local clock the `at` of a tombstone may be that comes
-/// straight from its signer.
-pub const TOMB_SLACK_MS: u64 = 10 * 60 * 1000;
 
-const REJOIN_LABEL: &[u8] = b"nurvoice-rejoin-v1\0";
 const ORIGIN_LABEL: &[u8] = b"nurvoice-origin-v1\0";
 const ADMIT_LABEL: &[u8] = b"nurvoice-admit-v1\0";
 const TOMB_LABEL: &[u8] = b"nurvoice-tomb-v1\0";
@@ -163,18 +159,7 @@ impl DeviceBody {
     }
 }
 
-/// A device's own signature that it joins again after a tombstone.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Rejoin {
-    pub epoch: u32,
-    pub at: u64,
-    #[serde(with = "hex_key")]
-    pub key: [u8; 32],
-    #[serde(with = "hex_sig")]
-    pub sig: [u8; 64],
-}
-
-/// The device was removed. `epoch` is the generation of the entry removed.
+/// The device was removed. `epoch` is 0: it is kept in the signed message only.
 /// `sig` is the signature of `by` over `(id, key, epoch, at, by)`; a tombstone
 /// from before signatures existed has none and is kept, never passed on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -230,8 +215,6 @@ pub struct DeviceRecord {
     /// a device's own first entry and for one stored before they existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<Admission>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejoin: Option<Rejoin>,
     /// The removal that counts: the highest of those taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tomb: Option<Tomb>,
@@ -243,15 +226,6 @@ pub enum Reject {
     Malformed,
     BadSignature,
     ListFull,
-}
-
-fn rejoin_message(id: DeviceId, key: &[u8; 32], epoch: u32, at: u64) -> Vec<u8> {
-    let mut m = REJOIN_LABEL.to_vec();
-    m.extend_from_slice(id.as_bytes());
-    m.extend_from_slice(key);
-    m.extend_from_slice(&epoch.to_be_bytes());
-    m.extend_from_slice(&at.to_be_bytes());
-    m
 }
 
 fn origin_message(id: DeviceId, key: &[u8; 32], added_at: u64, first: &DeviceBody) -> Vec<u8> {
@@ -302,23 +276,9 @@ impl DeviceRecord {
         })
     }
 
-    fn rejoin_valid(&self) -> bool {
-        self.rejoin.as_ref().is_some_and(|r| {
-            r.key == self.key && verify_message(&r.key, &rejoin_message(self.id, &r.key, r.epoch, r.at), &r.sig)
-        })
-    }
-
     /// Only a removal is known of this entry: no start of its own, no body.
     fn is_placeholder(&self) -> bool {
         self.added_at == 0 && self.origin.is_none() && self.admission.is_none()
-    }
-
-    /// The generation of the entry as it stands: 0, or that of its valid rejoin.
-    pub fn generation(&self) -> u32 {
-        match &self.rejoin {
-            Some(r) if self.rejoin_valid() => r.epoch,
-            _ => 0,
-        }
     }
 
     /// Live, signed by itself and countersigned. A device that only
@@ -328,12 +288,9 @@ impl DeviceRecord {
         self.is_live() && self.origin_valid() && self.admission.is_some()
     }
 
-    /// Not removed, or removed and rejoined by the device itself since.
+    /// Not removed.
     pub fn is_live(&self) -> bool {
-        match &self.tomb {
-            None => true,
-            Some(t) => self.rejoin_valid() && self.generation() > t.epoch,
-        }
+        self.tomb.is_none()
     }
 
     fn check(&self) -> Result<(), Reject> {
@@ -341,16 +298,6 @@ impl DeviceRecord {
             return Err(Reject::Malformed);
         }
         if self.origin.is_some() && !self.origin_valid() {
-            return Err(Reject::BadSignature);
-        }
-        // a rejoin lifts a removal, so only a record the device itself signed
-        // from the start may carry one
-        if self.rejoin.is_some() && !self.origin_valid() {
-            return Err(Reject::BadSignature);
-        }
-        if let Some(r) = &self.rejoin
-            && (r.epoch == 0 || !verify_message(&r.key, &rejoin_message(self.id, &r.key, r.epoch, r.at), &r.sig))
-        {
             return Err(Reject::BadSignature);
         }
         Ok(())
@@ -367,7 +314,6 @@ impl DeviceRecord {
             body: DeviceBody { name: String::new(), role: DeviceRole::ComputeOnly, ticket: String::new(), updated: 0, by: id },
             origin: None,
             admission: None,
-            rejoin: None,
             tomb: Some(t),
         }
     }
@@ -404,11 +350,6 @@ impl DeviceRecord {
         }
         if body.rank() > self.body.rank() {
             self.body = body;
-        }
-        if let Some(r) = &o.rejoin
-            && self.rejoin.as_ref().is_none_or(|m| (r.epoch, r.at, r.sig) > (m.epoch, m.at, m.sig))
-        {
-            self.rejoin = Some(r.clone());
         }
     }
 
@@ -458,8 +399,6 @@ impl MergeReport {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WriteError {
     Unknown,
-    /// Not removed: nothing to rejoin.
-    NotRemoved,
     /// The signing key is not the device's key.
     WrongKey,
     Rejected(Reject),
@@ -541,6 +480,14 @@ impl DeviceList {
         self.records.get(id).is_some_and(|r| self.member(r))
     }
 
+    /// Live and listed by someone: not an entry that only introduced itself
+    /// (signed by itself, taken in by nobody, and not the founder). Such an
+    /// entry is known here, but is no device of the list until a member
+    /// countersigns it.
+    pub fn is_listed(&self, id: &DeviceId) -> bool {
+        self.live(id).is_some_and(|r| !(r.origin_valid() && r.admission.is_none() && self.founder() != Some(r.id)))
+    }
+
     fn liveness(&self) -> BTreeMap<DeviceId, bool> {
         self.records.iter().map(|(i, r)| (*i, r.is_live())).collect()
     }
@@ -600,7 +547,7 @@ impl DeviceList {
         let from_member = sender.filter(|s| self.is_member(s));
         for rec in &records {
             let Some(t) = rec.tomb else { continue };
-            let came = from_member.is_some_and(|s| if s == t.by { t.at.abs_diff(now) <= TOMB_SLACK_MS } else { true });
+            let came = from_member.is_some();
             self.take_tomb(rec, t, came, &mut report);
         }
         report.changed = self.records != snapshot;
@@ -751,7 +698,6 @@ impl DeviceList {
             body: DeviceBody { name: d.name, role: d.role, ticket: d.ticket, updated: now_ms, by },
             origin,
             admission,
-            rejoin: None,
             tomb: None,
         };
         rec.check().map_err(WriteError::Rejected)?;
@@ -773,6 +719,33 @@ impl DeviceList {
         Ok(self.write(rec))
     }
 
+    /// The member `by` takes over the start the device signed itself, for an
+    /// entry of this list that has no signed start: the device was scanned
+    /// here at a time of its own and signed a start another member took in
+    /// (so this list never got its signature). The entry takes that start
+    /// (`added_at`, origin) and `by` countersigns it, so the device is a member
+    /// here too. Only for the same key; the caller vouches that the sender of
+    /// `start` is the device (a token bound to it).
+    pub fn adopt_start(&mut self, start: &DeviceRecord, by: DeviceId, key: &SigningKey) -> Result<MergeReport, WriteError> {
+        self.check_signer(by, key)?;
+        let id = start.id;
+        let mine = self.records.get(&id).filter(|r| !r.is_placeholder()).ok_or(WriteError::Unknown)?;
+        if id == by || mine.key != start.key || mine.origin.is_some() || !mine.is_live() {
+            return Ok(MergeReport::default());
+        }
+        if start.added_at == 0 || !start.origin_valid() {
+            return Err(WriteError::Rejected(Reject::BadSignature));
+        }
+        let sig = sign_message(key, &admission_message(id, &mine.key, start.added_at, by));
+        let rec = DeviceRecord {
+            added_at: start.added_at,
+            origin: start.origin.clone(),
+            admission: Some(Admission { by, sig }),
+            ..mine.clone()
+        };
+        Ok(self.write(rec))
+    }
+
     /// A device writes its own entry, signed with its key: a new entry
     /// carries the signature over its start, an unsigned one that is there
     /// gets it now (same key). `d.id` is the writer.
@@ -791,22 +764,22 @@ impl DeviceList {
             let sig = sign_message(key, &origin_message(id, &key_bytes, added_at, &body));
             Origin { body: body.clone(), sig }
         });
-        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, rejoin: None, tomb: None };
+        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, tomb: None };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
         if r.rejected > 0 { Err(WriteError::Rejected(Reject::ListFull)) } else { Ok(r) }
     }
 
     /// Removes a device, signed by `by` with `key`: the tombstone beats
-    /// every later write that is not the device's own rejoin. `by` needs a
-    /// live entry of its own signing, or the others would not take it.
+    /// every later write. `by` needs a live entry of its own signing, or the
+    /// others would not take it.
     pub fn remove(&mut self, id: DeviceId, key: &SigningKey, by: DeviceId, now_ms: u64) -> Result<MergeReport, WriteError> {
         self.check_signer(by, key)?;
         if !self.records.get(&by).is_some_and(|r| r.is_live() && r.origin_valid()) {
             return Err(WriteError::Rejected(Reject::BadSignature));
         }
         let rec = self.records.get(&id).ok_or(WriteError::Unknown)?;
-        let epoch = rec.generation();
+        let epoch = 0;
         let sig = sign_message(key, &tomb_message(id, &rec.key, epoch, now_ms, by));
         let snapshot = self.records.clone();
         let before = self.liveness();
@@ -818,23 +791,6 @@ impl DeviceList {
         Ok(report)
     }
 
-    /// The device itself joins again after its removal: `key` signs a new
-    /// generation above the tombstone's. Only the holder of the device key
-    /// can make this record.
-    pub fn rejoin(&mut self, id: DeviceId, key: &SigningKey, now_ms: u64) -> Result<MergeReport, WriteError> {
-        let rec = self.records.get(&id).ok_or(WriteError::Unknown)?;
-        let tomb = rec.tomb.ok_or(WriteError::NotRemoved)?;
-        let public = key.verifying_key().to_bytes();
-        if public != rec.key {
-            return Err(WriteError::WrongKey);
-        }
-        let epoch = tomb.epoch.max(rec.generation()).checked_add(1).ok_or(WriteError::Rejected(Reject::Malformed))?;
-        let sig = sign_message(key, &rejoin_message(id, &public, epoch, now_ms));
-        let mut j = rec.clone();
-        j.rejoin = Some(Rejoin { epoch, at: now_ms, key: public, sig });
-        Ok(self.write(j))
-    }
-
     /// The message to send a peer: every record.
     pub fn message(&self, from: DeviceId) -> DevicesMessage {
         DevicesMessage { device: from, records: self.records.values().cloned().collect(), bind: None }
@@ -842,17 +798,14 @@ impl DeviceList {
 
     /// Rebuilds a list from records this node stored (each checked). Entries
     /// and tombstones from before signatures existed stay. A stored record
-    /// whose rejoin or origin does not hold loses only that part, never the
-    /// record: dropping it would drop a tombstone it carries.
+    /// whose origin does not hold loses only that part, never the record:
+    /// dropping it would drop a tombstone it carries.
     pub fn from_records(records: impl IntoIterator<Item = DeviceRecord>) -> Self {
         let mut l = Self::new();
         let mut report = MergeReport::default();
         for mut rec in records {
             if rec.origin.is_some() && !rec.origin_valid() {
                 rec.origin = None;
-            }
-            if rec.rejoin.is_some() && !(rec.origin_valid() && rec.rejoin_valid() && rec.rejoin.as_ref().is_some_and(|r| r.epoch > 0)) {
-                rec.rejoin = None;
             }
             l.merge_entry(rec, None, false, &mut report);
         }
@@ -1003,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstone_beats_a_later_write_and_only_the_device_lifts_it() {
+    fn a_tombstone_beats_a_later_write_and_nothing_lifts_it() {
         let (mut l, a, ak) = own(1, 10);
         let (b, _) = dev(2, DeviceRole::Full);
         l.announce(b.clone(), a.id, &ak, 11).unwrap();
@@ -1012,14 +965,27 @@ mod tests {
         // a later write of the entry, from anyone, changes nothing
         l.announce(b.clone(), a.id, &ak, 30).unwrap();
         assert!(l.live(&b.id).is_none());
-        // a rejoin signed with the wrong key is no rejoin
-        assert_eq!(l.rejoin(b.id, &ak, 40), Err(WriteError::WrongKey));
-        // a forged one is rejected on arrival
-        let mut forged = l.get(&b.id).unwrap().clone();
-        forged.rejoin = Some(Rejoin { epoch: 1, at: 50, key: b.key, sig: [7; 64] });
-        let r = l.merge([forged]);
-        assert!(r.rejected >= 1);
+        // a record that carries a rejoin with a signature that does not hold changes nothing
+        let forged = with_rejoin(l.get(&b.id).unwrap(), 1, 50, [7; 64]);
+        l.merge([forged]);
         assert!(l.live(&b.id).is_none());
+    }
+
+    /// A record as an older peer wrote it: with a rejoin of `epoch` carrying `sig`.
+    fn with_rejoin(rec: &DeviceRecord, epoch: u32, at: u64, sig: [u8; 64]) -> DeviceRecord {
+        let mut v = serde_json::to_value(rec).unwrap();
+        v["rejoin"] = serde_json::json!({ "epoch": epoch, "at": at, "key": fingerprint_hex(&rec.key), "sig": sig_hex(&sig) });
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The old message a device signed to join again: the label, id, key, epoch and time.
+    fn old_rejoin_sig(k: &SigningKey, id: DeviceId, epoch: u32, at: u64) -> [u8; 64] {
+        let mut m = b"nurvoice-rejoin-v1\0".to_vec();
+        m.extend_from_slice(id.as_bytes());
+        m.extend_from_slice(&k.verifying_key().to_bytes());
+        m.extend_from_slice(&epoch.to_be_bytes());
+        m.extend_from_slice(&at.to_be_bytes());
+        sign_message(k, &m)
     }
 
     /// `a` takes in `b` and `c`, each of which signs its entry: one list all three share.
@@ -1036,19 +1002,31 @@ mod tests {
     }
 
     #[test]
-    fn a_rejoin_by_the_device_lifts_the_tombstone_for_good() {
-        let (mut l, [(a, ak), (b, bk), _]) = trio();
-        l.remove(b.id, &ak, a.id, 20).unwrap();
-        let r = l.rejoin(b.id, &bk, 30).unwrap();
-        assert_eq!(r.added, [b.id]);
-        assert!(l.live(&b.id).is_some());
-        // removing again binds to the new generation and sticks
-        l.remove(b.id, &ak, a.id, 40).unwrap();
-        assert!(l.live(&b.id).is_none());
-        // the old rejoin cannot lift the new tombstone
-        let old = l.get(&b.id).unwrap().clone();
-        assert_eq!(old.generation(), 1);
-        assert!(!old.is_live());
+    fn a_self_signed_rejoin_spread_beforehand_does_not_undo_a_removal_from_an_older_state() {
+        let (base, [(a, ak), (b, bk), (c, _)]) = trio();
+        // b is still a member and signs a rejoin of generation 1 for itself, and sends it around
+        let rejoin = with_rejoin(base.get(&b.id).unwrap(), 1, 15, old_rejoin_sig(&bk, b.id, 1, 15));
+        let mut from_b = base.clone();
+        from_b.merge_at(None, [rejoin], NOW);
+        // a removes b from the state it had before it ever heard of that rejoin
+        let mut la = base.clone();
+        la.remove(b.id, &ak, a.id, 20).unwrap();
+        // the two reach c and a replica of a in either order
+        let (mut x, mut y) = (base.clone(), base.clone());
+        let mut x2 = base.clone();
+        take(&mut x, &b, &from_b);
+        take(&mut x, &a, &la);
+        take(&mut x2, &a, &la);
+        take(&mut x2, &b, &from_b);
+        take(&mut y, &c, &x);
+        for l in [&x, &x2, &y] {
+            assert!(l.live(&b.id).is_none(), "b is removed everywhere");
+            assert!(l.live(&a.id).is_some() && l.live(&c.id).is_some());
+        }
+        // and what a member signs for b changes nothing either: nobody lifts a removal
+        let mut z = la.clone();
+        z.announce(b.clone(), a.id, &ak, 30).unwrap();
+        assert!(z.live(&b.id).is_none());
     }
 
     fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
@@ -1074,7 +1052,6 @@ mod tests {
         let (mut la, mut lb, lc) = (base.clone(), base.clone(), base.clone());
         la.remove(c.id, &ak, a.id, 20).unwrap();
         lb.remove(b.id, &bk, b.id, 21).unwrap();
-        lb.rejoin(b.id, &bk, 22).unwrap();
         let all = [la.clone(), lb.clone(), lc.clone()];
         let mut results = Vec::new();
         for order in orders(&[0usize, 1, 2]) {
@@ -1088,7 +1065,7 @@ mod tests {
             assert_eq!(r, &results[0]);
         }
         assert!(results[0].live(&a.id).is_some());
-        assert!(results[0].live(&b.id).is_some());
+        assert!(results[0].live(&b.id).is_none());
         assert!(results[0].live(&c.id).is_none());
         // joining again changes nothing
         let mut again = results[0].clone();
@@ -1169,22 +1146,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rejoin_that_would_overflow_the_epoch_is_refused() {
-        let (mut l, a, ak) = rooted(1, 10);
-        let (b, bk) = dev(2, DeviceRole::Full);
-        l.announce(b.clone(), a.id, &ak, 11).unwrap();
-        l.announce_self(b.clone(), &bk, 12).unwrap();
-        l.remove(b.id, &ak, a.id, 20).unwrap();
-        let mut rec = l.get(&b.id).unwrap().clone();
-        let mut t = rec.tomb.unwrap();
-        t.epoch = u32::MAX;
-        t.sig = Some(sign_message(&ak, &tomb_message(b.id, &b.key, t.epoch, t.at, a.id)));
-        rec.tomb = Some(t);
-        l.merge_at(Some(a.id), [rec], NOW);
-        assert_eq!(l.rejoin(b.id, &bk, 30), Err(WriteError::Rejected(Reject::Malformed)));
-    }
-
-    #[test]
     fn proofs_bind_issuer_code_and_key() {
         let k = key(9);
         let (d, i) = (DeviceId::from_bytes([9; 16]), DeviceId::from_bytes([1; 16]));
@@ -1200,7 +1161,6 @@ mod tests {
     fn records_round_trip_as_json() {
         let (mut l, a, ak) = own(1, 10);
         l.remove(a.id, &ak, a.id, 11).unwrap();
-        l.rejoin(a.id, &ak, 12).unwrap();
         let m = l.message(a.id);
         let back: DevicesMessage = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(back, m);
@@ -1324,7 +1284,7 @@ mod tests {
         // an entry with a start of its own and an old unsigned one: the signed start is taken
         let mut legacy = l0.clone();
         legacy.merge_entry(
-            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, rejoin: None, tomb: None },
+            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, tomb: None },
             None,
             false,
             &mut MergeReport::default(),
@@ -1381,9 +1341,9 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_for_a_removed_entry_carries_no_body_and_a_rejoin_needs_a_signed_start() {
+    fn a_placeholder_for_a_removed_entry_carries_no_body() {
         let (l, a, ak) = rooted(1, 10);
-        let (c, ck) = dev(3, DeviceRole::Full);
+        let (c, _) = dev(3, DeviceRole::Full);
         let mut scan = l.clone();
         let mut named = c.clone();
         named.name = "evil".into();
@@ -1397,18 +1357,7 @@ mod tests {
         let kept = late.get(&c.id).unwrap();
         assert!(!kept.is_live());
         assert_eq!((kept.body.name.as_str(), kept.body.ticket.as_str(), kept.body.role), ("", "", DeviceRole::ComputeOnly));
-        assert!(kept.rejoin.is_none());
 
-        // a rejoin that the key signed, on an entry the key never signed the start of: turned down
-        let mut forged = scan.get(&c.id).unwrap().clone();
-        forged.rejoin = Some(Rejoin { epoch: 1, at: 60, key: c.key, sig: sign_message(&ck, &rejoin_message(c.id, &c.key, 1, 60)) });
-        let mut fresh = l.clone();
-        let r = fresh.merge([forged.clone()]);
-        assert!(r.rejected >= 1, "{r:?}");
-        assert!(fresh.get(&c.id).is_none());
-        let mut late = late.clone();
-        late.merge([forged]);
-        assert!(!late.get(&c.id).unwrap().is_live(), "and it lifts nothing on a kept placeholder");
     }
 
     #[test]
@@ -1424,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_keeps_a_stored_tombstone_whose_rejoin_does_not_hold() {
+    fn loading_keeps_a_stored_tombstone_that_carries_a_rejoin_of_an_older_version() {
         let (mut l, a, ak) = own(1, 10);
         let (b, _) = dev(2, DeviceRole::Full);
         // an unsigned entry (a scan), removed
@@ -1433,18 +1382,14 @@ mod tests {
         let mut stored: Vec<DeviceRecord> = l.records().cloned().collect();
         for r in &mut stored {
             if r.id == b.id {
-                r.rejoin = Some(Rejoin { epoch: 1, at: 30, key: b.key, sig: [7; 64] });
+                *r = with_rejoin(r, 1, 30, [7; 64]);
             }
         }
         let loaded = DeviceList::from_records(stored);
-        let rec = loaded.get(&b.id).expect("the record is kept");
-        assert!(rec.tomb.is_some() && rec.rejoin.is_none());
+        assert!(loaded.get(&b.id).is_some_and(|r| r.tomb.is_some()), "the record is kept");
         assert!(loaded.live(&b.id).is_none());
-        // a peer's record with the same shape is still turned away
-        let mut forged = l.get(&b.id).unwrap().clone();
-        forged.rejoin = Some(Rejoin { epoch: 1, at: 30, key: b.key, sig: [7; 64] });
-        assert!(l.merge([forged]).rejected >= 1);
     }
+
     /// `trio` and a fourth member, taken in by `a`.
     fn quad() -> (DeviceList, [(NewDevice, SigningKey); 4]) {
         let (mut l, [(a, ak), (b, bk), (c, ck)]) = trio();
@@ -1457,7 +1402,7 @@ mod tests {
     /// `victim`'s record of `l` with a removal of it signed by `by`, stamped `at`.
     fn removal_by(l: &DeviceList, victim: DeviceId, by: &(NewDevice, SigningKey), at: u64) -> DeviceRecord {
         let rec = l.get(&victim).unwrap().clone();
-        let epoch = rec.generation();
+        let epoch = 0;
         let sig = sign_message(&by.1, &tomb_message(victim, &rec.key, epoch, at, by.0.id));
         DeviceRecord { tomb: Some(Tomb { epoch, at, by: by.0.id, sig: Some(sig) }), ..rec }
     }
@@ -1485,24 +1430,26 @@ mod tests {
         }
     }
 
-    /// Until a replica hears that a device was removed, that device is a member to it: what it
-    /// signs with a current time counts there (the thief of an unlocked device does harm until
-    /// it is removed), but a time that does not fit the local clock does not.
+    /// A phone removes a laptop while it has no network and syncs hours later: the member's
+    /// removal counts however long ago it was stamped, on every replica it reaches.
     #[test]
-    fn a_tombstone_straight_from_its_signer_must_be_current() {
-        let (base, [(a, _), (b, _), (c, ck)]) = trio();
-        let later = 10 * TOMB_SLACK_MS;
-        let stale = removal_by(&base, b.id, &(c.clone(), ck.clone()), 1);
-        let mut y = base.clone();
-        let r = y.merge_at(Some(c.id), [stale], later);
-        assert!(r.rejected >= 1 && y.live(&b.id).is_some(), "{r:?}");
-        let fresh = removal_by(&base, b.id, &(c.clone(), ck), later - TOMB_SLACK_MS);
-        let r = y.merge_at(Some(c.id), [fresh.clone()], later);
-        assert_eq!(r.removed, [b.id]);
-        // a clock far ahead of the replica's does not fit either
-        let mut z = base.clone();
-        assert!(z.merge_at(Some(c.id), [fresh], later - 2 * TOMB_SLACK_MS - 1).rejected >= 1);
-        assert!(z.live(&b.id).is_some() && z.live(&a.id).is_some());
+    fn a_tombstone_straight_from_a_member_counts_however_long_ago_it_was_stamped() {
+        let (base, [(a, ak), (b, _), (c, _)]) = trio();
+        let hours_later = NOW + 6 * 60 * 60 * 1000;
+        let mut offline = base.clone();
+        offline.remove(b.id, &ak, a.id, NOW).unwrap();
+        let (mut x, mut y) = (base.clone(), base.clone());
+        let r = x.merge_at(Some(a.id), offline.records().cloned(), hours_later);
+        assert_eq!(r.removed, [b.id], "{r:?}");
+        // another replica hears it from c, which took it in from a hours ago
+        let mut lc = base.clone();
+        take(&mut lc, &a, &offline);
+        y.merge_at(Some(c.id), lc.records().cloned(), hours_later);
+        assert!(y.live(&b.id).is_none() && x.live(&a.id).is_some());
+        // and a clock that is far off the replica's changes nothing about that
+        let mut far = base.clone();
+        far.merge_at(Some(a.id), offline.records().cloned(), NOW + 3 * 365 * 24 * 60 * 60 * 1000);
+        assert!(far.live(&b.id).is_none());
     }
 
     #[test]
@@ -1526,11 +1473,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstone_passed_on_by_a_member_arrives_everywhere_whatever_its_age() {
+    fn a_tombstone_passed_on_by_a_member_arrives_everywhere() {
         let (base, [(a, ak), (b, _), (c, _)]) = trio();
         let mut la = base.clone();
         la.remove(b.id, &ak, a.id, NOW).unwrap();
-        let later = 100 * TOMB_SLACK_MS;
+        let later = NOW + 100 * 60 * 60 * 1000;
         // c took it from a, y from c, w from y: each hop a member's list in which it counts
         let mut lc = base.clone();
         take(&mut lc, &a, &la);
@@ -1540,10 +1487,9 @@ mod tests {
         let mut w = base.clone();
         let r = w.merge_at(Some(c.id), y.records().cloned(), later + 1);
         assert_eq!(r.removed, [b.id], "{r:?}");
-        // straight from a that old, it would not be taken (its signer sends a time of its own)
+        // straight from a, however old, it is taken too
         let mut z = base.clone();
-        let r = z.merge_at(Some(a.id), la.records().cloned(), later);
-        assert!(r.rejected >= 1 && z.live(&b.id).is_some());
+        assert_eq!(z.merge_at(Some(a.id), la.records().cloned(), later).removed, [b.id]);
         // and relaying needs a member: a removed device passing a valid tombstone on is nobody
         let mut v = base.clone();
         take(&mut v, &a, &la);

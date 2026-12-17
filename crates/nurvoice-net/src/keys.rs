@@ -33,7 +33,7 @@ pub fn load_or_create_secret_key(path: &Path) -> io::Result<SecretKey> {
 }
 
 /// The Ed25519 signing key of the device key, for what a device signs
-/// itself (device list rejoin, introduction proofs).
+/// itself (introduction proofs).
 pub fn signing_key(secret: &SecretKey) -> nurvoice_proto::grant::SigningKey {
     nurvoice_proto::grant::SigningKey::from_bytes(&secret.to_bytes())
 }

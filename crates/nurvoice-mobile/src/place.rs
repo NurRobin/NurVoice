@@ -2,9 +2,9 @@
 //!
 //! The phone submits, so it decides, per job, with the shared rating in
 //! [`nurvoice_proto::placement`]: every paired own node and, when the switch
-//! is on and a grant is valid, the cloud. A node counts as own when this
-//! phone is bound there as an own device or the node said so (pairing answer,
-//! `/health`); a node of someone else (tester, app review) or one not known
+//! is on and a grant is valid, the cloud. A node counts as own only when it
+//! said so (pairing answer, `/health`); answering the device list proves
+//! nothing. A node of someone else (tester, app review) or one not known
 //! yet sits behind the cloud switch like the cloud. What it needs:
 //!
 //! - the speed of each node: its `/health` (`speeds`), asked only when a
@@ -256,8 +256,9 @@ pub(crate) struct NodeRow {
     pub name: String,
     pub roles: Roles,
     pub bridge: bool,
-    /// The user's own node: this phone is bound there as an own device, or the
-    /// node said so (pairing answer, `/health`). Not known yet counts as not.
+    /// The user's own node: the node said so when it was paired (redeem answer)
+    /// or at its `/health`. Answering the device list does not make one. Not
+    /// known yet counts as not.
     pub own: bool,
 }
 
@@ -273,7 +274,6 @@ impl NurVoiceCore {
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default();
         let list = crate::devices::list_in(r);
-        let stats = stats_in(r);
         rows.into_iter()
             .filter_map(|(device, ticket, own)| {
                 // a removed device is no place for a job any more
@@ -281,9 +281,8 @@ impl NurVoiceCore {
                     return None;
                 }
                 let t = crate::pairing::parse_stored(&ticket).ok()?;
-                let bound = stats.nodes.get(&device).is_some_and(|s| s.bound);
                 (t.roles.contains(Roles::COMPUTE) || t.roles.contains(Roles::ROUTER)).then(|| NodeRow {
-                    own: own == Some(true) || bound,
+                    own: own == Some(true),
                     device,
                     name: t.name.clone(),
                     roles: t.roles,

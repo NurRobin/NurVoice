@@ -1899,15 +1899,6 @@ impl NodeHost {
         Ok(())
     }
 
-    /// This device joins the list again after it was removed (a new scan at
-    /// the device itself), signed with its own key.
-    pub fn rejoin(&self) -> Result<()> {
-        let book = self.book.as_ref().ok_or_else(|| anyhow!("this node takes no part in the device list"))?;
-        book.rejoin_self(&self.signing, unix_now() as u64 * 1000).map_err(|e| anyhow!("{}", e.message))?;
-        self.net.sync_now();
-        Ok(())
-    }
-
     /// Pairs this node as a client of another one from that node's ticket
     /// and answers the `[[node.peers]]` entry to sync with it. A one-time
     /// code is redeemed; a ticket with a token keeps it. The entry names
@@ -2074,9 +2065,9 @@ fn remote_of(p: &PeerSettings, own_relays: &nurvoice_net::relay::RelayPolicy) ->
 }
 
 /// Drops the peers that stand for a device (or an iroh key) the list does
-/// not have live with the full role, see [`nurvoice_node::DeviceBook::peer_listed`].
+/// not have live with the full role, see [`nurvoice_node::DeviceBook::peer_syncs`].
 fn retain_listed(peers: &mut Vec<PeerSettings>, book: &nurvoice_node::DeviceBook) {
-    peers.retain(|p| peer_ident(p).is_none_or(|id| book.peer_listed(id)));
+    peers.retain(|p| peer_ident(p).is_none_or(|id| book.peer_syncs(id)));
 }
 
 /// Who a peer is on the device list: the device it was made for, else the
@@ -2103,7 +2094,7 @@ impl ListLink {
     /// while the list has it live with the full role.
     fn syncs_with(&self, i: usize) -> bool {
         match self.idents.get(i) {
-            Some(Some(id)) => self.book.peer_listed(*id),
+            Some(Some(id)) => self.book.peer_syncs(*id),
             _ => true,
         }
     }

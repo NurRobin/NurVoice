@@ -1,5 +1,5 @@
 //! The device list across real nodes on loopback: introductions bound to a
-//! device key, tombstones that strike tokens, rejoin, migration and the
+//! device key, tombstones that strike tokens, migration and the
 //! compute-only role. No audio hardware; the engine is absent.
 
 use std::path::{Path, PathBuf};
@@ -223,7 +223,7 @@ async fn a_code_for_one_device_is_worthless_with_another_key() {
 }
 
 #[tokio::test]
-async fn a_tombstone_beats_an_introduction_and_only_the_device_itself_rejoins() {
+async fn a_tombstone_beats_an_introduction_and_nothing_lifts_it() {
     let p = two_nodes("tomb").await;
     let (ia, ib) = (device_of(&p.ra), device_of(&p.rb));
     let ra = route(&p.a);
@@ -246,17 +246,15 @@ async fn a_tombstone_beats_an_introduction_and_only_the_device_itself_rejoins() 
     post(&ra, Some(&p.ta), DEVICES, json(&again.message(p.m_id))).await;
     assert!(p.a.devices().unwrap().snapshot().live(&ib).is_none());
 
-    // B learns that it was removed, and only B's own rejoin lifts it
+    // B learns that it was removed, and nothing lifts it, not even B's own list
     let (s, body) = post(&route(&p.b), Some(&p.tb), DEVICES, json(&p.a.devices().unwrap().snapshot().message(p.m_id))).await;
     assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
     assert!(p.b.devices().unwrap().snapshot().live(&ib).is_none());
-    p.b.rejoin().unwrap();
-    assert!(p.b.devices().unwrap().snapshot().live(&ib).is_some());
+    assert!(p.b.devices().unwrap().removed_self());
     let (s, _) = post(&ra, Some(&p.ta), DEVICES, json(&p.b.devices().unwrap().snapshot().message(p.m_id))).await;
     assert_eq!(s, 200);
-    assert!(p.a.devices().unwrap().snapshot().live(&ib).is_some(), "the signed rejoin reaches A");
-    // and then A introduces it again
-    assert_eq!(post(&ra, Some(&p.ta), PAIR_INTRODUCE, json(&IntroduceRequest { target: ib })).await.0, 200);
+    assert!(p.a.devices().unwrap().snapshot().live(&ib).is_none(), "B's list does not bring it back at A");
+    assert_eq!(post(&ra, Some(&p.ta), PAIR_INTRODUCE, json(&IntroduceRequest { target: ib })).await.0, 403);
     drop(p.b);
 }
 

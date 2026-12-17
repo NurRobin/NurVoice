@@ -108,6 +108,7 @@ async fn a_foreign_client_never_gets_onto_the_list() {
     let me = DeviceId::parse(&core.device_id()).unwrap();
     assert!(host.devices().unwrap().snapshot().get(&me).is_none());
     let r = core.clone().sync_devices().await.unwrap();
-    assert_eq!((r.reached, r.refused), (0, 1), "turned away: {r:?}");
+    // the node said at pairing that it took the phone as a foreign client: the phone does not even ask
+    assert_eq!((r.reached, r.refused, r.unreachable), (0, 0, 0), "not asked: {r:?}");
     assert!(host.devices().unwrap().snapshot().get(&me).is_none());
 }

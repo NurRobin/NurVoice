@@ -7,6 +7,11 @@
 //! the user removes. After a scan it introduces the new device to the
 //! others ([`nurvoice_net::introduce::connect_new`]).
 //!
+//! The phone trades the list only with nodes it knows as its own from the
+//! pairing (`m_nodes.own`: the redeem answer or `/health`); a node that merely
+//! answers 200 is not taken for one, its list is not joined and it is not
+//! countersigned.
+//!
 //! The phone's token at a node is an app token, bound to no device. A node
 //! with a list lets only bound tokens use it, and binds a token only to an
 //! entry that was on its list before, on a [`BindProof`] by that entry's
@@ -118,7 +123,8 @@ pub struct RemoveReport {
 }
 
 enum Contact {
-    Reached,
+    /// The list was brought level; the devices the node's answer lists as removed.
+    Reached(Vec<DeviceId>),
     Refused,
     NoList,
     Unreachable,
@@ -217,8 +223,12 @@ impl NurVoiceCore {
         let Ok(node_id) = DeviceId::parse(node) else {
             return Contact::Unreachable;
         };
+        if !Self::is_own_node(&self.lock(), node) {
+            return Contact::Refused;
+        }
         let was_bound = place::stats_in(&self.lock()).nodes.get(node).is_some_and(|s| s.bound);
         let mut rounds = if was_bound { 1 } else { 2 };
+        let mut dead = Vec::new();
         while rounds > 0 {
             rounds -= 1;
             let (me, body) = {
@@ -263,6 +273,9 @@ impl NurVoiceCore {
             let Ok(answer) = a.json::<DevicesMessage>() else {
                 return Contact::Unreachable;
             };
+            if answer.device == node_id {
+                dead = answer.records.iter().filter(|r| !r.is_live()).map(|r| r.id).collect();
+            }
             let ended = {
                 let r = self.lock();
                 // only the answer of the node this phone is bound to joins the
@@ -309,26 +322,51 @@ impl NurVoiceCore {
                 break;
             }
         }
-        Contact::Reached
+        Contact::Reached(dead)
     }
 
     /// Brings the list level with the nodes in `nodes`, in parallel.
     async fn exchange_nodes(self: &Arc<Self>, nodes: Vec<String>) -> DevicesReport {
+        self.exchange_nodes_seen(nodes).await.0
+    }
+
+    /// The same, and for every node that was reached the devices its answer
+    /// lists as removed.
+    async fn exchange_nodes_seen(self: &Arc<Self>, nodes: Vec<String>) -> (DevicesReport, Vec<Vec<DeviceId>>) {
         let mut set = tokio::task::JoinSet::new();
         for node in nodes {
             let this = self.clone();
             set.spawn(async move { this.exchange_node(&node).await });
         }
         let mut report = DevicesReport::default();
+        let mut seen = Vec::new();
         while let Some(c) = set.join_next().await {
             match c {
-                Ok(Contact::Reached) => report.reached += 1,
+                Ok(Contact::Reached(dead)) => {
+                    report.reached += 1;
+                    seen.push(dead);
+                }
                 Ok(Contact::Refused) => report.refused += 1,
                 Ok(Contact::NoList) => report.no_list += 1,
                 _ => report.unreachable += 1,
             }
         }
-        report
+        (report, seen)
+    }
+
+    /// Whether the node was known as the user's own when it was paired (its
+    /// redeem answer or its `/health` said so). Nothing else makes it one.
+    fn is_own_node(r: &Replica<SqliteStore>, node: &str) -> bool {
+        conn(r)
+            .query_row("SELECT own FROM m_nodes WHERE device = ?1", [node], |row| row.get::<_, Option<bool>>(0))
+            .ok()
+            .flatten()
+            == Some(true)
+    }
+
+    /// The paired nodes known as the user's own: the only ones the list is traded with.
+    fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
+        Self::paired_devices(r).into_iter().filter(|n| Self::is_own_node(r, n)).collect()
     }
 
     fn paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
@@ -419,7 +457,7 @@ impl NurVoiceCore {
         let this = self.clone();
         runtime()
             .spawn(async move {
-                let nodes = Self::paired_devices(&this.lock());
+                let nodes = Self::own_paired_devices(&this.lock());
                 this.exchange_nodes(nodes).await
             })
             .await
@@ -435,7 +473,7 @@ impl NurVoiceCore {
         let this = self.clone();
         runtime()
             .spawn(async move {
-                let nodes = Self::paired_devices(&this.lock());
+                let nodes = Self::own_paired_devices(&this.lock());
                 this.exchange_nodes(nodes).await;
                 let (list, me) = {
                     let r = this.lock();
@@ -456,8 +494,8 @@ impl NurVoiceCore {
 
     /// Removes a device of the user: a tombstone signed with the phone's
     /// key goes to every other node, which end the device's pairing; the
-    /// phone forgets its token for the device too. Removing is final until
-    /// a new scan at the device itself.
+    /// phone forgets its token for the device too. Removing is final: the
+    /// device comes back only as a new entry (a new device id) that a scan takes in.
     pub async fn remove_device(self: Arc<Self>, device: String) -> Result<RemoveReport, MobileError> {
         let id = DeviceId::parse(&device).map_err(|_| invalid(format!("not a device id: {device}")))?;
         let this = self.clone();
@@ -478,8 +516,14 @@ impl NurVoiceCore {
                     listed
                 };
                 let others: Vec<String> =
-                    Self::paired_devices(&this.lock()).into_iter().filter(|n| *n != device).collect();
-                let told = if listed { this.exchange_nodes(others).await.reached } else { 0 };
+                    Self::own_paired_devices(&this.lock()).into_iter().filter(|n| *n != device).collect();
+                // told: the nodes whose answer lists the device as removed
+                let told = if listed {
+                    let (_, seen) = this.exchange_nodes_seen(others).await;
+                    seen.iter().filter(|dead| dead.contains(&id)).count() as u32
+                } else {
+                    0
+                };
                 this.unpair(device)?;
                 Ok(RemoveReport { listed, told })
             })
