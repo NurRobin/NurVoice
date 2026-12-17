@@ -311,3 +311,39 @@ async fn a_compute_only_node_gets_no_sync_from_the_phone() {
     assert_eq!(r.rounds, 0, "no archive data goes to a compute-only device");
     pc.task.abort();
 }
+
+/// The phone takes the list of a node only from a node that takes part: not
+/// one its list has as compute-only or removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_answer_of_a_node_the_list_marks_compute_only_is_not_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    let device = |seed: u8, name: &str| {
+        let k = SigningKey::from_bytes(&[seed; 32]);
+        (NewDevice { id: DeviceId::from_bytes([seed; 16]), key: k.verifying_key().to_bytes(), name: name.into(), role: DeviceRole::Full, ticket: String::new() }, k)
+    };
+    let (garage, gk) = device(4, "garage");
+    scanned(&pc, garage.clone(), &gk);
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!(r.reached, 1, "{r:?}");
+    assert!(core.devices().unwrap().iter().any(|d| d.name == "garage"), "a node that takes part is believed");
+
+    // the node turns compute-only (the phone hears it with this very answer), and lists one more device
+    pc.book
+        .announce_self(
+            NewDevice { id: PC, key: pc_key().verifying_key().to_bytes(), name: "desk".into(), role: DeviceRole::ComputeOnly, ticket: String::new() },
+            &pc_key(),
+            now_ms() + 5_000,
+        )
+        .unwrap();
+    core.clone().sync_devices().await.unwrap();
+    let (attic, ak) = device(6, "attic");
+    scanned(&pc, attic, &ak);
+    core.clone().sync_devices().await.unwrap();
+    let devices = core.devices().unwrap();
+    assert_eq!(devices.iter().find(|d| d.id == PC.to_string()).unwrap().role, DeviceRoleKind::ComputeOnly);
+    assert!(devices.iter().all(|d| d.name != "attic"), "what a compute-only node lists is not taken: {devices:?}");
+    pc.task.abort();
+}

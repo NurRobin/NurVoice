@@ -841,7 +841,11 @@ final class AppModel {
         #endif
         guard let core else { return }
         do {
-            _ = try await core.removeDevice(device: device.id)
+            let report = try await core.removeDevice(device: device.id)
+            // the removal is signed and kept here, but no other PC took it yet:
+            // it reaches them with the next exchange, and until then the device
+            // still works there
+            if report.told == 0 { toast = String(localized: "No PC reached.") }
         } catch {
             toast = userMessage(error)
         }

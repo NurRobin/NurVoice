@@ -1594,6 +1594,16 @@
         }
       }
     },
+    "No PC reached." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein PC erreicht."
+          }
+        }
+      }
+    },
     "No PC paired" : {
       "extractionState" : "manual",
       "localizations" : {
