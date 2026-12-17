@@ -30,9 +30,11 @@ impl From<&NetPeer> for Peer {
             NetPeer::Tls(addr) => Peer {
                 local: false,
                 addr: Some(*addr),
+                key: None,
             },
             NetPeer::Unix => Peer::local(),
-            NetPeer::Iroh(_) => Peer::network(),
+            // QUIC authenticated the remote's key: a grant binds to it
+            NetPeer::Iroh(id) => Peer::iroh(*id.as_bytes()),
         }
     }
 }

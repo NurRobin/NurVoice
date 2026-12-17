@@ -1170,18 +1170,32 @@ async fn unreachable_node_and_bridge_fallback() {
     let retried = core.retry(it.id).unwrap();
     assert!(!retried.node_confirmed);
     assert_eq!(retried.failure_origin, None);
-    let uploaded = core
-        .transfer_finished(t.transfer_id.clone(), answer(201, ""))
-        .unwrap()
-        .item
+    // A retry over the bridge is a new job. The failed job's
+    // result object stays in the app's mailbox (written once), so the same
+    // id would bring that failure back again.
+    assert_ne!(retried.job, it.job);
+    let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+    let t2 = &plan[0];
+    assert_eq!(t2.purpose, TransferPurpose::BridgeUpload);
+    assert!(t2.url.ends_with(&format!("{}.upload", retried.job)), "{}", t2.url);
+    let name2 = format!("{}.upload", retried.job);
+    let upload2 =
+        nurvoice_node::bridge::open_upload(&node_key, &name2, &std::fs::read(t2.body_file.as_ref().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(upload2.job.to_string(), retried.job);
+    assert_eq!(upload2.audio, b"geheim");
+    let out = core
+        .transfer_finished(t2.transfer_id.clone(), answer(201, ""))
         .unwrap();
+    let uploaded = out.item.unwrap();
     assert!(!uploaded.node_confirmed);
+    let wait = &out.follow_up[0];
 
     // the node's side seals the finished job; it goes where the app waits
-    let job: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&it.job)).unwrap();
+    let job: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&retried.job)).unwrap();
     let wrong: nurvoice_proto::api::Job = serde_json::from_str(&job_json(&other)).unwrap();
-    assert!(nurvoice_node::bridge::seal_result(&node_key, &upload, &wrong).is_err());
-    let res = nurvoice_node::bridge::seal_result(&node_key, &upload, &job).unwrap();
+    assert!(nurvoice_node::bridge::seal_result(&node_key, &upload2, &wrong).is_err());
+    let res = nurvoice_node::bridge::seal_result(&node_key, &upload2, &job).unwrap();
     assert!(
         wait.url
             .contains(&format!("/connect/v1/bridge/{}/{}?", res.mailbox, res.name)),
@@ -2097,4 +2111,746 @@ async fn cancelling_an_item_cancels_its_job_on_the_node() {
     }
     assert_eq!(state, "cancelled");
     srv.task.abort();
+}
+
+// --- the cloud as a target ------------------------------------------------
+
+mod cloud {
+    use super::*;
+    use nurvoice_proto::grant::{
+        self, AnchorKind, GRANT_VERSION, Grant, GrantClass, GrantRequest, SigningKey,
+    };
+
+    /// The phone's device key: its iroh key.
+    const DEVICE: [u8; 32] = [5; 32];
+    const CONNECT: &str = "https://connect.example";
+
+    fn now_s() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn gate() -> SigningKey {
+        SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn token(device: [u8; 32], gate: &SigningKey, expires_in: i64) -> String {
+        Grant {
+            v: GRANT_VERSION,
+            anchor: AnchorKind::Apple,
+            bucket: "ab".repeat(32),
+            class: GrantClass::Beta,
+            processor: "media".into(),
+            device_key: fingerprint_hex(&SigningKey::from_bytes(&device).verifying_key().to_bytes()),
+            issued_at: now_s() - 10,
+            expires_at: now_s() + expires_in,
+            receipt_hash: None,
+        }
+        .sign(gate)
+        .to_token()
+    }
+
+    fn grant_answer(token: &str, expires_in: i64) -> Vec<u8> {
+        serde_json::json!({"grant": token, "expires_at": now_s() + expires_in, "class": "beta"})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn cloud_core(dir: &std::path::Path, secrets: Arc<MemorySecrets>, node: &KeyPair) -> Arc<NurVoiceCore> {
+        secrets.set(IROH_KEY.into(), DEVICE.to_vec()).unwrap();
+        let core = NurVoiceCore::open_with_secrets(
+            CoreConfig {
+                connect_url: Some(CONNECT.into()),
+                ..config(dir)
+            },
+            secrets,
+        )
+        .unwrap();
+        core.set_cloud_target(Some(CloudTarget {
+            bridge_key: fingerprint_hex(&node.public()),
+            gate_key: fingerprint_hex(&gate().verifying_key().to_bytes()),
+        }))
+        .unwrap();
+        core
+    }
+
+    fn header<'a>(t: &'a TransferRequest, name: &str) -> Option<&'a str> {
+        t.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
+    }
+
+    #[test]
+    fn a_grant_is_asked_for_checked_stored_and_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), secrets.clone(), &node);
+        let dev = SigningKey::from_bytes(&DEVICE).verifying_key().to_bytes();
+
+        // off until the first tap, then on without a grant
+        assert!(!core.cloud_enabled());
+        assert_eq!(core.cloud_state().unwrap(), CloudState::Off);
+        core.set_cloud_enabled(true).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert_eq!(core.cloud_support_label(), None);
+
+        // what App Attest signs, and the request that carries the proof
+        let data = core
+            .cloud_grant_client_data("AAAAAAAA-0000-4000-8000-000000000001".into(), "jws".into(), 100)
+            .unwrap();
+        assert_eq!(
+            data,
+            grant::client_data(&dev, "jws", 100, "AAAAAAAA-0000-4000-8000-000000000001")
+        );
+        let req = core
+            .cloud_grant_request(
+                "key".into(),
+                AppAttestProof::Attestation { data: vec![1, 2, 3] },
+                "jws".into(),
+                "AAAAAAAA-0000-4000-8000-000000000001".into(),
+                100,
+            )
+            .unwrap();
+        assert_eq!((req.method.as_str(), req.url.as_str()), ("POST", "https://connect.example/connect/v1/grant"));
+        let body: GrantRequest = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body.device_key, fingerprint_hex(&dev));
+        assert_eq!(body.attestation.as_deref(), Some("AQID"));
+        assert_eq!(body.assertion, None);
+        assert_eq!((body.key_id.as_str(), body.timestamp), ("key", 100));
+
+        // a grant for another device key, or by another gate, is not stored
+        let other_device = token([6; 32], &gate(), 30 * 86400);
+        assert!(core.cloud_grant_answer(200, grant_answer(&other_device, 30 * 86400), None).is_err());
+        let other_gate = token(DEVICE, &SigningKey::from_bytes(&[8; 32]), 30 * 86400);
+        assert!(core.cloud_grant_answer(200, grant_answer(&other_gate, 30 * 86400), None).is_err());
+        assert!(core.cloud_grant_answer(200, b"nonsense".to_vec(), None).is_err());
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert!(!secrets.keys().contains(&"cloud-grant".to_string()));
+
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        assert!(matches!(&state, CloudState::Valid { class, .. } if class == "beta"), "{state:?}");
+        assert!(secrets.keys().contains(&"cloud-grant".to_string()));
+        assert_eq!(core.cloud_support_label().as_deref(), Some("apple:abababab"));
+
+        // the next run finds it in the secret store; the switch still holds
+        drop(core);
+        let core = cloud_core(dir.path(), secrets.clone(), &node);
+        assert!(core.cloud_enabled());
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+        core.set_cloud_enabled(false).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::Off);
+
+        // four days left: renew
+        core.set_cloud_enabled(true).unwrap();
+        let soon = token(DEVICE, &gate(), 4 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&soon, 4 * 86400), None).unwrap();
+        assert!(matches!(state, CloudState::ExpiresSoon { .. }), "{state:?}");
+
+        // an ended grant is no grant, but still names its bucket
+        let ended = token(DEVICE, &gate(), -1);
+        secrets.set("cloud-grant".into(), ended.into_bytes()).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert_eq!(core.cloud_support_label().as_deref(), Some("apple:abababab"));
+        core.cloud_forget_grant().unwrap();
+        assert_eq!(core.cloud_support_label(), None);
+
+        // no target, no Connect URL: not configured
+        core.set_cloud_target(None).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NotConfigured);
+    }
+
+    #[test]
+    fn refusals_are_states_with_a_code_and_a_new_grant_ends_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        core.set_cloud_enabled(true).unwrap();
+
+        // 401 with nothing stored: attest anew
+        assert_eq!(core.cloud_grant_answer(401, vec![], None).unwrap(), CloudState::NoGrant);
+        // 429: later, as the gate says
+        let CloudState::Refused { reason, status, retry_at_ms } =
+            core.cloud_grant_answer(429, vec![], Some(120)).unwrap()
+        else {
+            panic!("429 is a refusal")
+        };
+        assert_eq!((reason, status), (CloudRefusal::Later, 429));
+        assert!(retry_at_ms.unwrap() > 100_000);
+        // 403: blocked, with no end of its own
+        let blocked = core.cloud_grant_answer(403, vec![], None).unwrap();
+        assert!(matches!(blocked, CloudState::Refused { reason: CloudRefusal::Blocked, status: 403, .. }));
+        // a grant clears it
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        assert!(matches!(state, CloudState::Valid { .. }), "{state:?}");
+        // a valid grant the cloud no longer takes (401): attest anew
+        let state = core.cloud_grant_answer(401, vec![], None).unwrap();
+        assert!(matches!(state, CloudState::Refused { reason: CloudRefusal::Reattest, .. }), "{state:?}");
+    }
+
+    fn queued(core: &Arc<NurVoiceCore>, inbox: &std::path::Path) -> QueueItem {
+        one_take(core, inbox, "geheim")
+    }
+
+    /// No node paired, the cloud on and a grant: the job goes to the cloud
+    /// mailbox with a version 3 header and the signed headers Connect
+    /// checks; its result comes back through the same mailbox.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_node_the_job_goes_to_the_cloud_and_its_result_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        let it = queued(&core, inbox.path());
+
+        // switch off: nothing leaves, the job waits
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        let waiting = &core.queue(false).unwrap()[0];
+        assert_eq!(waiting.blocked, Some(BlockReason::NotPaired));
+        assert_eq!(waiting.origin, None);
+        // on, no grant: waits for one
+        core.set_cloud_enabled(true).unwrap();
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        assert_eq!(core.queue(false).unwrap()[0].blocked, Some(BlockReason::CloudNeedsGrant));
+        // a grant: it runs by itself
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        let t = &plan[0];
+        assert_eq!(t.purpose, TransferPurpose::BridgeUpload);
+        let mailbox = nurvoice_proto::connect::bridge_mailbox(&node.public());
+        let object = format!("{}.upload", it.job);
+        assert_eq!(t.url, format!("{CONNECT}/connect/v1/bridge/{mailbox}/{object}"));
+        assert!(t.pinned_sha256.is_none());
+        let item = &core.queue(false).unwrap()[0];
+        assert_eq!((item.origin.as_deref(), item.via, item.blocked), (Some("cloud"), Some(Via::Bridge), None));
+
+        // the headers Connect checks: the grant and the device key's
+        // signature over this very put
+        assert_eq!(header(t, "authorization"), Some(format!("Grant {good}").as_str()));
+        let time: i64 = header(t, grant::HEADER_DEVICE_TIME).unwrap().parse().unwrap();
+        assert!((time - now_s()).abs() < 60);
+        let sig = grant::parse_sig_hex(header(t, grant::HEADER_DEVICE_SIG).unwrap()).unwrap();
+        let dev = SigningKey::from_bytes(&DEVICE).verifying_key().to_bytes();
+        assert!(grant::verify_message(&dev, &grant::put_message(&mailbox, &object, time, &good), &sig));
+        assert!(!grant::verify_message(&dev, &grant::put_message(&mailbox, &object, time + 1, &good), &sig));
+
+        // the node's side: a version 3 upload, proven by the grant and the
+        // device key, with the audio only it can read
+        let sealed = std::fs::read(t.body_file.as_ref().unwrap()).unwrap();
+        assert!(!sealed.windows(6).any(|w| w == b"geheim"));
+        let upload = nurvoice_node::bridge::open_upload(&node, &object, &sealed).unwrap();
+        assert_eq!(upload.header.version, bridge::UPLOAD_VERSION_CLOUD);
+        assert_eq!(upload.audio, b"geheim");
+        assert_eq!(upload.header.reply_key, core.bridge_reply_key());
+        let cloud = nurvoice_node::Cloud::new(nurvoice_node::CloudConfig::new(vec![gate().verifying_key()]));
+        let proven = nurvoice_node::bridge::proven_upload(
+            &StaticTokens::new(),
+            Some(&cloud),
+            &upload,
+            now_s(),
+        )
+        .unwrap();
+        assert!(proven.client.cloud.is_some());
+
+        // delivered: the item waits for the result on the app's mailbox
+        let out = core.transfer_finished(t.transfer_id.clone(), answer(201, "")).unwrap();
+        assert_eq!(out.item.unwrap().stage, QueueStage::Waiting);
+        let wait = &out.follow_up[0];
+        assert_eq!(wait.purpose, TransferPurpose::BridgeResult);
+        let job_json = serde_json::json!({
+            "id": it.job, "state": "done", "class": "own", "created_ms": 1,
+            "started_ms": 2, "finished_ms": 3,
+            "result": {"language": "de", "duration": 1.0, "text": "geheim", "model": "m"}
+        });
+        let job: nurvoice_proto::api::Job = serde_json::from_value(job_json).unwrap();
+        // sealed by the cloud node's key, not by one the phone does not know
+        let res = nurvoice_node::bridge::seal_result(&node, &upload, &job).unwrap();
+        let out = core
+            .transfer_finished(
+                wait.transfer_id.clone(),
+                TransferResponse { status: 200, headers: vec![], body: Some(res.envelope), body_file: None },
+            )
+            .unwrap();
+        assert_eq!(out.notice.unwrap().kind, NoticeKind::TranscriptReady);
+        let done = &core.queue(true).unwrap()[0];
+        assert_eq!((done.stage, done.origin.as_deref()), (QueueStage::Transcribed, Some("cloud")));
+    }
+
+    /// 429 is "wait", not a failure: no attempt is counted, the job is not
+    /// handed out again before its time, and runs when the time is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_429_makes_the_job_wait_and_it_runs_later_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let it = queued(&core, inbox.path());
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+
+        let busy = TransferResponse {
+            status: 429,
+            headers: vec![HttpHeader { name: "Retry-After".into(), value: "3600".into() }],
+            body: Some(br#"{"error":{"code":"rate_limited","message":"daily limit"}}"#.to_vec()),
+            body_file: None,
+        };
+        let out = core.transfer_finished(t.transfer_id.clone(), busy).unwrap();
+        assert!(out.notice.is_none());
+        let waiting = out.item.unwrap();
+        assert_eq!(waiting.stage, QueueStage::Recorded);
+        assert_eq!(waiting.blocked, Some(BlockReason::CloudWaiting));
+        assert_eq!((waiting.attempts, waiting.failure_origin), (0, None));
+        assert_eq!(waiting.origin.as_deref(), Some("cloud"));
+        assert!(waiting.retry_at_ms.unwrap() >= nurvoice_sync::now_ms() + 3_500_000);
+        // the list says the same after evaluating, and nothing goes out
+        assert_eq!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::CloudWaiting));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        // "try now" runs it
+        core.retry(it.id).unwrap();
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].purpose, TransferPurpose::BridgeUpload);
+
+        // a blocked allowance is a state, not an error either
+        let out = core.transfer_finished(plan[0].transfer_id.clone(), answer(403, "")).unwrap();
+        assert_eq!(out.item.unwrap().blocked, Some(BlockReason::CloudRefused));
+        assert!(matches!(
+            core.cloud_state().unwrap(),
+            CloudState::Refused { reason: CloudRefusal::Blocked, .. }
+        ));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+    }
+
+    /// A paired node keeps its jobs (P1): the cloud is asked when no node
+    /// is there, and never in front of one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paired_node_keeps_its_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let cloud_node = KeyPair::generate();
+        let own = KeyPair::generate();
+        let core = NurVoiceCore::open_with_secrets(
+            CoreConfig {
+                connect_url: Some(CONNECT.into()),
+                bridge_enabled: true,
+                ..config(dir.path())
+            },
+            {
+                let s = MemorySecrets::new();
+                s.set(IROH_KEY.into(), DEVICE.to_vec()).unwrap();
+                s
+            },
+        )
+        .unwrap();
+        core.set_cloud_target(Some(CloudTarget {
+            bridge_key: fingerprint_hex(&cloud_node.public()),
+            gate_key: fingerprint_hex(&gate().verifying_key().to_bytes()),
+        }))
+        .unwrap();
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        core.clone().pair(ticket(port, Some(own.public())), vec![]).await.unwrap();
+        let _ = queued(&core, inbox.path());
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        let own_box = nurvoice_proto::connect::bridge_mailbox(&own.public());
+        assert!(plan[0].url.contains(&own_box), "{}", plan[0].url);
+        assert!(header(&plan[0], "authorization").is_none());
+        let item = &core.queue(false).unwrap()[0];
+        assert_eq!(item.origin.as_deref(), Some("desk"));
+    }
+
+    fn waiting_job(
+        id: &str,
+        retry_after_s: u32,
+        reason: &str,
+        message: &str,
+    ) -> nurvoice_proto::api::Job {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "state": "queued", "class": "own",
+            "created_ms": nurvoice_sync::now_ms(), "retry_after_s": retry_after_s,
+            "error": {"message": message, "type": "rate_limit_error", "code": "rate_limited",
+                      "param": reason, "retry_after_s": retry_after_s}
+        }))
+        .unwrap()
+    }
+
+    /// A job the node failed because it refuses the grant (its fixed `param`).
+    fn failed_job(id: &str, code: &str) -> nurvoice_proto::api::Job {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "state": "failed", "class": "own", "created_ms": 1, "finished_ms": 2,
+            "error": {"message": "refused", "type": "x", "code": code,
+                      "param": nurvoice_proto::grant::PARAM_GRANT_REFUSED}
+        }))
+        .unwrap()
+    }
+
+    /// A cloud core with a grant and one job that went out and is awaited:
+    /// the item, what the node opened, and the plan of the result poll.
+    fn sent(
+        dir: &std::path::Path,
+        inbox: &std::path::Path,
+        node: &KeyPair,
+    ) -> (Arc<NurVoiceCore>, QueueItem, nurvoice_node::bridge::BridgeUpload, TransferRequest) {
+        let core = cloud_core(dir, MemorySecrets::new(), node);
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let it = queued(&core, inbox);
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+        let sealed = std::fs::read(t.body_file.as_ref().unwrap()).unwrap();
+        let upload = nurvoice_node::bridge::open_upload(node, &format!("{}.upload", it.job), &sealed).unwrap();
+        let mut out = core.transfer_finished(t.transfer_id, answer(201, "")).unwrap();
+        (core, it, upload, out.follow_up.remove(0))
+    }
+
+    fn envelope(r: nurvoice_node::bridge::ResultObject) -> TransferResponse {
+        TransferResponse { status: 200, headers: vec![], body: Some(r.envelope), body_file: None }
+    }
+
+    /// 413 (no allowance could hold it now) waits like 429: never a failure.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_413_or_429_from_the_cloud_mailbox_waits_and_never_fails() {
+        for status in [413u16, 429] {
+            let dir = tempfile::tempdir().unwrap();
+            let inbox = tempfile::tempdir().unwrap();
+            let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+            core.set_cloud_enabled(true).unwrap();
+            let good = token(DEVICE, &gate(), 30 * 86400);
+            core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+            let _ = queued(&core, inbox.path());
+            let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+            let r = TransferResponse {
+                status,
+                headers: vec![HttpHeader { name: "Retry-After".into(), value: "600".into() }],
+                body: Some(br#"{"error":{"code":"rate_limited","message":"waiting already"}}"#.to_vec()),
+                body_file: None,
+            };
+            let out = core.transfer_finished(t.transfer_id, r).unwrap();
+            assert!(out.notice.is_none(), "{status}");
+            let item = out.item.unwrap();
+            assert_eq!(item.stage, QueueStage::Recorded, "{status}");
+            assert_eq!(item.blocked, Some(BlockReason::CloudWaiting), "{status}");
+            assert!(item.retry_at_ms.unwrap() >= nurvoice_sync::now_ms() + 500_000, "{status}");
+        }
+    }
+
+    /// A 401 about the put's time is no fault of the grant, however often it
+    /// comes; a 401 about anything else sends the job to a new grant.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_401_about_the_time_is_not_a_grant_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let it = queued(&core, inbox.path());
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+        let stale = format!(r#"{{"error":{{"type":"x","code":"invalid_token","message":"{}"}}}}"#, grant::MSG_STALE_TIME);
+        for _ in 0..5 {
+            let out = core.transfer_finished(t.transfer_id.clone(), answer(401, &stale)).unwrap();
+            assert_ne!(out.item.unwrap().blocked, Some(BlockReason::CloudNeedsGrant));
+        }
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+        let mut last = None;
+        for _ in 0..3 {
+            let other = r#"{"error":{"type":"x","code":"invalid_token","message":"the grant is not for this device"}}"#;
+            last = core.transfer_finished(t.transfer_id.clone(), answer(401, other)).unwrap().item;
+        }
+        assert_eq!(last.unwrap().blocked, Some(BlockReason::CloudNeedsGrant));
+        let _ = it;
+    }
+
+    /// The node answers a refused grant with a failed result: 401 asks for a
+    /// new grant and the job goes out again, under a new id, once it is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_refuses_the_grant_with_401_gets_the_job_again_after_a_new_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        let job = failed_job(&it.job, "invalid_token");
+        let res = nurvoice_node::bridge::seal_result(&node, &upload, &job).unwrap();
+        let out = core.transfer_finished(poll.transfer_id, envelope(res)).unwrap();
+        assert!(out.notice.is_none(), "not a failed job");
+        let item = out.item.unwrap();
+        assert_eq!((item.stage, item.blocked), (QueueStage::Recorded, Some(BlockReason::CloudNeedsGrant)));
+        assert_ne!(item.job, it.job, "a new job id");
+        assert!(matches!(
+            core.cloud_state().unwrap(),
+            CloudState::Refused { reason: CloudRefusal::Reattest, .. }
+        ));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        // a new grant: it goes out again by itself
+        let fresh = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&fresh, 30 * 86400), None).unwrap();
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].purpose, TransferPurpose::BridgeUpload);
+        assert!(plan[0].url.ends_with(&format!("{}.upload", item.job)), "{}", plan[0].url);
+    }
+
+    /// 403 from the node: blocked, tried again after 24 h with a new id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_blocks_the_allowance_with_403_is_tried_again_after_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        let res = nurvoice_node::bridge::seal_result(&node, &upload, &failed_job(&it.job, "forbidden")).unwrap();
+        let out = core.transfer_finished(poll.transfer_id, envelope(res)).unwrap();
+        let item = out.item.unwrap();
+        assert_eq!((item.stage, item.blocked), (QueueStage::Recorded, Some(BlockReason::CloudRefused)));
+        assert_ne!(item.job, it.job);
+        let CloudState::Refused { reason, status, retry_at_ms } = core.cloud_state().unwrap() else {
+            panic!("blocked is a refusal")
+        };
+        assert_eq!((reason, status), (CloudRefusal::Blocked, 403));
+        let day = 24 * 3600 * 1000;
+        let at = retry_at_ms.expect("a blocked allowance is tried again");
+        let now = nurvoice_sync::now_ms();
+        assert!(at >= now + day - 60_000 && at <= now + day + 60_000, "{at} vs {now}");
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+    }
+
+    /// A 413 without Retry-After says the upload is too large for good: it
+    /// fails as before. Only 413 with Retry-After, 429 and 503 wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_413_without_retry_after_fails_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let _ = queued(&core, inbox.path());
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+        let body = r#"{"error":{"code":"payload_too_large","message":"too large"}}"#;
+        let out = core.transfer_finished(t.transfer_id, answer(413, body)).unwrap();
+        assert_eq!(out.notice.unwrap().kind, NoticeKind::JobFailed);
+        assert_eq!(out.item.unwrap().stage, QueueStage::Failed);
+        // 503 waits
+        let dir = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        core.set_cloud_enabled(true).unwrap();
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let _ = queued(&core, inbox.path());
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+        let out = core.transfer_finished(t.transfer_id, answer(503, "")).unwrap();
+        assert_eq!(out.item.unwrap().blocked, Some(BlockReason::CloudWaiting));
+    }
+
+    /// A node that refuses the fresh grant again is left alone for a while:
+    /// 1 h after the second refusal in a row, 2 h after the third.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_keeps_refusing_fresh_grants_is_backed_off_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        let refuse = |job: &str| {
+            let r = nurvoice_node::bridge::seal_result(&node, &upload, &failed_job(job, "invalid_token")).unwrap();
+            envelope(r)
+        };
+        let fresh = || {
+            let g = token(DEVICE, &gate(), 30 * 86400);
+            core.cloud_grant_answer(200, grant_answer(&g, 30 * 86400), None).unwrap();
+        };
+        // first: a new grant helps; it goes out at once
+        let out = core.transfer_finished(poll.transfer_id, refuse(&it.job)).unwrap();
+        let item = out.item.unwrap();
+        assert_eq!(item.blocked, Some(BlockReason::CloudNeedsGrant));
+        fresh();
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1);
+        // second, despite a fresh grant: wait an hour, even with another grant
+        let (job2, upload2) = (item.job.clone(), upload_of(&node, &plan[0], &item.job));
+        let poll2 = after_upload(&core, plan[0].transfer_id.clone());
+        let r2 = nurvoice_node::bridge::seal_result(&node, &upload2, &failed_job(&job2, "invalid_token")).unwrap();
+        let item = core.transfer_finished(poll2, envelope(r2)).unwrap().item.unwrap();
+        assert_eq!(item.blocked, Some(BlockReason::CloudWaiting));
+        let at = item.retry_at_ms.unwrap();
+        let now = nurvoice_sync::now_ms();
+        assert!(at >= now + 3_540_000 && at <= now + 3_660_000, "{at} vs {now}");
+        let CloudState::Refused { reason, retry_at_ms, .. } = core.cloud_state().unwrap() else {
+            panic!("backed off")
+        };
+        assert_eq!((reason, retry_at_ms), (CloudRefusal::Later, Some(at)));
+        fresh();
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty(), "no upload during the backoff");
+    }
+
+    /// The upload the node would open, from a planned bridge upload.
+    fn upload_of(
+        node: &KeyPair,
+        t: &TransferRequest,
+        job: &str,
+    ) -> nurvoice_node::bridge::BridgeUpload {
+        let sealed = std::fs::read(t.body_file.as_ref().unwrap()).unwrap();
+        nurvoice_node::bridge::open_upload(node, &format!("{job}.upload"), &sealed).unwrap()
+    }
+
+    /// Answers a planned upload with 201 and returns the id of the result poll.
+    fn after_upload(core: &NurVoiceCore, transfer_id: String) -> String {
+        core.transfer_finished(transfer_id, answer(201, "")).unwrap().follow_up.remove(0).transfer_id
+    }
+
+    /// Only the node's own refusal (its fixed marker) sends a job to a new
+    /// grant; a job that ends with 401 or 403 for another reason is failed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_job_with_a_401_for_another_reason_is_no_grant_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        let mut job = failed_job(&it.job, "invalid_token");
+        job.error.as_mut().unwrap().param = None;
+        let res = nurvoice_node::bridge::seal_result(&node, &upload, &job).unwrap();
+        let out = core.transfer_finished(poll.transfer_id, envelope(res)).unwrap();
+        let item = out.item.unwrap();
+        assert_eq!(item.stage, QueueStage::Failed);
+        assert_eq!(item.job, it.job, "no new job id");
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+    }
+
+    /// The cloud mailbox never reuses a name: a 409 on a job's own upload
+    /// means it is there (or was taken). No new job id; the app waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_409_on_the_jobs_own_cloud_upload_waits_for_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let it = queued(&core, inbox.path());
+        let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+        let out = core.transfer_finished(t.transfer_id, answer(409, "")).unwrap();
+        let item = out.item.unwrap();
+        assert_eq!(item.job, it.job, "no double job");
+        assert_eq!(item.stage, QueueStage::Waiting);
+        assert!(out.follow_up[0].url.contains(".result"), "{}", out.follow_up[0].url);
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().iter().all(|t| t.purpose != TransferPurpose::BridgeUpload));
+    }
+
+    /// A stored block without an end (an older app) ends a day after it is
+    /// first looked at, and that time is kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stored_block_without_an_end_is_tried_again_after_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        core.set_cloud_enabled(true).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+        db.execute(
+            "INSERT INTO m_kv (key, value) VALUES ('cloud_refusal', '{\"status\":403,\"retry_at_ms\":null}')",
+            [],
+        )
+        .unwrap();
+        let CloudState::Refused { retry_at_ms, .. } = core.cloud_state().unwrap() else {
+            panic!("blocked")
+        };
+        let at = retry_at_ms.expect("an end is set");
+        let now = nurvoice_sync::now_ms();
+        assert!(at >= now + 86_400_000 - 60_000 && at <= now + 86_400_000 + 60_000, "{at} vs {now}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let CloudState::Refused { retry_at_ms: again, .. } = core.cloud_state().unwrap() else {
+            panic!("still blocked")
+        };
+        assert_eq!(again, Some(at), "the end is kept, not pushed out");
+    }
+
+    /// The node left the upload for a used-up day and said so: the item
+    /// waits with the time and the daily limit shows; nothing is sent again;
+    /// the final result takes the place of the waiting state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_state_from_the_node_shows_the_daily_limit_and_sends_nothing_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        // no result yet: the waiting state is looked for
+        let out = core.transfer_finished(poll.transfer_id, answer(404, "")).unwrap();
+        let look = &out.follow_up[0];
+        assert!(look.url.ends_with(&format!("{}.wait", it.job)), "{}", look.url);
+        // none there: the result poll goes on
+        let out = core.transfer_finished(look.transfer_id.clone(), answer(404, "")).unwrap();
+        assert!(out.follow_up[0].url.ends_with(&format!("{}.result?wait=55", it.job)), "{}", out.follow_up[0].url);
+        let out = core.transfer_finished(out.follow_up[0].transfer_id.clone(), answer(404, "")).unwrap();
+        let look = &out.follow_up[0];
+        assert!(look.url.contains(".wait"));
+
+        let w = waiting_job(&it.job, 7200, "daily_limit", "the allowance of this account is used up for today");
+        let sealed = nurvoice_node::bridge::seal_wait(&node, &upload, &w).unwrap();
+        let out = core.transfer_finished(look.transfer_id.clone(), envelope(sealed)).unwrap();
+        let item = out.item.unwrap();
+        assert_eq!(item.blocked, Some(BlockReason::CloudWaiting));
+        assert_eq!(item.stage, QueueStage::Waiting);
+        let at = item.retry_at_ms.unwrap();
+        assert!(at >= nurvoice_sync::now_ms() + 7_100_000 && at <= nurvoice_sync::now_ms() + 7_300_000);
+        let detail = item.detail.unwrap();
+        assert!(detail.contains("today"), "the daily limit is recognisable: {detail}");
+        // the result is asked for at that time, and shown as waiting meanwhile
+        let next = &out.follow_up[0];
+        assert!(next.url.contains(".result"));
+        assert_eq!(next.not_before_ms, Some(at));
+        assert_eq!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::CloudWaiting));
+        assert!(
+            core.next_transfers(wifi(), vec![], 4).unwrap().iter().all(|t| t.purpose != TransferPurpose::BridgeUpload),
+            "the node holds the upload: no new one"
+        );
+        // the final result replaces the waiting state
+        let job: nurvoice_proto::api::Job = serde_json::from_value(serde_json::json!({
+            "id": it.job, "state": "done", "class": "own", "created_ms": 1, "started_ms": 2,
+            "finished_ms": 3, "result": {"language": "de", "duration": 1.0, "text": "geheim", "model": "m"}
+        }))
+        .unwrap();
+        let res = nurvoice_node::bridge::seal_result(&node, &upload, &job).unwrap();
+        let out = core.transfer_finished(next.transfer_id.clone(), envelope(res)).unwrap();
+        assert_eq!(out.notice.unwrap().kind, NoticeKind::TranscriptReady);
+        assert_eq!(core.queue(true).unwrap()[0].blocked, None);
+    }
+
+}
+
+#[test]
+fn rotating_the_device_id_keeps_recordings_and_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let old = core.device_id();
+    let rec = core
+        .create_recording(RecordingKind::Memo, 1_000, 2_000, Some("ios".into()))
+        .unwrap();
+    let new = core.rotate_device_id().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(core.device_id(), new);
+    let all = || ListFilter {
+        inbox_only: false,
+        project: None,
+        tag: None,
+        kind: None,
+        trash: false,
+        limit: 0,
+        offset: 0,
+    };
+    assert!(core.recordings(all()).unwrap().iter().any(|r| r.id == rec));
+    drop(core);
+    let core = open(dir.path());
+    assert_eq!(core.device_id(), new);
+    assert_eq!(core.recordings(all()).unwrap().len(), 1);
 }

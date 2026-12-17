@@ -651,6 +651,9 @@ private struct Versionen: View {
 
     var body: some View {
         let alle = detail.transcripts
+        // where the newest transcript of a PC or the cloud was made
+        let ortIndex = alle.firstIndex { !$0.preview }
+        let ort = model.ort(of: detail.summary.id)
         if !alle.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 Beschriftung(String(localized: "versions"))
@@ -661,6 +664,7 @@ private struct Versionen: View {
                     let gezeigt = t.id == detail.transcript?.id
                     let text = String(localized: "version \(alle.count - i)") + " · "
                         + (t.preview ? String(localized: "preview from the iphone") : t.model)
+                        + (i == ortIndex ? ort.map { " · " + $0 } ?? "" : "")
                         + (gezeigt ? " · " + String(localized: "current") : "")
                     Button {
                         guard !gezeigt else { return }

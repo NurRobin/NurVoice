@@ -274,7 +274,7 @@ impl NurVoiceCore {
 
     /// The iroh key: from the secret store, else the key file of earlier
     /// versions (moved into the store and deleted), else a new one.
-    fn iroh_secret(&self) -> Result<nurvoice_net::iroh::SecretKey, MobileError> {
+    pub(crate) fn iroh_secret(&self) -> Result<nurvoice_net::iroh::SecretKey, MobileError> {
         use nurvoice_net::iroh::SecretKey;
         let file = self.dirs.root.join(IROH_KEY_FILE);
         if let Some(b) = self.secrets.get(secrets::IROH_KEY.into())? {
@@ -1172,6 +1172,15 @@ impl NurVoiceCore {
     /// This phone's replica id.
     pub fn device_id(&self) -> String {
         self.lock().device().to_string()
+    }
+
+    /// Takes a new replica id for a database the app knows to be restored
+    /// from a backup or copied from another device. Ops made under the old id
+    /// stay valid; the old id is compared with the nodes' copies on the
+    /// next syncs. Answers the new id.
+    pub fn rotate_device_id(&self) -> Result<String, MobileError> {
+        let id = self.lock().rotate_device().map_err(storage)?;
+        Ok(id.to_string())
     }
 
     pub fn set_connect_url(&self, url: Option<String>) {

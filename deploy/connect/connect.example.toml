@@ -82,3 +82,31 @@ upload_grace_secs = 30
 # it back; each object counts at least 256 KiB): uploads are anonymous, so
 # this keeps one source from filling max_total_bytes
 max_bytes_per_ip = 2147483648
+
+# The grant gate: checks App Attest and the signed AppTransaction of a phone
+# and signs a 30-day grant for its device key. Off without this section.
+# Taking it out again is needed before rolling back to a binary without the
+# gate (unknown sections are refused there). The signing key and the HMAC
+# secret are created on first start in data_dir (gate-signing.key,
+# gate-hmac.secret); keep both, losing the secret moves every user to a new
+# bucket.
+# [gate]
+# team_id = "TEAMID1234"
+# bundle_id = "app.example.voice"
+# processor = "media"
+# # what TestFlight / App Review and the store are worth; never a paid class
+# sandbox_class = "beta"
+# production_class = "beta"
+# blocked_buckets = ["apple:0123abcd"]
+# not_before = 1800000000
+# grant_ttl_days = 30
+# # The cloud node's bridge mailbox (32 hex digits, `bridge_mailbox` of its
+# # bridge key): an upload into it needs a grant signed by this gate and the
+# # device key's signature on the put, checked before the body is read.
+# cloud_mailbox = "0123456789abcdef0123456789abcdef"
+# # Limits of that mailbox (a 429 with Retry-After beyond them), all optional:
+# cloud_bucket_max_bytes = 209715200
+# cloud_bucket_max_objects = 20
+# cloud_max_bytes_per_ip = 536870912
+# # new buckets one client address may start per day
+# new_buckets_per_ip_per_day = 5

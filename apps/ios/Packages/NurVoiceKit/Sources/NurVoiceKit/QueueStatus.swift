@@ -70,6 +70,15 @@ public enum BlockKey: String, Sendable, CaseIterable {
     case wrongNode
     case relayUnreachable
     case foregroundOnly
+    /// The cloud is on, but the phone holds no usable approval yet.
+    case cloudNeedsGrant
+    /// The cloud asked the job to wait.
+    case cloudWaiting
+    /// The cloud's daily limit: a `cloudWaiting` that lasts until tomorrow
+    /// (never mapped from the core directly, see `CloudWords.isDailyLimit`).
+    case cloudDailyLimit
+    /// The cloud blocked this allowance.
+    case cloudRefused
 
     public var title: String {
         switch self {
@@ -85,6 +94,10 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .wrongNode: tr("Another PC answers")
         case .relayUnreachable: tr("Relay not reachable")
         case .foregroundOnly: tr("Only with the app open")
+        case .cloudNeedsGrant: tr("Cloud not ready")
+        case .cloudWaiting: tr("Waiting")
+        case .cloudDailyLimit: tr("Limit, runs tomorrow")
+        case .cloudRefused: tr("Cloud blocked")
         }
     }
 
@@ -104,6 +117,10 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .wrongNode: tr("Pair again.")
         case .relayUnreachable: tr("Check the relay in Settings › advanced.")
         case .foregroundOnly: tr("Turn on the bridge or keep the app open.")
+        case .cloudNeedsGrant: tr("Continues as soon as the cloud is set up.")
+        case .cloudWaiting: tr("Continues by itself.")
+        case .cloudDailyLimit: tr("Continues tomorrow.")
+        case .cloudRefused: tr("The cloud is blocked for this iPhone.")
         }
     }
 
@@ -114,7 +131,8 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .waitingForWifi, .cellularLimit, .lowPowerMode: .urgent
         case .relayUnreachable: .relaySettings
         case .foregroundOnly: .bridgeOn
-        case .noNetwork, .nodeBusy, .nodeOffline: nil
+        case .cloudNeedsGrant: .cloudGrant
+        case .noNetwork, .nodeBusy, .nodeOffline, .cloudWaiting, .cloudDailyLimit, .cloudRefused: nil
         }
     }
 
@@ -130,6 +148,8 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .tokenInvalid, .fingerprintMismatch, .wrongNode: "lock.trianglebadge.exclamationmark"
         case .relayUnreachable: "point.3.connected.trianglepath.dotted"
         case .foregroundOnly: "iphone"
+        case .cloudNeedsGrant, .cloudWaiting, .cloudDailyLimit: "cloud"
+        case .cloudRefused: "cloud.bolt"
         }
     }
 
@@ -148,6 +168,8 @@ public enum BlockFix: Sendable, Equatable {
     /// Switch the bridge on (or, where that is not possible, send now
     /// while the app is open).
     case bridgeOn
+    /// Ask the cloud's gate for an approval again.
+    case cloudGrant
 }
 
 /// The words of a queue item's state, as the queue row and "status." show
@@ -155,10 +177,12 @@ public enum BlockFix: Sendable, Equatable {
 /// an item the PC holds and reported a place for. A busy PC is said with
 /// the place; the other reasons replace the stage's words, except the
 /// upload rules for an upload already running (it goes on regardless).
+/// An item at the cloud says "at the cloud" and no place.
 /// An item at the PC on an iroh-only way says just "at the pc": nothing polls
 /// it while the app is closed, so a place may be old.
 public enum QueueWords {
-    public static func word(stage: StageKey, blocked: BlockKey?, position: UInt32?, busy: Bool = false) -> String {
+    public static func word(stage: StageKey, blocked: BlockKey?, position: UInt32?, busy: Bool = false,
+                            atCloud: Bool = false) -> String {
         switch stage {
         case .recorded:
             return blocked?.title.lowercased() ?? tr("ready to send")
@@ -167,6 +191,9 @@ public enum QueueWords {
             return tr("uploading")
         case .waiting where blocked == .foregroundOnly, .transcribing where blocked == .foregroundOnly:
             return tr("at the pc")
+        case .waiting where atCloud && blocked == nil:
+            // the cloud has no queue the phone could read a place from
+            return tr("at the cloud")
         case .waiting:
             if let b = blocked, b != .nodeBusy { return b.title.lowercased() }
             let platz = position.map { $0 == 0 ? tr("next in line") : tr("place %lld", Int($0) + 1) }

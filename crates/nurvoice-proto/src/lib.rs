@@ -12,6 +12,7 @@
 //!   vectors, blob references.
 //! - [`pairing`]: the pairing ticket a QR code carries.
 //! - [`connect`]: NurVoice Connect — push gateway and HTTPS bridge messages.
+//! - [`grant`]: signed cloud grants ("Zusage") and the request that gets one.
 //! - [`base32`]: the codec behind the ticket string.
 //!
 //! JSON is the encoding everywhere (serde); field names are `snake_case`,
@@ -90,6 +91,7 @@ pub mod api;
 pub mod base32;
 pub mod connect;
 pub mod endpoints;
+pub mod grant;
 pub mod pairing;
 pub mod sync;
 pub mod timeline;

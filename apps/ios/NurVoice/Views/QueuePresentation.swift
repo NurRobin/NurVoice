@@ -6,7 +6,7 @@ import SwiftUI
 /// row, "stand."): LED or band, the reason in words, and the one fix.
 struct Weg {
     enum Loesung {
-        case senden, koppeln, neuKoppeln, erneut, eilig, bruecke, relay, abholen, jetzt, rueckgaengig
+        case senden, koppeln, neuKoppeln, erneut, eilig, bruecke, relay, abholen, jetzt, rueckgaengig, zusage
 
         var titel: String {
             switch self {
@@ -20,6 +20,7 @@ struct Weg {
             case .abholen: String(localized: "refresh")
             case .jetzt: String(localized: "try now")
             case .rueckgaengig: String(localized: "undo")
+            case .zusage: String(localized: "try again")
             }
         }
 
@@ -52,9 +53,14 @@ struct Weg {
     /// phone has no network, so nothing can go now. `pcBeschaeftigt`: the
     /// active PC said it is busy.
     init(_ item: QueueItem, brueckeSchaltbar: Bool = false, offline: Bool = false, pcBeschaeftigt: Bool = false) {
-        let block = item.blocked?.key
+        var gesperrt = item.blocked?.key
+        // a wait that lasts into tomorrow is the daily limit
+        if gesperrt == .cloudWaiting, CloudWords.isDailyLimit(detail: item.detail, retryAtMs: item.retryAtMs) {
+            gesperrt = .cloudDailyLimit
+        }
+        let block = gesperrt
         wort = QueueWords.word(stage: item.stage.key, blocked: block, position: item.position,
-                               busy: pcBeschaeftigt)
+                               busy: pcBeschaeftigt, atCloud: item.origin == CloudWords.origin)
         switch item.stage {
         case .recorded:
             led = .gelb
@@ -106,20 +112,27 @@ struct Weg {
                 } else if item.stage != .uploading {
                     loesung = .abholen
                 }
+            case .cloudGrant:
+                led = .gelb
+                loesung = .zusage
             case nil:
                 break
             }
+            if block == .cloudRefused { led = .signal }
         }
+        let cloudWartet = block == .cloudWaiting || block == .cloudDailyLimit
         if loesung == nil, item.stage == .recorded {
             loesung = .senden
         }
-        if item.stage.key.isOpen, let at = item.retryAtMs {
+        // a cloud that asked to wait is no failed try: the word says it
+        if item.stage.key.isOpen, !cloudWartet, let at = item.retryAtMs {
             wiederholung = Date(timeIntervalSince1970: Double(at) / 1000)
             // a try on a backoff: start it now rather than wait
             if block?.needsPairing != true, loesung == nil || loesung == .senden {
                 loesung = .jetzt
             }
         }
+        if block == .cloudDailyLimit, loesung == .senden { loesung = nil }
         if offline || block == .noNetwork, [.senden, .jetzt, .abholen].contains(loesung) {
             loesung = nil
         }
@@ -139,7 +152,7 @@ struct Weg {
     /// The fix as its own menu entry: not when the menu has it anyway, as
     /// "Try again" (retry) or "Urgent".
     static func eigeneLoesung(_ l: Weg.Loesung?) -> Weg.Loesung? {
-        l == .erneut || l == .jetzt || l == .eilig ? nil : l
+        l == .erneut || l == .jetzt || l == .eilig || l == .zusage ? nil : l
     }
 
     /// "Cancel sending" while the audio is still on its way; once the PC
@@ -183,6 +196,7 @@ extension AppModel {
         case .abholen: Task { await refreshJobs() }
         case .jetzt: retry(item)
         case .rueckgaengig: rueckgaengig(item)
+        case .zusage: retryCloudGrant()
         }
     }
 

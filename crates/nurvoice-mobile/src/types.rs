@@ -164,6 +164,14 @@ pub enum BlockReason {
     /// Only iroh works; background transfers need the bridge or the app
     /// in the foreground.
     ForegroundOnly,
+    /// The cloud is on and no node is paired, but the phone holds no usable
+    /// grant: the app has to get one (App Attest, see `cloud_grant_request`).
+    CloudNeedsGrant,
+    /// The cloud asked the job to wait (daily limit or budget used up). Not
+    /// an error: it runs by itself at `retry_at_ms` or after.
+    CloudWaiting,
+    /// The cloud blocked this allowance (403).
+    CloudRefused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -231,6 +239,9 @@ pub struct QueueItem {
     pub updated_ms: u64,
     /// Earliest time for the next attempt.
     pub retry_at_ms: Option<u64>,
+    /// Where the job runs or ran: the paired node's name, or `"cloud"`.
+    /// `None` until the first upload was planned.
+    pub origin: Option<String>,
 }
 
 /// Upload rules set in the app.

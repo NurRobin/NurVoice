@@ -39,7 +39,7 @@ use crate::limit::IpKey;
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const TMP_PREFIX: &str = ".tmp-";
 /// An upload that sends nothing for this long is dropped.
-const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+pub(crate) const UPLOAD_IDLE: Duration = Duration::from_secs(60);
 /// The gateway's X25519 key in the store directory: mailbox owners compute
 /// their access proof against it.
 const KEY_FILE: &str = "gateway.key";
@@ -257,12 +257,12 @@ pub fn valid_mailbox(m: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `{uuid}.upload` or `{uuid}.result`, the UUID lower-case and hyphenated.
+/// `{uuid}.upload`, `{uuid}.result` or `{uuid}.wait`, the UUID lower-case and hyphenated.
 pub fn valid_object(o: &str) -> bool {
     let Some((id, kind)) = o.split_once('.') else {
         return false;
     };
-    if kind != "upload" && kind != "result" {
+    if !matches!(kind, "upload" | "result" | "wait") {
         return false;
     }
     id.len() == 36
@@ -568,7 +568,7 @@ impl Bridge {
             && !valid_object(o)
         {
             return Err(bad(
-                "object must be {uuid}.upload or {uuid}.result",
+                "object must be {uuid}.upload, {uuid}.result or {uuid}.wait",
                 "object",
             ));
         }
@@ -682,6 +682,18 @@ impl Bridge {
         committed?;
         self.wake_waiters(mailbox);
         Ok(StatusCode::CREATED)
+    }
+
+    /// Whether an object is stored under this name.
+    pub fn holds(&self, mailbox: &str, object: &str) -> bool {
+        Self::check_names(mailbox, Some(object)).is_ok() && self.dir.join(mailbox).join(object).exists()
+    }
+
+    /// Runs `f` with whether an object is stored under this name, while no
+    /// upload can land: the answer holds until `f` returns.
+    pub fn while_holding<R>(&self, mailbox: &str, object: &str, f: impl FnOnce(bool) -> R) -> R {
+        let _files = self.files();
+        f(self.holds(mailbox, object))
     }
 
     fn too_large(&self) -> Failure {
@@ -984,6 +996,7 @@ mod tests {
         assert!(!valid_mailbox("../etc"));
         assert!(valid_object("0192f1e4-7a3b-7c00-8000-000000000001.upload"));
         assert!(valid_object("0192f1e4-7a3b-7c00-8000-000000000001.result"));
+        assert!(valid_object("0192f1e4-7a3b-7c00-8000-000000000001.wait"));
         assert!(!valid_object("0192f1e4-7a3b-7c00-8000-000000000001.exe"));
         assert!(!valid_object(
             "../../0192f1e4-7a3b-7c00-8000-00000000.upload"

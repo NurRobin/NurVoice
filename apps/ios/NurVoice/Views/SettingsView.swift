@@ -270,7 +270,7 @@ struct SeitenAbschnitt: View {
 }
 
 /// A switch for the right side of an `EZeile`.
-private struct Schalter: View {
+struct Schalter: View {
     let name: String
     @Binding var an: Bool
 
@@ -366,6 +366,11 @@ private struct GeraeteSeite: View {
             }
             .padding(.top, 14)
 
+            if model.cloudOffered {
+                SeitenAbschnitt("cloud")
+                CloudZeile()
+            }
+
             SeitenAbschnitt(String(localized: "with the pc"))
             MitDemPC()
 
@@ -407,6 +412,25 @@ private struct GeraeteSeite: View {
     private var letzterAbgleich: String? {
         guard let s = model.lastSync else { return nil }
         return String(localized: "last: \(s.receivedOps) received · \(s.sentOps) sent · \(s.blobsUploaded) audio")
+    }
+}
+
+/// The cloud row: the switch and the state in a word. Off means nothing
+/// leaves the own devices. The first time it is turned on is the consent;
+/// the text for it is behind the (i).
+private struct CloudZeile: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let line = model.cloudLine
+        EZeile("cloud", hinweis: line.word(), info: Erklaerung.cloud) {
+            Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
+                                 set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
+                .toggleStyle(.schalter)
+                .fixedSize()
+                .disabled(line.kind == .unavailable)
+                .accessibilityLabel("cloud")
+        }
     }
 }
 
@@ -918,7 +942,10 @@ private struct RueckmeldungSeite: View {
 
     private var infos: String {
         let id = model.core?.deviceId().prefix(8) ?? "–"
-        return "NurVoice \(SettingsView.version) (\(build)) · iOS \(UIDevice.current.systemVersion) · \(id)"
+        // the cloud's bucket tag finds this phone again in the logs; it is
+        // not shown anywhere, only in the text that goes into a report
+        let cloud = model.core?.cloudSupportLabel().map { " · \($0)" } ?? ""
+        return "NurVoice \(SettingsView.version) (\(build)) · iOS \(UIDevice.current.systemVersion) · \(id)\(cloud)"
     }
 
     var body: some View {

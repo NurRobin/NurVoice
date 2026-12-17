@@ -17,6 +17,7 @@
 //! - pairing from the QR code and the way to the node: home network,
 //!   ticket URLs, iroh, through `nurvoice-net` ([`pairing`], [`net`]);
 //! - end-to-end encryption for the NurVoice Connect bridge ([`bridge`]);
+//! - the cloud as a target without pairing: grant, switch, state ([`cloud`]);
 //! - Apple's on-device transcript as a version with model `ios-speech`,
 //!   markers, audio retention ("not on this device" is not a delete) and
 //!   the storage overview.
@@ -26,6 +27,7 @@
 
 pub mod app;
 pub mod bridge;
+pub mod cloud;
 pub mod net;
 pub mod pairing;
 pub mod queue;
@@ -37,6 +39,7 @@ pub mod types;
 pub mod upload;
 
 pub use crate::app::{NurVoiceCore, PREVIEW_MODEL, preview_pairing};
+pub use crate::cloud::*;
 pub use crate::secrets::{SecretError, SecretStore};
 pub use crate::transfer::{AUDIO_FETCH_LIMIT, FetchProgress};
 pub use crate::types::*;

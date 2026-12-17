@@ -151,6 +151,7 @@ pub(crate) struct Queue {
     archive: Option<Arc<dyn ArchiveHook>>,
     notifier: Option<Arc<Notifier>>,
     usage: Arc<AudioUsage>,
+    cloud: Option<Arc<crate::cloud::Cloud>>,
     rt: tokio::runtime::Handle,
 }
 
@@ -172,6 +173,7 @@ impl Entry {
 }
 
 impl Queue {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cfg: &NodeConfig,
         identity: Arc<dyn Identity>,
@@ -179,6 +181,7 @@ impl Queue {
         archive: Option<Arc<dyn ArchiveHook>>,
         notifier: Option<Arc<Notifier>>,
         usage: Arc<AudioUsage>,
+        cloud: Option<Arc<crate::cloud::Cloud>>,
         rt: tokio::runtime::Handle,
     ) -> Self {
         Self {
@@ -195,6 +198,7 @@ impl Queue {
             archive,
             notifier,
             usage,
+            cloud,
             rt,
         }
     }
@@ -290,7 +294,20 @@ impl Queue {
                 .or_else(|| sub.client.as_ref().map(|c| c.id.clone()));
             let meter = sub.client.as_ref().and_then(|c| {
                 let limit = c.limits.max_audio_secs_per_day?;
-                Some(AudioMeter::new(self.usage.clone(), &c.id, limit))
+                let mut m = AudioMeter::new(self.usage.clone(), &c.quota_key(), limit);
+                if c.cloud.is_some() {
+                    m = m.with_cloud();
+                }
+                // free cloud audio also counts against the global budget
+                Some(match (&c.cloud, &self.cloud) {
+                    (Some(t), Some(cloud))
+                        if crate::cloud::Cloud::is_free(t.class)
+                            && cloud.config().free_secs_per_day.is_some() =>
+                    {
+                        m.with_pool(crate::cloud::FREE_POOL_KEY)
+                    }
+                    _ => m,
+                })
             });
             // The day's audio is used up: the job ends as failed at once.
             // Not an HTTP error: the app shows a failed job with its
@@ -414,15 +431,46 @@ impl Queue {
             (false, Some(n)) => Some(n.min(self.foreign_active_jobs)),
         });
         if let (Some(c), Some(share)) = (client, share) {
-            let owner = Owner::Client(c.id.clone());
+            // counted per bucket for a cloud client (any of its devices),
+            // else per client
+            let key = c.quota_key();
             let active = st
                 .jobs
                 .values()
-                .filter(|e| e.owner == owner && !e.job.state.is_final())
+                .filter(|e| {
+                    !e.job.state.is_final()
+                        && e.client.as_ref().is_some_and(|ec| ec.quota_key() == key)
+                })
                 .count();
             if active >= share.max(1) {
                 return Err(busy("too many jobs of this client at once"));
             }
+        }
+        if let Some(c) = client {
+            self.cloud_deferred(c)?;
+        }
+        Ok(())
+    }
+
+    /// A cloud client whose bucket has used up its day, or whose free class
+    /// meets a used-up global budget, does not fail: its job waits (`429`
+    /// with `Retry-After` until the next UTC day; a bridge upload waits in
+    /// its mailbox).
+    fn cloud_deferred(&self, c: &ClientInfo) -> Result<(), ApiError> {
+        let (Some(tag), Some(cloud)) = (&c.cloud, &self.cloud) else {
+            return Ok(());
+        };
+        let now = now_ms();
+        if let Some(limit) = c.limits.max_audio_secs_per_day
+            && self.usage.used_ms(&c.quota_key(), now) >= limit.saturating_mul(1000)
+        {
+            return Err(crate::usage::waits_for_tomorrow("the allowance of this account", crate::cloud::WAIT_DAILY, now));
+        }
+        if crate::cloud::Cloud::is_free(tag.class)
+            && let Some(budget) = cloud.config().free_secs_per_day
+            && self.usage.used_ms(crate::cloud::FREE_POOL_KEY, now) >= budget.saturating_mul(1000)
+        {
+            return Err(crate::usage::waits_for_tomorrow("the free capacity of the cloud", crate::cloud::WAIT_BUDGET, now));
         }
         Ok(())
     }
@@ -571,6 +619,22 @@ impl Queue {
             .get_mut(id)
             .filter(|e| caller.may_access(&e.owner))
             .ok_or_else(job_not_found)?;
+        // A cloud job that met the end of its account's day does not end as
+        // failed: it is forgotten and the caller is told to wait (429 with
+        // `Retry-After`; the bridge leaves the upload in its mailbox).
+        if e.job.state == JobState::Failed
+            && e.client.as_ref().is_some_and(|c| c.cloud.is_some())
+            && let Some(wait) = e
+                .job
+                .error
+                .as_ref()
+                .filter(|er| er.code == ErrorCode::RateLimited && er.retry_after_s.is_some())
+        {
+            let wait = wait.clone();
+            drop(st);
+            self.forget_job(id);
+            return Err(wait);
+        }
         if e.job.state == JobState::Done
             && !e
                 .job

@@ -27,6 +27,7 @@ pub mod backend;
 pub mod bridge;
 pub mod config;
 pub mod error;
+pub mod cloud;
 pub mod format;
 pub mod notify;
 pub mod push;
@@ -46,12 +47,13 @@ pub mod tls;
 
 pub use auth::{
     Caller, ClientInfo, ClientLimits, LocalAccess, Owner, Peer, StaticTokens, TokenStore,
-    authenticate, authenticate_with, restrict_request,
+    RequestLine, authenticate, authenticate_request, authenticate_with, restrict_request,
 };
 pub use backend::{
     ArchiveHook, ArchiveItem, Audio, BackendStatus, BoxFuture, CancelToken, Progress,
     RecordingForgetter, TranscribeJob, Transcriber,
 };
+pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit};
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};

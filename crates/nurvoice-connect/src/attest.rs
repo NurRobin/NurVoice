@@ -48,7 +48,7 @@ pub fn client_data_hash(token_hex: &str, topic: &str) -> [u8; 32] {
     sha256_finish(ctx)
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     digest::digest(&digest::SHA256, data)
         .as_ref()
         .try_into()
@@ -72,19 +72,7 @@ impl AppAttest {
         app_ids: &[String],
         allow_development: bool,
     ) -> anyhow::Result<Self> {
-        use rustls::pki_types::CertificateDer;
-        use rustls::pki_types::pem::PemObject;
-        let roots = CertificateDer::pem_slice_iter(roots_pem)
-            .map(|c| c.map(|c| c.to_vec()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| anyhow::anyhow!("App Attest root: {e}"))?;
-        anyhow::ensure!(!roots.is_empty(), "App Attest root: no certificate");
-        for r in &roots {
-            let (_, cert) =
-                parse_x509_certificate(r).map_err(|e| anyhow::anyhow!("App Attest root: {e}"))?;
-            cert.verify_signature(None)
-                .map_err(|e| anyhow::anyhow!("App Attest root is not self-signed: {e}"))?;
-        }
+        let roots = load_roots(roots_pem, "App Attest root")?;
         Ok(Self {
             roots,
             app_id_hashes: app_ids.iter().map(|a| sha256(a.as_bytes())).collect(),
@@ -95,50 +83,33 @@ impl AppAttest {
     pub fn apple(app_ids: &[String], allow_development: bool) -> anyhow::Result<Self> {
         Self::new(APPLE_ROOT_PEM, app_ids, allow_development)
     }
+}
 
-    fn verify_chain(&self, x5c: &[Vec<u8>], now_s: i64) -> Result<(), String> {
-        let now = ASN1Time::from_timestamp(now_s).map_err(|e| e.to_string())?;
-        let certs = x5c
-            .iter()
-            .map(|der| {
-                parse_x509_certificate(der)
-                    .map(|(_, c)| c)
-                    .map_err(|e| format!("bad certificate: {e}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (i, c) in certs.iter().enumerate() {
-            if !c.validity().is_valid_at(now) {
-                return Err(format!("certificate {i} is not valid now"));
-            }
-            if i > 0 {
-                let is_ca = c
-                    .basic_constraints()
-                    .ok()
-                    .flatten()
-                    .is_some_and(|b| b.value.ca);
-                if !is_ca {
-                    return Err(format!("certificate {i} is not a CA"));
-                }
-            }
-            if let Some(issuer) = certs.get(i + 1) {
-                c.verify_signature(Some(issuer.public_key()))
-                    .map_err(|e| format!("certificate {i} not signed by {}: {e}", i + 1))?;
-            }
-        }
-        let top = certs.last().ok_or("empty x5c")?;
-        for root in &self.roots {
-            let Ok((_, root)) = parse_x509_certificate(root) else {
-                continue;
-            };
-            if root.validity().is_valid_at(now)
-                && top.issuer() == root.subject()
-                && top.verify_signature(Some(root.public_key())).is_ok()
-            {
-                return Ok(());
-            }
-        }
-        Err("chain does not end at the App Attest root".into())
+/// The DER certificates of a PEM bundle, each checked to be self-signed:
+/// a trust anchor that is not one is a configuration mistake.
+pub(crate) fn load_roots(pem: &[u8], what: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let roots = CertificateDer::pem_slice_iter(pem)
+        .map(|c| c.map(|c| c.to_vec()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+    anyhow::ensure!(!roots.is_empty(), "{what}: no certificate");
+    for r in &roots {
+        let (_, cert) = parse_x509_certificate(r).map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+        cert.verify_signature(None)
+            .map_err(|e| anyhow::anyhow!("{what} is not self-signed: {e}"))?;
     }
+    Ok(roots)
+}
+
+/// A key proven by an attestation: its id (SHA-256 of the public key, as
+/// App Attest names keys) and the uncompressed P-256 point to check later
+/// assertions against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttestedKey {
+    pub key_id: [u8; 32],
+    pub public_key: Vec<u8>,
 }
 
 impl AttestationVerifier for AppAttest {
@@ -149,6 +120,20 @@ impl AttestationVerifier for AppAttest {
         topic: &str,
         now_s: i64,
     ) -> Result<(), String> {
+        self.attest(attestation_b64, &client_data_hash(token_hex, topic), now_s)
+            .map(|_| ())
+    }
+}
+
+impl AppAttest {
+    /// Checks an attestation object made over `client_data_hash` and returns
+    /// the key it vouches for.
+    pub fn attest(
+        &self,
+        attestation_b64: &str,
+        client_data_hash: &[u8; 32],
+        now_s: i64,
+    ) -> Result<AttestedKey, String> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(attestation_b64.trim())
             .map_err(|_| "attestation is not base64")?;
@@ -172,12 +157,12 @@ impl AttestationVerifier for AppAttest {
             .and_then(Value::as_bytes)
             .ok_or("authData missing")?;
 
-        self.verify_chain(&x5c, now_s)?;
+        verify_chain(&self.roots, &x5c, now_s)?;
 
         let (_, leaf) = parse_x509_certificate(&x5c[0]).map_err(|e| e.to_string())?;
         let mut ctx = digest::Context::new(&digest::SHA256);
         ctx.update(auth_data);
-        ctx.update(&client_data_hash(token_hex, topic));
+        ctx.update(client_data_hash);
         let nonce = sha256_finish(ctx);
         let ext = leaf
             .iter_extensions()
@@ -209,8 +194,102 @@ impl AttestationVerifier for AppAttest {
         if auth_data.get(55..55 + cred_len) != Some(&key_id[..]) {
             return Err("credential id is not the key id".into());
         }
-        Ok(())
+        Ok(AttestedKey {
+            key_id,
+            public_key: leaf.public_key().subject_public_key.data.to_vec(),
+        })
     }
+
+    /// Checks an assertion over `client_data_hash` against the key's
+    /// `public_key` and returns its counter. The caller must then store the
+    /// counter only if it is greater than the one it has (replay guard);
+    /// `stored_counter` is checked here as well.
+    pub fn assert(
+        &self,
+        assertion_b64: &str,
+        client_data_hash: &[u8; 32],
+        public_key: &[u8],
+        stored_counter: u32,
+    ) -> Result<u32, String> {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(assertion_b64.trim())
+            .map_err(|_| "assertion is not base64")?;
+        let obj: Value =
+            ciborium::de::from_reader(raw.as_slice()).map_err(|_| "assertion is not CBOR")?;
+        let sig = map_get(&obj, "signature")
+            .and_then(Value::as_bytes)
+            .ok_or("signature missing")?;
+        let auth_data = map_get(&obj, "authenticatorData")
+            .and_then(Value::as_bytes)
+            .ok_or("authenticatorData missing")?;
+        // authenticatorData: rpIdHash(32) flags(1) signCount(4)
+        if auth_data.len() < 37 {
+            return Err("authenticatorData too short".into());
+        }
+        if !self.app_id_hashes.iter().any(|h| h[..] == auth_data[..32]) {
+            return Err("app id not allowed".into());
+        }
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        ctx.update(auth_data);
+        ctx.update(client_data_hash);
+        let nonce = sha256_finish(ctx);
+        // ECDSA over the nonce, which the signature scheme hashes once more
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, public_key)
+            .verify(&nonce, sig)
+            .map_err(|_| "assertion signature is not valid")?;
+        let counter = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+        if counter <= stored_counter {
+            return Err("assertion counter did not increase".into());
+        }
+        Ok(counter)
+    }
+}
+
+/// Checks `x5c` (leaf first): every certificate valid at `now_s`, every
+/// one after the leaf a CA, each signed by the next, the last by one of
+/// the DER certificates in `roots`.
+pub(crate) fn verify_chain(roots: &[Vec<u8>], x5c: &[Vec<u8>], now_s: i64) -> Result<(), String> {
+    let now = ASN1Time::from_timestamp(now_s).map_err(|e| e.to_string())?;
+    let certs = x5c
+        .iter()
+        .map(|der| {
+            parse_x509_certificate(der)
+                .map(|(_, c)| c)
+                .map_err(|e| format!("bad certificate: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (i, c) in certs.iter().enumerate() {
+        if !c.validity().is_valid_at(now) {
+            return Err(format!("certificate {i} is not valid now"));
+        }
+        if i > 0 {
+            let is_ca = c
+                .basic_constraints()
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.value.ca);
+            if !is_ca {
+                return Err(format!("certificate {i} is not a CA"));
+            }
+        }
+        if let Some(issuer) = certs.get(i + 1) {
+            c.verify_signature(Some(issuer.public_key()))
+                .map_err(|e| format!("certificate {i} not signed by {}: {e}", i + 1))?;
+        }
+    }
+    let top = certs.last().ok_or("empty x5c")?;
+    for root in roots {
+        let Ok((_, root)) = parse_x509_certificate(root) else {
+            continue;
+        };
+        if root.validity().is_valid_at(now)
+            && top.issuer() == root.subject()
+            && top.verify_signature(Some(root.public_key())).is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err("chain does not end at a trusted root".into())
 }
 
 fn map_get<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
@@ -320,6 +399,12 @@ pub(crate) mod testkit {
 
         /// Base64 attestation object for `token`/`topic`.
         pub fn attest(&self, token_hex: &str, topic: &str, o: &Options) -> String {
+            self.attest_hash(&client_data_hash(token_hex, topic), o).0
+        }
+
+        /// Base64 attestation object over `client_data_hash`, and the key
+        /// that stays on the "device" to make assertions with.
+        pub fn attest_hash(&self, client_data_hash: &[u8; 32], o: &Options) -> (String, DeviceKey) {
             let (int_params, int_key, int_der) = self.intermediate();
             let cred_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let key_id = sha256(cred_key.public_key_raw());
@@ -338,7 +423,7 @@ pub(crate) mod testkit {
 
             let mut ctx = digest::Context::new(&digest::SHA256);
             ctx.update(&auth);
-            ctx.update(&client_data_hash(token_hex, topic));
+            ctx.update(client_data_hash);
             let nonce = sha256_finish(ctx);
             // SEQUENCE { [1] { OCTET STRING nonce } }
             let mut ext = vec![0x30, 36, 0xA1, 34, 0x04, 32];
@@ -380,7 +465,51 @@ pub(crate) mod testkit {
             ]);
             let mut out = Vec::new();
             ciborium::ser::into_writer(&obj, &mut out).unwrap();
+            let device = DeviceKey {
+                pkcs8: cred_key.serialize_der(),
+                key_id,
+                app_id: o.app_id.to_string(),
+            };
+            (base64::engine::general_purpose::STANDARD.encode(out), device)
+        }
+    }
+
+    /// The App Attest key pair that lives in an iPhone's Secure Enclave.
+    pub struct DeviceKey {
+        pkcs8: Vec<u8>,
+        pub key_id: [u8; 32],
+        app_id: String,
+    }
+
+    impl DeviceKey {
+        /// An assertion over `client_data_hash` with `counter`, for the app
+        /// id `rp_app_id`.
+        pub fn assert_for(&self, client_data_hash: &[u8; 32], counter: u32, rp_app_id: &str) -> String {
+            use ring::rand::SystemRandom;
+            use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+            let mut auth = Vec::new();
+            auth.extend_from_slice(&sha256(rp_app_id.as_bytes()));
+            auth.push(0x40);
+            auth.extend_from_slice(&counter.to_be_bytes());
+            let mut ctx = digest::Context::new(&digest::SHA256);
+            ctx.update(&auth);
+            ctx.update(client_data_hash);
+            let nonce = sha256_finish(ctx);
+            let rng = SystemRandom::new();
+            let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.pkcs8, &rng).unwrap();
+            let sig = key.sign(&rng, &nonce).unwrap();
+            let obj = Value::Map(vec![
+                (Value::Text("signature".into()), Value::Bytes(sig.as_ref().to_vec())),
+                (Value::Text("authenticatorData".into()), Value::Bytes(auth)),
+            ]);
+            let mut out = Vec::new();
+            ciborium::ser::into_writer(&obj, &mut out).unwrap();
             base64::engine::general_purpose::STANDARD.encode(out)
+        }
+
+        /// An assertion for the app the key was attested for.
+        pub fn assert(&self, client_data_hash: &[u8; 32], counter: u32) -> String {
+            self.assert_for(client_data_hash, counter, &self.app_id)
         }
     }
 }
@@ -501,6 +630,36 @@ mod tests {
         verifier(&fake, true)
             .verify(&dev, TOKEN, TOPIC, now())
             .unwrap();
+    }
+
+    #[test]
+    fn assertions_check_signature_app_and_counter() {
+        let fake = FakeApple::new();
+        let v = verifier(&fake, false);
+        let cdh = sha256(b"client data");
+        let (att, dev) = fake.attest_hash(&cdh, &Options::default());
+        let key = v.attest(&att, &cdh, now()).unwrap();
+        assert_eq!(key.key_id, dev.key_id);
+        let other = sha256(b"other data");
+        let a = dev.assert(&cdh, 1);
+        assert_eq!(v.assert(&a, &cdh, &key.public_key, 0), Ok(1));
+        // another client data hash, a counter that does not increase, and
+        // another app's rpIdHash are all refused
+        assert!(v.assert(&a, &other, &key.public_key, 0).is_err());
+        assert_eq!(
+            v.assert(&a, &cdh, &key.public_key, 1),
+            Err("assertion counter did not increase".into())
+        );
+        let foreign = dev.assert_for(&cdh, 2, "OTHERTEAM1.app.example.voice");
+        assert_eq!(
+            v.assert(&foreign, &cdh, &key.public_key, 0),
+            Err("app id not allowed".into())
+        );
+        // a different key's signature
+        let (_, thief) = fake.attest_hash(&cdh, &Options::default());
+        let stolen = thief.assert(&cdh, 2);
+        assert!(v.assert(&stolen, &cdh, &key.public_key, 0).is_err());
+        assert!(v.assert("%%%", &cdh, &key.public_key, 0).is_err());
     }
 
     #[test]

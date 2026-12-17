@@ -55,6 +55,9 @@ pub fn block_str(b: BlockReason) -> &'static str {
         BlockReason::WrongNode => "wrong_node",
         BlockReason::RelayUnreachable => "relay_unreachable",
         BlockReason::ForegroundOnly => "foreground_only",
+        BlockReason::CloudNeedsGrant => "cloud_needs_grant",
+        BlockReason::CloudWaiting => "cloud_waiting",
+        BlockReason::CloudRefused => "cloud_refused",
     }
 }
 
@@ -72,6 +75,9 @@ pub fn parse_block(s: &str) -> Option<BlockReason> {
         "wrong_node" => BlockReason::WrongNode,
         "relay_unreachable" => BlockReason::RelayUnreachable,
         "foreground_only" => BlockReason::ForegroundOnly,
+        "cloud_needs_grant" => BlockReason::CloudNeedsGrant,
+        "cloud_waiting" => BlockReason::CloudWaiting,
+        "cloud_refused" => BlockReason::CloudRefused,
         _ => return None,
     })
 }
@@ -114,6 +120,8 @@ pub fn needs_user(b: BlockReason) -> bool {
             | BlockReason::TokenInvalid
             | BlockReason::FingerprintMismatch
             | BlockReason::WrongNode
+            | BlockReason::CloudNeedsGrant
+            | BlockReason::CloudRefused
     )
 }
 
@@ -139,6 +147,7 @@ pub fn blob_probe(size: u64) -> QueueItem {
         created_ms: 0,
         updated_ms: 0,
         retry_at_ms: None,
+        origin: None,
     }
 }
 
@@ -253,6 +262,7 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             retry_at_ms: None,
+            origin: None,
         }
     }
 

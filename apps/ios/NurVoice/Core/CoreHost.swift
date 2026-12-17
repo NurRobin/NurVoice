@@ -47,7 +47,11 @@ enum CoreHost {
     /// `secrets`: the keychain in the app (`KeychainSecretStore`).
     static func open(dataDir: URL, settings: AppSettings, secrets: SecretStore) throws -> NurVoiceCore {
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        return try NurVoiceCore.openWithSecrets(config: config(dataDir: dataDir, settings: settings), secrets: secrets)
+        let core = try NurVoiceCore.openWithSecrets(config: config(dataDir: dataDir, settings: settings), secrets: secrets)
+        // who the cloud is comes from the build; without values there is none.
+        // A key the core refuses leaves the cloud unset rather than the app unopened.
+        try? core.setCloudTarget(target: CloudConfig.target)
+        return core
     }
 
     /// The directories the app must reach while the phone is locked (the
@@ -66,12 +70,39 @@ enum CoreHost {
     }
 
     /// Keeps the core's directory (database, pairings, audio, settings)
-    /// out of iCloud and computer backups; the device tokens and the iroh
-    /// key are in the keychain, which never goes to another phone. A
-    /// restored copy on another phone would carry this phone's device id,
-    /// and its op sequence numbers would collide with ones the swarm
-    /// already has. After a restore the phone is paired anew and gets the
-    /// archive back by sync.
+    /// out of iCloud and computer backups unless the user turned the backup
+    /// on; the device tokens and the iroh key are in the keychain, which
+    /// never goes to another phone. A restored copy on another phone would
+    /// carry this phone's device id, and its op sequence numbers would
+    /// collide with ones the swarm already has: so a restore takes a new
+    /// device id (`assignNewDeviceID`).
+    ///
+    /// On: only the text database (`BackupPolicy`) is in the backup; audio,
+    /// staging files and everything else stay out. The mark is per file, so
+    /// the app applies this again whenever files may have been replaced (a
+    /// start, a return to the foreground, a change of the setting).
+    static func applyBackupPolicy(_ dir: URL, databaseInBackup: Bool) {
+        #if os(iOS)
+        func mark(_ url: URL, excluded: Bool) {
+            var u = url
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = excluded
+            try? u.setResourceValues(values)
+        }
+        guard databaseInBackup else {
+            mark(dir, excluded: true)
+            return
+        }
+        mark(dir, excluded: false)
+        let items = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        for item in items {
+            mark(item, excluded: !BackupPolicy.isDatabaseFile(item.lastPathComponent))
+        }
+        #endif
+    }
+
+    /// Keeps a folder (the group container's recordings, inbox, state) out
+    /// of every backup.
     static func excludeFromBackup(_ dir: URL) {
         #if os(iOS)
         var url = dir
@@ -79,6 +110,14 @@ enum CoreHost {
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
         #endif
+    }
+
+    /// The call after a restore: this archive is a copy that another phone
+    /// may still be extending under the same device id, so it must stamp
+    /// with a new one. `true` once it did (the caller then sets the keychain
+    /// marker); `false` if the core could not, and the next start asks again.
+    static func assignNewDeviceID(_ core: NurVoiceCore) -> Bool {
+        (try? core.rotateDeviceId()) != nil
     }
 
     /// Whether a settings change needs a new core (the rest is set live).

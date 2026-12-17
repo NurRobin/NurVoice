@@ -968,6 +968,14 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func restoreRecording(recording: String) throws 
     
     /**
+     * Takes a new replica id for a database the app knows to be restored
+     * from a backup or copied from another device. Ops made under the old id
+     * stay valid; the old id is compared with the nodes' copies on the
+     * next syncs. Answers the new id.
+     */
+    func rotateDeviceId() throws  -> String
+    
+    /**
      * The way that worked last, if any. For iroh with what iroh says now:
      * straight between the devices, or through a relay.
      */
@@ -1051,6 +1059,65 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * Per device the newest op this phone has (for a sync details view).
      */
     func versionVector() throws  -> [String: UInt64]
+    
+    func cloudEnabled()  -> Bool
+    
+    /**
+     * Forgets the stored grant and the last refusal (the switch stays).
+     */
+    func cloudForgetGrant() throws 
+    
+    /**
+     * Takes the gate's answer to [`Self::cloud_grant_request`]: a 2xx
+     * carries the grant, which is checked against the pinned gate key and
+     * this device's key and stored in the secret store; any other answer
+     * is noted as the refusal [`Self::cloud_state`] reports. Returns the
+     * state after. An answer that says 2xx but holds no usable grant is an
+     * error.
+     */
+    func cloudGrantAnswer(status: UInt16, body: Data, retryAfterS: UInt64?) throws  -> CloudState
+    
+    /**
+     * The bytes App Attest signs for a grant request: pass SHA-256 of them
+     * as `clientDataHash` to `attestKey` or `generateAssertion`.
+     * `device_verification_id` is `AppStore.deviceVerificationID` (a UUID
+     * string), `app_transaction_jws` the `jwsRepresentation` of
+     * `AppTransaction.shared`, `timestamp` Unix seconds now. Use the same
+     * three values in [`Self::cloud_grant_request`].
+     */
+    func cloudGrantClientData(deviceVerificationId: String, appTransactionJws: String, timestamp: Int64) throws  -> Data
+    
+    /**
+     * The `POST` to the gate that asks for a grant. The app runs it and
+     * hands the answer to [`Self::cloud_grant_answer`].
+     */
+    func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64) throws  -> CloudHttpRequest
+    
+    /**
+     * Where the cloud stands now.
+     */
+    func cloudState() throws  -> CloudState
+    
+    /**
+     * The short bucket tag for an error report or an anonymous log
+     * (`apple:1a2b3c4d`): finds a user again, proves nothing. `None`
+     * without a stored grant from the pinned gate. Never for display.
+     */
+    func cloudSupportLabel()  -> String?
+    
+    func cloudTarget()  -> CloudTarget?
+    
+    /**
+     * The cloud switch. Off by default; the app turns it on with the first
+     * tap on "cloud" (that tap is the consent). Off: nothing new goes to
+     * the cloud; jobs it already holds still deliver their results.
+     */
+    func setCloudEnabled(enabled: Bool) throws 
+    
+    /**
+     * Sets who the cloud is (or `None`). See [`CloudTarget`].
+     */
+    func setCloudTarget(target: CloudTarget?) throws 
     
     func previewStation(recording: String, step: PreviewStep) 
     
@@ -1555,6 +1622,21 @@ open func restoreRecording(recording: String)throws   {try rustCallWithError(Ffi
 }
     
     /**
+     * Takes a new replica id for a database the app knows to be restored
+     * from a backup or copied from another device. Ops made under the old id
+     * stay valid; the old id is compared with the nodes' copies on the
+     * next syncs. Answers the new id.
+     */
+open func rotateDeviceId()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_rotate_device_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * The way that worked last, if any. For iroh with what iroh says now:
      * straight between the devices, or through a relay.
      */
@@ -1816,6 +1898,145 @@ open func versionVector()throws  -> [String: UInt64]  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+open func cloudEnabled() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_enabled(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Forgets the stored grant and the last refusal (the switch stays).
+     */
+open func cloudForgetGrant()throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_forget_grant(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Takes the gate's answer to [`Self::cloud_grant_request`]: a 2xx
+     * carries the grant, which is checked against the pinned gate key and
+     * this device's key and stored in the secret store; any other answer
+     * is noted as the refusal [`Self::cloud_state`] reports. Returns the
+     * state after. An answer that says 2xx but holds no usable grant is an
+     * error.
+     */
+open func cloudGrantAnswer(status: UInt16, body: Data, retryAfterS: UInt64?)throws  -> CloudState  {
+    return try  FfiConverterTypeCloudState_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_grant_answer(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt16.lower(status),
+        FfiConverterData.lower(body),
+        FfiConverterOptionUInt64.lower(retryAfterS),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The bytes App Attest signs for a grant request: pass SHA-256 of them
+     * as `clientDataHash` to `attestKey` or `generateAssertion`.
+     * `device_verification_id` is `AppStore.deviceVerificationID` (a UUID
+     * string), `app_transaction_jws` the `jwsRepresentation` of
+     * `AppTransaction.shared`, `timestamp` Unix seconds now. Use the same
+     * three values in [`Self::cloud_grant_request`].
+     */
+open func cloudGrantClientData(deviceVerificationId: String, appTransactionJws: String, timestamp: Int64)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_grant_client_data(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(deviceVerificationId),
+        FfiConverterString.lower(appTransactionJws),
+        FfiConverterInt64.lower(timestamp),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The `POST` to the gate that asks for a grant. The app runs it and
+     * hands the answer to [`Self::cloud_grant_answer`].
+     */
+open func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64)throws  -> CloudHttpRequest  {
+    return try  FfiConverterTypeCloudHttpRequest_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_grant_request(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(keyId),
+        FfiConverterTypeAppAttestProof_lower(proof),
+        FfiConverterString.lower(appTransactionJws),
+        FfiConverterString.lower(deviceVerificationId),
+        FfiConverterInt64.lower(timestamp),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Where the cloud stands now.
+     */
+open func cloudState()throws  -> CloudState  {
+    return try  FfiConverterTypeCloudState_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_state(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The short bucket tag for an error report or an anonymous log
+     * (`apple:1a2b3c4d`): finds a user again, proves nothing. `None`
+     * without a stored grant from the pinned gate. Never for display.
+     */
+open func cloudSupportLabel() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_support_label(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func cloudTarget() -> CloudTarget?  {
+    return try!  FfiConverterOptionTypeCloudTarget.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_target(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The cloud switch. Off by default; the app turns it on with the first
+     * tap on "cloud" (that tap is the consent). Off: nothing new goes to
+     * the cloud; jobs it already holds still deliver their results.
+     */
+open func setCloudEnabled(enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_cloud_enabled(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Sets who the cloud is (or `None`). See [`CloudTarget`].
+     */
+open func setCloudTarget(target: CloudTarget?)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_cloud_target(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeCloudTarget.lower(target),uniffiCallStatus
+    )
+}
 }
     
 open func previewStation(recording: String, step: PreviewStep)  {try! rustCall() {
@@ -2518,6 +2739,150 @@ public func FfiConverterTypeAudioAdded_lift(_ buf: RustBuffer) throws -> AudioAd
 #endif
 public func FfiConverterTypeAudioAdded_lower(_ value: AudioAdded) -> RustBuffer {
     return FfiConverterTypeAudioAdded.lower(value)
+}
+
+
+/**
+ * A request the app runs itself and answers to
+ * [`NurVoiceCore::cloud_grant_answer`].
+ */
+public struct CloudHttpRequest: Equatable, Hashable {
+    public var method: String
+    public var url: String
+    public var headers: [HttpHeader]
+    public var body: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(method: String, url: String, headers: [HttpHeader], body: Data) {
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.body = body
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CloudHttpRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCloudHttpRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudHttpRequest {
+        return
+            try CloudHttpRequest(
+                method: FfiConverterString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                headers: FfiConverterSequenceTypeHttpHeader.read(from: &buf), 
+                body: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CloudHttpRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.method, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterSequenceTypeHttpHeader.write(value.headers, into: &buf)
+        FfiConverterData.write(value.body, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudHttpRequest_lift(_ buf: RustBuffer) throws -> CloudHttpRequest {
+    return try FfiConverterTypeCloudHttpRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudHttpRequest_lower(_ value: CloudHttpRequest) -> RustBuffer {
+    return FfiConverterTypeCloudHttpRequest.lower(value)
+}
+
+
+/**
+ * Who the cloud is. The mailbox is derived from `bridge_key`
+ * ([`bridge_mailbox`]); Connect's base URL is the core's `connect_url`.
+ *
+ * P1: Swift sets this from fixed app configuration. A later step takes it
+ * from a signed cloud address (Connect serves it, an offline root key the
+ * app knows signs it), so a taken-over Connect cannot point audio at
+ * another machine: that replaces the caller of
+ * [`NurVoiceCore::set_cloud_target`], nothing else.
+ */
+public struct CloudTarget: Equatable, Hashable {
+    /**
+     * The cloud node's bridge X25519 public key, 64 hex.
+     */
+    public var bridgeKey: String
+    /**
+     * The gate's pinned Ed25519 public key, 64 hex: grants signed by any
+     * other key are refused.
+     */
+    public var gateKey: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The cloud node's bridge X25519 public key, 64 hex.
+         */bridgeKey: String, 
+        /**
+         * The gate's pinned Ed25519 public key, 64 hex: grants signed by any
+         * other key are refused.
+         */gateKey: String) {
+        self.bridgeKey = bridgeKey
+        self.gateKey = gateKey
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CloudTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCloudTarget: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudTarget {
+        return
+            try CloudTarget(
+                bridgeKey: FfiConverterString.read(from: &buf), 
+                gateKey: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CloudTarget, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.bridgeKey, into: &buf)
+        FfiConverterString.write(value.gateKey, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudTarget_lift(_ buf: RustBuffer) throws -> CloudTarget {
+    return try FfiConverterTypeCloudTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudTarget_lower(_ value: CloudTarget) -> RustBuffer {
+    return FfiConverterTypeCloudTarget.lower(value)
 }
 
 
@@ -3560,6 +3925,11 @@ public struct QueueItem: Equatable, Hashable {
      * Earliest time for the next attempt.
      */
     public var retryAtMs: UInt64?
+    /**
+     * Where the job runs or ran: the paired node's name, or `"cloud"`.
+     * `None` until the first upload was planned.
+     */
+    public var origin: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -3575,7 +3945,11 @@ public struct QueueItem: Equatable, Hashable {
          */progress: Float?, attempts: UInt32, via: Via?, nodeConfirmed: Bool, failureOrigin: FailureOrigin?, createdMs: UInt64, updatedMs: UInt64, 
         /**
          * Earliest time for the next attempt.
-         */retryAtMs: UInt64?) {
+         */retryAtMs: UInt64?, 
+        /**
+         * Where the job runs or ran: the paired node's name, or `"cloud"`.
+         * `None` until the first upload was planned.
+         */origin: String?) {
         self.id = id
         self.job = job
         self.recording = recording
@@ -3595,6 +3969,7 @@ public struct QueueItem: Equatable, Hashable {
         self.createdMs = createdMs
         self.updatedMs = updatedMs
         self.retryAtMs = retryAtMs
+        self.origin = origin
     }
 
     
@@ -3631,7 +4006,8 @@ public struct FfiConverterTypeQueueItem: FfiConverterRustBuffer {
                 failureOrigin: FfiConverterOptionTypeFailureOrigin.read(from: &buf), 
                 createdMs: FfiConverterUInt64.read(from: &buf), 
                 updatedMs: FfiConverterUInt64.read(from: &buf), 
-                retryAtMs: FfiConverterOptionUInt64.read(from: &buf)
+                retryAtMs: FfiConverterOptionUInt64.read(from: &buf), 
+                origin: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -3655,6 +4031,7 @@ public struct FfiConverterTypeQueueItem: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.createdMs, into: &buf)
         FfiConverterUInt64.write(value.updatedMs, into: &buf)
         FfiConverterOptionUInt64.write(value.retryAtMs, into: &buf)
+        FfiConverterOptionString.write(value.origin, into: &buf)
     }
 }
 
@@ -5129,6 +5506,87 @@ public func FfiConverterTypeUploadRules_lower(_ value: UploadRules) -> RustBuffe
 
 
 /**
+ * The App Attest object for the grant request.
+ */
+
+public enum AppAttestProof: Equatable, Hashable {
+    
+    /**
+     * `attestKey`: the first time this key is seen by the gate.
+     */
+    case attestation(data: Data
+    )
+    /**
+     * `generateAssertion`: every time after.
+     */
+    case assertion(data: Data
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AppAttestProof: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAppAttestProof: FfiConverterRustBuffer {
+    typealias SwiftType = AppAttestProof
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AppAttestProof {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .attestation(data: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 2: return .assertion(data: try FfiConverterData.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AppAttestProof, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .attestation(data):
+            writeInt(&buf, Int32(1))
+            FfiConverterData.write(data, into: &buf)
+            
+        
+        case let .assertion(data):
+            writeInt(&buf, Int32(2))
+            FfiConverterData.write(data, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAppAttestProof_lift(_ buf: RustBuffer) throws -> AppAttestProof {
+    return try FfiConverterTypeAppAttestProof.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAppAttestProof_lower(_ value: AppAttestProof) -> RustBuffer {
+    return FfiConverterTypeAppAttestProof.lower(value)
+}
+
+
+
+/**
  * Why the queue cannot go on right now; shown next to the item.
  */
 
@@ -5180,6 +5638,20 @@ public enum BlockReason: Equatable, Hashable {
      * in the foreground.
      */
     case foregroundOnly
+    /**
+     * The cloud is on and no node is paired, but the phone holds no usable
+     * grant: the app has to get one (App Attest, see `cloud_grant_request`).
+     */
+    case cloudNeedsGrant
+    /**
+     * The cloud asked the job to wait (daily limit or budget used up). Not
+     * an error: it runs by itself at `retry_at_ms` or after.
+     */
+    case cloudWaiting
+    /**
+     * The cloud blocked this allowance (403).
+     */
+    case cloudRefused
 
 
 
@@ -5224,6 +5696,12 @@ public struct FfiConverterTypeBlockReason: FfiConverterRustBuffer {
         case 11: return .relayUnreachable
         
         case 12: return .foregroundOnly
+        
+        case 13: return .cloudNeedsGrant
+        
+        case 14: return .cloudWaiting
+        
+        case 15: return .cloudRefused
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -5280,6 +5758,18 @@ public struct FfiConverterTypeBlockReason: FfiConverterRustBuffer {
         case .foregroundOnly:
             writeInt(&buf, Int32(12))
         
+        
+        case .cloudNeedsGrant:
+            writeInt(&buf, Int32(13))
+        
+        
+        case .cloudWaiting:
+            writeInt(&buf, Int32(14))
+        
+        
+        case .cloudRefused:
+            writeInt(&buf, Int32(15))
+        
         }
     }
 }
@@ -5297,6 +5787,231 @@ public func FfiConverterTypeBlockReason_lift(_ buf: RustBuffer) throws -> BlockR
 #endif
 public func FfiConverterTypeBlockReason_lower(_ value: BlockReason) -> RustBuffer {
     return FfiConverterTypeBlockReason.lower(value)
+}
+
+
+
+/**
+ * What the gate or the cloud refused, as the app acts on it.
+ */
+
+public enum CloudRefusal: Equatable, Hashable {
+    
+    /**
+     * 401: attest again (a new App Attest key if the gate does not know
+     * the old one), then ask for a new grant.
+     */
+    case reattest
+    /**
+     * 403: this allowance is blocked.
+     */
+    case blocked
+    /**
+     * 429: not now; `retry_at_ms` says when.
+     */
+    case later
+    /**
+     * Anything else (5xx, 400 ...); `retry_at_ms` says when to try again.
+     */
+    case other
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CloudRefusal: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCloudRefusal: FfiConverterRustBuffer {
+    typealias SwiftType = CloudRefusal
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudRefusal {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .reattest
+        
+        case 2: return .blocked
+        
+        case 3: return .later
+        
+        case 4: return .other
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CloudRefusal, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .reattest:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .blocked:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .later:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .other:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudRefusal_lift(_ buf: RustBuffer) throws -> CloudRefusal {
+    return try FfiConverterTypeCloudRefusal.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudRefusal_lower(_ value: CloudRefusal) -> RustBuffer {
+    return FfiConverterTypeCloudRefusal.lower(value)
+}
+
+
+
+/**
+ * Where the cloud stands for this phone.
+ */
+
+public enum CloudState: Equatable, Hashable {
+    
+    /**
+     * The switch is off: nothing goes to the cloud.
+     */
+    case off
+    /**
+     * The switch is on, but the target or Connect's URL is not set.
+     */
+    case notConfigured
+    /**
+     * On, and no usable grant (none yet, or it ended): get one.
+     */
+    case noGrant
+    /**
+     * A grant until `expires_at` (Unix seconds); `class` is `beta`,
+     * `review`, `trial`, `subscription` or `pack`.
+     */
+    case valid(expiresAt: Int64, `class`: String
+    )
+    /**
+     * Valid, but ends in less than five days: renew in this run.
+     */
+    case expiresSoon(expiresAt: Int64, `class`: String
+    )
+    /**
+     * The gate or the cloud refused. `status` is the HTTP code.
+     */
+    case refused(reason: CloudRefusal, status: UInt16, retryAtMs: UInt64?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CloudState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCloudState: FfiConverterRustBuffer {
+    typealias SwiftType = CloudState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CloudState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .off
+        
+        case 2: return .notConfigured
+        
+        case 3: return .noGrant
+        
+        case 4: return .valid(expiresAt: try FfiConverterInt64.read(from: &buf), class: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 5: return .expiresSoon(expiresAt: try FfiConverterInt64.read(from: &buf), class: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 6: return .refused(reason: try FfiConverterTypeCloudRefusal.read(from: &buf), status: try FfiConverterUInt16.read(from: &buf), retryAtMs: try FfiConverterOptionUInt64.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CloudState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .off:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notConfigured:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .noGrant:
+            writeInt(&buf, Int32(3))
+        
+        
+        case let .valid(expiresAt,`class`):
+            writeInt(&buf, Int32(4))
+            FfiConverterInt64.write(expiresAt, into: &buf)
+            FfiConverterString.write(`class`, into: &buf)
+            
+        
+        case let .expiresSoon(expiresAt,`class`):
+            writeInt(&buf, Int32(5))
+            FfiConverterInt64.write(expiresAt, into: &buf)
+            FfiConverterString.write(`class`, into: &buf)
+            
+        
+        case let .refused(reason,status,retryAtMs):
+            writeInt(&buf, Int32(6))
+            FfiConverterTypeCloudRefusal.write(reason, into: &buf)
+            FfiConverterUInt16.write(status, into: &buf)
+            FfiConverterOptionUInt64.write(retryAtMs, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudState_lift(_ buf: RustBuffer) throws -> CloudState {
+    return try FfiConverterTypeCloudState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCloudState_lower(_ value: CloudState) -> RustBuffer {
+    return FfiConverterTypeCloudState.lower(value)
 }
 
 
@@ -6700,6 +7415,30 @@ fileprivate struct FfiConverterOptionTypeFetchProgress: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCloudTarget: FfiConverterRustBuffer {
+    typealias SwiftType = CloudTarget?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCloudTarget.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCloudTarget.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeNotice: FfiConverterRustBuffer {
     typealias SwiftType = Notice?
 
@@ -7631,6 +8370,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_restore_recording() != 21241) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_rotate_device_id() != 28586) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_route() != 12005) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7689,6 +8431,36 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_version_vector() != 22911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_enabled() != 28757) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_forget_grant() != 58985) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_answer() != 21349) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_client_data() != 2944) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_request() != 47979) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_state() != 47686) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_support_label() != 17429) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_target() != 16436) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_cloud_enabled() != 38017) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_cloud_target() != 48307) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_preview_station() != 42041) {

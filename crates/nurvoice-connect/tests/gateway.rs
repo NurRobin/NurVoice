@@ -693,6 +693,65 @@ async fn push_can_be_switched_off() {
     assert_eq!(r.status(), 404);
 }
 
+#[tokio::test]
+async fn the_gate_is_off_without_its_section() {
+    let s = start("").await;
+    assert_eq!(s.post("/connect/v1/grant", json!({})).await.status(), 404);
+    let r = s.client.get(format!("{}/connect/v1/grant/key", s.base)).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let h: Value = s.client.get(format!("{}/health", s.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(h["gate"], false);
+}
+
+#[tokio::test]
+async fn the_gate_publishes_its_key_and_refuses_bad_requests() {
+    let s = start(
+        "[gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"\nnot_before = 1700000000",
+    )
+    .await;
+    let get = || s.client.get(format!("{}/connect/v1/grant/key", s.base)).send();
+    let key: nurvoice_proto::grant::GateKey = get().await.unwrap().json().await.unwrap();
+    assert_eq!(key.v, 1);
+    assert_eq!(key.key.len(), 64);
+    assert_eq!(key.not_before, Some(1_700_000_000));
+    let again: nurvoice_proto::grant::GateKey = get().await.unwrap().json().await.unwrap();
+    assert_eq!(key, again);
+    assert!(nurvoice_proto::pairing::parse_hex32(&key.key).is_some());
+
+    let r = s
+        .client
+        .post(format!("{}/connect/v1/grant", s.base))
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    // well-formed, but nothing proves anything: refused as unproven, in
+    // the shared error body
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let r = s
+        .post(
+            "/connect/v1/grant",
+            json!({
+                "key_id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "attestation": "AAAA",
+                "app_transaction": "a.b.c",
+                "device_key": token(1),
+                "timestamp": now,
+                "device_verification_id": "0a1b2c3d-0000-4000-8000-00000000aaaa",
+            }),
+        )
+        .await;
+    assert_eq!(r.status(), 401);
+    let body: ErrorBody = r.json().await.unwrap();
+    assert_eq!(body.error.code, ErrorCode::InvalidToken);
+    let h: Value = s.client.get(format!("{}/health", s.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(h["gate"], true);
+}
+
 mod bridge_owner {
     use super::*;
     use nurvoice_bridge::{KeyPair, mailbox_access};

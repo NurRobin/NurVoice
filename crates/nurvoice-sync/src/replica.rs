@@ -801,6 +801,30 @@ impl<S: Store> Replica<S> {
         })
     }
 
+    /// Takes a new device id on purpose, for a database known to be a
+    /// restored or copied one (the caller saw that from outside), instead of
+    /// waiting for a peer to show it. The old id is retired like in the
+    /// reactive case: its ops stay valid and are compared with the peers'
+    /// copies as they come. While such a comparison from an earlier rotation
+    /// is still running, the replica already stamps with a fresh id and
+    /// nothing changes. Answers the id the replica stamps with from now on.
+    pub fn rotate_device(&mut self) -> Result<DeviceId, S::Error> {
+        if self.retired.is_some() {
+            return Ok(self.device());
+        }
+        let me = self.device();
+        let mine = self.store.version_vector()?.get(&me);
+        self.atomically(|r| {
+            r.clock.device = DeviceId::new();
+            r.retired = (mine > 0).then_some(Retired {
+                origin: me,
+                upto: mine,
+                checked: 0,
+            });
+            Ok(r.clock.device)
+        })
+    }
+
     /// Compares incoming ops of the retired origin with the ones this
     /// replica made under it. At the first that differs, the log of that
     /// origin is cut there and what this replica made from there on is

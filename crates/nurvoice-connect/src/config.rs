@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use nurvoice_proto::grant::GrantClass;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -26,6 +27,10 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub push: PushConfig,
     pub attest: AttestConfig,
+    /// The grant gate. Absent: the endpoint is off (404). Written into a
+    /// configuration, the section makes an older binary refuse to start
+    /// (unknown fields are denied), so take it out before a rollback.
+    pub gate: Option<GateConfig>,
     pub relay: RelayConfig,
     pub bridge: BridgeConfig,
 }
@@ -40,6 +45,7 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             push: PushConfig::default(),
             attest: AttestConfig::default(),
+            gate: None,
             relay: RelayConfig::default(),
             bridge: BridgeConfig::default(),
         }
@@ -80,6 +86,9 @@ impl Config {
                 "attest.app_ids must list TEAMID.bundle.id when attest.mode is not \"off\""
             );
         }
+        if let Some(g) = &self.gate {
+            g.validate(&self.attest)?;
+        }
         for id in &self.relay.endpoints {
             anyhow::ensure!(
                 nurvoice_proto::pairing::parse_hex32(id).is_some(),
@@ -96,6 +105,18 @@ impl Config {
         Ok(())
     }
 
+    /// Settings that start fine but leave something unprotected; logged at
+    /// startup.
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let mut w = Vec::new();
+        if self.gate.as_ref().is_some_and(|g| g.cloud_mailbox.is_none()) {
+            w.push(
+                "[gate] is set without gate.cloud_mailbox: uploads to the cloud node need no grant and the gate's limits do not apply to them",
+            );
+        }
+        w
+    }
+
     /// The proxies whose `X-Forwarded-For` counts; empty when it never does.
     pub fn forwarded_for_from(&self) -> Vec<IpCidr> {
         if self.trust_forwarded_for {
@@ -103,6 +124,19 @@ impl Config {
         } else {
             Vec::new()
         }
+    }
+
+    /// The gate's signing key file: configured, else in the data directory.
+    pub fn gate_key_path(&self, g: &GateConfig) -> PathBuf {
+        g.signing_key_path
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("gate-signing.key"))
+    }
+
+    pub fn gate_secret_path(&self, g: &GateConfig) -> PathBuf {
+        g.hmac_secret_path
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("gate-hmac.secret"))
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -282,6 +316,152 @@ impl Default for AttestConfig {
     }
 }
 
+/// The gate (`POST /connect/v1/grant`): checks App Attest and the signed
+/// AppTransaction and signs grants. Every field has a default; the section
+/// itself switches the gate on.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateConfig {
+    /// Ed25519 signing key (32 raw bytes), created on first start.
+    /// Default: `<data_dir>/gate-signing.key`.
+    pub signing_key_path: Option<PathBuf>,
+    /// Secret (32 raw bytes, created on first start) of the HMAC that turns
+    /// an anchor value into a bucket. Losing it moves every user into a new
+    /// bucket. Default: `<data_dir>/gate-hmac.secret`.
+    pub hmac_secret_path: Option<PathBuf>,
+    /// What a Sandbox or Xcode AppTransaction (TestFlight, App Review) is
+    /// worth. Never `subscription` or `pack`: a sandbox purchase is free.
+    pub sandbox_class: GrantClass,
+    /// What a Production AppTransaction is worth. Without purchase checking
+    /// (not built yet) never `subscription` or `pack` either.
+    pub production_class: GrantClass,
+    /// The app's bundle id; with `team_id` it is the App Attest app id.
+    /// Unset: taken from the first `attest.app_ids` entry.
+    pub bundle_id: Option<String>,
+    pub team_id: Option<String>,
+    /// Who computes the grant's work, written into every grant.
+    pub processor: String,
+    /// Buckets that get no grant: `anchor:bucket` in full or as the label
+    /// the logs show (`anchor:` and at least the first 8 characters).
+    pub blocked_buckets: Vec<String>,
+    /// Emergency cut-off (Unix seconds) for nodes to apply; the gate only
+    /// publishes it with its key.
+    pub not_before: Option<i64>,
+    pub grant_ttl_days: u32,
+    /// Requests per client address and hour (on top of `limits`).
+    pub per_ip_per_hour: u32,
+    /// The bridge mailbox of the cloud node (the 32 hex digits of
+    /// `bridge_mailbox` of its bridge key). Connect takes an upload into
+    /// it only with a grant this gate signed, checked before the first
+    /// byte of the body is read. Unset: the mailbox is open like any other
+    /// (senders only know the public key).
+    pub cloud_mailbox: Option<String>,
+    /// What one bucket may hold in the cloud mailbox at once: bytes and
+    /// objects (uploads the node has not taken yet). More is a 429.
+    pub cloud_bucket_max_bytes: u64,
+    pub cloud_bucket_max_objects: u32,
+    /// What one client address may upload into the cloud mailbox within the
+    /// bridge TTL; smaller than `bridge.max_bytes_per_ip`, which counts too.
+    pub cloud_max_bytes_per_ip: u64,
+    /// Buckets one client address may start (first attestation) per 24 h;
+    /// more is a 429.
+    pub new_buckets_per_ip_per_day: u32,
+}
+
+impl Default for GateConfig {
+    fn default() -> Self {
+        Self {
+            signing_key_path: None,
+            hmac_secret_path: None,
+            sandbox_class: GrantClass::Beta,
+            production_class: GrantClass::Beta,
+            bundle_id: None,
+            team_id: None,
+            processor: "media".into(),
+            blocked_buckets: Vec::new(),
+            not_before: None,
+            grant_ttl_days: 30,
+            per_ip_per_hour: 30,
+            cloud_mailbox: None,
+            cloud_bucket_max_bytes: 200 * 1024 * 1024,
+            cloud_bucket_max_objects: 20,
+            cloud_max_bytes_per_ip: 512 * 1024 * 1024,
+            new_buckets_per_ip_per_day: 5,
+        }
+    }
+}
+
+impl GateConfig {
+    /// `TEAMID.bundle.id` of the app: the pair given here, or the first
+    /// `attest.app_ids` entry.
+    pub fn app_id(&self, attest: &AttestConfig) -> Option<String> {
+        match (&self.team_id, &self.bundle_id) {
+            (Some(t), Some(b)) => Some(format!("{t}.{b}")),
+            _ => attest.app_ids.first().cloned(),
+        }
+    }
+
+    /// The bundle id: configured, else the part after the team id.
+    pub fn bundle(&self, attest: &AttestConfig) -> Option<String> {
+        self.bundle_id.clone().or_else(|| {
+            self.app_id(attest)
+                .and_then(|a| a.split_once('.').map(|(_, b)| b.to_string()))
+        })
+    }
+
+    fn validate(&self, attest: &AttestConfig) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.team_id.is_some() == self.bundle_id.is_some(),
+            "gate.team_id and gate.bundle_id belong together"
+        );
+        anyhow::ensure!(
+            self.app_id(attest).is_some() && self.bundle(attest).is_some_and(|b| !b.is_empty()),
+            "gate needs gate.team_id and gate.bundle_id, or attest.app_ids"
+        );
+        anyhow::ensure!(
+            !self.sandbox_class.is_paid(),
+            "gate.sandbox_class must not be subscription or pack: a sandbox purchase proves nothing"
+        );
+        anyhow::ensure!(
+            !self.production_class.is_paid(),
+            "gate.production_class must not be subscription or pack until purchases are checked"
+        );
+        anyhow::ensure!(
+            (1..=35).contains(&self.grant_ttl_days),
+            "gate.grant_ttl_days must be 1..=35"
+        );
+        anyhow::ensure!(!self.processor.is_empty(), "gate.processor must not be empty");
+        if let Some(m) = &self.cloud_mailbox {
+            anyhow::ensure!(
+                m.len() == 32 && m.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "gate.cloud_mailbox must be 32 lower-case hex digits"
+            );
+        }
+        anyhow::ensure!(
+            self.cloud_bucket_max_bytes > 0
+                && self.cloud_bucket_max_objects > 0
+                && self.cloud_max_bytes_per_ip > 0,
+            "gate.cloud_bucket_max_bytes, cloud_bucket_max_objects and cloud_max_bytes_per_ip must be > 0"
+        );
+        for b in &self.blocked_buckets {
+            anyhow::ensure!(
+                parse_blocked(b).is_some(),
+                "gate.blocked_buckets: {b:?} is not anchor:bucket with at least 8 hex digits"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A blocklist entry as (anchor, bucket prefix), lower-cased.
+pub fn parse_blocked(s: &str) -> Option<(nurvoice_proto::grant::AnchorKind, String)> {
+    let (anchor, rest) = s.trim().split_once(':')?;
+    let anchor = nurvoice_proto::grant::AnchorKind::parse(anchor)?;
+    let rest = rest.to_ascii_lowercase();
+    (rest.len() >= 8 && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((anchor, rest))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelayAccess {
@@ -418,6 +598,15 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_without_a_cloud_mailbox_is_warned_about() {
+        let gate = "[gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"\n";
+        assert!(Config::from_toml("").unwrap().warnings().is_empty());
+        assert_eq!(Config::from_toml(gate).unwrap().warnings().len(), 1);
+        let with = format!("{gate}cloud_mailbox = {:?}\n", "ab".repeat(16));
+        assert!(Config::from_toml(&with).unwrap().warnings().is_empty());
+    }
+
+    #[test]
     fn example_config_parses() {
         let text = include_str!("../../../deploy/connect/connect.example.toml");
         let c = Config::from_toml(text).unwrap();
@@ -476,6 +665,41 @@ mod tests {
         let v6: IpCidr = "2001:db8:1::/48".parse().unwrap();
         assert!(v6.contains(ip("2001:db8:1:ffff::1")));
         assert!(!v6.contains(ip("2001:db8:2::1")));
+    }
+
+    #[test]
+    fn gate_section_is_optional_and_checked() {
+        assert!(Config::from_toml("").unwrap().gate.is_none());
+        // needs an app id from somewhere
+        assert!(Config::from_toml("[gate]").is_err());
+        let ok = "[gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"";
+        let c = Config::from_toml(ok).unwrap();
+        let g = c.gate.as_ref().unwrap();
+        assert_eq!(g.app_id(&c.attest).as_deref(), Some("TEAMID1234.app.example.voice"));
+        assert_eq!(g.sandbox_class, GrantClass::Beta);
+        assert_eq!(g.grant_ttl_days, 30);
+        // or from the attest section
+        let c = Config::from_toml(
+            "[attest]\nmode = \"log\"\napp_ids = [\"TEAMID1234.app.example.voice\"]\n[gate]",
+        )
+        .unwrap();
+        let g = c.gate.as_ref().unwrap();
+        assert_eq!(g.bundle(&c.attest).as_deref(), Some("app.example.voice"));
+        for bad in [
+            "sandbox_class = \"subscription\"",
+            "sandbox_class = \"pack\"",
+            "production_class = \"subscription\"",
+            "grant_ttl_days = 0",
+            "grant_ttl_days = 90",
+            "blocked_buckets = [\"apple:abc\"]",
+            "blocked_buckets = [\"nope:abcdef012345\"]",
+            "typo = 1",
+        ] {
+            let text = format!("{ok}\n{bad}");
+            assert!(Config::from_toml(&text).is_err(), "{bad}");
+        }
+        let text = format!("{ok}\nblocked_buckets = [\"apple:ABCDEF01\"]\nsandbox_class = \"review\"");
+        assert!(Config::from_toml(&text).is_ok());
     }
 
     #[test]

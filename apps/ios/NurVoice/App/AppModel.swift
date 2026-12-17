@@ -56,6 +56,8 @@ final class AppModel {
     private(set) var projects: [String] = []
     private(set) var syncing = false
     private(set) var lastSync: SyncReport?
+    /// The cloud switch and where the cloud stands (see `AppModel+Cloud`).
+    private(set) var cloud = CloudSnapshot()
     /// A short message for the banner at the bottom.
     var toast: String?
     /// The selected tab of the root view. Kept here, not in the view, so a
@@ -122,6 +124,10 @@ final class AppModel {
 
     var core: NurVoiceCore? { box.core }
 
+    func applyCloud(_ snapshot: CloudSnapshot) {
+        if cloud != snapshot { cloud = snapshot }
+    }
+
     private init() {
         AppGroup.migrateCoreDirectory()
         _ = AppGroup.widgetKey(create: true)
@@ -129,9 +135,11 @@ final class AppModel {
                                               AppGroup.inboxDirectory, AppGroup.stateDirectory])
         // also what waits in the group container: segments of a running
         // recording, shared files, recording titles for the notices
-        for dir in [AppGroup.coreDirectory, AppGroup.recordingsDirectory,
-                    AppGroup.inboxDirectory, AppGroup.stateDirectory] {
+        for dir in [AppGroup.recordingsDirectory, AppGroup.inboxDirectory, AppGroup.stateDirectory] {
             CoreHost.excludeFromBackup(dir)
+        }
+        if let on = DeviceRestore.backupOn {
+            CoreHost.applyBackupPolicy(AppGroup.coreDirectory, databaseInBackup: on)
         }
         // once per process, before this run can start an activity of its own
         LiveActivityController.endOrphans()
@@ -253,6 +261,7 @@ final class AppModel {
             settingsReadable = true
             settings = s.mitStandardServer()
         }
+        let verdict = DeviceRestore.check(dataDir: AppGroup.coreDirectory)
         do {
             box.set(try CoreHost.open(dataDir: AppGroup.coreDirectory, settings: settings, secrets: secrets))
         } catch {
@@ -261,6 +270,16 @@ final class AppModel {
             archiveUnavailable = true
             return
         }
+        // a restored archive takes a new device id before anything syncs;
+        // the marker is only set once it has one, so a start that could not
+        // do it asks again
+        switch verdict {
+        case .fine: DeviceRestore.settle()
+        case .restored: if let core, CoreHost.assignNewDeviceID(core) { DeviceRestore.settle() }
+        case .unknown: break
+        }
+        // files the core made while opening (transfer-pins.json, ...) carry no mark yet
+        applyBackupPolicy()
         started = true
         openError = nil
         archiveUnavailable = false
@@ -288,7 +307,9 @@ final class AppModel {
         start()
         importShared()
         reloadAll()
+        applyBackupPolicy()
         Task {
+            await renewCloudGrantIfNeeded()
             await connect()
             await pump()
             if route != nil { await syncNow(quiet: true) }
@@ -298,12 +319,15 @@ final class AppModel {
 
     func didEnterBackground() {
         lock.lockIfEnabled()
+        // a backup runs while the app sleeps: whatever the core wrote since the last mark is out of it
+        defer { applyBackupPolicy() }
         if !recorder.isRecording {
             // no iroh endpoint or route kept open while the app sleeps;
             // finished before iOS suspends the app
             let task = UIApplication.shared.beginBackgroundTask(withName: "suspend")
             Task {
                 await core?.suspend()
+                applyBackupPolicy()
                 UIApplication.shared.endBackgroundTask(task)
             }
         }
@@ -331,6 +355,7 @@ final class AppModel {
         conflicts = (try? core.conflicts()) ?? []
         projects = (try? core.projects()) ?? []
         route = core.route()
+        reloadCloud()
         revision += 1
     }
 
@@ -945,6 +970,7 @@ final class AppModel {
         start()
         guard let core else { return false }
         importShared()
+        await renewCloudGrantIfNeeded()
         if core.route() == nil { await connect() }
         await pump()
         if route != nil { await syncNow(quiet: true) }
@@ -968,6 +994,8 @@ final class AppModel {
         if settingsReadable && (settings.pushHandle == nil || settings.pushGateway != nil) {
             do {
                 try settingsStore.save(settings)
+                // an atomic write is a new file, without the backup mark
+                if DeviceRestore.backupOn == true { applyBackupPolicy() }
             } catch {
                 toast = String(localized: "Settings could not be saved.")
             }
@@ -1009,6 +1037,7 @@ extension AppModel {
     /// Shows a screenshot scene (`-nvSample`) instead of the core's data.
     func showSample(_ sample: SampleData) {
         nodes = sample.nodes
+        applyCloud(sample.cloud)
         route = sample.route
         routeProblem = sample == .standweg ? .nodeOffline : nil
         versuchteWege = sample == .standweg ? SampleData.versuchteWege : []
@@ -1067,7 +1096,8 @@ extension AppModel {
             tab = .record
             einweisung = Einweisung(schritt: .datenschutz)
         case .einstellungen: tab = .settings
-        case .geraete:
+        case .cloudwartet: tab = .collection
+        case .cloudgeraete, .geraete:
             tab = .settings
             settingsPath = [.seite(.geraete)]
         case .aufnahmeseite:

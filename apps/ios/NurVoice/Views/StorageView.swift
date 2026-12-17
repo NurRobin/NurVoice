@@ -9,6 +9,8 @@ struct SpeicherSeite: View {
     @Environment(AppModel.self) private var model
     @State private var overview: StorageOverview?
     @State private var freigegeben = false
+    @State private var g = Gesichert()
+    @AppStorage(DeviceRestore.switchKey) private var backup = false
 
     var body: some View {
         EinstellungsSeite(.speicher) {
@@ -32,6 +34,15 @@ struct SpeicherSeite: View {
                     .padding(.top, 18)
             } else {
                 Lauflicht().padding(.top, 24)
+            }
+
+            SeitenAbschnitt(String(localized: "backup"))
+            EZeile(String(localized: "texts in the iphone backup"), info: Erklaerung.backup, gesichert: g.ist("backup")) {
+                Schalter(String(localized: "Texts in the iPhone backup"), an: Binding(get: { backup }, set: { on in
+                    backup = on
+                    model.applyBackupPolicy()
+                    g.melden("backup")
+                }))
             }
         }
         .onAppear(perform: reload)

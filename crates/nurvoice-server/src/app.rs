@@ -97,6 +97,13 @@ pub fn takes_testers(cfg: &Config) -> bool {
     cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
 }
 
+/// A server takes cloud grants only under the same condition as testers:
+/// a cloud client is foreign, and its limits hold in this server's own
+/// queue.
+pub fn takes_cloud(cfg: &Config) -> bool {
+    takes_testers(cfg)
+}
+
 /// The clients of `[[tokens]]`, and the testers table where the server
 /// takes testers ([`takes_testers`]).
 pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
@@ -299,6 +306,16 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         .push_book(push)
         .usage(usage);
 
+    if let Some(c) = cfg.cloud.as_ref().filter(|_| takes_cloud(cfg)) {
+        let mut cc = c.to_config()?;
+        cc.quota_secret =
+            nurvoice_node::cloud::load_or_create_quota_secret(&cfg.data_dir.join("cloud-quota.secret"))
+                .context("cloud-quota.secret")?;
+        log::warn!(
+            "[cloud] is set: the NurVoice Connect that serves this node must set gate.cloud_mailbox to this node's bridge mailbox, otherwise uploads reach it without a grant check at Connect"
+        );
+        b = b.cloud(Arc::new(nurvoice_node::Cloud::new(cc)));
+    }
     if cfg.has(Role::Worker) {
         b = b.transcriber(worker(cfg)?);
     }

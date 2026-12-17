@@ -63,11 +63,14 @@ struct FilmFlimmern: View {
 ///   stadiumAblauf    all of it one after the other, for the video (steps in `film`)
 ///   aktivitaet     Live Activity and Dynamic Island faces
 ///   widgets        lock and home screen widget faces
+///   cloudgeraete   settings page 01 geräte with the cloud on (no PC): the row with its date
+///   cloudwartet    the collection with cloud items: waiting, daily limit, at the cloud, done
 enum SampleData: String {
     case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
-         stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler
+         stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
+         cloudgeraete, cloudwartet
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 
@@ -182,8 +185,17 @@ enum SampleData: String {
         tlsSha256: nil, irohId: "p2c8w1nq6t4z0m3k5r7v9x2b", relays: [], bridge: false, connectUrl: nil,
         pairedMs: ms(daysAgo: 12, 9, 0), active: false)
 
+    /// The scenes of a phone that uses the cloud and has no PC.
+    var nurCloud: Bool { self == .cloudgeraete || self == .cloudwartet }
+
+    var cloud: CloudSnapshot {
+        guard nurCloud else { return CloudSnapshot() }
+        let until = Int64(Date().addingTimeInterval(24 * 86_400).timeIntervalSince1970)
+        return CloudSnapshot(enabled: true, state: .valid(expiresAt: until))
+    }
+
     var nodes: [PairedNode] {
-        guard paired else { return [] }
+        guard paired, !nurCloud else { return [] }
         return mitErgebnis ? [Self.node, Self.laptop, Self.nas] : [Self.node, Self.nas]
     }
 
@@ -223,6 +235,18 @@ enum SampleData: String {
 
     var queue: [QueueItem] {
         guard paired else { return [] }
+        if self == .cloudwartet {
+            let bald = UInt64(Date().addingTimeInterval(12 * 60).timeIntervalSince1970 * 1000)
+            let morgen = UInt64(Date().addingTimeInterval(9 * 3600).timeIntervalSince1970 * 1000)
+            var wartet = Self.item(6, "r-vermieter", .recorded, blocked: .cloudWaiting, size: 410_000)
+            wartet.retryAtMs = bald
+            var grenze = Self.item(1, "r-notiz", .recorded, blocked: .cloudWaiting, size: 11_900_000)
+            grenze.retryAtMs = morgen
+            return [grenze, wartet,
+                    Self.item(3, "r-release", .waiting, origin: CloudWords.origin),
+                    Self.item(4, "r-einkauf", .summarized, updated: Self.ms(daysAgo: 0, 9, 52), origin: CloudWords.origin),
+                    Self.item(5, "r-probe", .transcribed, updated: Self.ms(daysAgo: 0, 8, 11), origin: CloudWords.origin)]
+        }
         if mitWeg || self == .standweg {
             let gleich = UInt64(Date().addingTimeInterval(23 * 60).timeIntervalSince1970 * 1000)
             let vorbei = UInt64(Date().addingTimeInterval(-60).timeIntervalSince1970 * 1000)
@@ -399,12 +423,13 @@ enum SampleData: String {
 
     private static func item(_ id: Int64, _ recording: String, _ stage: QueueStage, blocked: BlockReason? = nil,
                              size: UInt64 = 0, sent: UInt64 = 0, progress: Float? = nil,
-                             position: UInt32? = nil, updated: UInt64? = nil) -> QueueItem {
+                             position: UInt32? = nil, updated: UInt64? = nil, origin: String? = nil) -> QueueItem {
         let created = ms(daysAgo: 0, 11, 20)
         return QueueItem(id: id, job: "job-\(id)", recording: recording, track: nil, stage: stage, blocked: blocked,
                          detail: nil, urgent: false, size: size, sent: sent, position: position, progress: progress,
                          attempts: 0, via: .direct, nodeConfirmed: stage == .transcribing || stage == .transcribed || stage == .summarized,
-                         failureOrigin: nil, createdMs: created, updatedMs: updated ?? created, retryAtMs: nil)
+                         failureOrigin: nil, createdMs: created, updatedMs: updated ?? created, retryAtMs: nil,
+                         origin: origin)
     }
 }
 #endif
