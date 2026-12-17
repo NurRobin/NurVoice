@@ -119,14 +119,22 @@ pub struct PairedTokens {
 /// A `pairing_codes` row: name, own, expiry, bound device, bound key.
 type CodeRow = (String, bool, i64, Option<String>, Option<String>);
 
-/// What redeeming a code bound to a device needs: the device's proof, this
-/// node's own id (the proof names its issuer) and whether the list still
-/// has the device.
+/// What redeeming with a device's proof needs: the proof, this node's own
+/// id (the proof names its issuer) and what the list says of the device.
 pub struct Bind<'a> {
     pub proof: &'a nurvoice_proto::devices::RedeemProof,
     pub issuer: DeviceId,
+    /// For a code bound to a device: the list still has it.
     pub live: &'a dyn Fn(&DeviceId) -> bool,
+    /// For an ordinary own code redeemed by a phone: the device may take a
+    /// token bound to its id (not on the list yet, or live with this key;
+    /// never removed).
+    pub free: &'a dyn Fn(&DeviceId, &[u8; 32]) -> bool,
 }
+
+/// A redeemed code: the client's name, the token and the device the token
+/// is bound to.
+type Redeem = (String, bool, String, Option<DeviceId>);
 
 /// A code redeemed with an attempt id: who may repeat it, until when, and
 /// the token it gave last (a repeat replaces exactly that pairing).
@@ -136,6 +144,8 @@ struct Redeemed {
     name: String,
     own: bool,
     token_sha256: String,
+    /// The device the token was bound to by a proof (a phone).
+    device: Option<DeviceId>,
     until: i64,
 }
 
@@ -230,17 +240,6 @@ impl PairedTokens {
         Ok(code)
     }
 
-    /// Redeems a code bound to a device: `bind` carries the proof and what
-    /// the list says now. A code with a wrong proof stays good for the
-    /// right device; one whose device was removed meanwhile is gone.
-    pub fn redeem_bound_at(&self, code: &str, bind: &Bind<'_>, now: i64) -> Result<Option<(String, String)>> {
-        let out = self.redeem_code_at(code, Some(bind), now)?;
-        if let Some((name, ..)) = &out {
-            self.client_gone(name, false);
-        }
-        Ok(out.map(|(name, _, token)| (name, token)))
-    }
-
     /// [`Self::offer_until`] for `valid_for` from now; also returns the expiry.
     pub fn offer(&self, name: &str, own: bool, valid_for: Duration) -> Result<(String, i64)> {
         let expires_at = unix_now() + i64::try_from(valid_for.as_secs()).unwrap_or(i64::MAX / 2);
@@ -257,7 +256,7 @@ impl PairedTokens {
             // an earlier pairing of the name ended with this one
             self.client_gone(name, false);
         }
-        Ok(out.map(|(name, _, token)| (name, token)))
+        Ok(out.map(|(name, _, token, _)| (name, token)))
     }
 
     /// [`Self::redeem_at`] with the client's `attempt` id. The same code
@@ -274,8 +273,27 @@ impl PairedTokens {
     /// `recent`, then the database, everywhere), so an unpairing cannot
     /// fall between them.
     pub fn redeem_attempt_at(&self, code: &str, attempt: Option<&str>, now: i64) -> Result<Option<(String, String)>> {
+        Ok(self.redeem_proved_at(code, attempt, None, now)?.map(|(name, token, _)| (name, token)))
+    }
+
+    /// [`Self::redeem_attempt_at`] with the proof of a device in `bind`: a
+    /// code bound to a device needs it; an ordinary own code binds the
+    /// token to the proving device when the list lets it (then the third
+    /// value is that device). A wrong proof leaves the code as it is; a
+    /// code whose device was removed meanwhile is gone.
+    pub fn redeem_proved_at(
+        &self,
+        code: &str,
+        attempt: Option<&str>,
+        bind: Option<&Bind<'_>>,
+        now: i64,
+    ) -> Result<Option<(String, String, Option<DeviceId>)>> {
         let Some(attempt) = attempt.map(str::trim).filter(|a| a.len() >= 32) else {
-            return self.redeem_at(code, now);
+            let out = self.redeem_code_at(code, bind, now)?;
+            if let Some((name, ..)) = &out {
+                self.client_gone(name, false);
+            }
+            return Ok(out.map(|(name, _, token, device)| (name, token, device)));
         };
         let code_sha256 = BlobHash::of(code.trim().as_bytes()).to_string();
         let attempt_sha256 = BlobHash::of(attempt.as_bytes()).to_string();
@@ -293,11 +311,11 @@ impl PairedTokens {
                         |row| row.get(0),
                     )?;
                     if same {
-                        let token = insert_token(&tx, &r.name, r.own, None, PairKind::App)?;
+                        let token = insert_token(&tx, &r.name, r.own, r.device, PairKind::App)?;
                         tx.commit()?;
                         r.token_sha256 = BlobHash::of(token.as_bytes()).to_string();
                         log::info!("pairing of {:?} redeemed again by the same client (its first answer got lost)", r.name);
-                        Some((r.name.clone(), token))
+                        Some((r.name.clone(), token, r.device))
                     } else {
                         drop(tx);
                         recent.remove(i);
@@ -305,8 +323,8 @@ impl PairedTokens {
                     }
                 }
                 None => {
-                    let got = self.redeem_code_at(code, None, now)?;
-                    if let Some((name, own, token)) = &got {
+                    let got = self.redeem_code_at(code, bind, now)?;
+                    if let Some((name, own, token, device)) = &got {
                         if recent.len() >= REDEEM_REPEAT_KEEP {
                             recent.remove(0);
                         }
@@ -316,14 +334,15 @@ impl PairedTokens {
                             name: name.clone(),
                             own: *own,
                             token_sha256: BlobHash::of(token.as_bytes()).to_string(),
+                            device: *device,
                             until: now + REDEEM_REPEAT_SECS as i64,
                         });
                     }
-                    got.map(|(name, _, token)| (name, token))
+                    got.map(|(name, _, token, device)| (name, token, device))
                 }
             }
         };
-        if let Some((name, _)) = &out {
+        if let Some((name, ..)) = &out {
             // an earlier pairing of the name ended with this one
             self.client_gone(name, false);
         }
@@ -332,7 +351,7 @@ impl PairedTokens {
 
     /// The redeem itself: name, own, token. Takes only the database lock;
     /// the caller tells [`Self::client_gone`].
-    fn redeem_code_at(&self, code: &str, bind: Option<&Bind<'_>>, now: i64) -> Result<Option<(String, bool, String)>> {
+    fn redeem_code_at(&self, code: &str, bind: Option<&Bind<'_>>, now: i64) -> Result<Option<Redeem>> {
         let hash = BlobHash::of(code.trim().as_bytes()).to_string();
         let mut db = self.db();
         // a code nobody offered costs one read: no write lock on the
@@ -350,6 +369,20 @@ impl PairedTokens {
             })
             .optional()?;
         let mut device = None;
+        // the token of a phone that proved its key: an app token with a device
+        let mut phone = false;
+        if let (Some((_, true, _, None, None)), Some(b)) = (&row, bind) {
+            // an ordinary own code with a proof: the proof must hold; the
+            // token takes the device id only when the list lets it, else
+            // it is the plain app token it always was
+            if !b.proof.verify(b.issuer, code.trim()) {
+                return Ok(None);
+            }
+            if (b.free)(&b.proof.device, &b.proof.key) {
+                device = Some(b.proof.device);
+                phone = true;
+            }
+        }
         if let Some((.., Some(target), Some(key))) = &row {
             // bound to one device: only that device's proof opens it, and
             // only while the list still has the device (a tombstone beats
@@ -372,8 +405,9 @@ impl PairedTokens {
         tx.execute("DELETE FROM pairing_codes WHERE code_sha256 = ?1 OR expires_at <= ?2", params![hash, now])?;
         let out = match row {
             Some((name, own, expires_at, ..)) if expires_at > now => {
-                let token = insert_token(&tx, &name, own, device, kind_of(device))?;
-                Some((name, own, token))
+                let kind = if phone { PairKind::App } else { kind_of(device) };
+                let token = insert_token(&tx, &name, own, device, kind)?;
+                Some((name, own, token, device))
             }
             _ => None,
         };
@@ -1200,14 +1234,24 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<A
     let r: RedeemRequest = serde_json::from_slice(&body).map_err(|e| api_error(ErrorCode::BadRequest, format!("pairing body: {e}")))?;
     let got = tokio::task::spawn_blocking(move || match (&r.proof, &link) {
         (Some(proof), Some(link)) => {
-            let book = link.book.clone();
+            let (book, book2) = (link.book.clone(), link.book.clone());
             let live = move |d: &DeviceId| book.may_redeem(d);
-            let bind = Bind { proof, issuer: link.book.device(), live: &live };
-            tokens.redeem_bound_at(&r.code, &bind, unix_now())
+            let free = move |d: &DeviceId, k: &[u8; 32]| book2.may_bind(d, k);
+            let bind = Bind { proof, issuer: link.book.device(), live: &live, free: &free };
+            let got = tokens.redeem_proved_at(&r.code, r.attempt.as_deref(), Some(&bind), unix_now())?;
+            if let Some((name, _, Some(device))) = &got {
+                // a phone listed by the node that paired it: the entry is
+                // the node's own write until the phone signs it
+                let d = NewDevice { id: *device, key: proof.key, name: name.clone(), role: DeviceRole::Full, ticket: String::new() };
+                if let Err(e) = link.book.adopt(d, nurvoice_sync::now_ms()) {
+                    log::warn!("the device list did not take {name:?}: {}", e.message);
+                }
+            }
+            Ok(got.map(|(name, token, _)| (name, token)))
         }
-        // a proof with no device list here proves nothing
-        (Some(_), None) => Ok(None),
-        (None, _) => tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()),
+        // a proof with no device list here proves nothing: a code bound to
+        // a device is worthless, an ordinary one is redeemed as before
+        _ => tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()),
     })
         .await
         .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
@@ -2355,6 +2399,67 @@ mod tests {
             let _ = repeat.join().unwrap();
             assert!(t.list().unwrap().is_empty(), "a repeat undid the unpairing");
         }
+    }
+
+    /// A proof of `seed`'s device key for `code` at `issuer`, and what a
+    /// list that has `listed` (device ids with their keys) says of it.
+    fn proved(
+        t: &PairedTokens,
+        (code, attempt): (&str, Option<&str>),
+        seed: u8,
+        issuer: DeviceId,
+        known: Option<(bool, [u8; 32])>,
+        now: i64,
+    ) -> Option<(String, String, Option<DeviceId>)> {
+        let key = nurvoice_proto::grant::SigningKey::from_bytes(&[seed; 32]);
+        let proof = RedeemProof::sign(&key, DeviceId::from_bytes([seed; 16]), issuer, code);
+        let live = |_: &DeviceId| false;
+        let free = |_: &DeviceId, k: &[u8; 32]| known.is_none_or(|(live, key)| live && key == *k);
+        let bind = Bind { proof: &proof, issuer, live: &live, free: &free };
+        t.redeem_proved_at(code, attempt, Some(&bind), now).unwrap()
+    }
+
+    #[test]
+    fn an_own_code_redeemed_with_a_proof_binds_the_token_to_the_phone() {
+        let (_dir, t) = token_store();
+        let now = unix_now();
+        let issuer = DeviceId::from_bytes([1; 16]);
+        let phone = DeviceId::from_bytes([5; 16]);
+        let phone_key = nurvoice_proto::grant::SigningKey::from_bytes(&[5; 32]).verifying_key().to_bytes();
+
+        // a proof for another code, or by a key that does not match, leaves the code good
+        let code = t.offer_until("iphone", true, now + 600).unwrap();
+        let other = RedeemProof::sign(&nurvoice_proto::grant::SigningKey::from_bytes(&[5; 32]), phone, issuer, "another code");
+        let (live, free) = (|_: &DeviceId| false, |_: &DeviceId, _: &[u8; 32]| true);
+        let bad = Bind { proof: &other, issuer, live: &live, free: &free };
+        assert_eq!(t.redeem_proved_at(&code, None, Some(&bad), now).unwrap(), None);
+
+        // a good one: an app token with the phone's device id
+        let attempt = "a".repeat(32);
+        let (name, token, device) = proved(&t, (&code, Some(&attempt)), 5, issuer, None, now).expect("redeemed");
+        assert_eq!((name.as_str(), device), ("iphone", Some(phone)));
+        let c = t.authenticate(&token).unwrap();
+        assert_eq!((c.device, c.kind, c.own), (Some(phone), PairKind::App, true));
+
+        // the answer got lost: the repeat gets a token for the same device
+        let (_, again, device) = proved(&t, (&code, Some(&attempt)), 5, issuer, None, now + 5).expect("the same client again");
+        assert_eq!(device, Some(phone));
+        assert!(t.authenticate(&token).is_none());
+        assert_eq!(t.authenticate(&again).unwrap().device, Some(phone));
+
+        // a device the list has with another key, or removed: the plain app token it always was
+        let code = t.offer_until("ipad", true, now + 600).unwrap();
+        let (_, token, device) = proved(&t, (&code, None), 6, issuer, Some((true, phone_key)), now).expect("redeemed");
+        assert_eq!(device, None);
+        let c = t.authenticate(&token).unwrap();
+        assert_eq!((c.device, c.kind), (None, PairKind::App));
+
+        // a foreign client (a tester) is never bound, whatever it proves
+        let code = t.offer_until("tester", false, now + 600).unwrap();
+        let (_, token, device) = proved(&t, (&code, None), 7, issuer, None, now).expect("redeemed");
+        assert_eq!(device, None);
+        let c = t.authenticate(&token).unwrap();
+        assert!(!c.own && c.device.is_none());
     }
 
     #[test]

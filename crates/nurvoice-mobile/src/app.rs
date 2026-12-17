@@ -633,9 +633,15 @@ impl NurVoiceCore {
             b.extend_from_slice(code.trim().as_bytes());
             BlobHash::of(&b).to_string()
         });
-        let redeemed = match &attempt {
-            Some(a) => selector.redeem_as(&target, code, a, &found).await,
-            None => selector.redeem(&target, code, &found).await,
+        // the proof of this phone's device key: the node binds the token to
+        // the device and puts the phone on its list
+        let proof = self.device_signing_key().ok().map(|k| {
+            nurvoice_proto::devices::RedeemProof::sign(&k, self.lock().device(), t.device, code)
+        });
+        let redeemed = match (&attempt, proof) {
+            (Some(a), Some(p)) => selector.redeem_as_proved(&target, code, a, p, &found).await,
+            (Some(a), None) => selector.redeem_as(&target, code, a, &found).await,
+            (None, _) => selector.redeem(&target, code, &found).await,
         };
         match redeemed {
             Ok(r) => Ok(r.token),
@@ -968,7 +974,9 @@ impl NurVoiceCore {
         let link = self.current_link().await?;
         let mut device = self.lock().device();
         // a node that only computes has no archive: nothing to sync with
-        let archive = link.info.roles.contains(&Role::Collection) || link.info.roles.contains(&Role::Router);
+        let takes_archive = crate::devices::takes_archive_in(&self.lock(), link.target.device);
+        let archive = takes_archive
+            && (link.info.roles.contains(&Role::Collection) || link.info.roles.contains(&Role::Router));
         let mut report = SyncReport {
             rounds: 0,
             sent_ops: 0,
@@ -1109,7 +1117,7 @@ impl NurVoiceCore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if rules.sync_audio && link.info.roles.contains(&Role::Collection) {
+        if rules.sync_audio && takes_archive && link.info.roles.contains(&Role::Collection) {
             for (hash, file) in files {
                 let Some((path, size)) = file else {
                     report.blobs_unavailable += 1;

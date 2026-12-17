@@ -814,6 +814,12 @@ impl NurVoiceCore {
         if !rules.sync_audio || !route.roles.contains(&Role::Collection) {
             return Ok(Vec::new());
         }
+        // not to a node the list marks removed or compute-only
+        if let Some((t, _)) = Self::stored_ticket_in(r)?
+            && !crate::devices::takes_archive_in(r, t.device)
+        {
+            return Ok(Vec::new());
+        }
         let want: Vec<BlobHash> = store::kv_get(conn(r), "want_blobs")
             .map_err(storage)?
             .and_then(|s| serde_json::from_str(&s).ok())

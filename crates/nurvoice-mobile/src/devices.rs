@@ -54,6 +54,14 @@ pub(crate) fn role_in(r: &Replica<SqliteStore>, id: DeviceId) -> Option<DeviceRo
     list_in(r).role_of(&id)
 }
 
+/// Whether the node `id` takes archive data (sync, audio blobs): not when
+/// the list marks it removed or compute-only. A node the list does not
+/// know is paired only, and takes it.
+pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
+    let list = list_in(r);
+    list.get(&id).is_none() || list.role_of(&id) == Some(DeviceRole::Full)
+}
+
 /// A device of the list as the app shows it.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct DeviceInfo {
@@ -185,7 +193,8 @@ impl NurVoiceCore {
         let me = r.device();
         let key = self.device_signing_key()?;
         let name = Self::device_name_in(r);
-        let current = list.live(&me).map(|rec| (rec.body.name.clone(), rec.body.role));
+        // an entry the node wrote for the phone has no signature yet: sign it
+        let current = list.live(&me).filter(|rec| rec.origin.is_some()).map(|rec| (rec.body.name.clone(), rec.body.role));
         if current.as_ref() != Some(&(name.clone(), DeviceRole::Full)) {
             let d = NewDevice {
                 id: me,
@@ -254,18 +263,33 @@ impl NurVoiceCore {
             let Ok(answer) = a.json::<DevicesMessage>() else {
                 return Contact::Unreachable;
             };
-            let r = self.lock();
-            // only a node's own answer joins the list
-            if answer.device == node_id {
-                let mut list = list_in(&r);
-                list.merge(answer.records);
-                let _ = save_list(&r, &list);
+            let ended = {
+                let r = self.lock();
+                // only a node's own answer joins the list
+                let mut ended = Vec::new();
+                if answer.device == node_id {
+                    let mut list = list_in(&r);
+                    let report = list.merge(answer.records);
+                    let _ = save_list(&r, &list);
+                    // a device the list removed gets no more data from this
+                    // phone: its pairing ends here, token and link
+                    ended = report.removed;
+                }
+                place::with_stats(&r, |s| {
+                    let st = s.nodes.entry(node.into()).or_default();
+                    st.bound = true;
+                    st.no_list = false;
+                });
+                let paired = Self::paired_devices(&r);
+                ended.retain(|d| paired.contains(&d.to_string()));
+                ended
+            };
+            for d in &ended {
+                let _ = self.unpair(d.to_string());
             }
-            place::with_stats(&r, |s| {
-                let st = s.nodes.entry(node.into()).or_default();
-                st.bound = true;
-                st.no_list = false;
-            });
+            if ended.contains(&node_id) {
+                break;
+            }
         }
         Contact::Reached
     }
@@ -443,5 +467,70 @@ impl NurVoiceCore {
             })
             .await
             .map_err(|e| MobileError::Network { message: e.to_string() })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::{IROH_KEY, MemorySecrets, SecretStore};
+    use nurvoice_proto::api::Roles;
+    use nurvoice_proto::pairing::PairingTicket;
+
+    const NODE: DeviceId = DeviceId::from_bytes([9; 16]);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_node_is_no_place_for_a_job_and_takes_no_archive_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        secrets.set(IROH_KEY.into(), vec![5; 32]).unwrap();
+        let core = NurVoiceCore::open_with_secrets(
+            crate::CoreConfig {
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                source: "ios".into(),
+                connect_url: None,
+                relay_urls: vec![],
+                iroh_enabled: false,
+                bridge_enabled: false,
+            },
+            secrets,
+        )
+        .unwrap();
+        let ticket = PairingTicket {
+            device: NODE,
+            name: "desk".into(),
+            roles: Roles::COLLECTION | Roles::COMPUTE,
+            addrs: vec!["http://127.0.0.1:1".into()],
+            token: "t".into(),
+            pairing_code: None,
+            tls_sha256: None,
+            iroh: None,
+            bridge_key: None,
+            connect_url: None,
+        };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        let r = core.lock();
+        assert_eq!(NurVoiceCore::compute_nodes_in(&r).len(), 1);
+        assert!(takes_archive_in(&r, NODE), "paired only: no list entry yet");
+
+        // the node's entry, then its role changes
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let new = |role| NewDevice { id: NODE, key: key.verifying_key().to_bytes(), name: "desk".into(), role, ticket: String::new() };
+        let mut list = DeviceList::new();
+        list.announce_self(new(DeviceRole::Full), &key, 10).unwrap();
+        save_list(&r, &list).unwrap();
+        assert!(takes_archive_in(&r, NODE));
+        list.announce_self(new(DeviceRole::ComputeOnly), &key, 11).unwrap();
+        save_list(&r, &list).unwrap();
+        assert!(!takes_archive_in(&r, NODE), "compute-only: no sync, no blobs");
+        assert_eq!(NurVoiceCore::compute_nodes_in(&r).len(), 1, "but it still computes");
+
+        // removed: tombstone signed by a live member (here the node itself)
+        list.announce_self(new(DeviceRole::Full), &key, 12).unwrap();
+        list.remove(NODE, &key, NODE, 13).unwrap();
+        save_list(&r, &list).unwrap();
+        assert!(!takes_archive_in(&r, NODE));
+        assert!(NurVoiceCore::compute_nodes_in(&r).is_empty(), "no job goes to a removed device");
+        assert!(core.candidates_in(&r, 0, false, now_ms()).is_empty());
     }
 }

@@ -152,6 +152,29 @@ impl DeviceBook {
         self.lock().role_of(id) == Some(DeviceRole::Full)
     }
 
+    /// Whether the device `id` with key `key` may take a token bound to its
+    /// id (a phone paired by an ordinary code): not on the list yet, or live
+    /// with that key. Never a removed device or another key.
+    pub fn may_bind(&self, id: &DeviceId, key: &[u8; 32]) -> bool {
+        let l = self.lock();
+        match l.get(id) {
+            None => true,
+            Some(r) => r.is_live() && r.key == *key,
+        }
+    }
+
+    /// Lists a device this node paired (a phone that proved its key when it
+    /// redeemed a code) as this node's own write, unsigned until the device
+    /// signs its entry. An entry that is there stays as it is.
+    pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
+        let mut l = self.lock();
+        if l.get(&d.id).is_some() {
+            return Ok(());
+        }
+        let report = l.announce(d, self.me, now_ms).map_err(write_error)?;
+        self.settle(&l, &report)
+    }
+
     /// Persists and applies the consequences of a merge. Called with the
     /// list lock held.
     fn settle(&self, list: &DeviceList, report: &nurvoice_proto::devices::MergeReport) -> Result<(), ApiError> {

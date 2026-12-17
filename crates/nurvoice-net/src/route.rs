@@ -578,6 +578,20 @@ impl Selector {
         self.redeem_with(target, code, Some(attempt), None, lan).await
     }
 
+    /// [`Self::redeem_as`] with the proof of the caller's device key: the
+    /// node binds the token to the device and lists it (an ordinary code of
+    /// an own device). A lost answer is recovered by the same attempt.
+    pub async fn redeem_as_proved(
+        &self,
+        target: &NodeTarget,
+        code: &str,
+        attempt: &str,
+        proof: nurvoice_proto::devices::RedeemProof,
+        lan: &[Found],
+    ) -> Result<Redeemed, RedeemError> {
+        self.redeem_with(target, code, Some(attempt), Some(proof), lan).await
+    }
+
     /// Redeems an introduction code: the device key signs `proof`
     /// ([`nurvoice_proto::devices::RedeemProof::sign`]), which is what binds
     /// the code to this device. No repeat after a lost answer: the issuer

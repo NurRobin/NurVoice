@@ -266,8 +266,13 @@ impl NurVoiceCore {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default();
+        let list = crate::devices::list_in(r);
         rows.into_iter()
             .filter_map(|(device, ticket)| {
+                // a removed device is no place for a job any more
+                if DeviceId::parse(&device).is_ok_and(|d| list.get(&d).is_some() && list.live(&d).is_none()) {
+                    return None;
+                }
                 let t = crate::pairing::parse_stored(&ticket).ok()?;
                 (t.roles.contains(Roles::COMPUTE) || t.roles.contains(Roles::ROUTER)).then(|| NodeRow {
                     device,

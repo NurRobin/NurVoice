@@ -264,3 +264,56 @@ async fn after_a_scan_the_issuing_node_is_asked_for_a_code_for_the_new_device() 
     assert!(report.linked.is_empty());
     pc.task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_the_list_removes_loses_its_pairing_on_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    list_the_phone(&pc, &core);
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
+    assert_eq!(core.paired_nodes().unwrap().len(), 1);
+
+    // another own device removes the node itself: the phone learns it with
+    // the next exchange and forgets the pairing, token included
+    pc.book.remove(PC, &pc_key(), now_ms()).unwrap();
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!(r.reached, 1, "{r:?}");
+    assert!(core.paired_nodes().unwrap().is_empty(), "the removed device is unpaired");
+    pc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compute_only_node_gets_no_sync_from_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let r = core.clone().sync_now().await.unwrap();
+    assert!(r.rounds > 0, "a full node is synced with");
+
+    pc.book
+        .announce(
+            NewDevice {
+                id: PC,
+                key: pc_key().verifying_key().to_bytes(),
+                name: "desk".into(),
+                role: DeviceRole::ComputeOnly,
+                ticket: String::new(),
+            },
+            now_ms() + 1000,
+        )
+        .unwrap();
+    core.clone().sync_devices().await.unwrap();
+    assert_eq!(
+        core.devices().unwrap().iter().find(|d| d.id == PC.to_string()).unwrap().role,
+        DeviceRoleKind::ComputeOnly
+    );
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!(r.rounds, 0, "no archive data goes to a compute-only device");
+    pc.task.abort();
+}
