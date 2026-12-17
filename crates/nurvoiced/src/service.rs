@@ -514,6 +514,16 @@ fn typed(text: &str) -> std::borrow::Cow<'_, str> {
     text.chars().filter(|&c| !bad(c)).map(|c| if breaks(c) { '\n' } else { c }).collect::<String>().into()
 }
 
+/// A transcript that another device made, as it is taken in here: its text
+/// and each segment's cleaned by [`typed`], so what a peer sends back reads
+/// as a local text does.
+fn clean_placed(t: &mut nurvoice_base::asr_proto::Transcript) {
+    t.text = typed(&t.text).into_owned();
+    for seg in &mut t.segments {
+        seg.text = typed(&seg.text).into_owned();
+    }
+}
+
 /// Pause between setting the clipboard and the paste keys.
 const PASTE_MARGIN_MS: u64 = 10;
 
@@ -891,8 +901,9 @@ impl Worker {
     /// A faster device of the user does the job when the placement says so
     /// ([`crate::place`]): its transcript and the model it ran. `None`: run
     /// it here. A hotkey dictation goes only when `node.place_dictation` is
-    /// not off (the text comes back and is typed here like a local one),
-    /// and never audio the share mode keeps on this PC.
+    /// not off (the text comes back, is cleaned by [`typed`] as a local one
+    /// is when pasted, and is typed here), and never audio the share mode
+    /// keeps on this PC.
     fn place(
         &mut self,
         id: i64,
@@ -917,8 +928,10 @@ impl Worker {
         };
         Ok(match placer.place(&job)? {
             crate::place::Placement::Local => None,
-            crate::place::Placement::Remote(p) => {
+            crate::place::Placement::Remote(mut p) => {
                 log::info!("transcribed on {} in {:.2?}", p.node, p.transcript.elapsed);
+                // text from another device is cleaned like any text that is pasted here
+                clean_placed(&mut p.transcript);
                 Some((p.transcript, p.model))
             }
         })
@@ -3043,6 +3056,19 @@ mod tests {
         assert!(asked(&mut worker, shared, true), "a dictation marked shared goes too");
         assert!(!asked(&mut worker, plain, true), "and one without the mark does not, under the whitelist");
         crate::place::install(None, None);
+    }
+
+    #[test]
+    fn the_text_a_peer_sends_back_is_cleaned_like_a_local_one_before_it_is_typed() {
+        use nurvoice_base::asr_proto::{Segment, Transcript};
+        let raw = "ls\u{1b}[201~\nrm -rf x\u{7}\u{202e}\tend\u{2028}ok";
+        let mut t = Transcript { text: raw.into(), segments: vec![Segment::new(0, 1, raw)], elapsed: Duration::from_secs(1) };
+        clean_placed(&mut t);
+        // what a local text keeps (line break, tab) stays; escape, bell, direction marks go
+        let want = "ls[201~\nrm -rf x\tend\nok";
+        assert_eq!(t.text, want);
+        assert_eq!(t.segments[0].text, want);
+        assert_eq!(typed(&t.text), want, "and typing it changes nothing more");
     }
 
     #[test]

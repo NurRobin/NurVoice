@@ -3,9 +3,11 @@
 //!
 //! The rule is [`nurvoice_proto::placement::choose`], the same the phone
 //! uses: best model class first, then the earliest expected finish. The
-//! speed of a peer is what its `/health` reports (`speeds`); this PC's own
-//! comes from its [`SpeedBook`]. Nothing runs on a timer: a peer's `/health`
-//! is read when a job asks, and kept for [`FRESH`].
+//! speed of a peer is what its `/health` reports (`speeds`) until a job went
+//! there; from then on it is what that job took here, the way included
+//! ([`Measure`]), so a peer cannot keep a place by what it says of itself.
+//! This PC's own speed comes from its [`SpeedBook`]. Nothing runs on a
+//! timer: a peer's `/health` is read when a job asks, and kept for [`FRESH`].
 //!
 //! A job that goes out comes back as text here (a dictation still lands in
 //! the window of this PC, like a local result). When the peer does not
@@ -117,6 +119,31 @@ pub(crate) fn installed() -> Option<Arc<dyn Placer>> {
     INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// What a job at a peer took from here: audio seconds and the seconds from
+/// sending it to having the text, so upload, wait, compute and answer.
+#[derive(Clone, Copy, Debug)]
+struct Measure {
+    audio_s: f64,
+    took_s: f64,
+}
+
+impl Measure {
+    /// `reported` with the rate this measure gives, for a peer whose job
+    /// was measured: no wait, load or fixed time on top, they are in it.
+    fn over(&self, reported: &NodeSpeed) -> NodeSpeed {
+        let rate = (self.audio_s / self.took_s).min(placement::MAX_RATE);
+        NodeSpeed { rate, fixed_s: 0.0, cold_load_s: 0.0, loaded: true, queued_audio_s: 0.0, samples: reported.samples.max(1), ..reported.clone() }
+    }
+
+    fn usable(&self) -> bool {
+        self.audio_s.is_finite() && self.took_s.is_finite() && self.audio_s > 0.0 && self.took_s > 0.0
+    }
+}
+
+/// The measures by peer and model name; the model `""` stands for a peer
+/// that did not say which model ran.
+type Measures = HashMap<(usize, String), Measure>;
+
 struct Seen {
     at: Instant,
     rtt: Duration,
@@ -134,6 +161,7 @@ struct Inner {
     rt: OnceLock<tokio::runtime::Handle>,
     client: OnceLock<Client>,
     seen: Mutex<HashMap<usize, Seen>>,
+    measured: Mutex<Measures>,
 }
 
 /// The peers of this PC as places for jobs.
@@ -148,7 +176,7 @@ impl PeerPlacer {
     /// `live` is asked before each job: a peer that is no longer a device of
     /// the list gets none.
     pub fn new_with(peers: Vec<Remote>, speeds: Arc<SpeedBook>, live: Option<PeerLive>) -> Self {
-        Self(Arc::new(Inner { peers, live, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()) }))
+        Self(Arc::new(Inner { peers, live, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()) }))
     }
 
     /// The runtime and the client (with the iroh endpoint) the calls go over.
@@ -217,17 +245,25 @@ impl Inner {
         Candidate { id: "local".into(), kind: CandidateKind::Own, reachable: true, path_s: 0.0, speeds: vec![s] }
     }
 
-    fn peer_candidate(i: usize, seen: &Seen, bytes: usize) -> Candidate {
+    fn peer_candidate(i: usize, seen: &Seen, bytes: usize, measured: &Measures) -> Candidate {
         let id = i.to_string();
         let Some(h) = &seen.health else {
             return Candidate { id, kind: CandidateKind::Own, reachable: false, path_s: 0.0, speeds: Vec::new() };
         };
-        let speeds = if !h.speeds.is_empty() {
+        let speeds: Vec<NodeSpeed> = if !h.speeds.is_empty() {
             h.speeds.iter().map(NodeSpeed::from_report).collect()
         } else {
             // a node that reports no speeds: a slow guess, so measured ones go first
             h.model.iter().map(|m| NodeSpeed::assumed(&m.name, m.loaded)).collect()
         };
+        // a job that went there tells better than the peer does
+        let speeds = speeds
+            .into_iter()
+            .map(|s| match measured.get(&(i, s.model.clone())).or_else(|| measured.get(&(i, String::new()))) {
+                Some(m) => m.over(&s),
+                None => s,
+            })
+            .collect();
         Candidate {
             id,
             kind: CandidateKind::Own,
@@ -315,11 +351,12 @@ impl Inner {
         let mut cands = vec![self.local_candidate(job)];
         for i in 0..self.peers.len() {
             if self.live.as_ref().is_some_and(|f| !f(i)) {
-                cands.push(Inner::peer_candidate(i, &Seen { at: Instant::now(), rtt: Duration::ZERO, health: None }, bytes));
+                cands.push(Inner::peer_candidate(i, &Seen { at: Instant::now(), rtt: Duration::ZERO, health: None }, bytes, &HashMap::new()));
                 continue;
             }
             let seen = self.health_of(client, i).await;
-            cands.push(Inner::peer_candidate(i, &seen, bytes));
+            let measured = self.measured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            cands.push(Inner::peer_candidate(i, &seen, bytes, &measured));
         }
         let Some((id, expected_s)) = placement::choose(&cands, audio_s, None, false) else {
             return Placement::Local;
@@ -349,7 +386,13 @@ impl Inner {
             None => run.await,
         };
         match result {
-            Ok(p) => Placement::Remote(p),
+            Ok(p) => {
+                let m = Measure { audio_s, took_s: p.transcript.elapsed.as_secs_f64() };
+                if m.usable() {
+                    self.measured.lock().unwrap_or_else(|e| e.into_inner()).insert((i, p.model.clone()), m);
+                }
+                Placement::Remote(p)
+            }
             Err(e) => {
                 // gone, busy or broken: this PC does it, and the peer rests a while
                 log::warn!("placement: {}: {e:#}; transcribing here", self.peers[i].route);
@@ -394,5 +437,56 @@ impl Placer for PeerPlacer {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(anyhow!("placement ended without an answer")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(rate: f64) -> Seen {
+        let mut health: Health = serde_json::from_value(serde_json::json!({ "protocol": 1, "version": "t", "roles": [] })).unwrap();
+        health.speeds = vec![NodeSpeed { rate, loaded: true, samples: 5, measured_at: 1, ..NodeSpeed::new("large-v3") }];
+        Seen { at: Instant::now(), rtt: Duration::from_millis(20), health: Some(health) }
+    }
+
+    #[test]
+    fn what_a_job_took_at_a_peer_replaces_what_the_peer_says_of_itself() {
+        let (audio_s, bytes) = (10.0, 320_000);
+        let local = NodeSpeed { rate: 5.0, loaded: true, ..NodeSpeed::new("large-v3") };
+        let local = Candidate { id: "local".into(), kind: CandidateKind::Own, reachable: true, path_s: 0.0, speeds: vec![local] };
+        let pick = |peer: &Candidate| placement::choose(&[local.clone(), peer.clone()], audio_s, None, false).map(|c| c.0.to_string());
+        // a peer that claims the fastest rate there is gets the first job
+        let mut measured = Measures::new();
+        let claimed = Inner::peer_candidate(1, &seen(1e9), bytes, &measured);
+        assert_eq!(claimed.speeds[0].rate, placement::MAX_RATE, "the claim is capped");
+        assert_eq!(pick(&claimed).as_deref(), Some("1"));
+        // that job took 40 s for 10 s of audio: now it is slower than here
+        measured.insert((1, "large-v3".into()), Measure { audio_s, took_s: 40.0 });
+        let timed = Inner::peer_candidate(1, &seen(1e9), bytes, &measured);
+        assert!((timed.speeds[0].rate - 0.25).abs() < 1e-9);
+        assert_eq!(pick(&timed).as_deref(), Some("local"));
+        // also when the peer did not say which model ran, and for a measure of another peer or model nothing changes
+        measured.clear();
+        measured.insert((1, String::new()), Measure { audio_s, took_s: 40.0 });
+        assert_eq!(pick(&Inner::peer_candidate(1, &seen(1e9), bytes, &measured)).as_deref(), Some("local"));
+        measured.clear();
+        measured.insert((2, "large-v3".into()), Measure { audio_s, took_s: 40.0 });
+        measured.insert((1, "tiny".into()), Measure { audio_s, took_s: 40.0 });
+        assert_eq!(pick(&Inner::peer_candidate(1, &seen(1e9), bytes, &measured)).as_deref(), Some("1"));
+        // a measure that says nothing usable is not recorded
+        assert!(!Measure { audio_s: 10.0, took_s: 0.0 }.usable() && !Measure { audio_s: f64::NAN, took_s: 1.0 }.usable());
+    }
+
+    #[test]
+    fn a_dictation_goes_out_on_the_measured_time_not_the_claim() {
+        let local_s = 6.0;
+        // claimed: done in a second, so a clear gain
+        assert!(dictation_goes_out(local_s, 1.0));
+        // measured: the round trip of the first job was 5.5 s for the same audio
+        let m = Measure { audio_s: 5.0, took_s: 5.5 };
+        let finish = 5.0 / m.over(&NodeSpeed { rate: 100.0, ..NodeSpeed::new("large-v3") }).rate;
+        assert!((finish - 5.5).abs() < 1e-9);
+        assert!(!dictation_goes_out(local_s, finish), "no clear gain: it stays here");
     }
 }
