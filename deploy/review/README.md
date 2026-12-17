@@ -96,3 +96,14 @@ nurvoice-server --config server.toml tester list
 ```
 
 Run it as the user the server runs as: while the server cannot read `testers.toml` (written by another user, or broken by hand), no tester gets in. `systemctl reload nurvoice-server` (SIGHUP) makes a running server look at the table at once. Testers need a server whose one role is worker. A tester is a foreign client: it transcribes and gets pushes, but cannot sync, add to recordings or archive, and its jobs run in the lowest class under its client id. A router would hand its jobs to other nodes without these limits.
+
+## Rolling back to an older build
+
+A build with the device list (archive schema 12 to 14: device list, shares, pairing kinds) migrates the archive on its first start. From this build on, a build that is older than the archive's schema refuses to start (`this archive was written by a newer NurVoice`) instead of running on rows it does not understand. Builds from before this check do not have it and cannot be changed afterwards: they start on a migrated archive without a word. Before you start one of those on it:
+
+1. Stop the new build. Keep a copy of `nurvoice.db` and the node directory.
+2. Remove the shadow ops: operations under the device's local shadow origin belong to recordings marked local, which the older build does not know to keep back and would offer to a peer. Either delete those ops from the sync log or do not roll back a device that holds local recordings.
+3. Check the marks and roles: recordings with `share` or `exposed = 0` in `recordings`, and the `role` of every device in `device_list` (an older build ignores `compute_only` and would send archive data to such a device). Set them right by hand first.
+4. Tokens that were bound to a device stay valid for the older build, which does not look at the list: remove the ones of devices you removed (`nurvoicectl unpair`).
+
+To go forward again, start the new build; it takes the archive as it is.

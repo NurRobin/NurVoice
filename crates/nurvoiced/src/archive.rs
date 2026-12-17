@@ -408,6 +408,13 @@ fn json_list(v: Option<String>) -> Vec<String> {
 /// `fresh`: the database file did not exist before this start.
 fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // an archive a newer build migrated is not run by an older one: its rows
+    // (shares, roles, bound tokens) would be read with rules that do not know them
+    anyhow::ensure!(
+        version <= MIGRATIONS.len() as i64,
+        "this archive was written by a newer NurVoice (schema {version}, this build knows {}); update the program, or see the rollback notes in deploy/review/README.md",
+        MIGRATIONS.len()
+    );
     for (i, step) in MIGRATIONS.iter().enumerate().skip(version.max(0) as usize) {
         let tx = db.transaction()?;
         tx.execute_batch(step).with_context(|| format!("archive migration {}", i + 1))?;
@@ -433,8 +440,13 @@ fn migrate(db: &mut Connection, fresh: bool) -> Result<()> {
         tx.commit()?;
         log::info!("archive migrated to version {}", i + 1);
     }
+    // the schema this archive needs, for tools that read the file; the check above is the guard
+    db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [SCHEMA_VERSION_KEY, &MIGRATIONS.len().to_string()])?;
     Ok(())
 }
+
+/// Meta key of the newest schema step this archive has had.
+const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Recordings transcribed before titles existed get the first words of their latest transcript.
 fn backfill_titles(db: &Connection) -> Result<()> {
@@ -2324,6 +2336,21 @@ mod tests {
     }
 
     /// The schema as it was before migrations existed (up to a3d294f).
+    #[test]
+    fn an_archive_from_a_newer_schema_is_not_opened_and_every_start_marks_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Archive::open(dir.path()).unwrap();
+        assert_eq!(a.meta(SCHEMA_VERSION_KEY).unwrap(), Some(MIGRATIONS.len().to_string()));
+        drop(a);
+        // a later build migrated one step further
+        Connection::open(dir.path().join("nurvoice.db")).unwrap().pragma_update(None, "user_version", MIGRATIONS.len() as i64 + 1).unwrap();
+        let err = Archive::open(dir.path()).err().expect("an older build must not run on it").to_string();
+        assert!(err.contains("newer NurVoice"), "{err}");
+        // and the file was left as it was
+        let v: i64 = Connection::open(dir.path().join("nurvoice.db")).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, MIGRATIONS.len() as i64 + 1);
+    }
+
     const OLD_SCHEMA: &str = r#"
 CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
 INSERT INTO projects (id, name, created_at) VALUES (1, 'Inbox', 0);
