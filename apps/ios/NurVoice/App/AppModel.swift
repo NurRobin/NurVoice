@@ -1164,6 +1164,14 @@ final class AppModel {
     }
 }
 
+extension AppModel {
+    /// Opens one settings page, as if reached from the first settings page.
+    func openSettings(_ seite: Seite) {
+        tab = .settings
+        settingsPath = [.seite(seite)]
+    }
+}
+
 #if DEBUG
 extension AppModel {
     /// Shows a screenshot scene (`-nvSample`) instead of the core's data.
@@ -1208,12 +1216,6 @@ extension AppModel {
                 try? await Task.sleep(for: .seconds(stufe.sekunden))
             }
         }
-    }
-
-    /// Opens one settings page, as if reached from the first settings page.
-    func openSettings(_ seite: Seite) {
-        tab = .settings
-        settingsPath = [.seite(seite)]
     }
 
     /// Selects the tab, path and sheet of a scene once at launch.
