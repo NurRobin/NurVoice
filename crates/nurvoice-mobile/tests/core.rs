@@ -2445,7 +2445,7 @@ mod cloud {
         assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
     }
 
-    /// The fastest place takes the job, own node or cloud (KN-5951): a node
+    /// The fastest place takes the job, own node or cloud: a node
     /// nothing is known about counts slow, the cloud counts 50 times
     /// real time, so with the cloud on it takes the job; with it off the
     /// node keeps it.

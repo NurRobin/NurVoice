@@ -18,7 +18,7 @@
 //! kept, so the sync planning of transfers needs no network. A job placed
 //! on a node that then fails goes to the next candidate with the same job
 //! id, except when it went through the bridge: that result object is
-//! written once, so the new try gets a new id (PAIN-113).
+//! written once, so the new try gets a new id.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
