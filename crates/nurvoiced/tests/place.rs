@@ -164,6 +164,9 @@ async fn a_dictation_at_a_peer_that_takes_too_long_runs_here_and_the_peer_job_is
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let home = home_pc_with(&root, 70.0, Arc::new(Hung(cancelled.clone())));
     let laptop = laptop(&home, 1.0);
+    // a dictation uses only what is cached: the first one is done here and warms the cache
+    assert!(matches!(place(&laptop, 6.0, true).await, Placement::Local));
+    tokio::time::sleep(Duration::from_millis(500)).await;
     // 6 s of audio: 6 s here, 0.1 s at the peer on paper, so it goes out; the peer never answers
     let t0 = std::time::Instant::now();
     assert!(matches!(place(&laptop, 6.0, true).await, Placement::Local));
@@ -195,6 +198,70 @@ async fn a_dictation_does_not_go_to_a_peer_reached_by_url_but_a_long_job_does() 
     p.attach(tokio::runtime::Handle::current(), Client::default());
     assert!(matches!(place(&p, 6.0, true).await, Placement::Local), "6 s would be clearly faster there, but nothing proves who is there");
     assert!(matches!(place(&p, 90.0, false).await, Placement::Remote(_)));
+    drop(home);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A peer that answers `/health` only after `delay` (and nothing else).
+async fn slow_health(delay: Duration) -> Remote {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                if sock.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+                let body = br#"{"protocol":1,"version":"t","roles":[]}"#;
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Remote { route: Route::Tcp(TcpRoute::parse(&format!("http://127.0.0.1:{port}"), None).unwrap()), token: "t".into() }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_health_of_the_peers_is_asked_at_the_same_time() {
+    let peers = vec![
+        slow_health(Duration::from_millis(700)).await,
+        slow_health(Duration::from_millis(700)).await,
+        slow_health(Duration::from_millis(700)).await,
+    ];
+    let p = PeerPlacer::new_dictating_anywhere(peers, Arc::new(SpeedBook::in_memory()));
+    p.attach(tokio::runtime::Handle::current(), Client::default());
+    let t0 = std::time::Instant::now();
+    assert!(matches!(place(&p, 90.0, false).await, Placement::Local));
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_millis(600), "the answers were waited for: {took:?}");
+    assert!(took < Duration::from_millis(1500), "three answers of 0.7 s took {took:?}: one after the other");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dictation_never_waits_for_a_health_answer_and_uses_what_is_cached() {
+    let root = dir("cold");
+    let home = home_pc(&root, 70.0);
+    let laptop = laptop(&home, 3.0);
+    // the cache is empty: the dictation is done here at once, though the peer is faster
+    let t0 = std::time::Instant::now();
+    assert!(matches!(place(&laptop, 6.0, true).await, Placement::Local));
+    assert!(t0.elapsed() < Duration::from_millis(300), "no wait for /health: {:?}", t0.elapsed());
+    // the answer was fetched meanwhile, so the next dictation knows the peer
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(matches!(place(&laptop, 6.0, true).await, Placement::Remote(_)));
+
+    // a peer that answers after seconds holds a dictation up for no time at all
+    let slow = PeerPlacer::new_dictating_anywhere(vec![slow_health(Duration::from_millis(1800)).await], Arc::new(SpeedBook::in_memory()));
+    slow.attach(tokio::runtime::Handle::current(), Client::default());
+    let t0 = std::time::Instant::now();
+    assert!(matches!(place(&slow, 6.0, true).await, Placement::Local));
+    assert!(t0.elapsed() < Duration::from_millis(300), "{:?}", t0.elapsed());
     drop(home);
     let _ = std::fs::remove_dir_all(root);
 }

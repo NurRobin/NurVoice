@@ -402,18 +402,55 @@ impl Inner {
         })
     }
 
-    async fn decide_and_run(&self, client: &Client, job: &PlaceJob<'_>) -> Placement {
+    /// What is known of peer `i` without asking it. A peer never asked counts
+    /// as not answering; one whose entry is old is asked again in the
+    /// background, for the next job.
+    fn cached_health(self: &Arc<Self>, client: &Client, i: usize) -> Seen {
+        let cached = self.seen.lock().unwrap_or_else(|e| e.into_inner()).get(&i).map(|s| Seen { at: s.at, rtt: s.rtt, health: s.health.clone() });
+        let stale = cached.as_ref().is_none_or(|s| s.at.elapsed() >= if s.health.is_some() { FRESH } else { DOWN_FOR });
+        if stale {
+            let (inner, client) = (self.clone(), client.clone());
+            tokio::spawn(async move {
+                inner.health_of(&client, i).await;
+            });
+        }
+        cached.unwrap_or(Seen { at: Instant::now(), rtt: Duration::ZERO, health: None })
+    }
+
+    /// `/health` of every peer in `todo`, asked at the same time: the wait is
+    /// the slowest answer, not the sum.
+    async fn health_of_all(self: &Arc<Self>, client: &Client, todo: &[usize]) -> Vec<Seen> {
+        let mut set = tokio::task::JoinSet::new();
+        for &i in todo {
+            let (inner, client) = (self.clone(), client.clone());
+            set.spawn(async move { (i, inner.health_of(&client, i).await) });
+        }
+        let mut got: HashMap<usize, Seen> = HashMap::new();
+        while let Some(Ok((i, s))) = set.join_next().await {
+            got.insert(i, s);
+        }
+        todo.iter().map(|i| got.remove(i).unwrap_or(Seen { at: Instant::now(), rtt: Duration::ZERO, health: None })).collect()
+    }
+
+    async fn decide_and_run(self: &Arc<Self>, client: &Client, job: &PlaceJob<'_>) -> Placement {
         let audio_s = job.samples.len() as f64 / nurvoice_base::audio::RATE as f64;
         let bytes = (audio_s * if audio_s <= WAV_MAX_S { 32_000.0 } else { 16_000.0 }) as usize;
         let mut cands = vec![self.local_candidate(job)];
+        let ask: Vec<usize> = (0..self.peers.len())
+            .filter(|&i| self.live.as_ref().is_none_or(|f| f(i)) && self.takes(i, job.short))
+            .collect();
+        // a dictation waits for nobody: only what is cached counts
+        let seens = if job.short {
+            ask.iter().map(|&i| self.cached_health(client, i)).collect()
+        } else {
+            self.health_of_all(client, &ask).await
+        };
+        let measured = self.measured.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for i in 0..self.peers.len() {
-            if self.live.as_ref().is_some_and(|f| !f(i)) || !self.takes(i, job.short) {
-                cands.push(Inner::peer_candidate(i, &Seen { at: Instant::now(), rtt: Duration::ZERO, health: None }, bytes, &HashMap::new()));
-                continue;
+            match ask.iter().position(|&a| a == i) {
+                Some(k) => cands.push(Inner::peer_candidate(i, &seens[k], bytes, &measured)),
+                None => cands.push(Inner::peer_candidate(i, &Seen { at: Instant::now(), rtt: Duration::ZERO, health: None }, bytes, &HashMap::new())),
             }
-            let seen = self.health_of(client, i).await;
-            let measured = self.measured.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            cands.push(Inner::peer_candidate(i, &seen, bytes, &measured));
         }
         let Some((id, expected_s)) = placement::choose(&cands, audio_s, None, false) else {
             return Placement::Local;
