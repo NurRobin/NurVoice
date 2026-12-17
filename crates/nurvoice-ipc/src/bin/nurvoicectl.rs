@@ -165,6 +165,15 @@ fn parse(args: &[String]) -> Option<Request> {
         "brief" => Request::List { limit: num(1).unwrap_or(20) as u32, brief: true, before: None, query: None },
         "timeline" => Request::Timeline { id: num(1)? },
         "transcripts" => Request::Transcripts { id: num(1)? },
+        "share" => Request::SetShare {
+            id: num(1)?,
+            mark: match a(2)? {
+                "local" => Some(nurvoice_base::ipc::ShareMark::Local),
+                "shared" => Some(nurvoice_base::ipc::ShareMark::Shared),
+                "default" => None,
+                _ => return None,
+            },
+        },
         "transcribe" => transcribe(&args[1..])?,
         "now" => Request::TranscribeNow { id: num(1).filter(|i| *i > 0) },
         "capture" => Request::CaptureHotkey { timeout_secs: num(1).unwrap_or(15) as u32 },

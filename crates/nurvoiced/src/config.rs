@@ -235,6 +235,20 @@ pub struct NodeSettings {
     /// takes neither archive nor sync, in both directions. Its tickets
     /// carry only the compute role, and clients pair as foreign ones.
     pub role: Option<nurvoice_proto::devices::DeviceRole>,
+    /// What this PC gives to the user's other devices: `blacklist` (the
+    /// default) offers every recording but those marked local, `whitelist`
+    /// only those marked shared. Each recording can be marked at any time
+    /// (`nurvoicectl share`); the mode decides for new ones.
+    pub share: Option<ShareMode>,
+}
+
+/// See [`NodeSettings::share`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareMode {
+    #[default]
+    Blacklist,
+    Whitelist,
 }
 
 impl NodeSettings {
@@ -294,6 +308,7 @@ impl Default for NodeSettings {
             notify: NotifySettings::default(),
             bridge: None,
             role: None,
+            share: None,
         }
     }
 }

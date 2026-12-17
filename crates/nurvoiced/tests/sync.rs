@@ -699,3 +699,129 @@ async fn after_a_new_device_id_health_and_tickets_name_it() {
     drop(host);
     let _ = std::fs::remove_dir_all(rb);
 }
+
+// ------------------------------------------------------------ what leaves
+
+fn uid_of(a: &Archive, id: i64) -> String {
+    a.row(id, false).unwrap().unwrap().uid.unwrap()
+}
+
+fn memo(a: &Archive, text: &str) -> (i64, String) {
+    // each text its own audio: a blob the other side holds is not sent again
+    let freq = 200.0 + text.len() as f32 * 7.0;
+    let id = a.add_recording(Kind::Memo, 1, &[(Source::Mic { target: None }, tone(0.5, freq))]).unwrap();
+    said(a, id, text);
+    (id, uid_of(a, id))
+}
+
+#[tokio::test]
+async fn blacklist_keeps_marked_recordings_back_and_sharing_and_blocking_work_afterwards() {
+    use nurvoice_base::ipc::ShareMark;
+    let (ra, rb) = (dir("share-a"), dir("share-b"));
+    let host = serve(&rb, Arc::new(FakeDaemon::default()));
+    let token = host.tokens().add("laptop", true, None).unwrap();
+    let b = Archive::open(&rb).unwrap();
+    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
+    let (client, peer) = (Client::default(), remote(&host, &token));
+
+    let ((open, open_uid), (private, private_uid)) = {
+        let a = a.lock().unwrap();
+        (memo(&a, "alle duerfen das"), memo(&a, "nur fuer mich"))
+    };
+    // marked after the fact, before anything went out
+    a.lock().unwrap().set_share(private, Some(ShareMark::Local)).unwrap();
+    sync_with(&a, &client, &peer).await.unwrap();
+    assert!(by_uid(&b, &open_uid).is_some(), "the unmarked one is offered");
+    assert!(by_uid(&b, &private_uid).is_none(), "the marked one is not");
+    assert_eq!(b.list(1000).unwrap().len(), 1);
+
+    // later edits of a local recording stay on this device too
+    let private_now = {
+        let a = a.lock().unwrap();
+        let id = a.id_of(nurvoice_proto::sync::Uid::parse(&private_uid).unwrap()).unwrap();
+        assert_eq!(id, None, "the row moved to a uid of its own");
+        let id = a.list(1000).unwrap().into_iter().find(|r| r.text.as_deref() == Some("nur fuer mich")).unwrap().id;
+        a.set_user_title(id, Some("geheim")).unwrap();
+        said(&a, id, "noch mehr nur fuer mich");
+        assert_eq!(a.share_of(id).unwrap(), (Some(ShareMark::Local), false));
+        id
+    };
+    let r = sync_with(&a, &client, &peer).await.unwrap();
+    assert_eq!(r.sent_ops, 0, "nothing of it goes out: {r:?}");
+    assert_eq!(b.list(1000).unwrap().len(), 1);
+
+    // shared afterwards: it goes out with its audio and both transcripts
+    a.lock().unwrap().set_share(private_now, Some(ShareMark::Shared)).unwrap();
+    let r = sync_with(&a, &client, &peer).await.unwrap();
+    assert_eq!(r.blobs_up, 1, "{r:?}");
+    let shown = {
+        let a = a.lock().unwrap();
+        uid_of(&a, private_now)
+    };
+    let got = by_uid(&b, &shown).expect("shared now");
+    assert_eq!(got.notes.title.as_deref(), Some("geheim"));
+    assert_eq!(b.load_audio(got.id).unwrap().len(), RATE as usize / 2);
+    assert_eq!(b.transcripts(got.id).unwrap().len(), 2);
+
+    // blocked again: the others drop it, this device keeps it
+    a.lock().unwrap().set_share(private_now, Some(ShareMark::Local)).unwrap();
+    sync_with(&a, &client, &peer).await.unwrap();
+    assert!(by_uid(&b, &shown).is_none(), "gone at the other device");
+    assert_eq!(b.list(1000).unwrap().len(), 1, "the open one stays");
+    {
+        let a = a.lock().unwrap();
+        let mine = a.list(1000).unwrap();
+        assert_eq!(mine.len(), 2, "both are still here");
+        let kept = mine.iter().find(|r| r.text.as_deref() == Some("noch mehr nur fuer mich")).expect("kept with its text");
+        assert_eq!(kept.notes.title.as_deref(), Some("geheim"));
+        assert_eq!(a.load_audio(kept.id).unwrap().len(), RATE as usize / 2);
+    }
+    // a recording of the other device cannot be called back from here
+    let (from_b, from_b_uid) = memo(&b, "von B");
+    let _ = from_b;
+    sync_with(&a, &client, &peer).await.unwrap();
+    let a = a.lock().unwrap();
+    let id = a.id_of(nurvoice_proto::sync::Uid::parse(&from_b_uid).unwrap()).unwrap().unwrap();
+    assert!(a.set_share(id, Some(ShareMark::Local)).is_err());
+    let _ = open;
+    drop(a);
+    drop(host);
+    let _ = std::fs::remove_dir_all(ra);
+    let _ = std::fs::remove_dir_all(rb);
+}
+
+#[tokio::test]
+async fn whitelist_gives_nothing_but_still_receives_everything() {
+    use nurvoice_base::ipc::ShareMark;
+    let (ra, rb) = (dir("white-a"), dir("white-b"));
+    let host = serve(&rb, Arc::new(FakeDaemon::default()));
+    let token = host.tokens().add("laptop", true, None).unwrap();
+    let b = Archive::open(&rb).unwrap();
+    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
+    a.lock().unwrap().set_share_mode(nurvoiced::config::ShareMode::Whitelist);
+    let (client, peer) = (Client::default(), remote(&host, &token));
+
+    let (mine, mine_uid) = memo(&a.lock().unwrap(), "bleibt hier");
+    let (_, home_uid) = memo(&b, "vom Heim-PC");
+    let r = sync_with(&a, &client, &peer).await.unwrap();
+    assert_eq!(r.sent_ops, 0, "a device on the whitelist gives nothing: {r:?}");
+    assert!(by_uid(&a.lock().unwrap(), &home_uid).is_some(), "but it receives all of the other");
+    assert!(by_uid(&b, &mine_uid).is_none());
+
+    // a repeated round neither loops nor leaks
+    let r = sync_with(&a, &client, &peer).await.unwrap();
+    assert_eq!((r.sent_ops, r.blobs_up), (0, 0), "{r:?}");
+
+    // freed: it goes out; held back again: it is removed there
+    a.lock().unwrap().set_share(mine, Some(ShareMark::Shared)).unwrap();
+    sync_with(&a, &client, &peer).await.unwrap();
+    let now_uid = uid_of(&a.lock().unwrap(), mine);
+    assert!(by_uid(&b, &now_uid).is_some());
+    a.lock().unwrap().set_share(mine, None).unwrap();
+    sync_with(&a, &client, &peer).await.unwrap();
+    assert!(by_uid(&b, &now_uid).is_none(), "the default of a whitelist is to keep it");
+    assert!(a.lock().unwrap().list(1000).unwrap().iter().any(|r| r.text.as_deref() == Some("bleibt hier")));
+    drop(host);
+    let _ = std::fs::remove_dir_all(ra);
+    let _ = std::fs::remove_dir_all(rb);
+}

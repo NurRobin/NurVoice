@@ -338,6 +338,10 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE pairing_codes ADD COLUMN target_device TEXT;
      ALTER TABLE pairing_codes ADD COLUMN target_key TEXT;
      CREATE TABLE linked_peers (key TEXT PRIMARY KEY, json TEXT NOT NULL);",
+    // 13: what leaves this device: the mark of a recording (local/shared) and
+    // whether its uid is in the log shared with the other devices
+    "ALTER TABLE recordings ADD COLUMN share TEXT;
+     ALTER TABLE recordings ADD COLUMN exposed INTEGER NOT NULL DEFAULT 1;",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an
@@ -530,6 +534,7 @@ impl Archive {
             a.stations(id, &[Station::now(Reason::Recovered), Station::now(Reason::Queued)]);
             a.set_status(id, Status::Queued)?;
         }
+        a.load_local_only()?;
         // ops a crash or an error left out of the sync log
         a.flush_outbox(&mut crate::sync::lock(&a.replica));
         Ok(a)
@@ -629,11 +634,14 @@ impl Archive {
     fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station]) -> Result<Reserved> {
         let created = now();
         let duration_ms = samples as i64 * 1000 / RATE as i64;
+        // whether it leaves the device is known before its first op
+        let exposed = crate::sync::wants_exposed(self.share_mode(), None);
+        crate::sync::lock(&self.replica).keep_local(uid, !exposed);
         let id = self.synced_insert(uid, |a| {
             a.db.execute(
-                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6)",
-                params![kind.as_str(), project_id, created, duration_ms, uid.to_string(), serde_json::to_string(events)?],
+                "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline, exposed)
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6, ?7)",
+                params![kind.as_str(), project_id, created, duration_ms, uid.to_string(), serde_json::to_string(events)?, exposed],
             )?;
             Ok(a.db.last_insert_rowid())
         }, |rep, now_ms, _| crate::sync::op_created(rep, uid, kind, created, duration_ms, now_ms))?;

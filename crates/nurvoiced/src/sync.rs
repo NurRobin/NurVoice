@@ -35,6 +35,8 @@ use nurvoice_sync::{BlobState, RecordingState, Replica, SqliteStore};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::archive::{Archive, Kind};
+use crate::config::ShareMode;
+use nurvoice_base::ipc::ShareMark;
 
 pub type Rep = Replica<SqliteStore>;
 pub type SharedReplica = Arc<ReplicaCell>;
@@ -46,6 +48,8 @@ pub struct ReplicaCell {
     /// Called after a local change went into the op log (not for ops from
     /// other devices): the peer sync's nudge.
     on_local: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// What a new recording of this device does about leaving it.
+    share: Mutex<ShareMode>,
 }
 
 impl ReplicaCell {
@@ -97,7 +101,7 @@ pub(crate) fn replica_for(db_path: &Path) -> Result<SharedReplica> {
     // the archive rows are a view of the merged states: changes from peers
     // stay marked until they are in the rows
     let store = SqliteStore::open(&key).context("sync tables")?.tracking_projection();
-    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None) });
+    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None), share: Mutex::new(ShareMode::default()) });
     reg.push((key, Arc::downgrade(&r)));
     Ok(r)
 }
@@ -793,6 +797,20 @@ impl Archive {
                 self.db.execute(&format!("UPDATE {table} SET uid = ?2 WHERE id = ?1"), params![m, new_uid().to_string()])?;
             }
         }
+        // a recording from before sync leaves the device by the mode, unless marked
+        let (mark, uid): (Option<String>, Option<String>) =
+            self.db.query_row("SELECT share, uid FROM recordings WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let exposed = wants_exposed(self.share_mode(), mark_of(mark.as_deref()));
+        self.db.execute("UPDATE recordings SET exposed = ?2 WHERE id = ?1", params![id, exposed])?;
+        if let Some(u) = uid.and_then(|u| Uid::parse(&u).ok()) {
+            rep.keep_local(u, !exposed);
+        }
+        self.export_rows(&mut rep, id)
+    }
+
+    /// The ops that state the rows of recording `id` from scratch, under
+    /// the uid it has now.
+    fn export_rows(&self, rep: &mut Rep, id: i64) -> Result<()> {
         type Row = (String, String, i64, i64, Option<String>, Option<String>, Option<String>, Option<i64>, String);
         let (uid, kind, created, duration, title, notes, tags, shown, project): Row = self.db.query_row(
             "SELECT r.uid, r.kind, r.created_at, r.duration_ms, r.user_title, r.user_notes, r.tags, r.shown_transcript_id,
@@ -803,7 +821,7 @@ impl Archive {
         )?;
         let rec = Uid::parse(&uid).map_err(|e| anyhow::anyhow!("uid {uid}: {e}"))?;
         let now = nurvoice_sync::now_ms();
-        op_created(&mut rep, rec, self.kind(id)?, created, duration, now)?;
+        op_created(rep, rec, self.kind(id)?, created, duration, now)?;
         let _ = kind;
         let tracks: Vec<(i64, String, String, String)> = self
             .db
@@ -824,7 +842,7 @@ impl Archive {
                 path,
                 blob: BlobRef { hash, size, mime: OPUS_MIME.into() },
             };
-            op_track(&mut rep, rec, &t, now)?;
+            op_track(rep, rec, &t, now)?;
         }
         let versions: Vec<i64> = self
             .db
@@ -832,28 +850,28 @@ impl Archive {
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for v in versions {
-            op_transcript(&self.db, &mut rep, rec, v, now)?;
+            op_transcript(&self.db, rep, rec, v, now)?;
         }
         if title.is_some() {
-            op_field(&mut rep, rec, Field::UserTitle, title, now)?;
+            op_field(rep, rec, Field::UserTitle, title, now)?;
         }
         if notes.is_some() {
-            op_field(&mut rep, rec, Field::UserNotes, notes, now)?;
+            op_field(rep, rec, Field::UserNotes, notes, now)?;
         }
         let tags: Vec<String> = tags.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         if !tags.is_empty() {
-            op_tags(&mut rep, rec, &tags, None, now)?;
+            op_tags(rep, rec, &tags, None, now)?;
         }
         if let Some(t) = shown
             && let Some(u) = transcript_uid(&self.db, t)?
         {
-            op_field(&mut rep, rec, Field::ShownTranscript, Some(u.to_string()), now)?;
+            op_field(rep, rec, Field::ShownTranscript, Some(u.to_string()), now)?;
         }
         if !project.is_empty() && project != "Inbox" {
-            op_field(&mut rep, rec, Field::Project, Some(project), now)?;
+            op_field(rep, rec, Field::Project, Some(project), now)?;
         }
         if let Some(info) = self.meeting(id)? {
-            op_speakers(&mut rep, rec, None, &info, now)?;
+            op_speakers(rep, rec, None, &info, now)?;
         }
         type SummaryRow = (String, Option<String>, Option<String>, Option<i64>);
         let summary: Option<SummaryRow> = self.db.query_row(
@@ -865,13 +883,119 @@ impl Archive {
             let list = |s: Option<String>| s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
             let s = nurvoice_base::ai::Summary { overview, action_items: list(actions), open_questions: list(questions) };
             let suid = new_uid();
-            op_summary(&self.db, &mut rep, rec, suid, tid, &s, now)?;
+            op_summary(&self.db, rep, rec, suid, tid, &s, now)?;
             self.db.execute("UPDATE recordings SET summary_uid = ?2 WHERE id = ?1", params![id, suid.to_string()])?;
         }
         if self.is_trashed(id)? {
             rep.delete(rec, now)?;
         }
         self.db.execute("UPDATE recordings SET synced = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------ what leaves
+
+/// Whether a recording of this device is offered to the others, given the
+/// mode and the mark of the recording.
+pub(crate) fn wants_exposed(mode: ShareMode, mark: Option<ShareMark>) -> bool {
+    match mode {
+        ShareMode::Blacklist => mark != Some(ShareMark::Local),
+        ShareMode::Whitelist => mark == Some(ShareMark::Shared),
+    }
+}
+
+fn mark_of(s: Option<&str>) -> Option<ShareMark> {
+    match s {
+        Some("local") => Some(ShareMark::Local),
+        Some("shared") => Some(ShareMark::Shared),
+        _ => None,
+    }
+}
+
+fn mark_text(m: Option<ShareMark>) -> Option<&'static str> {
+    m.map(|m| match m {
+        ShareMark::Local => "local",
+        ShareMark::Shared => "shared",
+    })
+}
+
+impl Archive {
+    /// What this device does with its new recordings: `Blacklist` offers
+    /// all but those marked local, `Whitelist` only those marked shared. It
+    /// never changes a recording that exists; the marks do.
+    pub fn set_share_mode(&self, mode: ShareMode) {
+        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+    }
+
+    pub(crate) fn share_mode(&self) -> ShareMode {
+        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Tells the replica which recordings stay on this device (at open).
+    pub(crate) fn load_local_only(&self) -> Result<()> {
+        let uids: Vec<Uid> = self
+            .db
+            .prepare("SELECT uid FROM recordings WHERE exposed = 0 AND uid IS NOT NULL")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|u| u.ok().and_then(|u| Uid::parse(&u).ok()))
+            .collect();
+        lock(&self.replica).set_local_only(uids);
+        Ok(())
+    }
+
+    /// The mark of recording `id` and whether it is offered to the others now.
+    pub fn share_of(&self, id: i64) -> Result<(Option<ShareMark>, bool)> {
+        let (m, e): (Option<String>, bool) = self
+            .db
+            .query_row("SELECT share, exposed FROM recordings WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("no recording {id}"))?;
+        Ok((mark_of(m.as_deref()), e))
+    }
+
+    /// Marks a recording local (kept on this device) or shared (offered),
+    /// or back to the mode's default (`None`), also afterwards.
+    ///
+    /// Releasing offers the recording to the others: its content is stated
+    /// anew under a new uid in the shared log. Keeping a recording back
+    /// purges it at the others (a purge op they apply) and moves it, here,
+    /// to a new uid under the local shadow origin, so the purge does not
+    /// reach the copy on this device. Only the device that made a recording
+    /// can do either.
+    pub fn set_share(&self, id: i64, mark: Option<ShareMark>) -> Result<()> {
+        let mut rep = lock(&self.replica);
+        self.flush_outbox(&mut rep);
+        let exposed: bool = self
+            .db
+            .query_row("SELECT exposed FROM recordings WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("no recording {id}"))?;
+        let want = wants_exposed(self.share_mode(), mark);
+        let Some(uid) = synced_uid(&self.db, id)?.filter(|_| want != exposed) else {
+            // nothing leaves or comes back: a recording not in the log yet
+            // is decided at its export
+            self.db.execute("UPDATE recordings SET share = ?2 WHERE id = ?1", params![id, mark_text(mark)])?;
+            return Ok(());
+        };
+        anyhow::ensure!(
+            rep.made_here(uid)?,
+            "recording {id} came from another device; only the device that made it can keep it back"
+        );
+        let now = nurvoice_sync::now_ms();
+        if exposed {
+            rep.purge(uid, now)?;
+        }
+        let fresh = new_uid();
+        self.db.execute(
+            "UPDATE recordings SET share = ?2, exposed = ?3, uid = ?4, synced = 0 WHERE id = ?1",
+            params![id, mark_text(mark), want, fresh.to_string()],
+        )?;
+        rep.keep_local(uid, false);
+        rep.keep_local(fresh, !want);
+        self.export_rows(&mut rep, id)?;
+        drop(rep);
+        self.replica.local_change();
         Ok(())
     }
 }

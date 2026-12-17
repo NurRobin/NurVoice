@@ -1015,3 +1015,36 @@ fn rotating_on_purpose_after_a_restore_keeps_old_ops_and_diverges_nothing() {
     assert_restored_state(&phone, rec);
     assert_restored_state(&pc, rec);
 }
+
+#[test]
+fn a_recording_kept_local_never_reaches_a_peer_and_does_not_hold_sync_back() {
+    let mut laptop = mem(1);
+    let mut pc = mem(2);
+    let (shared, _) = laptop.create_recording(RecordingKind::Memo, T, 1000, None, T).unwrap();
+    let (kept, _) = {
+        let id = Uid::new();
+        laptop.keep_local(id, true);
+        let op = laptop
+            .record(
+                id,
+                OpBody::RecordingCreated { kind: RecordingKind::Memo, started_ms: T, duration_ms: 1000, language: None, source: None },
+                T + 1,
+            )
+            .unwrap();
+        (id, op)
+    };
+    laptop.set_field(kept, Field::UserTitle, Some("geheim".into()), T + 2).unwrap();
+    laptop.set_field(shared, Field::UserTitle, Some("offen".into()), T + 3).unwrap();
+    // the origin of the kept one is not the device's, and is not in its vector
+    assert!(laptop.version_vector().unwrap().0.keys().all(|d| !d.is_local_shadow()));
+    assert_eq!(laptop.version_vector().unwrap().get(&laptop.device()), 2, "created and title of the shared one");
+    assert!(laptop.recording(kept).unwrap().is_some(), "it is here");
+    assert!(laptop.made_here(kept).unwrap());
+
+    let rounds = sync(&mut laptop, &mut pc, 100);
+    assert!(rounds <= 3, "{rounds}");
+    assert!(pc.recording(kept).unwrap().is_none());
+    assert_eq!(pc.recording(shared).unwrap().unwrap().title(), Some("offen"));
+    assert!(!laptop.needs_push(&pc.version_vector().unwrap()).unwrap());
+    assert!(pc.version_vector().unwrap().0.keys().all(|d| !d.is_local_shadow()));
+}

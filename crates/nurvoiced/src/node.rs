@@ -1404,6 +1404,7 @@ impl NodeHost {
             Err(e) => log::warn!("sync: projecting earlier changes: {e:#}"),
         }
         let device = archive.device();
+        archive.set_share_mode(s.share.unwrap_or_default());
         let key_dir = root.join("node");
         std::fs::create_dir_all(&key_dir)?;
         let identity = Arc::new(ArchiveIdentity::open(&archive, key_dir.join("device-ids"))?);
