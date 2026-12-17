@@ -121,6 +121,11 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE m_queue ADD COLUMN wait_reason TEXT;",
     // Where a job was placed: a node's device id or "cloud"; NULL until placed.
     "ALTER TABLE m_queue ADD COLUMN node TEXT;",
+    // Whether a paired node took this phone as one of the user's own
+    // devices: 1 own, 0 foreign (a tester, app review), NULL not known yet.
+    // A node that is not known as own is no place for a job while the cloud
+    // is off; the next contact fills it in.
+    "ALTER TABLE m_nodes ADD COLUMN own INTEGER;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {

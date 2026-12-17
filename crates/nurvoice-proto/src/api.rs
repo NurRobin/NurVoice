@@ -578,6 +578,11 @@ pub struct Health {
     /// Filled only for an authorized caller from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,
+    /// Whether the token of the caller is one of the user's own devices (a
+    /// foreign client, a tester, is not). Only for an authorized caller with
+    /// a token; an older node does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<bool>,
     /// Ids the node had before `device` (its replica took a new one after
     /// a restore from a backup): a client paired under one of them is
     /// still at the right node. Like `device`, only for an authorized caller.
@@ -641,6 +646,7 @@ impl Health {
             version: self.version.clone(),
             roles: self.roles,
             device: None,
+            own: None,
             former_devices: Vec::new(),
             name: None,
             model: None,
@@ -875,6 +881,7 @@ mod tests {
             version: "0.2.0".into(),
             roles: Roles::COMPUTE | Roles::COLLECTION,
             device: Some(DeviceId::new()),
+            own: Some(true),
             former_devices: Vec::new(),
             name: Some("pc".into()),
             model: Some(ModelStatus {

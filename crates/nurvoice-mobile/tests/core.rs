@@ -145,6 +145,14 @@ fn ticket(port: u16, bridge_key: Option<[u8; 32]>) -> String {
     .to_uri()
 }
 
+/// The node `ticket()` pairs said it is the user's own when it was last
+/// reachable (what `/health` or the pairing answer keeps); these tests pair it
+/// when it is not.
+fn node_said_own(dir: &std::path::Path) {
+    let db = rusqlite::Connection::open(dir.join("nurvoice.db")).unwrap();
+    db.execute("UPDATE m_nodes SET own = 1 WHERE device = ?1", [DeviceId::from_bytes([7; 16]).to_string()]).unwrap();
+}
+
 fn config(dir: &std::path::Path) -> CoreConfig {
     CoreConfig {
         data_dir: dir.to_string_lossy().into_owned(),
@@ -1023,6 +1031,7 @@ async fn unreachable_node_and_bridge_fallback() {
         .pair(ticket(port, Some(node_key.public())), vec![])
         .await
         .unwrap();
+    node_said_own(dir.path());
     match core.clone().connect(vec![]).await {
         Err(MobileError::Unreachable {
             reason, attempts, ..
@@ -2480,6 +2489,7 @@ mod cloud {
         let port = l.local_addr().unwrap().port();
         drop(l);
         core.clone().pair(ticket(port, Some(own.public())), vec![]).await.unwrap();
+        node_said_own(dir.path());
         let _ = queued(&core, inbox.path());
         let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
         assert_eq!(plan.len(), 1);

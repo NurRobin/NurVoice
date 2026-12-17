@@ -157,6 +157,10 @@ pub enum CandidateKind {
     Own,
     /// The rented cloud.
     Cloud,
+    /// A node of someone else the phone is paired with as a client (a tester
+    /// or review node). It counts only when the cloud does: it is not the
+    /// user's machine.
+    Foreign,
 }
 
 /// One place a job could go, as the submitting device sees it.
@@ -201,8 +205,8 @@ pub fn expected_finish(
 
 /// The candidate to send a job to and its expected finish in seconds: the
 /// best model class available, then the earliest finish; on a tie the user's
-/// own device. `wanted_class` is a floor (`None`: any). A cloud candidate
-/// counts only with `cloud_enabled`.
+/// own device. `wanted_class` is a floor (`None`: any). A cloud or foreign
+/// candidate counts only with `cloud_enabled`.
 pub fn choose(
     candidates: &[Candidate],
     audio_s: f64,
@@ -211,12 +215,12 @@ pub fn choose(
 ) -> Option<(&str, f64)> {
     candidates
         .iter()
-        .filter(|c| cloud_enabled || c.kind != CandidateKind::Cloud)
+        .filter(|c| cloud_enabled || c.kind == CandidateKind::Own)
         .filter_map(|c| c.best(audio_s, wanted_class).map(|(class, t)| (c, class, t)))
         .min_by(|a, b| {
             b.1.cmp(&a.1)
                 .then(a.2.total_cmp(&b.2))
-                .then((a.0.kind == CandidateKind::Cloud).cmp(&(b.0.kind == CandidateKind::Cloud)))
+                .then((a.0.kind != CandidateKind::Own).cmp(&(b.0.kind != CandidateKind::Own)))
         })
         .map(|(c, _, t)| (c.id.as_str(), t))
 }

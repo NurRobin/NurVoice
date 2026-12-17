@@ -200,6 +200,7 @@ impl Shared {
             version: s.cfg.version.clone(),
             roles,
             device: Some(s.identity.device()),
+            own: None,
             former_devices: s.identity.former(),
             name: Some(s.cfg.name.clone()),
             model: backend.model,
@@ -731,18 +732,18 @@ fn router(shared: Arc<Shared>) -> Router {
 }
 
 async fn health(State(s): State<Arc<Shared>>, parts: Parts) -> Result<Json<Health>, Failure> {
-    let full = match authenticate_with(
+    let (full, own) = match authenticate_with(
         &*s.tokens,
         s.local_access(),
         parts.extensions.get::<Peer>(),
         &parts.headers,
     ) {
-        Ok(_) => true,
+        Ok(caller) => (true, caller.client().map(|c| c.own)),
         // the public answer would read as "token not accepted"
         Err(e) if e.code == ErrorCode::Busy => return Err(Failure(e)),
-        Err(_) => false,
+        Err(_) => (false, None),
     };
-    let h = s.health();
+    let h = Health { own, ..s.health() };
     Ok(Json(if full {
         h
     } else {

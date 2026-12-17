@@ -226,6 +226,9 @@ impl std::error::Error for RedeemError {}
 #[derive(Clone, Debug)]
 pub struct Redeemed {
     pub token: String,
+    /// What the node said of the client: one of the user's own devices or
+    /// not; `None` from a node that does not say.
+    pub own: Option<bool>,
     pub kind: PathKind,
     pub route: Route,
 }
@@ -625,7 +628,7 @@ impl Selector {
         for (kind, route) in cands {
             tried_iroh |= kind == PathKind::Iroh;
             match self.redeem_on(kind, &route, &body).await {
-                Ok(token) => return Ok(Redeemed { token, kind, route }),
+                Ok((token, own)) => return Ok(Redeemed { token, own, kind, route }),
                 Err(NotRedeemed::Rejected(m)) => return Err(RedeemError::Rejected(m)),
                 Err(NotRedeemed::Failed(failure)) => {
                     log::debug!("redeem over {route} failed: {failure:?}");
@@ -651,7 +654,7 @@ impl Selector {
         kind: PathKind,
         route: &Route,
         body: &[u8],
-    ) -> Result<String, NotRedeemed> {
+    ) -> Result<(String, Option<bool>), NotRedeemed> {
         let req = hyper::Request::post(PAIR_REDEEM)
             .header(CONTENT_TYPE, "application/json")
             .body(crate::full(body.to_vec()))
@@ -676,7 +679,7 @@ impl Selector {
 }
 
 /// What the answer to `POST /v1/pair/redeem` means.
-fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<String, NotRedeemed> {
+fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<(String, Option<bool>), NotRedeemed> {
     let message = || {
         serde_json::from_slice::<ErrorBody>(body)
             .map(|b| b.error.message)
@@ -684,7 +687,7 @@ fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<String, NotRedeeme
     };
     match status {
         StatusCode::OK => match serde_json::from_slice::<RedeemAnswer>(body) {
-            Ok(a) if !a.token.is_empty() => Ok(a.token),
+            Ok(a) if !a.token.is_empty() => Ok((a.token, a.own)),
             _ => Err(NotRedeemed::Failed(Failure::Protocol(
                 "not a pairing answer".into(),
             ))),
@@ -816,6 +819,7 @@ mod tests {
             version: "0.1.0".into(),
             roles: Roles::COMPUTE,
             device,
+            own: None,
             former_devices: Vec::new(),
             name: None,
             model: None,
@@ -968,14 +972,16 @@ mod tests {
     fn redeem_answers_are_classified() {
         let ok = serde_json::to_vec(&RedeemAnswer {
             token: "tok".into(),
+            own: Some(false),
         })
         .unwrap();
         assert_eq!(
             classify_redeem(StatusCode::OK, &ok).ok(),
-            Some("tok".to_string())
+            Some(("tok".to_string(), Some(false)))
         );
         let empty = serde_json::to_vec(&RedeemAnswer {
             token: String::new(),
+            own: None,
         })
         .unwrap();
         assert!(matches!(

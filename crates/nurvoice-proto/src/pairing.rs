@@ -247,6 +247,10 @@ pub const REDEEM_REPEAT_SECS: u64 = 600;
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RedeemAnswer {
     pub token: String,
+    /// Whether the node took the client as one of the user's own devices (a
+    /// foreign client, a tester, is not). An older node does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<bool>,
 }
 
 impl std::str::FromStr for PairingTicket {
@@ -454,7 +458,7 @@ mod tests {
     fn redeem_bodies_are_snake_case_json() {
         let r: RedeemRequest = serde_json::from_str(r#"{"code":"abc"}"#).unwrap();
         assert_eq!(r.code, "abc");
-        let a = serde_json::to_string(&RedeemAnswer { token: "t".into() }).unwrap();
+        let a = serde_json::to_string(&RedeemAnswer { token: "t".into(), own: None }).unwrap();
         assert_eq!(a, r#"{"token":"t"}"#);
     }
 

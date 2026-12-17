@@ -621,7 +621,7 @@ impl NurVoiceCore {
         t: &PairingTicket,
         code: &str,
         lan: &[LanService],
-    ) -> Result<String, MobileError> {
+    ) -> Result<(String, Option<bool>), MobileError> {
         let target = NodeTarget::from_ticket(t, &self.default_relays()?).map_err(invalid)?;
         let selector = self.selector_for(target.iroh.is_some()).await?;
         let found: Vec<_> = lan.iter().filter_map(net::found).collect();
@@ -644,7 +644,7 @@ impl NurVoiceCore {
             (None, _) => selector.redeem(&target, code, &found).await,
         };
         match redeemed {
-            Ok(r) => Ok(r.token),
+            Ok(r) => Ok((r.token, r.own)),
             Err(RedeemError::Rejected(m)) => Err(MobileError::InvalidInput {
                 message: format!(
                     "the pairing code was used already or has expired; show a new one on the PC ({m})"
@@ -662,10 +662,17 @@ impl NurVoiceCore {
     /// a token keeps that), then stores the node and makes it active.
     async fn pair_inner(&self, code: &str, lan: &[LanService]) -> Result<PairedNode, MobileError> {
         let mut t = pairing::parse(code).map_err(invalid)?;
+        let mut own = None;
         if let Some(c) = t.pairing_code.take() {
-            t.token = self.redeem_code(&t, &c, lan).await?;
+            (t.token, own) = self.redeem_code(&t, &c, lan).await?;
         }
-        self.store_pairing(&t)
+        let node = self.store_pairing(&t, own)?;
+        if own.is_none() {
+            // a token that came with the ticket does not say whose node this is:
+            // ask once, now that the node is there
+            self.learn_own(t.device.to_string(), lan.to_vec()).await;
+        }
+        Ok(node)
     }
 
     /// The app's bridge reply key; an error while the secret store cannot
@@ -680,7 +687,9 @@ impl NurVoiceCore {
 
     /// Keeps a paired node: the ticket without its token in `m_nodes`, the
     /// token in the secret store; the node becomes the active one.
-    fn store_pairing(&self, t: &PairingTicket) -> Result<PairedNode, MobileError> {
+    /// `own`: what the node said when the code was redeemed (a token that came
+    /// with the ticket says nothing; the first `/health` does).
+    pub(crate) fn store_pairing(&self, t: &PairingTicket, own: Option<bool>) -> Result<PairedNode, MobileError> {
         let now = now_ms();
         let r = self.lock();
         // A code for a device that is paired already may renew its token and
@@ -708,10 +717,10 @@ impl NurVoiceCore {
             .insert(t.device.to_string(), t.token.clone());
         let db = conn(&r);
         db.execute(
-            "INSERT INTO m_nodes (device, ticket, paired_ms) VALUES (?1, ?2, ?3)
+            "INSERT INTO m_nodes (device, ticket, paired_ms, own) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(device) DO UPDATE SET ticket = excluded.ticket,
-                 paired_ms = excluded.paired_ms",
-            params![t.device.to_string(), pairing::stored_form(t), now as i64],
+                 paired_ms = excluded.paired_ms, own = coalesce(excluded.own, own)",
+            params![t.device.to_string(), pairing::stored_form(t), now as i64, own],
         )
         .map_err(storage)?;
         // a node that only computes has no archive to sync with: it does not

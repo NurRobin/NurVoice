@@ -1255,19 +1255,27 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<A
                     log::warn!("the device list did not take {name:?}: {}", e.message);
                 }
             }
-            Ok(got.map(|(name, token, _)| (name, token)))
+            Ok(got.map(|(name, token, _)| {
+                let own = tokens.authenticate(&token).map(|c| c.own);
+                (name, token, own)
+            }))
         }
         // a proof with no device list here proves nothing: a code bound to
         // a device is worthless, an ordinary one is redeemed as before
-        _ => tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()),
+        _ => tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()).map(|got| {
+            got.map(|(name, token)| {
+                let own = tokens.authenticate(&token).map(|c| c.own);
+                (name, token, own)
+            })
+        }),
     })
         .await
         .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
         .map_err(|e| api_error(ErrorCode::Internal, format!("{e:#}")))?;
     match got {
-        Some((name, token)) => {
+        Some((name, token, own)) => {
             log::info!("pairing of {name:?} redeemed");
-            Ok(json_response(StatusCode::OK, &RedeemAnswer { token }))
+            Ok(json_response(StatusCode::OK, &RedeemAnswer { token, own }))
         }
         None => {
             log::debug!("a pairing code was turned down");

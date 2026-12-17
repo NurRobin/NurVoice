@@ -39,12 +39,17 @@ struct Peer {
 
 /// A node that reports `rate` audio seconds per compute second.
 async fn peer(name: &'static str, seed: u8, roles: Roles, rate: f64) -> Peer {
+    peer_for(name, seed, roles, rate, ClientInfo::own("phone")).await
+}
+
+/// The same, with the kind of client the phone's token is there.
+async fn peer_for(name: &'static str, seed: u8, roles: Roles, rate: f64, client: ClientInfo) -> Peer {
     let id = DeviceId::from_bytes([seed; 16]);
     let speeds = Arc::new(SpeedBook::in_memory());
     speeds.record_benchmark("whisper-turbo-q8", 30.0, 30.0 / rate, nurvoice_sync::now_ms());
     let replica = Replica::open_with_device(MemoryStore::new(), id).unwrap();
     let node = Node::builder(NodeConfig::new(id, name, roles))
-        .tokens(Arc::new(StaticTokens::new().with(TOKEN, ClientInfo::own("phone"))))
+        .tokens(Arc::new(StaticTokens::new().with(TOKEN, client)))
         .transcriber(Arc::new(Quiet))
         .sync(Arc::new(ReplicaSync::new(replica)))
         .blobs(Arc::new(MemoryBlobs::new()))
@@ -150,6 +155,31 @@ async fn the_fastest_node_takes_the_job_and_the_next_one_after_it_fails() {
     assert_eq!(again.job, item.job, "the same job id");
     assert_eq!(again.origin.as_deref(), Some("slow"));
     slow.task.abort();
+}
+
+/// A tester or review node pairs the phone as a foreign client. It is someone
+/// else's machine: with the cloud off no job goes there, however fast it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_elses_node_is_no_place_while_the_cloud_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let theirs = peer_for("tester-node", 8, BOTH, 70.0, ClientInfo::foreign("appreview")).await;
+    core.clone().pair(ticket(&theirs, BOTH), vec![]).await.unwrap();
+    take(&core, inbox.path(), "only theirs");
+    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 0, "nothing goes to a foreign node");
+    assert!(core.queue(false).unwrap()[0].origin.is_none());
+    assert!(core.placement().unwrap().is_empty(), "and it is not one of the places shown");
+
+    // an own node, slower: it takes the job
+    let mine = peer("mine", 7, BOTH, 3.0).await;
+    core.clone().pair(ticket(&mine, BOTH), vec![]).await.unwrap();
+    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 1);
+    assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("mine"), "70x does not beat the cloud switch");
+    let lines = core.placement().unwrap();
+    assert_eq!(lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["mine"]);
+    theirs.task.abort();
+    mine.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

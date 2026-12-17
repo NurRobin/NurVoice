@@ -538,4 +538,58 @@ mod tests {
         assert!(NurVoiceCore::compute_nodes_in(&r).is_empty(), "no job goes to a removed device");
         assert!(core.candidates_in(&r, 0, false, now_ms()).is_empty());
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_not_known_as_own_is_a_candidate_only_with_the_cloud_and_never_fails_open() {
+        use nurvoice_proto::placement::CandidateKind;
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        secrets.set(IROH_KEY.into(), vec![5; 32]).unwrap();
+        let core = NurVoiceCore::open_with_secrets(
+            crate::CoreConfig {
+                data_dir: dir.path().to_string_lossy().into_owned(),
+                source: "ios".into(),
+                connect_url: None,
+                relay_urls: vec![],
+                iroh_enabled: false,
+                bridge_enabled: false,
+            },
+            secrets,
+        )
+        .unwrap();
+        let ticket = PairingTicket {
+            device: NODE,
+            name: "review".into(),
+            roles: Roles::COLLECTION | Roles::COMPUTE,
+            addrs: vec!["http://127.0.0.1:1".into()],
+            token: "t".into(),
+            pairing_code: None,
+            tls_sha256: None,
+            iroh: None,
+            bridge_key: None,
+            connect_url: None,
+        };
+        // a ticket with its token says nothing of whose node it is
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        let r = core.lock();
+        assert!(!NurVoiceCore::compute_nodes_in(&r)[0].own);
+        assert!(core.candidates_in(&r, 0, false, now_ms()).is_empty(), "not known as own: no candidate while the cloud is off");
+        let with_cloud = core.candidates_in(&r, 0, true, now_ms());
+        assert_eq!(with_cloud.iter().map(|c| c.kind).filter(|k| *k != CandidateKind::Cloud).collect::<Vec<_>>(), [CandidateKind::Foreign]);
+        drop(r);
+
+        // the node said when the code was redeemed that it took the phone as a foreign client
+        let mut t = ticket.clone();
+        t.token = "t2".into();
+        core.store_pairing(&t, Some(false)).unwrap();
+        assert!(core.candidates_in(&core.lock(), 0, false, now_ms()).is_empty());
+        // it says it took it as an own device (the next contact does the same through /health)
+        core.store_pairing(&t, Some(true)).unwrap();
+        let r = core.lock();
+        assert_eq!(core.candidates_in(&r, 0, false, now_ms()).iter().map(|c| c.kind).collect::<Vec<_>>(), [CandidateKind::Own]);
+        // and a node that says nothing later keeps what it said
+        drop(r);
+        core.store_pairing(&t, None).unwrap();
+        assert_eq!(core.candidates_in(&core.lock(), 0, false, now_ms()).len(), 1);
+    }
 }

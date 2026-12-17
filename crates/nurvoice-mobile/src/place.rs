@@ -2,7 +2,10 @@
 //!
 //! The phone submits, so it decides, per job, with the shared rating in
 //! [`nurvoice_proto::placement`]: every paired own node and, when the switch
-//! is on and a grant is valid, the cloud. What it needs:
+//! is on and a grant is valid, the cloud. A node counts as own when this
+//! phone is bound there as an own device or the node said so (pairing answer,
+//! `/health`); a node of someone else (tester, app review) or one not known
+//! yet sits behind the cloud switch like the cloud. What it needs:
 //!
 //! - the speed of each node: its `/health` (`speeds`), asked only when a
 //!   job is waiting to be placed ([`NurVoiceCore::place_jobs`]), never in
@@ -253,28 +256,34 @@ pub(crate) struct NodeRow {
     pub name: String,
     pub roles: Roles,
     pub bridge: bool,
+    /// The user's own node: this phone is bound there as an own device, or the
+    /// node said so (pairing answer, `/health`). Not known yet counts as not.
+    pub own: bool,
 }
 
 impl NurVoiceCore {
     /// The paired nodes that can compute (or route to one).
     pub(crate) fn compute_nodes_in(r: &Replica<SqliteStore>) -> Vec<NodeRow> {
         let db = conn(r);
-        let Ok(mut st) = db.prepare("SELECT device, ticket FROM m_nodes ORDER BY paired_ms") else {
+        let Ok(mut st) = db.prepare("SELECT device, ticket, own FROM m_nodes ORDER BY paired_ms") else {
             return Vec::new();
         };
-        let rows: Vec<(String, String)> = st
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        let rows: Vec<(String, String, Option<bool>)> = st
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .map(|rows| rows.filter_map(Result::ok).collect())
             .unwrap_or_default();
         let list = crate::devices::list_in(r);
+        let stats = stats_in(r);
         rows.into_iter()
-            .filter_map(|(device, ticket)| {
+            .filter_map(|(device, ticket, own)| {
                 // a removed device is no place for a job any more
                 if DeviceId::parse(&device).is_ok_and(|d| list.get(&d).is_some() && list.live(&d).is_none()) {
                     return None;
                 }
                 let t = crate::pairing::parse_stored(&ticket).ok()?;
+                let bound = stats.nodes.get(&device).is_some_and(|s| s.bound);
                 (t.roles.contains(Roles::COMPUTE) || t.roles.contains(Roles::ROUTER)).then(|| NodeRow {
+                    own: own == Some(true) || bound,
                     device,
                     name: t.name.clone(),
                     roles: t.roles,
@@ -304,6 +313,10 @@ impl NurVoiceCore {
         let stats = stats_in(r);
         let mut out = Vec::new();
         for n in Self::compute_nodes_in(r) {
+            // someone else's node is behind the cloud switch like the cloud
+            if !n.own && !cloud {
+                continue;
+            }
             let stat = stats.nodes.get(&n.device).cloned().unwrap_or_default();
             let link = self.link_of_in(r, &n.device);
             let kind = link
@@ -322,7 +335,7 @@ impl NurVoiceCore {
             };
             out.push(Candidate {
                 id: n.device.clone(),
-                kind: CandidateKind::Own,
+                kind: if n.own { CandidateKind::Own } else { CandidateKind::Foreign },
                 reachable: stat.reachable(now) && self.node_usable(r, &n),
                 path_s,
                 speeds,
@@ -533,6 +546,13 @@ impl NurVoiceCore {
         let r = self.lock();
         match result {
             Ok((link, health, rtt)) => {
+                // what the node says of this phone's token: kept, so the next
+                // choice knows whose machine it is
+                if let Some(own) = health.own
+                    && let Err(e) = conn(&r).execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", params![device, own])
+                {
+                    log::warn!("placement: {device}: {e}");
+                }
                 let kind = kind_key(link.info.path).to_string();
                 with_stats(&r, |s| {
                     let st = s.nodes.entry(device).or_default();
@@ -551,6 +571,31 @@ impl NurVoiceCore {
                 log::debug!("placement: {device} does not answer: {e}");
                 with_stats(&r, |s| s.nodes.entry(device).or_default().down_ms = now);
             }
+        }
+    }
+
+    /// Asks one node once whose it is (`own` of its `/health`) and keeps only
+    /// that. Right after pairing with a token ticket; best effort: a node
+    /// that does not answer stays not known as own.
+    pub(crate) async fn learn_own(&self, device: String, lan: Vec<LanService>) {
+        let ticket = {
+            let r = self.lock();
+            self.ticket_for_in(&r, &device).ok().flatten()
+        };
+        let Some(ticket) = ticket else { return };
+        let me = self.lock().device();
+        let asked = async {
+            let link = self.select_route_to(ticket, lan).await?;
+            let a = link.json(Method::GET, HEALTH, me, None).await?;
+            if !a.ok() {
+                return Err(a.error());
+            }
+            a.json::<Health>()
+        };
+        if let Ok(Ok(Health { own: Some(own), .. })) = tokio::time::timeout(PROBE_TIMEOUT, asked).await
+            && let Err(e) = conn(&self.lock()).execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", params![device, own])
+        {
+            log::warn!("placement: {device}: {e}");
         }
     }
 
