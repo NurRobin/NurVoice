@@ -851,9 +851,16 @@ impl Worker {
             true => self.transcribe_by_voice(&format!("gespräch {id}"), &samples, &spec, params, abort.as_ref())?,
             false => None,
         };
+        let mut placed_model = None;
         let mut raw = match voiced {
             Some(t) => t,
-            None => self.asr_for(&spec)?.transcribe(&samples, params, abort.as_ref())?,
+            None => match self.place(&spec, &samples, params, short, abort.as_ref())? {
+                Some((t, m)) => {
+                    placed_model = Some(m).filter(|m| !m.is_empty());
+                    t
+                }
+                None => self.run_local(&spec, &samples, params, abort.as_ref())?,
+            },
         };
         let dropped = drop_unheard(&mut raw, &samples);
         if dropped > 0 {
@@ -872,9 +879,51 @@ impl Worker {
                 thread::sleep(Duration::from_millis(ms));
             }
         }
+        let model = placed_model.unwrap_or(model);
         self.archive.add_transcript(id, &model, params, &raw, &text)?;
         log::info!("transcribed {id} ({:.1} s audio) in {:.2?}", samples.len() as f32 / RATE as f32, raw.elapsed);
         Ok(text)
+    }
+
+    /// A faster device of the user does the job when the placement says so
+    /// ([`crate::place`]): its transcript and the model it ran. `None`: run
+    /// it here.
+    fn place(
+        &mut self,
+        spec: &ChildSpec,
+        samples: &[f32],
+        params: &AsrParams,
+        short: bool,
+        abort: Option<&AbortSignal>,
+    ) -> Result<Option<(nurvoice_base::asr_proto::Transcript, String)>> {
+        let Some(placer) = crate::place::installed() else { return Ok(None) };
+        let model = spec.model_name();
+        let job = crate::place::PlaceJob {
+            samples,
+            params,
+            model: &model,
+            short,
+            loaded: self.asr.as_ref().is_some_and(|(s, ..)| s == spec),
+            abort,
+        };
+        Ok(match placer.place(&job)? {
+            crate::place::Placement::Local => None,
+            crate::place::Placement::Remote(p) => {
+                log::info!("transcribed on {} in {:.2?}", p.node, p.transcript.elapsed);
+                Some((p.transcript, p.model))
+            }
+        })
+    }
+
+    /// The transcription on this PC, which also teaches the placement how
+    /// fast it is.
+    fn run_local(&mut self, spec: &ChildSpec, samples: &[f32], params: &AsrParams, abort: Option<&AbortSignal>) -> Result<nurvoice_base::asr_proto::Transcript> {
+        let cold = self.asr.as_ref().is_none_or(|(s, ..)| s != spec);
+        let raw = self.asr_for(spec)?.transcribe(samples, params, abort)?;
+        if let Some(book) = crate::place::local_speeds() {
+            book.record_own(&spec.model_name(), samples.len() as f64 / RATE as f64, raw.elapsed.as_secs_f64(), cold, nurvoice_sync::now_ms());
+        }
+        Ok(raw)
     }
 
     /// One track as segments with its raw text and the time it took: whole,

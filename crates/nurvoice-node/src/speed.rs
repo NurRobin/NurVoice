@@ -118,6 +118,12 @@ impl SpeedBook {
         self.save(&mut b);
     }
 
+    /// A finished job of this device's own, with `compute_s` the engine's
+    /// time alone; `cold`: the model had to be loaded for it.
+    pub fn record_own(&self, model: &str, audio_s: f64, compute_s: f64, cold: bool, now_ms: u64) {
+        self.record(model, audio_s, compute_s, cold, now_ms);
+    }
+
     /// The benchmark's result (also for a known start value): replaces what
     /// was there with a fresh start value; the smoothing goes on from it.
     pub fn record_benchmark(&self, model: &str, audio_s: f64, compute_s: f64, now_ms: u64) {

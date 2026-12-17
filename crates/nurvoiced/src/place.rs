@@ -1,0 +1,328 @@
+//! Where this PC's own jobs run: on itself, or on a faster device of the
+//! user that it holds a token of (a sync peer).
+//!
+//! The rule is [`nurvoice_proto::placement::choose`], the same the phone
+//! uses: best model class first, then the earliest expected finish. The
+//! speed of a peer is what its `/health` reports (`speeds`); this PC's own
+//! comes from its [`SpeedBook`]. Nothing runs on a timer: a peer's `/health`
+//! is read when a job asks, and kept for [`FRESH`].
+//!
+//! A job that goes out comes back as text here (a dictation still lands in
+//! the window of this PC). When the peer does not answer, answers an error
+//! or is gone halfway, the caller gets `None` and transcribes itself.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use nurvoice_base::asr_proto::{AsrParams, Segment, Transcript};
+use nurvoice_net::client::{AnswerWithin, Client};
+use nurvoice_node::SpeedBook;
+use nurvoice_proto::api::{Health, TranscriptionVerbose};
+use nurvoice_proto::endpoints::{HEALTH, TRANSCRIPTIONS};
+use nurvoice_proto::placement::{self, Candidate, CandidateKind, NodeSpeed};
+
+use crate::asr_process::AbortSignal;
+use crate::sync::Remote;
+
+/// A peer's `/health` counts this long.
+const FRESH: Duration = Duration::from_secs(20);
+/// A peer that did not answer is not asked again for this long.
+const DOWN_FOR: Duration = Duration::from_secs(30);
+/// Longest wait for a `/health` answer.
+const HEALTH_WAIT: Duration = Duration::from_secs(2);
+/// Assumed bytes per second to a peer, until a better figure exists.
+const LINK_BYTES_PER_S: f64 = 2_000_000.0;
+/// Up to this many audio seconds travel as WAV, longer ones as Ogg Opus.
+const WAV_MAX_S: f64 = 120.0;
+
+/// What a job tells the placer.
+pub struct PlaceJob<'a> {
+    pub samples: &'a [f32],
+    pub params: &'a AsrParams,
+    /// The model this PC would use.
+    pub model: &'a str,
+    /// A dictation: asked for urgently, and not worth a long wait.
+    pub short: bool,
+    /// This PC's model is in memory (no load time to count).
+    pub loaded: bool,
+    /// Ends the wait when a dictation needs this PC after all.
+    pub abort: Option<&'a AbortSignal>,
+}
+
+/// A transcript that a peer made.
+pub struct Placed {
+    pub transcript: Transcript,
+    /// The model it ran.
+    pub model: String,
+    /// The peer, as the log names it.
+    pub node: String,
+}
+
+/// The outcome of asking where a job should go.
+pub enum Placement {
+    /// Run it here.
+    Local,
+    /// A peer did it.
+    Remote(Placed),
+}
+
+/// What the worker calls; see [`install`].
+pub trait Placer: Send + Sync {
+    /// Blocks until the job is done elsewhere, or answers [`Placement::Local`].
+    /// Errs only with [`crate::asr_process::Aborted`] when `job.abort` fired.
+    fn place(&self, job: &PlaceJob<'_>) -> Result<Placement>;
+}
+
+static INSTALLED: Mutex<Option<Arc<dyn Placer>>> = Mutex::new(None);
+
+/// Makes `p` the placer of this process's worker (the daemon's main does
+/// it once the node runs; tests of the worker never do).
+pub fn install(p: Option<Arc<dyn Placer>>, speeds: Option<Arc<SpeedBook>>) {
+    *INSTALLED.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = speeds;
+}
+
+/// What the worker measures its own jobs into: the one book the placement reads.
+static LOCAL: Mutex<Option<Arc<SpeedBook>>> = Mutex::new(None);
+
+pub(crate) fn local_speeds() -> Option<Arc<SpeedBook>> {
+    LOCAL.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(crate) fn installed() -> Option<Arc<dyn Placer>> {
+    INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+struct Seen {
+    at: Instant,
+    rtt: Duration,
+    /// `None`: it did not answer.
+    health: Option<Health>,
+}
+
+struct Inner {
+    peers: Vec<Remote>,
+    speeds: Arc<SpeedBook>,
+    rt: OnceLock<tokio::runtime::Handle>,
+    client: OnceLock<Client>,
+    seen: Mutex<HashMap<usize, Seen>>,
+}
+
+/// The peers of this PC as places for jobs.
+#[derive(Clone)]
+pub struct PeerPlacer(Arc<Inner>);
+
+impl PeerPlacer {
+    pub fn new(peers: Vec<Remote>, speeds: Arc<SpeedBook>) -> Self {
+        Self(Arc::new(Inner { peers, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()) }))
+    }
+
+    /// The runtime and the client (with the iroh endpoint) the calls go over.
+    pub fn attach(&self, rt: tokio::runtime::Handle, client: Client) {
+        let _ = self.0.rt.set(rt);
+        let _ = self.0.client.set(client);
+    }
+
+    /// The speeds this PC measured for its own jobs.
+    pub fn speeds(&self) -> &Arc<SpeedBook> {
+        &self.0.speeds
+    }
+}
+
+impl Inner {
+    async fn send(client: &Client, peer: &Remote, req: hyper::Request<http_body_util::Full<bytes::Bytes>>) -> Result<(u16, bytes::Bytes)> {
+        let mut req = req;
+        req.headers_mut().insert(hyper::header::AUTHORIZATION, format!("Bearer {}", peer.token).parse()?);
+        let resp = client.send(&peer.route, req).await?;
+        let status = resp.status().as_u16();
+        let body = nurvoice_net::client::read_body(resp, 256 << 20).await?;
+        Ok((status, body))
+    }
+
+    /// `/health` of peer `i`, from the cache while it is fresh.
+    async fn health_of(&self, client: &Client, i: usize) -> Seen {
+        {
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = seen.get(&i) {
+                let keep = if s.health.is_some() { FRESH } else { DOWN_FOR };
+                if s.at.elapsed() < keep {
+                    return Seen { at: s.at, rtt: s.rtt, health: s.health.clone() };
+                }
+            }
+        }
+        let t0 = Instant::now();
+        let got = async {
+            let req = hyper::Request::get(HEALTH).body(http_body_util::Full::new(bytes::Bytes::new()))?;
+            let (status, body) = Inner::send(client, &self.peers[i], req).await?;
+            anyhow::ensure!(status == 200, "health: {status}");
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<Health>(&body)?)
+        };
+        let health = match tokio::time::timeout(HEALTH_WAIT, got).await {
+            Ok(Ok(h)) => Some(h),
+            Ok(Err(e)) => {
+                log::debug!("placement: {}: {e:#}", self.peers[i].route);
+                None
+            }
+            Err(_) => {
+                log::debug!("placement: {} did not answer in time", self.peers[i].route);
+                None
+            }
+        };
+        let s = Seen { at: Instant::now(), rtt: t0.elapsed(), health };
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(i, Seen { at: s.at, rtt: s.rtt, health: s.health.clone() });
+        s
+    }
+
+    fn forget(&self, i: usize) {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(i, Seen { at: Instant::now(), rtt: Duration::ZERO, health: None });
+    }
+
+    fn local_candidate(&self, job: &PlaceJob<'_>) -> Candidate {
+        let mut s = self.speeds.get(job.model).unwrap_or_else(|| NodeSpeed::assumed(job.model, job.loaded));
+        s.loaded = job.loaded;
+        Candidate { id: "local".into(), kind: CandidateKind::Own, reachable: true, path_s: 0.0, speeds: vec![s] }
+    }
+
+    fn peer_candidate(i: usize, seen: &Seen, bytes: usize) -> Candidate {
+        let id = i.to_string();
+        let Some(h) = &seen.health else {
+            return Candidate { id, kind: CandidateKind::Own, reachable: false, path_s: 0.0, speeds: Vec::new() };
+        };
+        let speeds = if !h.speeds.is_empty() {
+            h.speeds.clone()
+        } else {
+            // a node that reports no speeds: a slow guess, so measured ones go first
+            h.model.iter().map(|m| NodeSpeed::assumed(&m.name, m.loaded)).collect()
+        };
+        Candidate {
+            id,
+            kind: CandidateKind::Own,
+            // it does not take a job while the user dictates there
+            reachable: !h.dictation_active,
+            path_s: seen.rtt.as_secs_f64() + bytes as f64 / LINK_BYTES_PER_S,
+            speeds,
+        }
+    }
+
+    /// The upload for a job: WAV for short audio, Ogg Opus beyond.
+    fn encode(samples: &[f32], audio_s: f64) -> Result<(Vec<u8>, &'static str)> {
+        if audio_s <= WAV_MAX_S {
+            return Ok((crate::audio_in::wav_bytes(samples)?, "audio/wav"));
+        }
+        let tmp = std::env::temp_dir().join(format!("nurvoice-place-{}-{:x}.opus", std::process::id(), rand_tag()));
+        let r = crate::opusfile::write(&tmp, samples).and_then(|()| Ok(std::fs::read(&tmp)?));
+        let _ = std::fs::remove_file(&tmp);
+        Ok((r.context("encoding the audio for a peer")?, "audio/ogg"))
+    }
+
+    async fn run_on(&self, client: &Client, i: usize, job: &PlaceJob<'_>, audio_s: f64, expected_s: f64) -> Result<Placed> {
+        let (audio, mime) = Inner::encode(job.samples, audio_s)?;
+        let boundary = format!("nurvoice-place-{:x}", rand_tag());
+        let mut fields = vec![("response_format", "verbose_json".to_string())];
+        if let Some(l) = job.params.language.as_deref().filter(|l| !l.is_empty()) {
+            fields.push(("language", l.to_string()));
+        }
+        if let Some(p) = job.params.initial_prompt.as_deref().filter(|p| !p.is_empty()) {
+            fields.push(("prompt", p.to_string()));
+        }
+        if job.short {
+            fields.push(("priority", "urgent".into()));
+        }
+        let mut body = Vec::with_capacity(audio.len() + 512);
+        for (k, v) in &fields {
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"own.audio\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(&audio);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut req = hyper::Request::post(TRANSCRIPTIONS)
+            .header(hyper::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            .body(http_body_util::Full::new(bytes::Bytes::from(body)))?;
+        // the answer comes when the job is done: three times what was expected, and a margin
+        req.extensions_mut().insert(AnswerWithin::long_poll(Duration::from_secs_f64(expected_s * 3.0 + 30.0)));
+        let t0 = Instant::now();
+        let (status, body) = Inner::send(client, &self.peers[i], req).await?;
+        anyhow::ensure!(status == 200, "{}: {status}: {}", self.peers[i].route, String::from_utf8_lossy(&body[..body.len().min(200)]));
+        let v: TranscriptionVerbose = serde_json::from_slice(&body)?;
+        let segments = v
+            .segments
+            .iter()
+            .map(|s| Segment {
+                start_ms: (s.start * 1000.0) as i64,
+                end_ms: (s.end * 1000.0) as i64,
+                text: s.text.clone(),
+                speaker: s.speaker,
+            })
+            .collect();
+        Ok(Placed {
+            transcript: Transcript { text: v.text, segments, elapsed: t0.elapsed() },
+            model: v.model.unwrap_or_default(),
+            node: self.peers[i].route.to_string(),
+        })
+    }
+
+    async fn decide_and_run(&self, client: &Client, job: &PlaceJob<'_>) -> Placement {
+        let audio_s = job.samples.len() as f64 / nurvoice_base::audio::RATE as f64;
+        let bytes = (audio_s * if audio_s <= WAV_MAX_S { 32_000.0 } else { 16_000.0 }) as usize;
+        let mut cands = vec![self.local_candidate(job)];
+        for i in 0..self.peers.len() {
+            let seen = self.health_of(client, i).await;
+            cands.push(Inner::peer_candidate(i, &seen, bytes));
+        }
+        let Some((id, expected_s)) = placement::choose(&cands, audio_s, None, false) else {
+            return Placement::Local;
+        };
+        let Ok(i) = id.parse::<usize>() else { return Placement::Local };
+        log::info!("placement: {audio_s:.1} s of audio goes to {} (expected {expected_s:.1} s)", self.peers[i].route);
+        match self.run_on(client, i, job, audio_s, expected_s).await {
+            Ok(p) => Placement::Remote(p),
+            Err(e) => {
+                // gone, busy or broken: this PC does it, and the peer rests a while
+                log::warn!("placement: {}: {e:#}; transcribing here", self.peers[i].route);
+                self.forget(i);
+                Placement::Local
+            }
+        }
+    }
+}
+
+fn rand_tag() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+impl Placer for PeerPlacer {
+    fn place(&self, job: &PlaceJob<'_>) -> Result<Placement> {
+        let (Some(rt), Some(client)) = (self.0.rt.get(), self.0.client.get()) else { return Ok(Placement::Local) };
+        if self.0.peers.is_empty() {
+            return Ok(Placement::Local);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        // the task owns what it works on: it may outlive this call when the wait is cut short
+        let (inner, client) = (self.0.clone(), client.clone());
+        let samples: Arc<[f32]> = job.samples.into();
+        let (params, model) = (job.params.clone(), job.model.to_string());
+        let (short, loaded) = (job.short, job.loaded);
+        let task = rt.spawn(async move {
+            let owned = PlaceJob { samples: &samples, params: &params, model: &model, short, loaded, abort: None };
+            let _ = tx.send(inner.decide_and_run(&client, &owned).await);
+        });
+        // the wait ends early only when the worker is needed for a dictation
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(p) => return Ok(p),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if job.abort.is_some_and(|a| a.requested()) {
+                        task.abort();
+                        return Err(nurvoice_base::asr_proto::Aborted.into());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(anyhow!("placement ended without an answer")),
+            }
+        }
+    }
+}

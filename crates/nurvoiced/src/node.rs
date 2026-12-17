@@ -1353,6 +1353,9 @@ pub struct NodeHost {
     /// The device list; none on a compute-only node.
     book: Option<Arc<nurvoice_node::DeviceBook>>,
     signing: Arc<nurvoice_proto::grant::SigningKey>,
+    /// Sends own jobs to a faster device; none without peers.
+    placer: Option<crate::place::PeerPlacer>,
+    speeds: Arc<nurvoice_node::SpeedBook>,
     reachable: Reachable,
     urls: Vec<String>,
     /// The public half of the bridge key, while the bridge is on.
@@ -1464,6 +1467,12 @@ impl NodeHost {
         let engine = opts.engine.clone();
         let tokens2 = tokens.clone();
         let (book2, link2) = (book.clone(), link.clone());
+        // own jobs may run on a faster peer (crate::place); one speed book for node and worker
+        let speeds = Arc::new(nurvoice_node::SpeedBook::open(&key_dir.join("speeds.json")));
+        let placer = (!compute_only && !peers.is_empty() && s.place != Some(false))
+            .then(|| crate::place::PeerPlacer::new(peers.clone(), speeds.clone()));
+        let placer2 = placer.clone();
+        let speeds2 = speeds.clone();
         let device_key2 = device_key.clone();
         let watch = opts.watch.clone();
         let cfg_name = name.clone();
@@ -1503,7 +1512,7 @@ impl NodeHost {
                         .tokens(tokens2.clone())
                         .notifier(notifier)
                         .push_book(push)
-                        .speeds(Arc::new(nurvoice_node::SpeedBook::open(&key_dir.join("speeds.json"))))
+                        .speeds(speeds2.clone())
                         .benchmark(true)
                         .identity(identity2);
                     if let Some(e) = engine {
@@ -1608,6 +1617,9 @@ impl NodeHost {
                     _ => None,
                 };
                 net2.set_lan(_announcer.is_some(), lan_addrs(&reach.tls, &s));
+                if let Some(p) = &placer2 {
+                    p.attach(tokio::runtime::Handle::current(), nurvoice_net::client::Client::new(p2p.clone()));
+                }
                 let _ = ready_tx.send(Ok((node, reach, p2p.clone(), handle)));
                 if !peers.is_empty() {
                     let timing = (Duration::from_secs(s.sync_delay_secs), Duration::from_secs(s.peer_retry_secs.max(1)));
@@ -1627,7 +1639,7 @@ impl NodeHost {
             if opts.settings.bonjour { ", announced" } else { "" },
             if reachable.iroh.is_some() { "on" } else { "off" }
         );
-        let host = Self { node, identity, name, roles, tokens, book, signing, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
+        let host = Self { node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
         if let Err(e) = host.announce_self() {
             log::warn!("node: writing the own entry of the device list: {e}");
         }
@@ -1693,6 +1705,15 @@ impl NodeHost {
             bridge_key: self.bridge_key,
             connect_url: self.connect_url.clone(),
         }
+    }
+
+    /// Hands the placement of own jobs to this process's worker
+    /// ([`crate::place::install`]); the daemon's main calls it once.
+    pub fn install_placement(&self) {
+        crate::place::install(
+            self.placer.clone().map(|p| Arc::new(p) as Arc<dyn crate::place::Placer>),
+            Some(self.speeds.clone()),
+        );
     }
 
     /// The device list, unless this node is compute-only.

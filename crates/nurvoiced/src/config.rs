@@ -240,6 +240,10 @@ pub struct NodeSettings {
     /// only those marked shared. Each recording can be marked at any time
     /// (`nurvoicectl share`); the mode decides for new ones.
     pub share: Option<ShareMode>,
+    /// Own jobs (recordings, dictations) go to the fastest of this PC and
+    /// its peers, by their measured speed. Unset: on whenever peers exist;
+    /// `false` keeps every job here.
+    pub place: Option<bool>,
 }
 
 /// See [`NodeSettings::share`].
@@ -309,6 +313,7 @@ impl Default for NodeSettings {
             bridge: None,
             role: None,
             share: None,
+            place: None,
         }
     }
 }
