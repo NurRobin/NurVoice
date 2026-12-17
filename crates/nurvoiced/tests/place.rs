@@ -89,7 +89,7 @@ fn laptop(home: &NodeHost, rate: f64) -> PeerPlacer {
     let peer = Remote { route: Route::Tcp(TcpRoute::parse(&format!("http://{addr}"), None).unwrap()), token };
     let speeds = Arc::new(SpeedBook::in_memory());
     speeds.record_benchmark("whisper-turbo", 30.0, 30.0 / rate, nurvoice_sync::now_ms());
-    let p = PeerPlacer::new(vec![peer], speeds);
+    let p = PeerPlacer::new_dictating_anywhere(vec![peer], speeds);
     p.attach(tokio::runtime::Handle::current(), Client::default());
     p
 }
@@ -177,6 +177,24 @@ async fn a_dictation_at_a_peer_that_takes_too_long_runs_here_and_the_peer_job_is
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst), "the job at the peer was cancelled");
+    drop(home);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A dictation goes only to a peer with a proven key; one reached by URL gets long jobs only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_does_not_go_to_a_peer_reached_by_url_but_a_long_job_does() {
+    let root = dir("url-home");
+    let home = home_pc(&root, 70.0);
+    let token = home.tokens().add("laptop", true, None).unwrap();
+    let addr = home.reachable().local[0];
+    let peer = Remote { route: Route::Tcp(TcpRoute::parse(&format!("http://{addr}"), None).unwrap()), token };
+    let speeds = Arc::new(SpeedBook::in_memory());
+    speeds.record_benchmark("whisper-turbo", 30.0, 30.0 / 3.0, nurvoice_sync::now_ms());
+    let p = PeerPlacer::new(vec![peer], speeds);
+    p.attach(tokio::runtime::Handle::current(), Client::default());
+    assert!(matches!(place(&p, 6.0, true).await, Placement::Local), "6 s would be clearly faster there, but nothing proves who is there");
+    assert!(matches!(place(&p, 90.0, false).await, Placement::Remote(_)));
     drop(home);
     let _ = std::fs::remove_dir_all(root);
 }

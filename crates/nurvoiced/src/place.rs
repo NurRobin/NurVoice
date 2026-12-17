@@ -14,8 +14,12 @@
 //! answer, answers an error or is gone halfway, the caller gets `None` and
 //! transcribes itself.
 //!
-//! A dictation (`short`) goes out only when the share mode allows it, the
-//! setting `node.place_dictation` is not off, and the peer is clearly faster:
+//! A dictation (`short`) goes out only to a peer whose identity is proven: an
+//! iroh route, whose endpoint key belongs to a live member of the device list
+//! with the full role ([`KeyMember`]). A peer reached by URL, or one the list
+//! does not have so, gets long jobs only. It goes out only when the share
+//! mode allows it, the setting `node.place_dictation` is not off, and the
+//! peer is clearly faster:
 //! at least [`DICTATION_GAIN`] sooner and [`DICTATION_MIN_GAIN_S`] seconds
 //! sooner than here. Its deadline is the expected time here plus
 //! [`DICTATION_SLACK`]; when it passes, the peer's job is cancelled and this
@@ -165,9 +169,22 @@ struct Seen {
 /// Whether peer `i` may take a job now (still a device of the list).
 pub type PeerLive = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
+/// Whether the device with this key is a live member of the list with the full role.
+pub type KeyMember = Arc<dyn Fn(&[u8; 32]) -> bool + Send + Sync>;
+
+/// Which peers a dictation may go to.
+enum Dictation {
+    /// Those whose proven key belongs to a full member of the list.
+    Members(KeyMember),
+    /// Any peer; for tests that reach their peer by URL.
+    Anyone,
+    Nobody,
+}
+
 struct Inner {
     peers: Vec<Remote>,
     live: Option<PeerLive>,
+    dictation: Dictation,
     speeds: Arc<SpeedBook>,
     rt: OnceLock<tokio::runtime::Handle>,
     client: OnceLock<Client>,
@@ -187,7 +204,25 @@ impl PeerPlacer {
     /// `live` is asked before each job: a peer that is no longer a device of
     /// the list gets none.
     pub fn new_with(peers: Vec<Remote>, speeds: Arc<SpeedBook>, live: Option<PeerLive>) -> Self {
-        Self(Arc::new(Inner { peers, live, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()) }))
+        Self::new_gated(peers, speeds, live, None)
+    }
+
+    /// As [`Self::new_with`]; `dictation` says which keys may be given a
+    /// dictation. Without it no peer is.
+    pub fn new_gated(peers: Vec<Remote>, speeds: Arc<SpeedBook>, live: Option<PeerLive>, dictation: Option<KeyMember>) -> Self {
+        let dictation = dictation.map_or(Dictation::Nobody, Dictation::Members);
+        Self(Arc::new(Inner { peers, live, dictation, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()) }))
+    }
+
+    /// As [`Self::new`], but a dictation goes to any peer: for tests, whose
+    /// peers are reached by URL.
+    #[doc(hidden)]
+    pub fn new_dictating_anywhere(peers: Vec<Remote>, speeds: Arc<SpeedBook>) -> Self {
+        let p = Self::new(peers, speeds);
+        match Arc::try_unwrap(p.0) {
+            Ok(inner) => Self(Arc::new(Inner { dictation: Dictation::Anyone, ..inner })),
+            Err(shared) => Self(shared),
+        }
     }
 
     /// The runtime and the client (with the iroh endpoint) the calls go over.
@@ -203,6 +238,17 @@ impl PeerPlacer {
 }
 
 impl Inner {
+    /// Whether peer `i` may be given this job: any job, unless it is a
+    /// dictation, which only a peer with a proven key of a list member gets.
+    fn takes(&self, i: usize, short: bool) -> bool {
+        !short
+            || match &self.dictation {
+                Dictation::Anyone => true,
+                Dictation::Members(m) => dictation_peer(&self.peers[i].route, Some(m)),
+                Dictation::Nobody => false,
+            }
+    }
+
     async fn send(client: &Client, peer: &Remote, req: hyper::Request<http_body_util::Full<bytes::Bytes>>) -> Result<(u16, bytes::Bytes)> {
         let mut req = req;
         req.headers_mut().insert(hyper::header::AUTHORIZATION, format!("Bearer {}", peer.token).parse()?);
@@ -361,7 +407,7 @@ impl Inner {
         let bytes = (audio_s * if audio_s <= WAV_MAX_S { 32_000.0 } else { 16_000.0 }) as usize;
         let mut cands = vec![self.local_candidate(job)];
         for i in 0..self.peers.len() {
-            if self.live.as_ref().is_some_and(|f| !f(i)) {
+            if self.live.as_ref().is_some_and(|f| !f(i)) || !self.takes(i, job.short) {
                 cands.push(Inner::peer_candidate(i, &Seen { at: Instant::now(), rtt: Duration::ZERO, health: None }, bytes, &HashMap::new()));
                 continue;
             }
@@ -411,6 +457,15 @@ impl Inner {
                 Placement::Local
             }
         }
+    }
+}
+
+/// A dictation may go to `route` only when it is an iroh route (the transport
+/// proves the key) whose key `members` accepts; a URL proves nothing.
+fn dictation_peer(route: &nurvoice_net::client::Route, members: Option<&KeyMember>) -> bool {
+    match (route, members) {
+        (nurvoice_net::client::Route::Iroh(a), Some(m)) => m(a.id.as_bytes()),
+        _ => false,
     }
 }
 
@@ -515,5 +570,25 @@ mod tests {
         assert_eq!(measured[&1].took_s, 40.0);
         let reported = seen(1e9).health.unwrap().speeds[0].clone();
         assert!((measured[&1].over(&reported).rate - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_dictation_goes_only_to_a_key_of_a_full_member_over_iroh() {
+        use nurvoice_net::client::{Route, TcpRoute};
+        use nurvoice_net::iroh::{EndpointAddr, EndpointId};
+        let key = nurvoice_proto::grant::SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let other = nurvoice_proto::grant::SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        let iroh = |k: [u8; 32]| Route::Iroh(EndpointAddr::new(EndpointId::from_bytes(&k).unwrap()));
+        let url = Route::Tcp(TcpRoute::parse("http://127.0.0.1:1", None).unwrap());
+        let members: KeyMember = Arc::new(move |k| *k == key);
+        assert!(dictation_peer(&iroh(key), Some(&members)));
+        assert!(!dictation_peer(&iroh(other), Some(&members)), "a key the list does not have so");
+        assert!(!dictation_peer(&url, Some(&members)), "a URL proves no key");
+        assert!(!dictation_peer(&iroh(key), None), "no list, no member");
+        // a long job is not held back by any of this
+        let peer = |route| Remote { route, token: String::new() };
+        let p = PeerPlacer::new_gated(vec![peer(url), peer(iroh(key)), peer(iroh(other))], Arc::new(SpeedBook::in_memory()), None, Some(members));
+        let takes: Vec<(bool, bool)> = (0..3).map(|i| (p.0.takes(i, true), p.0.takes(i, false))).collect();
+        assert_eq!(takes, [(false, true), (true, true), (false, true)]);
     }
 }

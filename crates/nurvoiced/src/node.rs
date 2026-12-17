@@ -1615,7 +1615,9 @@ impl NodeHost {
                     _ => true,
                 }) as crate::place::PeerLive
             });
-            crate::place::PeerPlacer::new_with(peers.clone(), speeds.clone(), live)
+            // a dictation goes only to a key of a full member of the list
+            let members = book.clone().map(|b| Arc::new(move |k: &[u8; 32]| b.is_full_member_key(k)) as crate::place::KeyMember);
+            crate::place::PeerPlacer::new_gated(peers.clone(), speeds.clone(), live, members)
         });
         let placer2 = placer.clone();
         let speeds2 = speeds.clone();

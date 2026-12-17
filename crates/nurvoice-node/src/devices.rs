@@ -459,6 +459,13 @@ impl DeviceBook {
         self.sign_own_start(&mut l)
     }
 
+    /// Whether `key` is that of a live member of the list with the full role:
+    /// the device a transport that proved the key is talking to.
+    pub fn is_full_member_key(&self, key: &[u8; 32]) -> bool {
+        let l = self.lock();
+        l.live_records().any(|r| r.key == *key && r.body.role == DeviceRole::Full && l.is_member(&r.id))
+    }
+
     /// The message to send `peer` (the device it is on the list as): this
     /// node's list, with the proof that binds the token the peer holds of it
     /// when the peer is known.

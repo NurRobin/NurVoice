@@ -493,3 +493,24 @@ async fn loading_a_legacy_list_countersigns_what_this_node_holds_a_token_of_and_
     assert!(old.merge_from(Some(b.id), by_b.records().cloned()).rejected >= 1);
     assert!(old.live(&c.id).is_some());
 }
+
+#[tokio::test]
+async fn only_the_key_of_a_live_full_member_may_be_given_a_dictation() {
+    let (_, book, _) = setup();
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    let (full, compute, gone, plain) = (new_device(2, DeviceRole::Full), new_device(3, DeviceRole::ComputeOnly), new_device(4, DeviceRole::Full), new_device(5, DeviceRole::Full));
+    for d in [&full, &compute, &gone] {
+        book.announce(d.clone(), 2).unwrap();
+    }
+    book.announce_self(full.clone(), &key(2), 4).unwrap();
+    book.remove(gone.id, &key(9), now_ms()).unwrap();
+    // introduced itself only: no member took it in
+    let mut theirs = DeviceList::new();
+    theirs.announce_self(plain.clone(), &key(5), 3).unwrap();
+    book.meet(Some(plain.key), None, plain.id, theirs.message(plain.id)).unwrap();
+    assert!(book.is_full_member_key(&full.key));
+    assert!(!book.is_full_member_key(&compute.key), "compute-only");
+    assert!(!book.is_full_member_key(&gone.key), "removed");
+    assert!(!book.is_full_member_key(&plain.key), "nobody took it in");
+    assert!(!book.is_full_member_key(&[0; 32]), "not on the list");
+}

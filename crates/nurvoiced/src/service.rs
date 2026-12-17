@@ -903,7 +903,8 @@ impl Worker {
     /// it here. A hotkey dictation goes only when `node.place_dictation` is
     /// not off (the text comes back, is cleaned by [`typed`] as a local one
     /// is when pasted, and is typed here), and never audio the share mode
-    /// keeps on this PC.
+    /// keeps on this PC. A dictation goes only to a peer whose key the route
+    /// proves and the list has as a full member; see [`crate::place`].
     fn place(
         &mut self,
         id: i64,
