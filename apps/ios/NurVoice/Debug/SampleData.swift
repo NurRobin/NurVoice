@@ -71,12 +71,13 @@ struct FilmFlimmern: View {
 ///                  one out of reach, one still measuring), two foreign machines (one switched on,
 ///                  one off) and the cloud on with its number
 ///   zuordnung      the pairing question: my pc or someone else's machine, preselected by the node's word
+///   zuordnungBlatt the start sheet for paired PCs not asked about yet: one preselected, one open
 enum SampleData: String {
     case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
-         cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung
+         cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung, zuordnungBlatt
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 
@@ -226,6 +227,11 @@ enum SampleData: String {
     var nodes: [PairedNode] {
         guard paired, !nurCloud else { return [] }
         if self == .verteilung { return [Self.node, Self.gaming, Self.laptop, Self.nas, Self.tester, Self.fremd] }
+        if self == .zuordnungBlatt {
+            var offen = Self.gaming
+            offen.claimsOwn = nil
+            return [Self.node, offen].map { var n = $0; n.own = nil; return n }
+        }
         return mitErgebnis ? [Self.node, Self.laptop, Self.nas] : [Self.node, Self.nas]
     }
 

@@ -109,4 +109,14 @@ import Testing
         #expect(a.complete)
         #expect(!OwnershipAnswers([]).complete)
     }
+
+    @Test func writesLeaveOutAnswersGivenMeanwhile() {
+        var a = OwnershipAnswers([("a", true), ("b", nil), ("c", false)])
+        a["b"] = .mine
+        // "c" was answered in the settings while the sheet was open
+        let w = a.writes(stillUnasked: ["a", "b"])
+        #expect(w.map(\.device) == ["a", "b"])
+        #expect(w.map(\.own) == [true, true])
+        #expect(OwnershipAnswers([("x", nil)]).writes(stillUnasked: ["x"]).isEmpty)
+    }
 }

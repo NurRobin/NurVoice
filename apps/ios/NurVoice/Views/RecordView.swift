@@ -185,7 +185,10 @@ struct Rekorder: View {
                     // (sideways the mask is wider, so an LED's halo stays whole)
                     .mask { Rectangle().padding(.horizontal, -T.Raum.x2) }
                     StadienLeiste(mikro: stadium(stadien.microphone), handy: stadium(stadien.phone),
-                                  wolke: stadium(stadien.cloud), pc: stadium(stadien.pc))
+                                  wolke: stadium(stadien.cloud), pc: stadium(stadien.pc),
+                                  wolkeTipp: model.einweisung == nil ? { model.openSettings(.geraete) } : nil,
+                                  pcTipp: model.einweisung == nil ? { model.openSettings(.geraete) } : nil,
+                                  tippHinweis: String(localized: "opens processing settings"))
                 }
             }
             .frame(minHeight: Self.displayHoehe, maxHeight: typeSize.isAccessibilitySize ? nil : Self.displayHoehe)

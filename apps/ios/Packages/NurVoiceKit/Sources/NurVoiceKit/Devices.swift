@@ -134,6 +134,17 @@ public struct OwnershipAnswers: Equatable, Sendable {
         set { answers[device] = newValue }
     }
 
+    /// The answers to write now: only for nodes that are still unasked at
+    /// this moment (an answer given elsewhere in the meantime stands), and
+    /// only those that are answered.
+    public func writes(stillUnasked: Set<String>) -> [(device: String, own: Bool)] {
+        answers.compactMap { id, a in
+            guard stillUnasked.contains(id), let own = a.own else { return nil }
+            return (id, own)
+        }
+        .sorted { $0.device < $1.device }
+    }
+
     /// Every node has an answer; only then the sheet goes on.
     public var complete: Bool { !answers.isEmpty && !answers.values.contains(.unasked) }
 }

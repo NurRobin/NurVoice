@@ -54,7 +54,13 @@ struct SettingsView: View {
     @ViewBuilder
     private func wert(_ seite: Seite) -> some View {
         switch seite {
-        case .geraete: RailWert(model.nodes.first(where: \.active)?.name ?? model.nodes.first?.name ?? String(localized: "no pc"))
+        case .geraete:
+            if model.cloudIstWeg || (model.cloudOffered && model.cloud.enabled && model.cloudLine.kind != .unavailable
+                && !model.nodes.contains(where: \.active)) {
+                RailWert(String(localized: "cloud"))
+            } else {
+                RailWert(model.nodes.first(where: \.active)?.name ?? model.nodes.first?.name ?? String(localized: "no pc"))
+            }
         case .aufnahme: RailWert(modus.titel)
         case .uebertragung: RailWert((model.core?.uploadRules().wifiOnly ?? false) ? String(localized: "wi-fi only") : String(localized: "cellular too"))
         case .erkennung: RailWert(Sprache.name(model.settings.language))
@@ -85,7 +91,7 @@ enum Seite: Int, CaseIterable, Hashable, Identifiable {
 
     var titel: String {
         switch self {
-        case .geraete: String(localized: "devices")
+        case .geraete: String(localized: "processing")
         case .aufnahme: String(localized: "recording")
         case .uebertragung: String(localized: "transfer")
         case .erkennung: String(localized: "recognition")
@@ -351,6 +357,10 @@ private struct GeraeteSeite: View {
         EinstellungsSeite(.geraete) {
             let sections = DeviceSections(model.devices) { $0.ownership }
             let eigene = sections.own.count + sections.unasked.count
+            if model.cloudOffered {
+                SeitenAbschnitt("cloud")
+                CloudZeile()
+            }
             SeitenAbschnitt("pcs", rechts: eigene == 0 ? nil : "\(eigene)")
             ForEach(sections.own, id: \.id) { device in
                 GeraeteZeile(device: device)
@@ -368,11 +378,6 @@ private struct GeraeteSeite: View {
                 ForEach(sections.foreign, id: \.id) { device in
                     FremdeZeile(device: device)
                 }
-            }
-
-            if model.cloudOffered {
-                SeitenAbschnitt("cloud")
-                CloudZeile()
             }
 
             SeitenAbschnitt(String(localized: "with the pc"))
