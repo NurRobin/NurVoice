@@ -48,8 +48,10 @@ pub struct ReplicaCell {
     /// Called after a local change went into the op log (not for ops from
     /// other devices): the peer sync's nudge.
     on_local: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    /// What a new recording of this device does about leaving it.
-    share: Mutex<ShareMode>,
+    /// What a new recording of this device does about leaving it; unknown
+    /// until the daemon or node applies its setting, and a recording made
+    /// while it is unknown stays on this device.
+    share: Mutex<Option<ShareMode>>,
 }
 
 impl ReplicaCell {
@@ -101,7 +103,7 @@ pub(crate) fn replica_for(db_path: &Path) -> Result<SharedReplica> {
     // the archive rows are a view of the merged states: changes from peers
     // stay marked until they are in the rows
     let store = SqliteStore::open(&key).context("sync tables")?.tracking_projection();
-    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None), share: Mutex::new(ShareMode::default()) });
+    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None), share: Mutex::new(None) });
     reg.push((key, Arc::downgrade(&r)));
     Ok(r)
 }
@@ -513,13 +515,19 @@ impl Archive {
     }
 
     /// `synced_write` for a recording that `write` creates under `uid`.
+    ///
+    /// `local` (whether the recording stays on this device) is applied with
+    /// the replica locked, in the same hold as the insert and the first op:
+    /// nothing else can reset it between the decision and the op.
     pub(crate) fn synced_insert<T>(
         &self,
         uid: Uid,
+        local: bool,
         write: impl FnOnce(&Self) -> Result<T>,
         ops: impl FnOnce(&mut Rep, u64, &T) -> Result<()>,
     ) -> Result<T> {
         let mut rep = lock(&self.replica);
+        rep.keep_local(uid, local);
         self.flush_outbox(&mut rep);
         let t = self.write_with_outbox(Some(uid), aspect::CREATED, write)?;
         if self.record_ops(&mut rep, uid, |rep, now| ops(rep, now, &t)) {
@@ -800,7 +808,7 @@ impl Archive {
         // a recording from before sync leaves the device by the mode, unless marked
         let (mark, uid): (Option<String>, Option<String>) =
             self.db.query_row("SELECT share, uid FROM recordings WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let exposed = wants_exposed(self.share_mode(), mark_of(mark.as_deref()));
+        let exposed = self.exposed_by_mode(mark_of(mark.as_deref()));
         self.db.execute("UPDATE recordings SET exposed = ?2 WHERE id = ?1", params![id, exposed])?;
         if let Some(u) = uid.and_then(|u| Uid::parse(&u).ok()) {
             rep.keep_local(u, !exposed);
@@ -897,7 +905,12 @@ impl Archive {
 // ------------------------------------------------------------ what leaves
 
 /// Whether a recording of this device is offered to the others, given the
-/// mode and the mark of the recording.
+/// mode and the mark of the recording. An unknown mode offers nothing.
+pub(crate) fn exposed_in(mode: Option<ShareMode>, mark: Option<ShareMark>) -> bool {
+    mode.is_some_and(|m| wants_exposed(m, mark))
+}
+
+/// The same for a known mode.
 pub(crate) fn wants_exposed(mode: ShareMode, mark: Option<ShareMark>) -> bool {
     match mode {
         ShareMode::Blacklist => mark != Some(ShareMark::Local),
@@ -925,14 +938,22 @@ impl Archive {
     /// all but those marked local, `Whitelist` only those marked shared. It
     /// never changes a recording that exists; the marks do.
     pub fn set_share_mode(&self, mode: ShareMode) {
-        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner()) = mode;
+        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner()) = Some(mode);
     }
 
-    pub(crate) fn share_mode(&self) -> ShareMode {
+    pub(crate) fn share_mode(&self) -> Option<ShareMode> {
         *self.replica.share.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether a recording with `mark` leaves this device by the mode; no
+    /// mode set yet means it does not.
+    pub(crate) fn exposed_by_mode(&self, mark: Option<ShareMark>) -> bool {
+        exposed_in(self.share_mode(), mark)
+    }
+
     /// Tells the replica which recordings stay on this device (at open).
+    /// It adds to what the replica already keeps: a recording made right now
+    /// has no row yet, and must not be forgotten by a second open.
     pub(crate) fn load_local_only(&self) -> Result<()> {
         let uids: Vec<Uid> = self
             .db
@@ -940,8 +961,20 @@ impl Archive {
             .query_map([], |r| r.get::<_, String>(0))?
             .filter_map(|u| u.ok().and_then(|u| Uid::parse(&u).ok()))
             .collect();
-        lock(&self.replica).set_local_only(uids);
+        let mut rep = lock(&self.replica);
+        for u in uids {
+            rep.keep_local(u, true);
+        }
         Ok(())
+    }
+
+    /// Whether the audio of recording `id` may go to another device (to be
+    /// transcribed there): only what the share mode lets leave this PC. A
+    /// recording without a row takes the mode's default; an unknown mode
+    /// lets nothing go.
+    pub(crate) fn may_place(&self, id: i64) -> bool {
+        let mark = self.share_of(id).ok().and_then(|(m, _)| m);
+        self.exposed_by_mode(mark)
     }
 
     /// The mark of recording `id` and whether it is offered to the others now.
@@ -971,7 +1004,7 @@ impl Archive {
             .query_row("SELECT exposed FROM recordings WHERE id = ?1", [id], |r| r.get(0))
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("no recording {id}"))?;
-        let want = wants_exposed(self.share_mode(), mark);
+        let want = self.exposed_by_mode(mark);
         let Some(uid) = synced_uid(&self.db, id)?.filter(|_| want != exposed) else {
             // nothing leaves or comes back: a recording not in the log yet
             // is decided at its export

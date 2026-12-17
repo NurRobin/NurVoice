@@ -635,9 +635,8 @@ impl Archive {
         let created = now();
         let duration_ms = samples as i64 * 1000 / RATE as i64;
         // whether it leaves the device is known before its first op
-        let exposed = crate::sync::wants_exposed(self.share_mode(), None);
-        crate::sync::lock(&self.replica).keep_local(uid, !exposed);
-        let id = self.synced_insert(uid, |a| {
+        let exposed = self.exposed_by_mode(None);
+        let id = self.synced_insert(uid, !exposed, |a| {
             a.db.execute(
                 "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline, exposed)
                  VALUES (?1, ?2, ?3, ?4, 'queued', ?5, 1, ?6, ?7)",
@@ -1963,6 +1962,7 @@ mod tests {
             serde_json::to_value(&rows).unwrap()
         };
         let a = Archive::open(&dir).unwrap();
+        a.set_share_mode(Default::default());
         let v: i64 = a.db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v as usize, MIGRATIONS.len());
         let rows = a.list(10).unwrap();
@@ -2020,6 +2020,62 @@ mod tests {
         assert_eq!(theirs, ours);
         std::fs::remove_dir_all(dir).ok();
         std::fs::remove_dir_all(other_dir).ok();
+    }
+
+    fn tmp_archive(tag: &str) -> (PathBuf, Archive) {
+        let dir = std::env::temp_dir().join(format!("nurvoice-archive-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Archive::open(&dir).unwrap();
+        (dir, a)
+    }
+
+    /// The mode used to be a default that applied from the first line: a
+    /// dictation reserved before the node read its setting left the device.
+    #[test]
+    fn a_recording_made_before_the_share_mode_is_known_stays_on_the_device() {
+        let (dir, a) = tmp_archive("mode-unknown");
+        assert_eq!(a.share_mode(), None, "nobody applied a mode yet");
+        let r = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
+        let uid = crate::sync::synced_uid(&a.db, r.id).unwrap().unwrap();
+        assert_eq!(a.share_of(r.id).unwrap().1, false, "not offered");
+        assert!(lock(&a.replica).is_kept_local(&uid), "its ops go under the shadow origin");
+        // once the mode is applied, new recordings follow it
+        a.set_share_mode(crate::config::ShareMode::Blacklist);
+        let r2 = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
+        assert_eq!(a.share_of(r2.id).unwrap().1, true);
+        assert!(!lock(&a.replica).is_kept_local(&crate::sync::synced_uid(&a.db, r2.id).unwrap().unwrap()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A second open of the archive (another thread, the worker) used to
+    /// replace what the replica keeps local by what the rows say, and a
+    /// recording whose row was not there yet was forgotten.
+    #[test]
+    fn opening_the_archive_again_never_forgets_a_recording_kept_local() {
+        let (dir, a) = tmp_archive("keep-local");
+        let uid = crate::sync::new_uid();
+        lock(&a.replica).keep_local(uid, true);
+        // no row for it yet
+        let again = Archive::open(&dir).unwrap();
+        assert!(lock(&again.replica).is_kept_local(&uid));
+        again.load_local_only().unwrap();
+        assert!(lock(&a.replica).is_kept_local(&uid));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The decision to keep a recording local is made inside the hold that
+    /// inserts it, whatever the replica said before.
+    #[test]
+    fn the_local_decision_is_applied_in_the_hold_that_inserts_the_recording() {
+        let (dir, a) = tmp_archive("insert-hold");
+        let (stays, leaves) = (crate::sync::new_uid(), crate::sync::new_uid());
+        lock(&a.replica).keep_local(leaves, true);
+        for (uid, local) in [(stays, true), (leaves, false)] {
+            a.synced_insert(uid, local, |_| Ok(()), |_, _, _| Ok(())).unwrap();
+        }
+        assert!(lock(&a.replica).is_kept_local(&stays));
+        assert!(!lock(&a.replica).is_kept_local(&leaves));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

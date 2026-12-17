@@ -1449,6 +1449,8 @@ impl NodeHost {
         let urls = s.urls.clone();
         let root = opts.archive_root.clone();
         let archive = Archive::open(&root)?.watched(opts.watch.clone());
+        // before anything is reserved or projected: a recording made while the mode is unknown stays here
+        archive.set_share_mode(s.share.unwrap_or_default());
         // changes from peers that a crash or a broken round left out of the rows
         match archive.project_pending() {
             Ok(c) if !c.is_empty() => {
@@ -1460,7 +1462,6 @@ impl NodeHost {
             Err(e) => log::warn!("sync: projecting earlier changes: {e:#}"),
         }
         let device = archive.device();
-        archive.set_share_mode(s.share.unwrap_or_default());
         let key_dir = root.join("node");
         std::fs::create_dir_all(&key_dir)?;
         let identity = Arc::new(ArchiveIdentity::open(&archive, key_dir.join("device-ids"))?);

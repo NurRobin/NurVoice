@@ -854,7 +854,7 @@ impl Worker {
         let mut placed_model = None;
         let mut raw = match voiced {
             Some(t) => t,
-            None => match self.place(&spec, &samples, params, short, abort.as_ref())? {
+            None => match self.place(id, &spec, &samples, params, short, abort.as_ref())? {
                 Some((t, m)) => {
                     placed_model = Some(m).filter(|m| !m.is_empty());
                     t
@@ -887,15 +887,20 @@ impl Worker {
 
     /// A faster device of the user does the job when the placement says so
     /// ([`crate::place`]): its transcript and the model it ran. `None`: run
-    /// it here.
+    /// it here. Never a hotkey dictation (a peer's text would be typed into
+    /// the focused window), and never audio the share mode keeps on this PC.
     fn place(
         &mut self,
+        id: i64,
         spec: &ChildSpec,
         samples: &[f32],
         params: &AsrParams,
         short: bool,
         abort: Option<&AbortSignal>,
     ) -> Result<Option<(nurvoice_base::asr_proto::Transcript, String)>> {
+        if short || !self.archive.may_place(id) {
+            return Ok(None);
+        }
         let Some(placer) = crate::place::installed() else { return Ok(None) };
         let model = spec.model_name();
         let job = crate::place::PlaceJob {
@@ -1347,6 +1352,8 @@ impl Service {
         let watch = Some(hub.archive_watch());
         let open = || Archive::open(&root).map(|a| a.watched(watch.clone()));
         let archive = open()?;
+        // before anything records: what a new recording does about leaving this device
+        archive.set_share_mode(cfg.node.share.unwrap_or_default());
         archive.remove_partial_tracks();
         let status = hub.status_handle();
         let (jobs_tx, jobs_rx) = channel();
@@ -2957,6 +2964,69 @@ mod tests {
         let timeline = archive.timeline(row.id).unwrap();
         assert_eq!(timeline.events().last().unwrap().reason, Reason::Failed);
         assert_eq!(archive.row(row.id, true).unwrap().unwrap().status, Status::Failed);
+    }
+
+    /// Counts the jobs the placement was asked about for one model.
+    struct CountingPlacer(&'static str, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::place::Placer for CountingPlacer {
+        fn place(&self, job: &crate::place::PlaceJob<'_>) -> Result<crate::place::Placement> {
+            if job.model == self.0 {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(crate::place::Placement::Local)
+        }
+    }
+
+    #[test]
+    fn the_audio_goes_to_a_peer_only_when_the_share_mode_lets_it_leave_and_never_for_a_hotkey_dictation() {
+        use crate::config::ShareMode;
+        use nurvoice_base::ipc::ShareMark;
+        let model = "placement-by-share-test";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::place::install(Some(Arc::new(CountingPlacer(model, calls.clone()))), None);
+        let dir = tempfile::tempdir().unwrap();
+        let archive = Archive::open(dir.path()).unwrap();
+        let status = SharedStatus::default();
+        let hub = Hub::new(status.clone(), Default::default(), Default::default(), None);
+        let (events, _rx) = channel();
+        let mut worker = Worker {
+            active: None, transcribing: false,
+            cfg: Config::default(), archive: archive.another().unwrap(), replacer: Replacer::new(&[]).unwrap(),
+            asr: None, background: false, events, status, hub, long_job: AbortSignal::default(), delivered: false,
+            dictating: Arc::new(AtomicBool::new(false)),
+        };
+        let spec = ChildSpec { model: dir.path().join(format!("{model}.bin")), ..worker.cfg.asr_child() };
+        let mut asked = |w: &mut Worker, id: i64, short: bool| {
+            let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+            let params = AsrParams::default();
+            assert!(w.place(id, &spec, &[0.1; 320], &params, short, None).unwrap().is_none());
+            calls.load(std::sync::atomic::Ordering::SeqCst) > before
+        };
+        let memo = |mark: Option<ShareMark>| {
+            let r = archive.reserve_recording(Kind::Memo, 1, &[]).unwrap();
+            if mark.is_some() {
+                archive.set_share(r.id, mark).unwrap();
+            }
+            r.id
+        };
+
+        // the mode is not applied yet: nothing leaves
+        let unknown = memo(None);
+        assert!(!asked(&mut worker, unknown, false), "unknown mode");
+        archive.set_share_mode(ShareMode::Blacklist);
+        let (plain, local) = (memo(None), memo(Some(ShareMark::Local)));
+        assert!(asked(&mut worker, plain, false), "blacklist, no mark: it may leave");
+        assert!(!asked(&mut worker, local, false), "marked local");
+        assert!(!asked(&mut worker, plain, true), "a hotkey dictation stays here");
+        assert!(asked(&mut worker, 9999, false), "no row: the default of the mode");
+        archive.set_share_mode(ShareMode::Whitelist);
+        let (plain, shared) = (memo(None), memo(Some(ShareMark::Shared)));
+        assert!(!asked(&mut worker, plain, false), "whitelist, no mark");
+        assert!(!asked(&mut worker, 9999, false), "whitelist: a dictation without a row stays");
+        assert!(asked(&mut worker, shared, false), "marked shared");
+        assert!(!asked(&mut worker, shared, true), "a hotkey dictation never goes");
+        crate::place::install(None, None);
     }
 
     #[test]
