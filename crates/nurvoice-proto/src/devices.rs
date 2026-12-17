@@ -285,6 +285,9 @@ fn clock_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// What [`DeviceRecord::start_rank`] gives: admitted, signed, then earliest.
+type StartRank = (bool, bool, std::cmp::Reverse<(u64, Option<(DeviceId, [u8; 64])>, Option<[u8; 64]>)>);
+
 impl DeviceRecord {
     /// The record's own signature over its start is there and holds.
     pub fn origin_valid(&self) -> bool {
@@ -360,7 +363,7 @@ impl DeviceRecord {
 
     /// How good a start the record has: countersigned, then signed, then the
     /// earliest (`added_at`, signatures).
-    fn start_rank(&self, admitted: bool) -> (bool, bool, std::cmp::Reverse<(u64, Option<(DeviceId, [u8; 64])>, Option<[u8; 64]>)>) {
+    fn start_rank(&self, admitted: bool) -> StartRank {
         let adm = if admitted { self.admission.map(|a| (a.by, a.sig)) } else { None };
         (adm.is_some(), self.origin.is_some(), std::cmp::Reverse((self.added_at, adm, self.origin.as_ref().map(|o| o.sig))))
     }
