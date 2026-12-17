@@ -14,8 +14,14 @@ public struct StadienLeiste: View {
     let handy: Stadium
     let wolke: Stadium
     let pc: Stadium
+    let wolkeTipp: (() -> Void)?
+    let pcTipp: (() -> Void)?
 
-    public init(mikro: Stadium, handy: Stadium, wolke: Stadium, pc: Stadium) {
+    /// `wolkeTipp` / `pcTipp`: a tap on that stage opens where it is set up.
+    public init(mikro: Stadium, handy: Stadium, wolke: Stadium, pc: Stadium,
+                wolkeTipp: (() -> Void)? = nil, pcTipp: (() -> Void)? = nil) {
+        self.wolkeTipp = wolkeTipp
+        self.pcTipp = pcTipp
         self.mikro = mikro
         self.handy = handy
         self.wolke = wolke
@@ -26,16 +32,26 @@ public struct StadienLeiste: View {
         HStack(spacing: 0) {
             stadium(.mikro, label: "Microphone", zustand: mikro, farbe: T.signal)
             stadium(.handy, label: "Phone", zustand: handy, farbe: T.gelb)
-            stadium(.wolke, label: "Cloud", zustand: wolke, farbe: T.gelb)
-            stadium(.monitor, label: "PC", zustand: pc, farbe: T.gelb)
+            stadium(.wolke, label: "Cloud", zustand: wolke, farbe: T.gelb, tipp: wolkeTipp)
+            stadium(.monitor, label: "PC", zustand: pc, farbe: T.gelb, tipp: pcTipp)
         }
         .frame(maxWidth: .infinity)
         .dynamicTypeSize(...T.Stadien.hoechste)
     }
 
-    private func stadium(_ art: Piktogramm, label: LocalizedStringKey, zustand: Stadium, farbe: Color) -> some View {
-        StadiumSymbol(art: art, label: label, zustand: zustand, farbe: farbe)
+    @ViewBuilder
+    private func stadium(_ art: Piktogramm, label: LocalizedStringKey, zustand: Stadium, farbe: Color,
+                         tipp: (() -> Void)? = nil) -> some View {
+        let symbol = StadiumSymbol(art: art, label: label, zustand: zustand, farbe: farbe)
+        if let tipp {
+            Button(action: tipp) {
+                symbol.frame(minWidth: T.treffer, minHeight: T.treffer).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             .frame(maxWidth: .infinity)
+        } else {
+            symbol.frame(maxWidth: .infinity)
+        }
     }
 }
 

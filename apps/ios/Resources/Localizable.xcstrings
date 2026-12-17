@@ -4127,6 +4127,16 @@
         }
       }
     },
+    "processing" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "verarbeitung"
+          }
+        }
+      }
+    },
     "devices" : {
       "localizations" : {
         "de" : {
