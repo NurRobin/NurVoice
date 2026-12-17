@@ -14,7 +14,6 @@
 //! own device has listed the phone with its key. Until then the node
 //! answers 403 and the phone's list stays what it read elsewhere.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use hyper::Method;
@@ -121,21 +120,14 @@ enum Contact {
 struct PhoneHop<'a>(&'a NurVoiceCore);
 
 impl Hop for PhoneHop<'_> {
-    fn post(
-        &self,
-        device: DeviceId,
-        path: &'static str,
-        body: Vec<u8>,
-    ) -> impl Future<Output = Result<(u16, Vec<u8>), String>> + Send {
-        async move {
-            let link = self.0.link_to(&device.to_string()).await.map_err(|e| e.to_string())?;
-            let me = self.0.lock().device();
-            let a = link
-                .json(Method::POST, path, me, Some(body))
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok((a.status.as_u16(), a.body.to_vec()))
-        }
+    async fn post(&self, device: DeviceId, path: &'static str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String> {
+        let link = self.0.link_to(&device.to_string()).await.map_err(|e| e.to_string())?;
+        let me = self.0.lock().device();
+        let a = link
+            .json(Method::POST, path, me, Some(body))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((a.status.as_u16(), a.body.to_vec()))
     }
 }
 

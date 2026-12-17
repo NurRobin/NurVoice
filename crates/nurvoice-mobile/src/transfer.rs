@@ -282,6 +282,7 @@ pub(crate) fn api_message(body: &[u8]) -> String {
 }
 
 /// Where an item's job is, as the plans see it.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ItemTarget {
     Cloud,
     Node(PairingTicket),
