@@ -94,7 +94,8 @@ pub struct Gate {
 /// the bridge refuses it.
 pub struct CloudTicket {
     object: String,
-    reserved: bool,
+    /// The ledger nonce of the record this request created; none for a retry.
+    nonce: Option<String>,
 }
 
 fn fail(code: ErrorCode, msg: &str) -> Failure {
@@ -494,8 +495,9 @@ impl Gate {
             .cloud_reserve(&bucket, &tag, object, size, &limits, now)
             .map_err(Failure::from)?
         {
-            CloudReserve::Reserved => Ok(CloudTicket { object: object.to_string(), reserved: true }),
-            CloudReserve::Known => Ok(CloudTicket { object: object.to_string(), reserved: false }),
+            CloudReserve::Reserved(nonce) => Ok(CloudTicket { object: object.to_string(), nonce: Some(nonce) }),
+            CloudReserve::Known => Ok(CloudTicket { object: object.to_string(), nonce: None }),
+            CloudReserve::Conflict => Err(fail(ErrorCode::Conflict, "this object name is taken")),
             CloudReserve::TooLarge => Err(fail(
                 ErrorCode::PayloadTooLarge,
                 "this upload is larger than one allowance may hold",
@@ -514,8 +516,8 @@ impl Gate {
     /// The bridge refused an upload [`Self::check_cloud_put`] let through:
     /// its room is given back.
     pub fn cloud_put_failed(&self, ticket: CloudTicket) {
-        if ticket.reserved
-            && let Err(e) = self.store.cloud_release(&ticket.object)
+        if let Some(nonce) = &ticket.nonce
+            && let Err(e) = self.store.cloud_release(&ticket.object, nonce)
         {
             tracing::warn!("cloud ledger: {e:#}");
         }

@@ -44,10 +44,14 @@ pub enum AddKey {
 /// What [`Store::cloud_reserve`] decided.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CloudReserve {
-    /// Room taken for the object.
-    Reserved,
-    /// The object has a record already (a retry); nothing changed.
+    /// Room taken for the object; the nonce binds the record to this request.
+    Reserved(String),
+    /// The same bucket, address and size hold a live record already (a
+    /// retry); nothing changed.
     Known,
+    /// The object name is taken by another record, or was used and deleted
+    /// within the ledger's lifetime; names are not reused.
+    Conflict,
     /// The bucket holds too many bytes or objects in the mailbox.
     BucketFull,
     /// The client address uploaded its share into the mailbox.
@@ -195,12 +199,20 @@ impl Store {
                  ip     TEXT NOT NULL,
                  size   INTEGER NOT NULL,
                  at     INTEGER NOT NULL,
-                 gone   INTEGER NOT NULL DEFAULT 0
+                 gone   INTEGER NOT NULL DEFAULT 0,
+                 nonce  TEXT NOT NULL DEFAULT ''
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS cloud_puts_bucket ON cloud_puts(anchor, bucket);
              CREATE INDEX IF NOT EXISTS cloud_puts_ip ON cloud_puts(ip);
              PRAGMA user_version = 1;",
         )?;
+        // ledgers from before the nonce keep working; old rows get ''
+        let has_nonce = conn
+            .prepare("SELECT 1 FROM pragma_table_info('cloud_puts') WHERE name = 'nonce'")?
+            .exists([])?;
+        if !has_nonce {
+            conn.execute("ALTER TABLE cloud_puts ADD COLUMN nonce TEXT NOT NULL DEFAULT ''", [])?;
+        }
         // keys nobody used for a long time go with the next start
         conn.execute(
             "DELETE FROM gate_keys WHERE last_used < ?1",
@@ -476,6 +488,11 @@ impl Store {
         l: &CloudLimits,
         now_s: i64,
     ) -> anyhow::Result<CloudReserve> {
+        let mut nonce = [0u8; 16];
+        self.rng
+            .fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("system random failed"))?;
+        let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM cloud_puts WHERE at <= ?1", params![now_s - l.ttl_s])?;
@@ -483,16 +500,18 @@ impl Store {
             return Ok(CloudReserve::TooLarge);
         }
         let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
-        let known: Option<i64> = tx
-            .query_row("SELECT gone FROM cloud_puts WHERE object = ?1", params![object], |r| r.get(0))
+        let known: Option<(String, String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT anchor, bucket, ip, size, gone FROM cloud_puts WHERE object = ?1",
+                params![object],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
             .optional()?;
-        match known {
-            Some(0) => return Ok(CloudReserve::Known),
-            // taken and deleted, now sent again: counts anew
-            Some(_) => {
-                tx.execute("DELETE FROM cloud_puts WHERE object = ?1", params![object])?;
-            }
-            None => {}
+        // an object name is never reused while its record lives, so the
+        // address's and bucket's consumption cannot be reset by reusing it
+        if let Some((ka, kb, kip, ksize, gone)) = known {
+            let same = ka == anchor && kb == b && kip == ip && ksize == size as i64;
+            return Ok(if same && gone == 0 { CloudReserve::Known } else { CloudReserve::Conflict });
         }
         let (objects, bytes): (i64, i64) = tx.query_row(
             "SELECT count(*), coalesce(sum(size), 0) FROM cloud_puts
@@ -513,17 +532,22 @@ impl Store {
             return Ok(CloudReserve::IpFull);
         }
         tx.execute(
-            "INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![object, anchor, b, ip, size as i64, now_s],
+            "INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at, nonce)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![object, anchor, b, ip, size as i64, now_s, nonce],
         )?;
         tx.commit()?;
-        Ok(CloudReserve::Reserved)
+        Ok(CloudReserve::Reserved(nonce))
     }
 
-    /// Gives back the room of an upload that failed.
-    pub fn cloud_release(&self, object: &str) -> anyhow::Result<()> {
+    /// Gives back the room of an upload that failed, only for the request
+    /// that holds the record's nonce.
+    pub fn cloud_release(&self, object: &str, nonce: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("DELETE FROM cloud_puts WHERE object = ?1", params![object])?;
+        conn.execute(
+            "DELETE FROM cloud_puts WHERE object = ?1 AND nonce = ?2 AND nonce != ''",
+            params![object, nonce],
+        )?;
         Ok(())
     }
 
@@ -708,27 +732,91 @@ mod tests {
         let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
         let l = CloudLimits { bucket_bytes: 100, bucket_objects: 2, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
         let t = 5000;
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Reserved);
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
         // a retry of the same object is no second charge
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap(), CloudReserve::Reserved);
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
         // objects, then bytes
         assert_eq!(s.cloud_reserve(&a, "ip1", "o3", 1, &l, t).unwrap(), CloudReserve::BucketFull);
-        assert_eq!(s.cloud_reserve(&b, "ip2", "o4", 90, &l, t).unwrap(), CloudReserve::Reserved);
+        assert!(matches!(s.cloud_reserve(&b, "ip2", "o4", 90, &l, t).unwrap(), CloudReserve::Reserved(_)));
         assert_eq!(s.cloud_reserve(&b, "ip2", "o5", 20, &l, t).unwrap(), CloudReserve::BucketFull);
         assert_eq!(s.cloud_reserve(&b, "ip2", "o6", 101, &l, t).unwrap(), CloudReserve::TooLarge);
         // the node took o1: room for another in bucket a
         s.cloud_gone("o1").unwrap();
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o3", 10, &l, t).unwrap(), CloudReserve::Reserved);
+        let CloudReserve::Reserved(n3) = s.cloud_reserve(&a, "ip1", "o3", 10, &l, t).unwrap() else {
+            panic!("o3 reserves")
+        };
         // a refused upload gives its room back
-        s.cloud_release("o3").unwrap();
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o7", 10, &l, t).unwrap(), CloudReserve::Reserved);
+        s.cloud_release("o3", &n3).unwrap();
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o7", 10, &l, t).unwrap(), CloudReserve::Reserved(_)));
         // the address share counts taken objects too
         let tight = CloudLimits { ip_bytes: 100, ..l };
         let c = BucketId::new(AnchorKind::Apple, "cc".repeat(32));
         assert_eq!(s.cloud_reserve(&c, "ip1", "o8", 50, &tight, t).unwrap(), CloudReserve::IpFull);
         // records age out
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o9", 50, &l, t + 2000).unwrap(), CloudReserve::Reserved);
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o9", 50, &l, t + 2000).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn a_pending_record_is_known_only_to_the_same_bucket_address_and_size() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
+        let t = 5000;
+        let CloudReserve::Reserved(n) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
+            panic!("o1 reserves")
+        };
+        // another bucket, address or size gets no free pass on the name
+        assert_eq!(s.cloud_reserve(&b, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Conflict);
+        assert_eq!(s.cloud_reserve(&a, "ip2", "o1", 40, &l, t).unwrap(), CloudReserve::Conflict);
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 41, &l, t).unwrap(), CloudReserve::Conflict);
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        // only the holder of the nonce gives the room back
+        s.cloud_release("o1", "").unwrap();
+        s.cloud_release("o1", "wrong").unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        s.cloud_release("o1", &n).unwrap();
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn reusing_an_object_name_does_not_reset_the_consumption() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 100, min_charge: 10, ttl_s: 1000 };
+        let t = 5000;
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t).unwrap(), CloudReserve::Reserved(_)));
+        s.cloud_gone("o1").unwrap();
+        // the deleted name stays used: no fresh record, no reset of the address share
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t).unwrap(), CloudReserve::Conflict);
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o2", 60, &l, t).unwrap(), CloudReserve::IpFull);
+        // after the TTL the record is gone and the name is free again
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t + 1000).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn a_ledger_from_before_the_nonce_is_migrated() {
+        let dir = std::env::temp_dir().join(format!("nvc-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE cloud_puts (object TEXT PRIMARY KEY, anchor TEXT NOT NULL, bucket TEXT NOT NULL,
+                 ip TEXT NOT NULL, size INTEGER NOT NULL, at INTEGER NOT NULL, gone INTEGER NOT NULL DEFAULT 0)
+                 WITHOUT ROWID;
+                 INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at) VALUES ('old', 'apple', 'x', 'i', 1, 9999999999);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let conn = s.conn.lock().unwrap();
+        let n: String = conn.query_row("SELECT nonce FROM cloud_puts WHERE object = 'old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, "");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
