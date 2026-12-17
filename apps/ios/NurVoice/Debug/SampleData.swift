@@ -65,12 +65,14 @@ struct FilmFlimmern: View {
 ///   widgets        lock and home screen widget faces
 ///   cloudgeraete   settings page 01 geräte with the cloud on (no PC): the row with its date
 ///   cloudwartet    the collection with cloud items: waiting, daily limit, at the cloud, done
+///   cloudabo       settings page 01 geräte with the cloud and the subscription offered (price, free month)
+///   cloudprobe     the collection with a job that waits for a subscription: "wartet" and the key "cloud"
 enum SampleData: String {
     case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
-         cloudgeraete, cloudwartet
+         cloudgeraete, cloudwartet, cloudabo, cloudprobe
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 
@@ -186,12 +188,17 @@ enum SampleData: String {
         pairedMs: ms(daysAgo: 12, 9, 0), active: false)
 
     /// The scenes of a phone that uses the cloud and has no PC.
-    var nurCloud: Bool { self == .cloudgeraete || self == .cloudwartet }
+    var nurCloud: Bool { self == .cloudgeraete || self == .cloudwartet || self == .cloudabo || self == .cloudprobe }
+
+    /// What the store says in the subscription scenes.
+    static let abo = SubscriptionTerms(productID: "sample.cloud.monthly", price: "4,99 €", unit: .month,
+                                       freeIntro: (1, .month))
 
     var cloud: CloudSnapshot {
         guard nurCloud else { return CloudSnapshot() }
         let until = Int64(Date().addingTimeInterval(24 * 86_400).timeIntervalSince1970)
-        return CloudSnapshot(enabled: true, state: .valid(expiresAt: until))
+        return CloudSnapshot(enabled: true, state: .valid(expiresAt: until), grantClass: self == .cloudabo || self == .cloudprobe ? "trial" : "beta",
+                             processor: self == .cloudabo || self == .cloudprobe ? "groq" : "media")
     }
 
     var nodes: [PairedNode] {
@@ -235,6 +242,15 @@ enum SampleData: String {
 
     var queue: [QueueItem] {
         guard paired else { return [] }
+        if self == .cloudprobe {
+            let tag = UInt64(Date().addingTimeInterval(24 * 3600).timeIntervalSince1970 * 1000)
+            var probe = Self.item(6, "r-vermieter", .waiting, blocked: .cloudWaiting, size: 410_000, origin: CloudWords.origin)
+            probe.retryAtMs = tag
+            probe.waitReason = .trialUsed
+            return [probe,
+                    Self.item(4, "r-einkauf", .summarized, updated: Self.ms(daysAgo: 0, 9, 52), origin: CloudWords.origin),
+                    Self.item(5, "r-probe", .transcribed, updated: Self.ms(daysAgo: 0, 8, 11), origin: CloudWords.origin)]
+        }
         if self == .cloudwartet {
             let bald = UInt64(Date().addingTimeInterval(12 * 60).timeIntervalSince1970 * 1000)
             let morgen = UInt64(Date().addingTimeInterval(9 * 3600).timeIntervalSince1970 * 1000)
@@ -429,7 +445,7 @@ enum SampleData: String {
                          detail: nil, urgent: false, size: size, sent: sent, position: position, progress: progress,
                          attempts: 0, via: .direct, nodeConfirmed: stage == .transcribing || stage == .transcribed || stage == .summarized,
                          failureOrigin: nil, createdMs: created, updatedMs: updated ?? created, retryAtMs: nil,
-                         origin: origin)
+                         origin: origin, waitReason: nil)
     }
 }
 #endif

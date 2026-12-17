@@ -5871,6 +5871,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nurvoice-processor"
+version = "0.2.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "log",
+ "serde",
+ "serde_json",
+ "ureq 3.6.0",
+]
+
+[[package]]
 name = "nurvoice-proto"
 version = "0.2.0"
 dependencies = [
@@ -5900,6 +5911,7 @@ dependencies = [
  "nurvoice-gpu",
  "nurvoice-net",
  "nurvoice-node",
+ "nurvoice-processor",
  "nurvoice-proto",
  "nurvoice-sync",
  "png",
@@ -5975,6 +5987,7 @@ dependencies = [
  "nurvoice-net",
  "nurvoice-node",
  "nurvoice-platform",
+ "nurvoice-processor",
  "nurvoice-proto",
  "nurvoice-sync",
  "regex",

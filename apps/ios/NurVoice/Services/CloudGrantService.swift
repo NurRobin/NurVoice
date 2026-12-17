@@ -24,8 +24,13 @@ actor CloudGrantService {
     /// The device can attest at all.
     nonisolated static var isSupported: Bool { DCAppAttestService.shared.isSupported }
 
-    /// A request that is in flight is not started twice.
+    /// A request that is in flight is not started twice. One that is asked
+    /// for meanwhile (a purchase) is made once more when the first is done,
+    /// since the first may have gone out before it.
     private var running = false
+    private var again = false
+    /// A "forget" that waits for the request in flight.
+    private var waiters: [CheckedContinuation<Void, Never>] = []
     private let store = KeychainSecretStore(service: (Bundle.main.bundleIdentifier ?? "nurvoice") + ".cloud-attest")
     private let stateKey = "state"
 
@@ -53,19 +58,70 @@ actor CloudGrantService {
     /// proofs not there): the state stays as it was and the next run tries
     /// again.
     func obtain(core: NurVoiceCore) async -> CloudState? {
-        guard !running, Self.isSupported else { return nil }
-        running = true
-        defer { running = false }
-        guard let proofs = await Self.appleProofs() else { return nil }
-        var state: CloudState?
-        // a second round only when the gate did not know the key an
-        // assertion was made with: it attests a new key right away
-        for _ in 0..<2 {
-            guard let answer = await attempt(core: core, proofs: proofs) else { return state }
-            state = answer.state
-            guard answer.usedAssertion, answer.unknownKey else { break }
+        guard Self.isSupported else { return nil }
+        guard !running else {
+            again = true
+            return nil
         }
+        running = true
+        defer { endRun() }
+        var state: CloudState?
+        repeat {
+            again = false
+            guard let proofs = await Self.appleProofs() else { return state }
+            // the held subscriptions are read for every request: the gate
+            // makes the approval a subscription's from them
+            let held = await SubscriptionStore.heldTransactions()
+            // a second round only when the gate did not know the key an
+            // assertion was made with: it attests a new key right away
+            for _ in 0..<2 {
+                guard let answer = await attempt(core: core, proofs: proofs, transactions: held) else { break }
+                state = answer.state
+                guard answer.usedAssertion, answer.unknownKey else { break }
+            }
+        } while again
         return state
+    }
+
+    private func endRun() {
+        running = false
+        let w = waiters
+        waiters = []
+        for c in w { c.resume() }
+    }
+
+    /// Asks the gate to drop what it keeps for this installation, and on a
+    /// yes the core forgets the stored approval and this service its App
+    /// Attest key (the gate no longer knows it). `false`: nothing happened
+    /// (no network, no proof, the gate said no); everything stays as it was.
+    /// A grant request in flight is waited for first: it may register the
+    /// installation anew, which the forget has to see.
+    func forget(core: NurVoiceCore) async -> Bool {
+        while running {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        running = true
+        defer { endRun() }
+        // no key the gate has accepted: it holds nothing for this install
+        guard let s = load(), s.attested else {
+            try? core.cloudForgetGrant()
+            return true
+        }
+        guard Self.isSupported, let proofs = await Self.appleProofs() else { return false }
+        do {
+            let now = Int64(Date().timeIntervalSince1970)
+            let data = try core.cloudGrantClientData(deviceVerificationId: proofs.id, appTransactionJws: proofs.jws,
+                                                     timestamp: now)
+            let assertion = try await DCAppAttestService.shared.generateAssertion(s.keyID, clientDataHash: appAttestHash(data))
+            let request = try core.cloudForgetRequest(keyId: s.keyID, assertion: assertion, appTransactionJws: proofs.jws,
+                                                      deviceVerificationId: proofs.id, timestamp: now)
+            guard let (status, body, _) = await Self.post(request) else { return false }
+            try core.cloudForgetAnswer(status: status, body: body)
+            drop()
+            return true
+        } catch {
+            return false
+        }
     }
 
     private struct Answer {
@@ -77,12 +133,12 @@ actor CloudGrantService {
     }
 
     /// One request. `nil`: not sent or not answered.
-    private func attempt(core: NurVoiceCore, proofs: (jws: String, id: String)) async -> Answer? {
+    private func attempt(core: NurVoiceCore, proofs: (jws: String, id: String), transactions: [String]) async -> Answer? {
         do {
             let prepared = try await prepare(core: core, proofs: proofs)
             let request = try core.cloudGrantRequest(
                 keyId: prepared.keyID, proof: prepared.proof, appTransactionJws: prepared.jws,
-                deviceVerificationId: prepared.id, timestamp: prepared.timestamp)
+                deviceVerificationId: prepared.id, timestamp: prepared.timestamp, transactions: transactions)
             guard let (status, body, retry) = await Self.post(request) else { return nil }
             let state = try core.cloudGrantAnswer(status: status, body: body, retryAfterS: retry)
             let unknown = CloudWords.isUnknownKey(status: status, body: body)

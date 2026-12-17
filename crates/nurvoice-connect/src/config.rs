@@ -332,9 +332,18 @@ pub struct GateConfig {
     /// What a Sandbox or Xcode AppTransaction (TestFlight, App Review) is
     /// worth. Never `subscription` or `pack`: a sandbox purchase is free.
     pub sandbox_class: GrantClass,
-    /// What a Production AppTransaction is worth. Without purchase checking
-    /// (not built yet) never `subscription` or `pack` either.
+    /// What a Production AppTransaction is worth without a valid purchase:
+    /// `trial` (the free sample), never `subscription` or `pack`. A
+    /// subscription is only ever the result of a checked transaction.
     pub production_class: GrantClass,
+    /// Product ids of the auto-renewable subscriptions
+    /// (`GrantRequest::transactions`) that make a grant a subscription's.
+    /// Empty: purchases are not read.
+    pub subscription_products: Vec<String>,
+    /// Who computes for every class but `beta` (trial, review,
+    /// subscription): `"groq"` for the paid processor. Unset: `processor`
+    /// for all. The paid class never runs on `media`.
+    pub paid_processor: Option<String>,
     /// The app's bundle id; with `team_id` it is the App Attest app id.
     /// Unset: taken from the first `attest.app_ids` entry.
     pub bundle_id: Option<String>,
@@ -374,7 +383,9 @@ impl Default for GateConfig {
             signing_key_path: None,
             hmac_secret_path: None,
             sandbox_class: GrantClass::Beta,
-            production_class: GrantClass::Beta,
+            production_class: GrantClass::Trial,
+            subscription_products: Vec::new(),
+            paid_processor: None,
             bundle_id: None,
             team_id: None,
             processor: "media".into(),
@@ -424,7 +435,24 @@ impl GateConfig {
         );
         anyhow::ensure!(
             !self.production_class.is_paid(),
-            "gate.production_class must not be subscription or pack until purchases are checked"
+            "gate.production_class must not be subscription or pack: only a checked purchase makes a subscription"
+        );
+        anyhow::ensure!(
+            self.subscription_products
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 128 && !p.chars().any(char::is_whitespace)),
+            "gate.subscription_products: product ids, not empty and without spaces"
+        );
+        anyhow::ensure!(
+            self.paid_processor.as_deref().is_none_or(|p| !p.is_empty()),
+            "gate.paid_processor must not be empty"
+        );
+        // a purchase never runs on the free (beta) machine: the paid grant
+        // names another processor, which the nodes check against their own
+        anyhow::ensure!(
+            self.subscription_products.is_empty()
+                || self.paid_processor.as_deref().is_some_and(|p| p != self.processor),
+            "gate.subscription_products needs gate.paid_processor, different from gate.processor"
         );
         anyhow::ensure!(
             (1..=35).contains(&self.grant_ttl_days),

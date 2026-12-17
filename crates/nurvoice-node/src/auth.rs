@@ -140,9 +140,13 @@ pub struct ClientLimits {
     pub max_active_jobs: Option<usize>,
     /// Largest upload; a larger one gets `413 payload_too_large`.
     pub max_upload_bytes: Option<usize>,
-    /// Audio per day (UTC), in seconds. A job that would go beyond it ends
-    /// as failed with `rate_limited`, see [`crate::usage::AudioUsage`].
+    /// Audio per [`Self::audio_period`] (a UTC day unless said otherwise),
+    /// in seconds. A job that would go beyond it ends as failed with
+    /// `rate_limited`, see [`crate::usage::AudioUsage`].
     pub max_audio_secs_per_day: Option<u64>,
+    /// What [`Self::max_audio_secs_per_day`] counts over; only a cloud
+    /// grant's class sets anything but the day.
+    pub audio_period: crate::usage::Period,
     /// A finished job (and its text) is forgotten this long after its end,
     /// by a one-shot timer, instead of with the next pruning
     /// ([`crate::NodeConfig::keep_finished_ms`]).

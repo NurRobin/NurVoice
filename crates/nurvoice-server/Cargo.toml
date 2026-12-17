@@ -12,14 +12,15 @@ publish.workspace = true
 [features]
 default = ["worker", "opus"]
 # the transcription role: audio decoding and the nurvoice-asr child
-worker = ["dep:hound", "nurvoice-base/dsp"]
+worker = ["dep:hound", "nurvoice-base/dsp", "dep:nurvoice-processor"]
 # Ogg/Opus uploads without ffmpeg (libopus, built from source)
-opus = ["worker", "nurvoice-base/opus", "dep:tempfile"]
+opus = ["worker", "nurvoice-base/opus"]
 # notification stage 2: APNs directly with the .p8 key of an own app build
 apns = ["nurvoice-node/apns"]
 
 [dependencies]
 nurvoice-gpu = { path = "../nurvoice-gpu" }
+nurvoice-processor = { path = "../nurvoice-processor", optional = true }
 nurvoice-proto = { path = "../nurvoice-proto" }
 nurvoice-node = { path = "../nurvoice-node" }
 nurvoice-net = { path = "../nurvoice-net" }
@@ -44,7 +45,6 @@ getrandom = "0.4"
 qrcodegen = "1.8"
 png = "0.18"
 hound = { version = "3.5", optional = true }
-tempfile = { version = "3", optional = true }
 
 [[bin]]
 name = "nurvoice-server"

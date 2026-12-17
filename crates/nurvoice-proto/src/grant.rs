@@ -323,6 +323,25 @@ pub struct GrantRequest {
     /// also checks it against the AppTransaction's `deviceVerification`, so
     /// the receipt only works from the device it was issued to.
     pub device_verification_id: String,
+    /// The signed StoreKit 2 transactions the device holds
+    /// (`Transaction.currentEntitlements`, each `jwsRepresentation`). The
+    /// gate reads them for a subscription; any that does not hold is
+    /// ignored and the grant is the free one. At most
+    /// [`MAX_TRANSACTIONS`]. Not part of [`client_data`]: Apple's
+    /// signature and the `appTransactionId` inside bind them to the
+    /// installation, not to this request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transactions: Vec<String>,
+}
+
+/// Most transactions a grant request may carry; more is a 400.
+pub const MAX_TRANSACTIONS: usize = 4;
+
+/// The answer of [`crate::endpoints::CONNECT_GRANT_FORGET`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetResponse {
+    /// Attest keys the gate dropped for this installation.
+    pub keys_removed: u32,
 }
 
 /// The answer: the grant and when it ends.

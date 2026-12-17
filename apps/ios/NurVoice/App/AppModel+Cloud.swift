@@ -5,6 +5,10 @@ import NurVoiceKit
 struct CloudSnapshot: Equatable {
     var enabled = false
     var state = CloudStateKey.off
+    /// `beta`, `trial`, `subscription` ... of the stored approval.
+    var grantClass: String?
+    /// Who computes for it (`groq`, `media`).
+    var processor: String?
 }
 
 extension AppModel {
@@ -42,8 +46,15 @@ extension AppModel {
         #endif
         guard let core else { return }
         let enabled = core.cloudEnabled()
-        let state = (try? core.cloudState())?.key ?? .off
-        applyCloud(CloudSnapshot(enabled: enabled, state: state))
+        let raw = try? core.cloudState()
+        let state = raw?.key ?? .off
+        var grantClass: String?
+        switch raw {
+        case .valid(_, let c), .expiresSoon(_, let c): grantClass = c
+        default: break
+        }
+        applyCloud(CloudSnapshot(enabled: enabled, state: state, grantClass: grantClass, processor: core.cloudProcessor()))
+        askConsentIfNeeded()
     }
 
     /// The cloud switch. Turning it on is the user's consent (the first tap
@@ -53,8 +64,12 @@ extension AppModel {
     /// own devices.
     func setCloud(_ on: Bool) async {
         guard let core, cloudOffered else { return }
+        if on { UserDefaults.standard.removeObject(forKey: "nvConsentAsked") }
         do {
-            try core.setCloudEnabled(enabled: on)
+            // the consent covers what the (i) names: the stored approval's
+            // processor, else the beta text, which is about "media". Another
+            // processor in the first approval is asked about, never taken.
+            try core.setCloudEnabled(enabled: on, shownProcessor: on ? (cloud.processor ?? "media") : nil)
         } catch {
             toast = userMessage(error)
             return
@@ -69,12 +84,19 @@ extension AppModel {
         await pump()
     }
 
-    /// Asks the gate for an approval when the core says it needs one. Quiet:
-    /// a run that cannot (no network, no App Attest) leaves the state as it
-    /// is. Never from an extension.
+    /// Asks the gate for an approval when the core says it needs one, or
+    /// when the store holds a subscription the approval does not show yet.
+    /// Quiet: a run that cannot (no network, no App Attest) leaves the state
+    /// as it is. Never from an extension.
     func renewCloudGrantIfNeeded() async {
-        guard let core, cloudOffered, core.cloudEnabled(),
-              let state = (try? core.cloudState())?.key, state.wantsGrant else {
+        guard let core, cloudOffered, core.cloudEnabled() else {
+            reloadCloud()
+            return
+        }
+        if store.offered { await store.refreshEntitlement() }
+        let state = (try? core.cloudState())?.key
+        let upgrade = CloudWords.wantsUpgrade(entitled: store.entitled, grantClass: cloud.grantClass)
+        guard state?.wantsGrant == true || upgrade else {
             reloadCloud()
             return
         }
@@ -96,6 +118,122 @@ extension AppModel {
     func ort(of recording: String) -> String? {
         queue.filter { $0.recording == recording && ($0.stage == .transcribed || $0.stage == .summarized) }
             .max { $0.updatedMs < $1.updatedMs }?.origin
+    }
+
+    // MARK: purchase
+
+    /// The subscription the store offers, when the cloud is on and there is
+    /// something to buy: no subscription is active and the approval has
+    /// named its processor (the purchase text says who computes).
+    var kaufAngebot: SubscriptionTerms? {
+        guard cloudOffered, cloud.enabled, cloud.processor != nil, cloudLine.canBuy else { return nil }
+        return store.terms.first
+    }
+
+    /// The cloud row shows the subscription: bought, or to buy.
+    var abonnementZeile: SubscriptionTerms? {
+        guard cloudOffered, cloud.enabled, cloudLine.isOn else { return nil }
+        return store.terms.first
+    }
+
+    var kaufMoeglich: Bool { kaufAngebot != nil && !store.entitled }
+
+    /// Starts the purchase of the offered subscription. Nothing happens
+    /// when the store says no or the person backs out.
+    func kaufen() async {
+        guard let id = kaufAngebot?.productID else { return }
+        // the processor the sheet names right now: the one the purchase agrees to
+        let shown = cloud.processor
+        switch await store.purchase(id) {
+        case .purchased: await nachKauf(shown: shown)
+        case .pending, .cancelled: break
+        case .failed(let message): toast = message
+        }
+    }
+
+    /// A purchase is the consent: a new approval at once (the gate reads the
+    /// transaction), the processor in it agreed to, and the jobs that waited
+    /// go on by themselves. Only the processor the purchase sheet showed is
+    /// agreed to: when the new approval names another, the consent question
+    /// is asked instead.
+    func nachKauf(shown: String?) async {
+        guard let core else { return }
+        if !core.cloudEnabled() { try? core.setCloudEnabled(enabled: true, shownProcessor: shown) }
+        _ = await CloudGrantService.shared.obtain(core: core)
+        showPurchase = false
+        if let shown, (try? core.cloudConsentAccept(processor: shown)) != nil {
+            // agreed to what the sheet named
+        } else if let now = core.cloudProcessor() {
+            consentFrage = now
+        }
+        reloadCloud()
+        reloadQueue()
+        await pump()
+    }
+
+    /// The store reported a transaction (a purchase on another device, a
+    /// renewal, a refund): the approval is asked for again.
+    func storeChanged() async {
+        guard let core, cloudOffered, core.cloudEnabled() else { return }
+        _ = await CloudGrantService.shared.obtain(core: core)
+        reloadCloud()
+        reloadQueue()
+        await pump()
+    }
+
+    /// Wires the store: loads its products and watches its updates.
+    func startStore() {
+        guard store.offered else { return }
+        store.onChange = { [weak self] in await self?.storeChanged() }
+        store.observe()
+        Task { await store.load() }
+    }
+
+    // MARK: forget
+
+    /// "delete my data on the server": the gate drops what it keeps for this
+    /// installation, then the phone forgets its approval and the switch goes
+    /// off, so nothing registers it anew by itself.
+    func vergessen() async {
+        guard let core, !vergisst else { return }
+        vergisst = true
+        defer { vergisst = false }
+        guard await CloudGrantService.shared.forget(core: core) else {
+            toast = String(localized: "could not reach the server.")
+            return
+        }
+        try? core.setCloudEnabled(enabled: false, shownProcessor: nil)
+        reloadCloud()
+        reloadQueue()
+        toast = String(localized: "deleted on the server.")
+    }
+
+    // MARK: processor consent
+
+    /// The approval names another processor than the one agreed to. Asked
+    /// once per processor; "not now" leaves the jobs waiting with the
+    /// question one tap away in their row.
+    func askConsentIfNeeded() {
+        guard case .needsConsent(let processor) = cloud.state, consentFrage == nil else { return }
+        let key = "nvConsentAsked"
+        guard UserDefaults.standard.string(forKey: key) != processor else { return }
+        UserDefaults.standard.set(processor, forKey: key)
+        consentFrage = processor
+    }
+
+    /// The person agrees to the processor the approval names.
+    func zustimmen() {
+        let shown = consentFrage
+        consentFrage = nil
+        guard let core, let shown else { return }
+        do {
+            _ = try core.cloudConsentAccept(processor: shown)
+        } catch {
+            toast = userMessage(error)
+        }
+        reloadCloud()
+        reloadQueue()
+        Task { await pump() }
     }
 
     // MARK: device backup

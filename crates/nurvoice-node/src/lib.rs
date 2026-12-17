@@ -53,7 +53,7 @@ pub use backend::{
     ArchiveHook, ArchiveItem, Audio, BackendStatus, BoxFuture, CancelToken, Progress,
     RecordingForgetter, TranscribeJob, Transcriber,
 };
-pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit};
+pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit, Period};
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};

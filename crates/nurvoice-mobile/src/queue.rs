@@ -7,7 +7,7 @@ use nurvoice_proto::api::{Job, JobState};
 
 use crate::types::{
     BlockReason, FailureOrigin, NetworkConditions, NetworkKind, QueueItem, QueueStage, UploadRules,
-    Via,
+    Via, WaitReason,
 };
 
 /// First retry delay after a failed transfer; doubles per attempt.
@@ -58,6 +58,7 @@ pub fn block_str(b: BlockReason) -> &'static str {
         BlockReason::CloudNeedsGrant => "cloud_needs_grant",
         BlockReason::CloudWaiting => "cloud_waiting",
         BlockReason::CloudRefused => "cloud_refused",
+        BlockReason::CloudNeedsConsent => "cloud_needs_consent",
     }
 }
 
@@ -78,8 +79,31 @@ pub fn parse_block(s: &str) -> Option<BlockReason> {
         "cloud_needs_grant" => BlockReason::CloudNeedsGrant,
         "cloud_waiting" => BlockReason::CloudWaiting,
         "cloud_refused" => BlockReason::CloudRefused,
+        "cloud_needs_consent" => BlockReason::CloudNeedsConsent,
         _ => return None,
     })
+}
+
+/// `error.param` of a cloud job that waits (the node's `WAIT_*` values).
+pub fn parse_wait(param: &str) -> Option<WaitReason> {
+    Some(match param {
+        "trial_used" => WaitReason::TrialUsed,
+        "monthly_limit" => WaitReason::MonthlyLimit,
+        "daily_limit" => WaitReason::DailyLimit,
+        "budget" => WaitReason::Budget,
+        "processor_busy" => WaitReason::ProcessorBusy,
+        _ => return None,
+    })
+}
+
+pub fn wait_str(w: WaitReason) -> &'static str {
+    match w {
+        WaitReason::TrialUsed => "trial_used",
+        WaitReason::MonthlyLimit => "monthly_limit",
+        WaitReason::DailyLimit => "daily_limit",
+        WaitReason::Budget => "budget",
+        WaitReason::ProcessorBusy => "processor_busy",
+    }
 }
 
 pub fn via_str(v: Via) -> &'static str {
@@ -122,6 +146,7 @@ pub fn needs_user(b: BlockReason) -> bool {
             | BlockReason::WrongNode
             | BlockReason::CloudNeedsGrant
             | BlockReason::CloudRefused
+            | BlockReason::CloudNeedsConsent
     )
 }
 
@@ -148,6 +173,7 @@ pub fn blob_probe(size: u64) -> QueueItem {
         updated_ms: 0,
         retry_at_ms: None,
         origin: None,
+        wait_reason: None,
     }
 }
 
@@ -263,7 +289,24 @@ mod tests {
             updated_ms: 0,
             retry_at_ms: None,
             origin: None,
+            wait_reason: None,
         }
+    }
+
+    #[test]
+    fn the_wait_reasons_are_the_nodes_params() {
+        use nurvoice_node::cloud as c;
+        for (param, reason) in [
+            (c::WAIT_TRIAL, WaitReason::TrialUsed),
+            (c::WAIT_MONTHLY, WaitReason::MonthlyLimit),
+            (c::WAIT_DAILY, WaitReason::DailyLimit),
+            (c::WAIT_BUDGET, WaitReason::Budget),
+            (c::WAIT_PROCESSOR, WaitReason::ProcessorBusy),
+        ] {
+            assert_eq!(parse_wait(param), Some(reason), "{param}");
+            assert_eq!(wait_str(reason), param);
+        }
+        assert_eq!(parse_wait("other"), None);
     }
 
     fn cond(network: NetworkKind, low_power: bool) -> NetworkConditions {

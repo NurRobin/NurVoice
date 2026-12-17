@@ -32,6 +32,12 @@ settings:
     # screen, no row on the devices page.
     NURVOICE_CLOUD_GATE_KEY: "eb45cb81199d49a9034844f6215267a6a51535491a9d264276c822ff51aabd74"  # public key, gitleaks:allow
     NURVOICE_CLOUD_BRIDGE_KEY: "4142079c1088f185a2d73b4d3cd0bf9fa8fb1eb47597f128948b016d9fbe5571"  # public key, gitleaks:allow
+    # The product ids of the cloud subscription (App Store Connect), comma
+    # separated, through Info.plist (NVSubscriptionProducts). Empty until the
+    # products exist: the app then shows no purchase. For a test in the
+    # simulator, with StoreKit/NurVoice.storekit selected in the scheme:
+    #   xcodebuild ... NURVOICE_SUBSCRIPTION_PRODUCTS=org.nurvoice.cloud.monthly
+    NURVOICE_SUBSCRIPTION_PRODUCTS: ""
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
@@ -106,6 +112,7 @@ targets:
         NurVoiceConnectURL: $(NURVOICE_CONNECT_URL)
         NVCloudGateKey: $(NURVOICE_CLOUD_GATE_KEY)
         NVCloudBridgeKey: $(NURVOICE_CLOUD_BRIDGE_KEY)
+        NVSubscriptionProducts: $(NURVOICE_SUBSCRIPTION_PRODUCTS)
         UIAppFonts:
           - Archivo-200.ttf
           - Archivo-250.ttf
@@ -319,5 +326,7 @@ schemes:
         NurVoice: all
     run:
       config: Debug
+      # local only: products for the simulator, nothing in App Store Connect
+      storeKitConfiguration: StoreKit/NurVoice.storekit
     archive:
       config: Release

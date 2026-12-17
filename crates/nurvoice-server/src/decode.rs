@@ -121,16 +121,10 @@ fn wav(bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
 
 #[cfg(feature = "opus")]
 fn opus(bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
-    let mut f = tempfile::Builder::new()
-        .prefix("nurvoice-upload-")
-        .suffix(".opus")
-        .tempfile()
-        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("temporary file: {e}")))?;
-    f.write_all(bytes)
-        .and_then(|_| f.flush())
-        .map_err(|e| ApiError::new(ErrorCode::Internal, format!("temporary file: {e}")))?;
+    // straight from memory: the upload never touches the disk
     let bad = |e: anyhow::Error| unsupported(format!("Ogg/Opus: {e:#}"));
-    let mut stream = nurvoice_base::opusfile::Stream::open(f.path()).map_err(bad)?;
+    let mut stream =
+        nurvoice_base::opusfile::Stream::from_reader(std::io::Cursor::new(bytes)).map_err(bad)?;
     let mut out = Vec::new();
     let mut buf = vec![0f32; 5760];
     loop {

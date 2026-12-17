@@ -114,6 +114,10 @@ pub const CONNECT_PUSH_UNREGISTER: &str = "/connect/v1/push/register";
 /// POST: [`crate::grant::GrantRequest`] -> [`crate::grant::GrantResponse`]
 /// (the gate issues a grant). 404 when the gate is off.
 pub const CONNECT_GRANT: &str = "/connect/v1/grant";
+/// POST: [`crate::grant::GrantRequest`] with an assertion (no attestation,
+/// `transactions` ignored) -> [`crate::grant::ForgetResponse`]: the gate
+/// forgets what it keeps for the installation (attest keys and counters).
+pub const CONNECT_GRANT_FORGET: &str = "/connect/v1/grant/forget";
 /// GET: [`crate::grant::GateKey`], the gate's public signing key.
 pub const CONNECT_GRANT_KEY: &str = "/connect/v1/grant/key";
 /// Prefix of `/connect/v1/bridge/{mailbox}/{object}` (PUT / GET / DELETE of a

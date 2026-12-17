@@ -79,6 +79,8 @@ public enum BlockKey: String, Sendable, CaseIterable {
     case cloudDailyLimit
     /// The cloud blocked this allowance.
     case cloudRefused
+    /// The approval names a processor the user has not agreed to yet.
+    case cloudNeedsConsent
 
     public var title: String {
         switch self {
@@ -98,6 +100,7 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .cloudWaiting: tr("Waiting")
         case .cloudDailyLimit: tr("Limit, runs tomorrow")
         case .cloudRefused: tr("Cloud blocked")
+        case .cloudNeedsConsent: tr("Needs consent")
         }
     }
 
@@ -121,6 +124,7 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .cloudWaiting: tr("Continues by itself.")
         case .cloudDailyLimit: tr("Continues tomorrow.")
         case .cloudRefused: tr("The cloud is blocked for this iPhone.")
+        case .cloudNeedsConsent: tr("Agree to the processor to continue.")
         }
     }
 
@@ -132,6 +136,7 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .relayUnreachable: .relaySettings
         case .foregroundOnly: .bridgeOn
         case .cloudNeedsGrant: .cloudGrant
+        case .cloudNeedsConsent: .cloudConsent
         case .noNetwork, .nodeBusy, .nodeOffline, .cloudWaiting, .cloudDailyLimit, .cloudRefused: nil
         }
     }
@@ -148,7 +153,7 @@ public enum BlockKey: String, Sendable, CaseIterable {
         case .tokenInvalid, .fingerprintMismatch, .wrongNode: "lock.trianglebadge.exclamationmark"
         case .relayUnreachable: "point.3.connected.trianglepath.dotted"
         case .foregroundOnly: "iphone"
-        case .cloudNeedsGrant, .cloudWaiting, .cloudDailyLimit: "cloud"
+        case .cloudNeedsGrant, .cloudWaiting, .cloudDailyLimit, .cloudNeedsConsent: "cloud"
         case .cloudRefused: "cloud.bolt"
         }
     }
@@ -170,6 +175,8 @@ public enum BlockFix: Sendable, Equatable {
     case bridgeOn
     /// Ask the cloud's gate for an approval again.
     case cloudGrant
+    /// Ask whether the new processor is agreed to.
+    case cloudConsent
 }
 
 /// The words of a queue item's state, as the queue row and "status." show

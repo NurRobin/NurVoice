@@ -13,6 +13,8 @@ nurvoice-ipc = { path = "../nurvoice-ipc" }
 nurvoice-ai = { path = "../nurvoice-ai" }
 # catalog lookup for "re-transcribe with model"; no download stack in the daemon
 nurvoice-models = { path = "../nurvoice-models", default-features = false }
+# asr-bench measures a processor behind an OpenAI-compatible endpoint
+nurvoice-processor = { path = "../nurvoice-processor" }
 anyhow = "1"
 hound = "3"
 # AAC (M4A, ADTS) and MP3 uploads and synced phone tracks, in Rust (MPL-2.0)

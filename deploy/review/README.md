@@ -66,20 +66,24 @@ Over the bridge the node remembers the id of a job that ended as done for 30 day
 
 ## What the node keeps
 
-In memory: the audio of a job until it ends, and a tester's result for `keep_finished_secs` after that, at most the last 16 per tester. An Ogg/Opus upload is unpacked through a temporary file in `/tmp`, a memory file system in `compose.yaml`, and removed right after.
+In memory: the audio of a job until it ends, and a tester's result for `keep_finished_secs` after that, at most the last 16 per tester. An Ogg/Opus upload is decoded straight from memory; no temporary file is made.
 
 In the data volume, besides the node's keys:
 
 | File | Content |
 | --- | --- |
 | `testers.toml` | Name, token hash and time added per tester; revoked client ids for 30 days. |
-| `usage.json` | Milliseconds of audio per client for the current day. |
+| `usage.json` | Milliseconds of audio per client for the current day; with `[cloud]` also per month and the free sample (rows ending in `/month` and `/total`). |
 | `push.json` | The push targets the paired apps registered. |
 | `bridge.done` | Job ids that ended as done and went out over the bridge, for 30 days, so an upload does not run twice. |
 
 The log names jobs and clients by id, the stations of a job with their times, and errors. It holds no transcript text; `crates/nurvoice-server/tests/testers.rs` checks that for the server at the most talkative log level. From the audio itself the engine process logs one thing at the default level, and only with ONNX models: into how many pieces a long recording was cut and how many held speech. Leave `RUST_LOG` unset; raising it lets whisper.cpp add lines of its own, such as the detected language.
 
 A result that goes back over the bridge is put into the app's mailbox at the Connect server, encrypted for that app. How long it stays there is the gateway's matter.
+
+A `usage.json` that cannot be read is moved aside as `usage.json.broken-<unix time>`. With `[cloud]` the server then refuses to start (an empty ledger would give every client, the used-up free samples included, a new allowance); put a backup back or start again to begin with an empty ledger. Without `[cloud]` it starts empty.
+
+Rolling back to a build from before the periods existed: that build reads only day rows, so it drops the `/month` and `/total` rows with the first write. The free samples are then unused again for everybody. Keep a copy of `usage.json` before a rollback and put it back when the new build returns.
 
 ## Without Docker
 

@@ -56,6 +56,19 @@ extension BlockReason {
         case .cloudNeedsGrant: .cloudNeedsGrant
         case .cloudWaiting: .cloudWaiting
         case .cloudRefused: .cloudRefused
+        case .cloudNeedsConsent: .cloudNeedsConsent
+        }
+    }
+}
+
+extension WaitReason {
+    var key: WaitKey {
+        switch self {
+        case .trialUsed: .trialUsed
+        case .monthlyLimit: .monthlyLimit
+        case .dailyLimit: .dailyLimit
+        case .budget: .budget
+        case .processorBusy: .processorBusy
         }
     }
 }
@@ -66,6 +79,7 @@ extension CloudState {
         case .off: .off
         case .notConfigured: .notConfigured
         case .noGrant: .noGrant
+        case .needsConsent(let processor): .needsConsent(processor: processor)
         case .valid(let at, _): .valid(expiresAt: at)
         case .expiresSoon(let at, _): .expiresSoon(expiresAt: at)
         case .refused(let reason, _, let retryAt): .refused(reason.key, retryAtMs: retryAt)

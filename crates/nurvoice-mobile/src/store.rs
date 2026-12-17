@@ -117,6 +117,8 @@ const MIGRATIONS: &[&str] = &[
      END;",
     // Where a job runs: the node's name or "cloud".
     "ALTER TABLE m_queue ADD COLUMN origin TEXT;",
+    // Why a waiting cloud job waits (the node's `param`).
+    "ALTER TABLE m_queue ADD COLUMN wait_reason TEXT;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {

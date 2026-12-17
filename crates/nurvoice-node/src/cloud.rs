@@ -7,7 +7,27 @@
 //! grant's, so a change takes effect at once.
 //!
 //! A valid grant makes a foreign [`ClientInfo`], like a tester: no archive,
-//! no sync, the lowest class. Two things are told apart:
+//! no sync, the lowest class. The grant names who computes
+//! ([`Grant::processor`]); a node serves only grants for its own
+//! processor ([`CloudConfig::processor`]), so a grant for `groq` never runs
+//! on `media` and the other way round.
+//!
+//! What each class may use, counted at this node only:
+//!
+//! | class | allowance | counts into the free budget |
+//! |---|---|---|
+//! | beta, review | per day | yes |
+//! | trial (the free sample) | once, for good | yes |
+//! | subscription | per calendar month | no: never behind the free budget |
+//!
+//! A job beyond its allowance waits (`429`, `Retry-After`; a bridge upload
+//! stays in its mailbox) and is not charged; the used-up sample says so
+//! with [`WAIT_TRIAL`] and waits until a grant of class subscription comes.
+//! The ledger holds only the bucket's keyed name and milliseconds (see
+//! [`crate::usage`]); a day or month row ends with its period, the used-up
+//! sample is kept on purpose: it is what stops a new install from being a
+//! new sample. So the node has nothing to delete when a user asks the gate
+//! to forget their data. Two things are told apart:
 //!
 //! - the owner of a job is the *device key* (`id`): only the device that
 //!   submitted a job sees, waits for or cancels it;
@@ -34,6 +54,7 @@ use nurvoice_proto::grant::{
 };
 
 use crate::auth::{ClientInfo, ClientLimits};
+pub use crate::usage::Period;
 
 pub use nurvoice_proto::grant::{HEADER_DEVICE_SIG, HEADER_DEVICE_TIME};
 
@@ -41,14 +62,28 @@ pub use nurvoice_proto::grant::{HEADER_DEVICE_SIG, HEADER_DEVICE_TIME};
 pub const WAIT_DAILY: &str = "daily_limit";
 /// `param` of the error of a deferred cloud job: the free capacity of the whole cloud is.
 pub const WAIT_BUDGET: &str = "budget";
+/// `param`: the bucket's month is used up; the job runs when the next month starts.
+pub const WAIT_MONTHLY: &str = "monthly_limit";
+/// `param`: the free sample is used up; the job waits until a subscription is active.
+pub const WAIT_TRIAL: &str = "trial_used";
+/// `param` of the error of a job that waits for the processor (it was busy,
+/// failed or too slow): not charged, tried again after `retry_after_s`.
+pub const WAIT_PROCESSOR: &str = "processor_busy";
 
 /// What an allowance of one class lets a bucket do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClassLimit {
-    /// Audio per bucket and day (UTC), in seconds.
-    pub secs_per_day: u64,
+    /// Audio per bucket and [`Self::period`], in seconds.
+    pub secs: u64,
+    pub period: Period,
     /// Jobs queued or running at once per bucket.
     pub active_jobs: usize,
+}
+
+impl ClassLimit {
+    pub fn per_day(secs: u64, active_jobs: usize) -> Self {
+        Self { secs, period: Period::Day, active_jobs }
+    }
 }
 
 /// How a node treats grants.
@@ -63,7 +98,21 @@ pub struct CloudConfig {
     pub blocked: Vec<(AnchorKind, String)>,
     pub beta: ClassLimit,
     pub review: ClassLimit,
+    /// The free sample: once, for good ([`Period::Total`]).
     pub trial: ClassLimit,
+    /// A subscription: per calendar month ([`Period::Month`]).
+    pub subscription: ClassLimit,
+    /// Who this node is, matched against [`Grant::processor`]: a grant for
+    /// another processor is refused with 403.
+    pub processor: String,
+    /// The node computes at an outside processor (`[processor]`), not on
+    /// its own machine. Paid grants (subscription, pack) are served only
+    /// then, and never as `media`: a purchase does not run on the free
+    /// machine.
+    pub external_processor: bool,
+    /// What the processor bills at least per request, in seconds; a
+    /// shorter job counts as this long against the allowance.
+    pub min_billed_secs: u64,
     /// Audio per day (UTC) across all free classes together; `None`: no
     /// global budget. When it is used up, free jobs wait for the next day.
     pub free_secs_per_day: Option<u64>,
@@ -78,23 +127,26 @@ pub struct CloudConfig {
 }
 
 impl CloudConfig {
-    /// The defaults: beta and trial like a tester (60 min a day, 2 jobs at
-    /// once), review small (10 min), no global budget.
+    /// The defaults: beta like a tester (60 min a day, 2 jobs at once),
+    /// review small (10 min a day), the free sample 60 min once, a
+    /// subscription 15 h a month, no global budget, processor `media`
+    /// without a minimum billing.
     pub fn new(gate_keys: Vec<VerifyingKey>) -> Self {
-        let tester = ClassLimit {
-            secs_per_day: 60 * 60,
-            active_jobs: 2,
-        };
+        let tester = ClassLimit::per_day(60 * 60, 2);
         CloudConfig {
             gate_keys,
             not_before: 0,
             blocked: Vec::new(),
             beta: tester,
             review: ClassLimit {
-                secs_per_day: 10 * 60,
+                secs: 10 * 60,
                 ..tester
             },
-            trial: tester,
+            trial: ClassLimit { period: Period::Total, ..tester },
+            subscription: ClassLimit { secs: 15 * 3600, period: Period::Month, ..tester },
+            processor: "media".into(),
+            external_processor: false,
+            min_billed_secs: 0,
             free_secs_per_day: None,
             quota_secret: [0; 32],
             max_upload_bytes: 50 << 20,
@@ -127,8 +179,13 @@ impl Refusal {
 pub struct CloudTag {
     pub bucket: BucketId,
     pub class: GrantClass,
-    /// The bucket's name in the usage ledger ([`quota_key`]).
+    /// The bucket's name in the usage ledger ([`quota_key_in`]).
     pub quota: std::sync::Arc<str>,
+    /// What the class's allowance counts over.
+    pub period: Period,
+    /// See [`CloudConfig::min_billed_secs`] (a small number: this tag is
+    /// copied into every client, so it stays small).
+    pub min_billed_secs: u32,
 }
 
 /// The key under which the global free budget is counted in the ledger. It
@@ -170,13 +227,14 @@ impl Cloud {
     }
 
     /// What a bucket of `class` may use, `None` for a class this node does
-    /// not serve (the paid ones).
+    /// not serve (the minute pack: there is no balance book here yet).
     pub fn limit(&self, class: GrantClass) -> Option<ClassLimit> {
         match class {
             GrantClass::Beta => Some(self.cfg.beta),
             GrantClass::Review => Some(self.cfg.review),
             GrantClass::Trial => Some(self.cfg.trial),
-            GrantClass::Subscription | GrantClass::Pack => None,
+            GrantClass::Subscription => Some(self.cfg.subscription),
+            GrantClass::Pack => None,
         }
     }
 
@@ -231,6 +289,25 @@ impl Cloud {
                 "this allowance is blocked on this node",
             )));
         }
+        if g.processor != self.cfg.processor {
+            log::info!(
+                "cloud: grant of {} is for processor {:?}, this node is {:?}",
+                id.label(),
+                g.processor,
+                self.cfg.processor
+            );
+            return Err(Refusal::Told(ApiError::new(
+                ErrorCode::Forbidden,
+                "this grant is for another processor",
+            )));
+        }
+        if g.class.is_paid() && (!self.cfg.external_processor || self.cfg.processor == "media") {
+            log::warn!("cloud: a paid grant of {} reached a node that computes on its own machine", id.label());
+            return Err(Refusal::Told(ApiError::new(
+                ErrorCode::Forbidden,
+                "this node does not serve this kind of allowance",
+            )));
+        }
         if self.limit(g.class).is_none() {
             return Err(Refusal::Told(ApiError::new(
                 ErrorCode::Forbidden,
@@ -280,14 +357,17 @@ impl Cloud {
             limits: ClientLimits {
                 max_active_jobs: Some(l.active_jobs),
                 max_upload_bytes: Some(self.cfg.max_upload_bytes),
-                max_audio_secs_per_day: Some(l.secs_per_day),
+                max_audio_secs_per_day: Some(l.secs),
+                audio_period: l.period,
                 keep_finished: Some(self.cfg.keep_finished),
                 no_urgent: true,
             },
             cloud: Some(CloudTag {
-                quota: quota_key(&self.cfg.quota_secret, &g.bucket_id()).into(),
+                quota: quota_key_in(&self.cfg.quota_secret, &g.bucket_id(), l.period).into(),
                 bucket: g.bucket_id(),
                 class: g.class,
+                period: l.period,
+                min_billed_secs: u32::try_from(self.cfg.min_billed_secs).unwrap_or(u32::MAX),
             }),
         }
     }
@@ -329,10 +409,16 @@ pub fn now_s() -> i64 {
 /// without this node's secret, could be matched with (a plain hash of the
 /// bucket id could be tested against guesses or a leaked bucket list).
 pub fn quota_key(secret: &[u8; 32], bucket: &BucketId) -> String {
+    quota_key_in(secret, bucket, Period::Day)
+}
+
+/// [`quota_key`] of the allowance that counts over `period`: a bucket's day,
+/// month and total are different rows.
+pub fn quota_key_in(secret: &[u8; 32], bucket: &BucketId, period: Period) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
     let tag = ring::hmac::sign(&key, bucket.to_string().as_bytes());
     let hex: String = tag.as_ref().iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("cloud/{}-{hex}", bucket.label())
+    format!("cloud/{}-{hex}{}", bucket.label(), period.key_suffix())
 }
 
 /// Reads the node's 32-byte quota secret from `path`, or creates it there
@@ -374,6 +460,47 @@ mod tests {
         assert!(!k.contains(&plain[..16]), "not the bare SHA-256");
         let other = BucketId::new(AnchorKind::Google, "ab".repeat(32));
         assert_ne!(k, quota_key(&[1; 32], &other));
+    }
+
+    /// A purchase is never served on the free machine or by a node that
+    /// transcribes locally; only an outside processor takes it.
+    #[test]
+    fn paid_grants_run_only_at_an_outside_processor_never_as_media() {
+        use nurvoice_proto::grant::{GRANT_VERSION, SigningKey};
+        let gate = SigningKey::from_bytes(&[9; 32]);
+        let now = 1_000_000;
+        let token = |class: GrantClass, processor: &str| {
+            Grant {
+                v: GRANT_VERSION,
+                anchor: AnchorKind::Apple,
+                bucket: "ab".repeat(32),
+                class,
+                processor: processor.into(),
+                device_key: "cd".repeat(32),
+                issued_at: now - 10,
+                expires_at: now + 3600,
+                receipt_hash: None,
+            }
+            .sign(&gate)
+            .to_token()
+        };
+        let node = |processor: &str, external: bool| {
+            let mut c = CloudConfig::new(vec![gate.verifying_key()]);
+            c.processor = processor.into();
+            c.external_processor = external;
+            Cloud::new(c)
+        };
+        for class in [GrantClass::Subscription, GrantClass::Pack] {
+            // the free machine, a local node under another name, an outside one named media
+            for (name, external) in [("media", false), ("groq", false), ("media", true)] {
+                let r = node(name, external).check_grant(&token(class, name), now);
+                assert!(matches!(r, Err(Refusal::Told(_))), "{class:?} at {name} external={external}");
+            }
+        }
+        let ok = node("groq", true);
+        assert!(ok.check_grant(&token(GrantClass::Subscription, "groq"), now).is_ok());
+        // free grants keep running on the free machine
+        assert!(node("media", false).check_grant(&token(GrantClass::Beta, "media"), now).is_ok());
     }
 
     #[cfg(feature = "net")]

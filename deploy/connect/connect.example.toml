@@ -96,7 +96,14 @@ max_bytes_per_ip = 2147483648
 # processor = "media"
 # # what TestFlight / App Review and the store are worth; never a paid class
 # sandbox_class = "beta"
-# production_class = "beta"
+# # what a store installation is worth without a checked purchase
+# production_class = "trial"
+# # auto-renewable subscription product ids: a signed transaction of one of
+# # these, for this installation and not revoked, makes the grant a
+# # subscription's (7 days of grace after the period ends, at most 30 days)
+# subscription_products = ["app.example.voice.sub.monthly"]
+# # who computes for trial, review and subscription; unset: `processor`
+# paid_processor = "groq"
 # blocked_buckets = ["apple:0123abcd"]
 # not_before = 1800000000
 # grant_ttl_days = 30

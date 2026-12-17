@@ -697,6 +697,7 @@ async fn push_can_be_switched_off() {
 async fn the_gate_is_off_without_its_section() {
     let s = start("").await;
     assert_eq!(s.post("/connect/v1/grant", json!({})).await.status(), 404);
+    assert_eq!(s.post("/connect/v1/grant/forget", json!({})).await.status(), 404);
     let r = s.client.get(format!("{}/connect/v1/grant/key", s.base)).send().await.unwrap();
     assert_eq!(r.status(), 404);
     let h: Value = s.client.get(format!("{}/health", s.base)).send().await.unwrap().json().await.unwrap();
@@ -748,6 +749,29 @@ async fn the_gate_publishes_its_key_and_refuses_bad_requests() {
     assert_eq!(r.status(), 401);
     let body: ErrorBody = r.json().await.unwrap();
     assert_eq!(body.error.code, ErrorCode::InvalidToken);
+    // forgetting is a grant request: the same proof, here missing
+    let r = s
+        .client
+        .post(format!("{}/connect/v1/grant/forget", s.base))
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = s
+        .post(
+            "/connect/v1/grant/forget",
+            json!({
+                "key_id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "assertion": "AAAA",
+                "app_transaction": "a.b.c",
+                "device_key": token(1),
+                "timestamp": now,
+                "device_verification_id": "0a1b2c3d-0000-4000-8000-00000000aaaa",
+            }),
+        )
+        .await;
+    assert_eq!(r.status(), 401);
     let h: Value = s.client.get(format!("{}/health", s.base)).send().await.unwrap().json().await.unwrap();
     assert_eq!(h["gate"], true);
 }
