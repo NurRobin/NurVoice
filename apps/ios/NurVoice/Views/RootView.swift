@@ -107,6 +107,7 @@ struct RootView: View {
                 // swiping it away would leave the stream running unseen
                 .interactiveDismissDisabled(model.radioMic.isStreaming)
         }
+        .modifier(KaufFragen())
         .alert("Couldn’t open the archive", isPresented: Binding(
             get: { model.openError != nil },
             set: { if !$0 { model.openError = nil } }
@@ -277,5 +278,35 @@ struct ToastView: View {
             dismiss()
         }
         .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}
+
+/// The purchase sheet and the question about a changed processor, apart
+/// from the root view's body (which the compiler cannot take any longer).
+private struct KaufFragen: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(
+                get: { model.showPurchase && !model.lock.isLocked },
+                set: { model.showPurchase = $0 }
+            )) {
+                KaufBlatt()
+            }
+            .alert(titel, isPresented: Binding(
+                get: { model.consentFrage != nil && !model.lock.isLocked },
+                set: { if !$0 { model.consentFrage = nil } }
+            )) {
+                Button("Agree") { model.zustimmen() }
+                Button("Not now", role: .cancel) {}
+            } message: {
+                Text(verbatim: model.consentFrage.map(Erklaerung.zustimmung) ?? "")
+            }
+    }
+
+    private var titel: String {
+        guard let p = model.consentFrage else { return "" }
+        return String(localized: "Send audio to \(CloudProcessor.name(p))?")
     }
 }

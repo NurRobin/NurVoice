@@ -294,9 +294,13 @@ impl Queue {
                 .or_else(|| sub.client.as_ref().map(|c| c.id.clone()));
             let meter = sub.client.as_ref().and_then(|c| {
                 let limit = c.limits.max_audio_secs_per_day?;
-                let mut m = AudioMeter::new(self.usage.clone(), &c.quota_key(), limit);
-                if c.cloud.is_some() {
-                    m = m.with_cloud();
+                let mut m = AudioMeter::new(self.usage.clone(), &c.quota_key(), limit)
+                    .with_period(c.limits.audio_period);
+                if let Some(t) = &c.cloud {
+                    m = m
+                        .with_cloud()
+                        .with_min_billed(u64::from(t.min_billed_secs))
+                        .with_repeat(&id.to_string(), sub.audio.hash.0);
                 }
                 // free cloud audio also counts against the global budget
                 Some(match (&c.cloud, &self.cloud) {
@@ -462,9 +466,9 @@ impl Queue {
         };
         let now = now_ms();
         if let Some(limit) = c.limits.max_audio_secs_per_day
-            && self.usage.used_ms(&c.quota_key(), now) >= limit.saturating_mul(1000)
+            && self.usage.used_in(&c.quota_key(), c.limits.audio_period, now) >= limit.saturating_mul(1000)
         {
-            return Err(crate::usage::waits_for_tomorrow("the allowance of this account", crate::cloud::WAIT_DAILY, now));
+            return Err(c.limits.audio_period.waits(now));
         }
         if crate::cloud::Cloud::is_free(tag.class)
             && let Some(budget) = cloud.config().free_secs_per_day

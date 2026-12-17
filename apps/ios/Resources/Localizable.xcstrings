@@ -6898,6 +6898,386 @@
           }
         }
       }
+    },
+    "cloud" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cloud"
+          }
+        }
+      }
+    },
+    "subscription" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "abo"
+          }
+        }
+      }
+    },
+    "subscribe" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "abonnieren"
+          }
+        }
+      }
+    },
+    "review" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "prüfen"
+          }
+        }
+      }
+    },
+    "my data on the server" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "meine daten am server"
+          }
+        }
+      }
+    },
+    "delete" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "löschen"
+          }
+        }
+      }
+    },
+    "Delete my data on the server?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Meine Daten am Server löschen?"
+          }
+        }
+      }
+    },
+    "Delete" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Löschen"
+          }
+        }
+      }
+    },
+    "could not reach the server." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "server nicht erreichbar."
+          }
+        }
+      }
+    },
+    "deleted on the server." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "am server gelöscht."
+          }
+        }
+      }
+    },
+    "Send audio to %@?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ton an %@ senden?"
+          }
+        }
+      }
+    },
+    "Agree" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zustimmen"
+          }
+        }
+      }
+    },
+    "Not now" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nicht jetzt"
+          }
+        }
+      }
+    },
+    "needs consent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zustimmung nötig"
+          }
+        }
+      }
+    },
+    "Needs consent" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zustimmung nötig"
+          }
+        }
+      }
+    },
+    "Agree to the processor to continue." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stimm dem Verarbeiter zu, dann geht es weiter."
+          }
+        }
+      }
+    },
+    "the developer’s machine" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "der Rechner des Entwicklers"
+          }
+        }
+      }
+    },
+    "%@ / day" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ / Tag"
+          }
+        }
+      }
+    },
+    "%@ / week" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ / Woche"
+          }
+        }
+      }
+    },
+    "%@ / month" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ / Monat"
+          }
+        }
+      }
+    },
+    "%@ / year" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ / Jahr"
+          }
+        }
+      }
+    },
+    "%@ / %lld days" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ / %2$lld Tage"
+          }
+        }
+      }
+    },
+    "%@ / %lld weeks" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ / %2$lld Wochen"
+          }
+        }
+      }
+    },
+    "%@ / %lld months" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ / %2$lld Monate"
+          }
+        }
+      }
+    },
+    "%@ / %lld years" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ / %2$lld Jahre"
+          }
+        }
+      }
+    },
+    "first day free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erster Tag gratis"
+          }
+        }
+      }
+    },
+    "first week free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erste Woche gratis"
+          }
+        }
+      }
+    },
+    "first month free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erster Monat gratis"
+          }
+        }
+      }
+    },
+    "first year free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erstes Jahr gratis"
+          }
+        }
+      }
+    },
+    "first %lld days free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erste %lld Tage gratis"
+          }
+        }
+      }
+    },
+    "first %lld weeks free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erste %lld Wochen gratis"
+          }
+        }
+      }
+    },
+    "first %lld months free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erste %lld Monate gratis"
+          }
+        }
+      }
+    },
+    "first %lld years free" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "erste %lld Jahre gratis"
+          }
+        }
+      }
+    },
+    "The subscription is not available." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Abo ist nicht verfügbar."
+          }
+        }
+      }
+    },
+    "The purchase could not be verified." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Kauf konnte nicht bestätigt werden."
+          }
+        }
+      }
+    },
+    "%@ processes the audio. It is not stored there; sound and text are only in memory while it is processed. The audio leaves this iPhone encrypted and waits at the go-between for up to 72 hours. The result waits there encrypted for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ verarbeitet den Ton. Er wird dort nicht gespeichert; Ton und Text liegen nur im Arbeitsspeicher, solange verarbeitet wird. Der Ton verlässt dieses iPhone verschlüsselt und wartet höchstens 72 Stunden beim Vermittler. Das Ergebnis wartet dort verschlüsselt höchstens 72 Stunden, bis das iPhone es abholt. Texte bleiben nur auf deinen Geräten. Einschalten ist deine Zustimmung."
+          }
+        }
+      }
+    },
+    "%@ processes the audio. It is not stored there; sound and text are only in memory while it is processed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ verarbeitet den Ton. Er wird dort nicht gespeichert; Ton und Text liegen nur im Arbeitsspeicher, solange verarbeitet wird."
+          }
+        }
+      }
+    },
+    "%@ processes the audio from now on. It is not stored there; sound and text are only in memory while it is processed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ verarbeitet den Ton ab jetzt. Er wird dort nicht gespeichert; Ton und Text liegen nur im Arbeitsspeicher, solange verarbeitet wird."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

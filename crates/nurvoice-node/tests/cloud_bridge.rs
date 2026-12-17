@@ -421,7 +421,7 @@ async fn with_the_free_budget_used_up_an_upload_waits_in_the_mailbox() {
 
 #[tokio::test]
 async fn audio_longer_than_the_days_rest_waits_in_the_mailbox_and_too_long_audio_fails() {
-    let env = start(|c| c.beta.secs_per_day = 10).await;
+    let env = start(|c| c.beta.secs = 10).await;
     env.engine.metered.store(true, Ordering::SeqCst);
     let _worker = env.worker();
     let d = dev(1);

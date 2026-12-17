@@ -92,7 +92,7 @@ impl Planned {
     }
 
     /// Forgets every transfer of a queue item (retried or cancelled).
-    fn forget_item(&self, item: i64) {
+    pub(crate) fn forget_item(&self, item: i64) {
         self.map().retain(|k, _| item_of(k) != Some(item));
     }
 }
@@ -186,7 +186,7 @@ fn resume_from(file: &mut std::fs::File, total: u64) -> std::io::Result<Option<R
 
 const ITEM_SELECT: &str = "SELECT id, job, recording, track, stage, blocked, detail, urgent,
     size, sent, position, progress, attempts, via, created_ms, updated_ms, retry_at_ms,
-    node_confirmed, failure_origin, origin FROM m_queue";
+    node_confirmed, failure_origin, origin, wait_reason FROM m_queue";
 
 fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
     let stage: String = row.get(4)?;
@@ -217,6 +217,10 @@ fn item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItem> {
             _ => None,
         },
         origin: row.get(19)?,
+        wait_reason: row
+            .get::<_, Option<String>>(20)?
+            .as_deref()
+            .and_then(queue::parse_wait),
     })
 }
 
@@ -278,7 +282,7 @@ pub(crate) fn api_message(body: &[u8]) -> String {
 }
 
 impl NurVoiceCore {
-    fn item_in(r: &Replica<SqliteStore>, id: i64) -> Result<QueueItem, MobileError> {
+    pub(crate) fn item_in(r: &Replica<SqliteStore>, id: i64) -> Result<QueueItem, MobileError> {
         conn(r)
             .query_row(&format!("{ITEM_SELECT} WHERE id = ?1"), [id], item_row)
             .optional()
@@ -305,13 +309,13 @@ impl NurVoiceCore {
             .map_err(storage)
     }
 
-    fn save_item(r: &Replica<SqliteStore>, it: &QueueItem) -> Result<(), MobileError> {
+    pub(crate) fn save_item(r: &Replica<SqliteStore>, it: &QueueItem) -> Result<(), MobileError> {
         conn(r)
             .execute(
                 "UPDATE m_queue SET stage = ?2, blocked = ?3, detail = ?4, urgent = ?5,
                     sent = ?6, position = ?7, progress = ?8, attempts = ?9, via = ?10,
                     updated_ms = ?11, retry_at_ms = ?12, node_confirmed = ?13, failure_origin = ?14,
-                    origin = ?15
+                    origin = ?15, wait_reason = ?16
                  WHERE id = ?1",
                 params![
                     it.id,
@@ -332,6 +336,7 @@ impl NurVoiceCore {
                         FailureOrigin::NodeJob => "node_job",
                     }),
                     it.origin,
+                    it.wait_reason.map(queue::wait_str),
                 ],
             )
             .map_err(storage)?;
@@ -342,7 +347,7 @@ impl NurVoiceCore {
         self.dirs.staging.join(name)
     }
 
-    fn remove_staging(&self, name: &str) {
+    pub(crate) fn remove_staging(&self, name: &str) {
         let _ = std::fs::remove_file(self.staging(name));
     }
 
@@ -854,6 +859,7 @@ impl NurVoiceCore {
         }
         let stage = apply_job(it, &job);
         it.retry_at_ms = None;
+        it.wait_reason = None;
         match stage {
             QueueStage::Transcribed => {
                 conn(r)
@@ -1277,6 +1283,9 @@ impl NurVoiceCore {
             } else {
                 route_block.filter(|b| *b != BlockReason::NodeBusy)
             };
+            if it.blocked != Some(BlockReason::CloudWaiting) {
+                it.wait_reason = None;
+            }
             Self::save_item(&r, &it)?;
             out.push(it);
         }
@@ -1880,6 +1889,12 @@ impl NurVoiceCore {
                     out.item = Some(it);
                     return Ok(out);
                 }
+                // a poll of a job the item has left (sent again under a new
+                // id, e.g. after a purchase) ends here
+                if matches!(kind, "bres" | "bwait") && it.stage == QueueStage::Recorded {
+                    out.item = Some(it);
+                    return Ok(out);
+                }
                 let settled = matches!(it.stage, QueueStage::Transcribed | QueueStage::Summarized);
                 if settled && !(ok && matches!(kind, "up" | "res" | "bres") && status != 204) {
                     out.item = Some(it);
@@ -1968,7 +1983,9 @@ impl NurVoiceCore {
                                 None
                             }
                         };
-                        out.follow_up.extend(self.follow_poll(&r, &it, at)?);
+                        if !self.restart_if_paid(&r, &mut it)? {
+                            out.follow_up.extend(self.follow_poll(&r, &it, at)?);
+                        }
                     }
                     ("bwait", _, _) => {
                         // none: the result is what is awaited

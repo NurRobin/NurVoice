@@ -415,21 +415,42 @@ private struct GeraeteSeite: View {
     }
 }
 
-/// The cloud row: the switch and the state in a word. Off means nothing
-/// leaves the own devices. The first time it is turned on is the consent;
-/// the text for it is behind the (i).
+/// The cloud rows: the switch and the state in a word, under it the
+/// subscription with its price from the store, and the key that deletes
+/// what the server keeps. Off means nothing leaves the own devices. The
+/// first time it is turned on is the consent; the text for it is behind the (i).
 private struct CloudZeile: View {
     @Environment(AppModel.self) private var model
+    @State private var confirmForget = false
 
     var body: some View {
         let line = model.cloudLine
-        EZeile("cloud", hinweis: line.word(), info: Erklaerung.cloud) {
+        EZeile("cloud", hinweis: line.word(), info: Erklaerung.cloud(processor: model.cloud.processor)) {
             Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
                                  set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
                 .toggleStyle(.schalter)
                 .fixedSize()
                 .disabled(line.kind == .unavailable)
                 .accessibilityLabel("cloud")
+        }
+        if let t = model.abonnementZeile {
+            EZeile(String(localized: "subscription"), hinweis: [t.introText, t.priceText].compactMap { $0 }.joined(separator: " · "),
+                   info: Erklaerung.kauf(processor: model.cloud.processor)) {
+                if model.store.entitled {
+                    Zustand(.gruen, String(localized: "active"))
+                } else {
+                    Taste(String(localized: "subscribe")) { model.showPurchase = true }
+                        .disabled(!model.kaufMoeglich)
+                }
+            }
+        }
+        EZeile(String(localized: "my data on the server")) {
+            Button("delete") { confirmForget = true }
+                .buttonStyle(.textknopf(.warnung))
+                .disabled(model.vergisst)
+        }
+        .confirmationDialog("Delete my data on the server?", isPresented: $confirmForget, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { Task { await model.vergessen() } }
         }
     }
 }

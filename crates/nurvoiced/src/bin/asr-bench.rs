@@ -13,6 +13,14 @@
 //!       Use --summary-only to omit transcript text for private recordings.
 //!       Language and replacements come from the config; for tests/voice set
 //!       language = "en" (NURVOICE_CONFIG).
+//!   asr-bench <voice-dir> --openai-endpoint URL [--model M] [--api-key-file F] [--provider groq|openai-compatible] [--language L] [--timeout S] [--summary-only]
+//!       a processor behind an OpenAI-compatible /v1/audio/transcriptions
+//!       (the endpoint without that path, e.g. https://api.groq.com/openai):
+//!       the same sentences sent as WAV files, per sentence the time to the
+//!       text and the WER (plain and with replacements), so Groq, Mistral
+//!       and others can be compared with the local models. The key is read
+//!       from F, never given on the command line. Every call is billed by
+//!       the processor (Groq: at least 10 s each).
 //!   asr-bench <voice-dir> --onset ID[,ID...] [--cpu] [--start SOUND] [--sounds A.wav,B.wav] [--cases a),K]
 //!       word onset with the start sound: every sentence starts its first
 //!       word right at the capture start (or 90 ms later), then the start
@@ -67,6 +75,7 @@ fn main() -> Result<()> {
                 summary_only: has("--summary-only"),
             })
         }
+        Some("--openai-endpoint") => processor_bench(&dir, &args[1..]),
         Some("--onset") => {
             let ids = args.get(2).context("--onset ID[,ID...]")?;
             let cpu = args.iter().any(|a| a == "--cpu");
@@ -78,8 +87,84 @@ fn main() -> Result<()> {
             onset_bench(&dir, &ids.split(',').map(str::trim).collect::<Vec<_>>(), !cpu, start, &extra, &filter)
         }
         Some(model) => whisper_bench(&dir, PathBuf::from(model), args.get(2).cloned()),
-        None => Err(anyhow!("usage: asr-bench DIR (MODEL [VAD] | --models ID,... [--cpu] [--long | --check-long] [--summary-only] | --onset ID,... [--cpu] [--start SOUND] [--sounds A.wav,...] [--cases P,...])")),
+        None => Err(anyhow!("usage: asr-bench DIR (MODEL [VAD] | --openai-endpoint URL [--model M] [--api-key-file F] [--provider P] [--language L] [--timeout S] [--summary-only] | --models ID,... [--cpu] [--long | --check-long] [--summary-only] | --onset ID,... [--cpu] [--start SOUND] [--sounds A.wav,...] [--cases P,...])")),
     }
+}
+
+/// The value after `name` in `args`.
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+/// A processor behind an OpenAI-compatible endpoint, on the voice set: the
+/// WAV file of each sentence goes out as it is, the text and the time until
+/// it is back are measured.
+fn processor_bench(dir: &Path, args: &[String]) -> Result<()> {
+    use nurvoice_processor::{Client, Provider, Request, Settings};
+    let defaults = Settings::default();
+    let endpoint = flag(args, "--openai-endpoint").context("--openai-endpoint URL")?.to_string();
+    let provider = match flag(args, "--provider") {
+        None => if endpoint.contains("api.groq.com") { Provider::Groq } else { Provider::OpenAiCompatible },
+        Some("groq") => Provider::Groq,
+        Some("openai-compatible") => Provider::OpenAiCompatible,
+        Some(other) => anyhow::bail!("--provider groq or openai-compatible, not {other:?}"),
+    };
+    let settings = Settings {
+        provider,
+        endpoint,
+        model: flag(args, "--model").unwrap_or(&defaults.model).to_string(),
+        api_key_file: flag(args, "--api-key-file").map(PathBuf::from),
+        timeout_secs: flag(args, "--timeout").map_or(Ok(defaults.timeout_secs), str::parse).context("--timeout seconds")?,
+    };
+    let client = Client::new(&settings).map_err(|e| anyhow!("{e}"))?;
+    let summary_only = args.iter().any(|a| a == "--summary-only");
+    let sents = sentences(dir)?;
+    let refs: Vec<_> = sents.iter().map(|(_, r)| normalize(r)).collect();
+    anyhow::ensure!(!refs.is_empty() && refs.iter().all(|r| !r.is_empty()), "no recorded sentences or empty references");
+    let words: usize = refs.iter().map(Vec::len).sum();
+    let cfg = Config::load()?;
+    let language = flag(args, "--language").map(str::to_string).or(cfg.asr_params().language);
+    let replacer = Replacer::new(&cfg.replacements)?;
+    let (mut err_plain, mut err_repl, mut secs, mut audio_secs) = (0.0, 0.0, 0.0, 0.0);
+    for (i, (path, reference)) in sents.iter().enumerate() {
+        let audio = std::fs::read(path)?;
+        audio_secs += read_wav_16k_mono(path)?.len() as f64 / 16_000.0;
+        let t0 = Instant::now();
+        let tr = client
+            .transcribe(&Request {
+                audio: &audio,
+                file_name: &format!("s{i:02}.wav"),
+                content_type: "audio/wav",
+                language: language.as_deref(),
+                prompt: None,
+            })
+            .map_err(|e| anyhow!("s{i:02}: {e}"))?;
+        let elapsed = t0.elapsed().as_secs_f64();
+        let score = wer(reference, &replacer.apply(&tr.text));
+        err_plain += wer(reference, &tr.text) * refs[i].len() as f64;
+        err_repl += score * refs[i].len() as f64;
+        secs += elapsed;
+        if !summary_only {
+            eprintln!("s{i:02} {score:.3} {elapsed:.2}s {}", tr.text);
+        }
+    }
+    println!(
+        "{} Sätze, {words} Wörter, {audio_secs:.0} s Audio; Sprache {language:?}, Endpunkt {}, ohne Vorverarbeitung\n",
+        sents.len(),
+        settings.endpoint
+    );
+    println!("| Anbieter | Modell | Zeit bis Text/Satz | Tempo | WER | WER+Ersetzung |");
+    println!("|---|---|---|---|---|---|");
+    println!(
+        "| {} | {} | {:.2} s | ×{:.0} | {:.3} | {:.3} |",
+        settings.provider.as_str(),
+        settings.model,
+        secs / sents.len() as f64,
+        audio_secs / secs.max(1e-9),
+        err_plain / words as f64,
+        err_repl / words as f64,
+    );
+    Ok(())
 }
 
 /// Reference sentences that have a recording (wav/sNN.wav).

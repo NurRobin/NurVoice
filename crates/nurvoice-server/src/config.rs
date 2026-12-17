@@ -60,6 +60,10 @@ pub struct Config {
     /// (`deny_unknown_fields`): take it out of the file before a rollback.
     pub cloud: Option<CloudSection>,
     pub worker: Option<WorkerSection>,
+    /// The worker role without a local model: the audio goes to a
+    /// processor (an OpenAI-compatible `/v1/audio/transcriptions`). Instead
+    /// of `[worker]`, never next to it.
+    pub processor: Option<ProcessorSection>,
     #[serde(default)]
     pub router: RouterSection,
     #[serde(default)]
@@ -216,6 +220,7 @@ impl TokenConfig {
             max_active_jobs: self.max_active_jobs,
             max_upload_bytes: self.max_upload_mb.map(|m| m << 20),
             max_audio_secs_per_day: self.max_audio_minutes_per_day.map(|m| m * 60),
+            audio_period: Default::default(),
             keep_finished: self.keep_finished_secs.map(Duration::from_secs),
             no_urgent: false,
         }
@@ -280,6 +285,7 @@ impl TestersSection {
             max_active_jobs: Some(self.max_active_jobs),
             max_upload_bytes: Some(self.max_upload_mb << 20),
             max_audio_secs_per_day: Some(self.max_audio_minutes_per_day * 60),
+            audio_period: Default::default(),
             keep_finished: Some(Duration::from_secs(self.keep_finished_secs)),
             // a tester's "urgent" does not get ahead of the other clients
             no_urgent: true,
@@ -306,14 +312,30 @@ pub struct CloudSection {
     /// bucket, as the logs show it (`apple:1a2b3c4d`).
     #[serde(default)]
     pub blocked_buckets: Vec<String>,
-    /// Audio per bucket and day (UTC) of the classes beta and trial, and of
-    /// review.
+    /// Audio per bucket and day (UTC) of the classes beta and review.
     #[serde(default = "default_tester_minutes")]
     pub beta_minutes_per_day: u64,
     #[serde(default = "default_review_minutes")]
     pub review_minutes_per_day: u64,
-    #[serde(default = "default_tester_minutes")]
-    pub trial_minutes_per_day: u64,
+    /// The free sample (class trial): this many minutes once for a bucket,
+    /// not per day. Counts into `free_minutes_per_day` as well.
+    #[serde(default = "default_trial_minutes")]
+    pub trial_minutes_total: u64,
+    /// No longer read: the sample is not per day any more. Setting it is
+    /// accepted (a file from before still starts) and logged.
+    pub trial_minutes_per_day: Option<u64>,
+    /// A subscription (class subscription): minutes per calendar month
+    /// (UTC) and bucket. Never counts into `free_minutes_per_day`.
+    #[serde(default = "default_subscription_minutes")]
+    pub subscription_minutes_per_month: u64,
+    /// What the processor bills at least per request, in seconds (Groq:
+    /// 10); a shorter job counts as this long against an allowance.
+    /// Unset: 10 with a `[processor]`, else 0.
+    pub min_billed_secs: Option<u64>,
+    /// Who this node is, matched against the `processor` of a grant (a
+    /// grant for another processor is refused with 403). Unset: the name of
+    /// `[processor]` (`groq`), else `media`.
+    pub processor: Option<String>,
     /// Jobs queued or running at once per bucket.
     #[serde(default = "default_tester_jobs")]
     pub max_active_jobs: usize,
@@ -329,8 +351,31 @@ pub struct CloudSection {
 fn default_review_minutes() -> u64 {
     10
 }
+fn default_trial_minutes() -> u64 {
+    60
+}
+fn default_subscription_minutes() -> u64 {
+    15 * 60
+}
 
 impl CloudSection {
+    /// [`Self::to_config`] for the server this section belongs to: the
+    /// processor name and the minimum billing default from `[processor]`.
+    pub fn to_config_for(&self, processor: Option<&ProcessorSection>) -> Result<nurvoice_node::CloudConfig> {
+        let mut c = self.to_config()?;
+        c.processor = match (&self.processor, processor) {
+            (Some(n), _) => n.clone(),
+            (None, Some(p)) => p.name(),
+            (None, None) => c.processor,
+        };
+        if c.processor.trim().is_empty() {
+            bail!("[cloud] processor must not be empty");
+        }
+        c.external_processor = processor.is_some();
+        c.min_billed_secs = self.min_billed_secs.unwrap_or(if processor.is_some() { 10 } else { 0 });
+        Ok(c)
+    }
+
     pub fn to_config(&self) -> Result<nurvoice_node::CloudConfig> {
         use nurvoice_node::cloud::{parse_blocked, parse_gate_key};
         if self.gate_keys.is_empty() {
@@ -349,7 +394,8 @@ impl CloudSection {
         for (what, v) in [
             ("beta_minutes_per_day", self.beta_minutes_per_day),
             ("review_minutes_per_day", self.review_minutes_per_day),
-            ("trial_minutes_per_day", self.trial_minutes_per_day),
+            ("trial_minutes_total", self.trial_minutes_total),
+            ("subscription_minutes_per_month", self.subscription_minutes_per_month),
             ("max_active_jobs", self.max_active_jobs as u64),
             ("max_upload_mb", self.max_upload_mb as u64),
         ] {
@@ -360,17 +406,26 @@ impl CloudSection {
         if self.keep_finished_secs < MIN_KEEP_FINISHED_SECS {
             bail!("[cloud] keep_finished_secs must be at least {MIN_KEEP_FINISHED_SECS}");
         }
-        let limit = |minutes: u64| nurvoice_node::ClassLimit {
-            secs_per_day: minutes * 60,
+        if self.trial_minutes_per_day.is_some() {
+            log::warn!("[cloud] trial_minutes_per_day is not read any more: the free sample is trial_minutes_total, once");
+        }
+        let limit = |minutes: u64, period| nurvoice_node::ClassLimit {
+            secs: minutes * 60,
+            period,
             active_jobs: self.max_active_jobs,
         };
+        use nurvoice_node::Period;
         Ok(nurvoice_node::CloudConfig {
             gate_keys: keys,
             not_before: self.not_before,
             blocked,
-            beta: limit(self.beta_minutes_per_day),
-            review: limit(self.review_minutes_per_day),
-            trial: limit(self.trial_minutes_per_day),
+            beta: limit(self.beta_minutes_per_day, Period::Day),
+            review: limit(self.review_minutes_per_day, Period::Day),
+            trial: limit(self.trial_minutes_total, Period::Total),
+            subscription: limit(self.subscription_minutes_per_month, Period::Month),
+            processor: "media".into(),
+            external_processor: false,
+            min_billed_secs: 0,
             free_secs_per_day: self.free_minutes_per_day.map(|m| m * 60),
             quota_secret: [0; 32],
             max_upload_bytes: self.max_upload_mb << 20,
@@ -456,6 +511,90 @@ fn default_max_upload_mb() -> usize {
     256
 }
 
+/// `[processor]`: the audio goes to a service behind an OpenAI-compatible
+/// `{endpoint}/v1/audio/transcriptions` instead of a local model. The
+/// operator names the service, its model and the file that holds the key;
+/// the key itself never stands in this file.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessorSection {
+    /// `"groq"` (default) or `"openai-compatible"`.
+    #[serde(default)]
+    pub provider: nurvoice_processor::Provider,
+    #[serde(default = "default_processor_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_processor_model")]
+    pub model: String,
+    /// A file with the API key (one line), read for every call. Needed for
+    /// groq.
+    pub api_key_file: Option<PathBuf>,
+    #[serde(default = "default_processor_timeout")]
+    pub timeout_secs: u64,
+    /// The name grants carry for this processor; default: the provider.
+    pub name: Option<String>,
+    /// Language when the request names none; unset: the processor detects.
+    pub language: Option<String>,
+    /// For uploads that are neither WAV nor Ogg/Opus; `""` turns it off.
+    #[serde(default = "default_ffmpeg")]
+    pub ffmpeg: String,
+    /// Calls to the processor at once.
+    #[serde(default = "default_processor_concurrency")]
+    pub concurrency: usize,
+    #[serde(default = "default_max_queued")]
+    pub max_queued: usize,
+    #[serde(default = "default_max_upload_mb")]
+    pub max_upload_mb: usize,
+    /// Largest WAV (16 kHz mono 16 bit, about 1.9 MB a minute) sent to the
+    /// processor; longer jobs are refused with 413 and not counted. Groq
+    /// takes 25 MB (free) or 100 MB (dev tier) per request.
+    #[serde(default = "default_max_request_mb")]
+    pub max_request_mb: usize,
+}
+
+fn default_max_request_mb() -> usize {
+    24
+}
+fn default_processor_endpoint() -> String {
+    nurvoice_processor::DEFAULT_ENDPOINT.into()
+}
+fn default_processor_model() -> String {
+    nurvoice_processor::DEFAULT_MODEL.into()
+}
+fn default_processor_timeout() -> u64 {
+    nurvoice_processor::DEFAULT_TIMEOUT_SECS
+}
+fn default_processor_concurrency() -> usize {
+    2
+}
+
+impl ProcessorSection {
+    pub fn settings(&self) -> nurvoice_processor::Settings {
+        nurvoice_processor::Settings {
+            provider: self.provider,
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            api_key_file: self.api_key_file.clone(),
+            timeout_secs: self.timeout_secs,
+        }
+    }
+
+    /// What a grant calls this processor.
+    pub fn name(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.provider.as_str().to_string())
+    }
+
+    fn check(&self) -> Result<()> {
+        self.settings().check().map_err(|e| anyhow::anyhow!("[processor] {e}"))?;
+        if self.name().trim().is_empty() {
+            bail!("[processor] name must not be empty");
+        }
+        if self.concurrency == 0 || self.max_queued == 0 || self.max_upload_mb == 0 || self.max_request_mb == 0 {
+            bail!("[processor] concurrency, max_queued, max_upload_mb and max_request_mb must be at least 1");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouterSection {
@@ -529,6 +668,7 @@ impl Config {
             testers: TestersSection::default(),
             cloud: None,
             worker: None,
+            processor: None,
             router: RouterSection::default(),
             cache: CacheSection::default(),
             notify: NotifySection::default(),
@@ -567,8 +707,17 @@ impl Config {
         if self.roles.is_empty() {
             bail!("roles: at least one of worker, router, cache, collection");
         }
-        if self.has(Role::Worker) && self.worker.is_none() {
-            bail!("role worker needs a [worker] section with the model");
+        if self.has(Role::Worker) && self.worker.is_none() && self.processor.is_none() {
+            bail!("role worker needs a [worker] section with the model, or a [processor] section");
+        }
+        if self.worker.is_some() && self.processor.is_some() {
+            bail!("[worker] and [processor] together: a server transcribes with a local model or through a processor, not both");
+        }
+        if let Some(p) = &self.processor {
+            if !self.has(Role::Worker) {
+                bail!("[processor] needs the worker role");
+            }
+            p.check()?;
         }
         if self.has(Role::Router) && self.router.nodes.is_empty() {
             log::warn!("role router without [[router.nodes]]: only client fallbacks are tried");
@@ -587,7 +736,7 @@ impl Config {
         }
         check_limits("[testers]", &self.testers.limits())?;
         if let Some(c) = &self.cloud {
-            c.to_config()?;
+            c.to_config_for(self.processor.as_ref())?;
             if !crate::app::takes_cloud(self) {
                 bail!(
                     "[cloud] needs the worker role as the server's one role: a router would hand \
@@ -740,7 +889,10 @@ mod tests {
         );
         ok.check().unwrap();
         let c = ok.cloud.as_ref().unwrap().to_config().unwrap();
-        assert_eq!((c.beta.secs_per_day, c.review.secs_per_day, c.trial.secs_per_day), (3600, 600, 3600));
+        assert_eq!((c.beta.secs, c.review.secs), (3600, 600));
+        assert_eq!((c.trial.secs, c.trial.period), (3600, nurvoice_node::Period::Total));
+        assert_eq!((c.subscription.secs, c.subscription.period), (900 * 60, nurvoice_node::Period::Month));
+        assert_eq!((c.processor.as_str(), c.min_billed_secs), ("media", 0));
         assert_eq!((c.beta.active_jobs, c.free_secs_per_day), (2, Some(36_000)));
         assert_eq!(c.gate_keys.len(), 1);
         assert_eq!(c.blocked.len(), 1);

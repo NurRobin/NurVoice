@@ -457,12 +457,15 @@ impl Store {
         })
     }
 
+    /// A key not used for [`GATE_KEY_IDLE_MS`] is gone, whether or not a
+    /// cleanup has removed its row yet (the cleanup runs on start and on a
+    /// write, never on a timer).
     pub fn gate_key(&self, key_id: &[u8; 32]) -> anyhow::Result<Option<GateKeyRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let row = conn
             .query_row(
-                "SELECT anchor, bucket, public_key, counter FROM gate_keys WHERE key_id = ?1",
-                params![key_id.as_slice()],
+                "SELECT anchor, bucket, public_key, counter FROM gate_keys WHERE key_id = ?1 AND last_used >= ?2",
+                params![key_id.as_slice(), now_ms() - GATE_KEY_IDLE_MS],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -629,6 +632,20 @@ impl Store {
         Ok(())
     }
 
+    /// Drops the attest keys of `bucket` with their counters. Returns the
+    /// number of keys removed. The record of when keys were added stays, so
+    /// forgetting does not reset the daily limit for new keys; it ages out
+    /// after 24 h like any other. The marker that keys were ever created
+    /// stays too (it names no bucket).
+    pub fn gate_forget(&self, bucket: &BucketId) -> anyhow::Result<u32> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
+        let keys = tx.execute("DELETE FROM gate_keys WHERE anchor = ?1 AND bucket = ?2", params![anchor, b])?;
+        tx.commit()?;
+        Ok(u32::try_from(keys).unwrap_or(u32::MAX))
+    }
+
     pub fn gate_key_count(&self, bucket: &BucketId) -> anyhow::Result<usize> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn.query_row(
@@ -793,6 +810,39 @@ mod tests {
         s.gate_add_key(&a, &id(4), b"pk4", 5, 100, 0).unwrap();
         assert!(s.gate_key(&id(3)).unwrap().is_none());
         assert!(s.gate_key(&id(4)).unwrap().is_some());
+        // and a lookup does not wait for either: past 90 days the key is gone
+        let s = Store::open_in_memory().unwrap();
+        s.gate_add_key(&a, &id(5), b"pk5", 5, 100, 0).unwrap();
+        let age = |days: i64| {
+            s.conn.lock().unwrap().execute(
+                "UPDATE gate_keys SET last_used = ?1 WHERE key_id = ?2",
+                params![now_ms() - days * 86_400_000, id(5).as_slice()],
+            ).unwrap();
+        };
+        age(89);
+        assert!(s.gate_key(&id(5)).unwrap().is_some());
+        age(91);
+        assert!(s.gate_key(&id(5)).unwrap().is_none());
+    }
+
+    #[test]
+    fn forgetting_a_bucket_drops_its_keys_of_that_bucket_only() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
+        let same_id_other_anchor = BucketId::new(AnchorKind::Google, "aa".repeat(32));
+        for (bucket, n) in [(&a, 1), (&a, 2), (&b, 3), (&same_id_other_anchor, 4)] {
+            s.gate_add_key(bucket, &[n; 32], b"pk", 5, 100, now_s()).unwrap();
+        }
+        assert_eq!(s.gate_forget(&a).unwrap(), 2);
+        assert_eq!(s.gate_key_count(&a).unwrap(), 0);
+        assert_eq!(s.gate_key_count(&b).unwrap(), 1);
+        assert_eq!(s.gate_key_count(&same_id_other_anchor).unwrap(), 1);
+        assert_eq!(s.gate_forget(&a).unwrap(), 0);
+        // the "keys were created" marker names no bucket and stays
+        s.gate_forget(&b).unwrap();
+        s.gate_forget(&same_id_other_anchor).unwrap();
+        assert!(s.gate_has_keys().unwrap());
     }
 
     #[test]
@@ -1030,6 +1080,25 @@ mod tests {
             AddKey::Added { .. }
         ));
         // the share comes back after 24 h
+        assert!(matches!(
+            s.gate_add_key(&a, &id(4), b"pk", 5, 3, t + 86_401 + 3).unwrap(),
+            AddKey::Added { .. }
+        ));
+    }
+
+    #[test]
+    fn forgetting_does_not_reset_the_daily_limit_for_new_keys() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let id = |n: u8| [n; 32];
+        let t = 1_000_000;
+        for n in 1..=3 {
+            s.gate_add_key(&a, &id(n), b"pk", 5, 3, t + i64::from(n)).unwrap();
+        }
+        assert_eq!(s.gate_forget(&a).unwrap(), 3);
+        assert_eq!(s.gate_key_count(&a).unwrap(), 0);
+        assert_eq!(s.gate_add_key(&a, &id(4), b"pk", 5, 3, t + 10).unwrap(), AddKey::Limited);
+        // the history ages out after 24 h as before
         assert!(matches!(
             s.gate_add_key(&a, &id(4), b"pk", 5, 3, t + 86_401 + 3).unwrap(),
             AddKey::Added { .. }

@@ -78,7 +78,7 @@ struct ModemFront: View {
             if model.cloudWaehlbar {
                 HStack(spacing: 14) {
                     Taste("cloud", art: .primary, symbol: "cloud", breit: true, hoehe: 47, action: ueberCloud)
-                    InfoKnopf("cloud", Erklaerung.cloud)
+                    InfoKnopf("cloud", Erklaerung.cloud(processor: model.cloud.processor))
                 }
             }
             // where the QR code comes from: on the PC, not on this phone

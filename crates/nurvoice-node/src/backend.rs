@@ -213,6 +213,28 @@ impl TranscribeJob {
         }
     }
 
+    /// The engine got no transcript for the audio it counted with
+    /// [`Self::charge_audio`] (the processor was busy, failed or too slow):
+    /// takes the count back, so that nothing is charged for a job that
+    /// delivered nothing, and the job counts afresh when it runs again.
+    pub fn refund_audio(&self) {
+        if let Some(m) = &self.meter {
+            m.refund(crate::queue::now_ms());
+        }
+    }
+
+    /// [`Self::refund_audio`] for a failure that may have been billed by the
+    /// processor all the same (a timeout, an answer that is no transcript):
+    /// the count of one job id is given back at most twice
+    /// ([`crate::usage::MAX_GIVEN_BACK`]). `false`: the count stays and the
+    /// engine fails the job for good instead of letting it wait again.
+    pub fn refund_audio_limited(&self) -> bool {
+        match &self.meter {
+            Some(m) => m.refund_limited(crate::queue::now_ms()),
+            None => true,
+        }
+    }
+
     /// How much audio the client may still send today, in milliseconds;
     /// `None` for a client without a daily limit. An engine decodes no
     /// further than this: a small upload can hold hours of audio, and

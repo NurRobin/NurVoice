@@ -40,7 +40,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nurvoice_proto::endpoints::{
-    CONNECT_GRANT, CONNECT_GRANT_KEY, CONNECT_PUSH_ACTIVITY, CONNECT_PUSH_REGISTER,
+    CONNECT_GRANT, CONNECT_GRANT_FORGET, CONNECT_GRANT_KEY, CONNECT_PUSH_ACTIVITY, CONNECT_PUSH_REGISTER,
     CONNECT_PUSH_WAKE,
 };
 
@@ -178,6 +178,7 @@ pub fn router(state: Shared) -> Router {
     if state.gate.is_some() {
         let gate = Router::new()
             .route(CONNECT_GRANT, post(grant_issue))
+            .route(CONNECT_GRANT_FORGET, post(grant_forget))
             .route(CONNECT_GRANT_KEY, get(grant_key))
             .layer(DefaultBodyLimit::max(GRANT_BODY_LIMIT));
         r = r.merge(gate);
@@ -255,6 +256,25 @@ async fn grant_issue(
         )
     })?;
     let r = gate_of(&s).issue_from(Some(IpKey::from(ip)), &req, gate::now_s())?;
+    Ok(axum::Json(r).into_response())
+}
+
+async fn grant_forget(
+    State(s): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> HttpResult<Response> {
+    let ip = client_ip(peer, &headers, &s.trusted_proxies);
+    guard(&s.per_ip, ip)?;
+    gate_of(&s).check_rate(ip)?;
+    let req: nurvoice_proto::grant::GrantRequest = serde_json::from_slice(&body).map_err(|_| {
+        http::Failure::new(
+            nurvoice_proto::api::ErrorCode::BadRequest,
+            "not a grant request",
+        )
+    })?;
+    let r = gate_of(&s).forget(&req, gate::now_s())?;
     Ok(axum::Json(r).into_response())
 }
 

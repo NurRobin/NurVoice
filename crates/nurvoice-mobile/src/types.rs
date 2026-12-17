@@ -172,6 +172,26 @@ pub enum BlockReason {
     CloudWaiting,
     /// The cloud blocked this allowance (403).
     CloudRefused,
+    /// The grant names another processor than the user agreed to: the app
+    /// asks once (`cloud_consent_accept`).
+    CloudNeedsConsent,
+}
+
+/// Why the cloud holds a job back, from the `param` of the node's waiting
+/// state. Set while the item is [`BlockReason::CloudWaiting`]; the app
+/// offers a purchase for `TrialUsed` and `MonthlyLimit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WaitReason {
+    /// The free sample is used up: the job waits for a subscription.
+    TrialUsed,
+    /// The month's allowance is used up: it runs when the next month starts.
+    MonthlyLimit,
+    /// The day's allowance is used up.
+    DailyLimit,
+    /// The free capacity of the whole cloud is used up for today.
+    Budget,
+    /// The processor was busy or failed; the node tries again.
+    ProcessorBusy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -242,6 +262,8 @@ pub struct QueueItem {
     /// Where the job runs or ran: the paired node's name, or `"cloud"`.
     /// `None` until the first upload was planned.
     pub origin: Option<String>,
+    /// Why a waiting cloud job waits, when the node said.
+    pub wait_reason: Option<WaitReason>,
 }
 
 /// Upload rules set in the app.

@@ -1060,12 +1060,37 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      */
     func versionVector() throws  -> [String: UInt64]
     
+    /**
+     * The user agreed to the processor the stored grant names (after the
+     * app asked because [`CloudState::NeedsConsent`] said so, or with a
+     * purchase). Without a usable grant there is nothing to agree to, and
+     * `processor` must be the one the user was shown: when the grant names
+     * another by now, nothing is agreed to and the state stays as it was.
+     */
+    func cloudConsentAccept(processor: String) throws  -> CloudState
+    
     func cloudEnabled()  -> Bool
+    
+    /**
+     * Takes the gate's answer to [`Self::cloud_forget_request`]. A 2xx
+     * forgets the stored grant (see [`Self::cloud_forget_grant`]); any
+     * other answer is an error and leaves everything as it was.
+     */
+    func cloudForgetAnswer(status: UInt16, body: Data) throws 
     
     /**
      * Forgets the stored grant and the last refusal (the switch stays).
      */
     func cloudForgetGrant() throws 
+    
+    /**
+     * The `POST` that asks the gate to drop what it keeps for this
+     * installation (its App Attest keys and counters). Made over an
+     * assertion, like a grant request: take `cloud_grant_client_data` for
+     * the hash. The app runs it and hands the answer to
+     * [`Self::cloud_forget_answer`].
+     */
+    func cloudForgetRequest(keyId: String, assertion: Data, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64) throws  -> CloudHttpRequest
     
     /**
      * Takes the gate's answer to [`Self::cloud_grant_request`]: a 2xx
@@ -1089,9 +1114,17 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     
     /**
      * The `POST` to the gate that asks for a grant. The app runs it and
-     * hands the answer to [`Self::cloud_grant_answer`].
+     * hands the answer to [`Self::cloud_grant_answer`]. `transactions` are
+     * the `jwsRepresentation`s of `Transaction.currentEntitlements`: a
+     * valid subscription among them makes the grant a subscription's.
      */
-    func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64) throws  -> CloudHttpRequest
+    func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64, transactions: [String]) throws  -> CloudHttpRequest
+    
+    /**
+     * Who computes for the stored grant (`groq`, `media`, ...), for the
+     * text the user reads before agreeing. `None` without a usable grant.
+     */
+    func cloudProcessor()  -> String?
     
     /**
      * Where the cloud stands now.
@@ -1111,8 +1144,14 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * The cloud switch. Off by default; the app turns it on with the first
      * tap on "cloud" (that tap is the consent). Off: nothing new goes to
      * the cloud; jobs it already holds still deliver their results.
+     *
+     * `shown_processor` is the processor the text behind the (i) named
+     * when the user turned it on; only that one is agreed to. `None` (the
+     * app knew none yet): nothing is agreed to, and the first grant asks
+     * ([`CloudState::NeedsConsent`]). It is ignored when turning off or
+     * when the switch is on already.
      */
-    func setCloudEnabled(enabled: Bool) throws 
+    func setCloudEnabled(enabled: Bool, shownProcessor: String?) throws 
     
     /**
      * Sets who the cloud is (or `None`). See [`CloudTarget`].
@@ -1900,6 +1939,23 @@ open func versionVector()throws  -> [String: UInt64]  {
 })
 }
     
+    /**
+     * The user agreed to the processor the stored grant names (after the
+     * app asked because [`CloudState::NeedsConsent`] said so, or with a
+     * purchase). Without a usable grant there is nothing to agree to, and
+     * `processor` must be the one the user was shown: when the grant names
+     * another by now, nothing is agreed to and the state stays as it was.
+     */
+open func cloudConsentAccept(processor: String)throws  -> CloudState  {
+    return try  FfiConverterTypeCloudState_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_consent_accept(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(processor),uniffiCallStatus
+    )
+})
+}
+    
 open func cloudEnabled() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -1907,6 +1963,21 @@ open func cloudEnabled() -> Bool  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Takes the gate's answer to [`Self::cloud_forget_request`]. A 2xx
+     * forgets the stored grant (see [`Self::cloud_forget_grant`]); any
+     * other answer is an error and leaves everything as it was.
+     */
+open func cloudForgetAnswer(status: UInt16, body: Data)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_forget_answer(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt16.lower(status),
+        FfiConverterData.lower(body),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -1918,6 +1989,27 @@ open func cloudForgetGrant()throws   {try rustCallWithError(FfiConverterTypeMobi
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * The `POST` that asks the gate to drop what it keeps for this
+     * installation (its App Attest keys and counters). Made over an
+     * assertion, like a grant request: take `cloud_grant_client_data` for
+     * the hash. The app runs it and hands the answer to
+     * [`Self::cloud_forget_answer`].
+     */
+open func cloudForgetRequest(keyId: String, assertion: Data, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64)throws  -> CloudHttpRequest  {
+    return try  FfiConverterTypeCloudHttpRequest_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_forget_request(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(keyId),
+        FfiConverterData.lower(assertion),
+        FfiConverterString.lower(appTransactionJws),
+        FfiConverterString.lower(deviceVerificationId),
+        FfiConverterInt64.lower(timestamp),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -1962,9 +2054,11 @@ open func cloudGrantClientData(deviceVerificationId: String, appTransactionJws: 
     
     /**
      * The `POST` to the gate that asks for a grant. The app runs it and
-     * hands the answer to [`Self::cloud_grant_answer`].
+     * hands the answer to [`Self::cloud_grant_answer`]. `transactions` are
+     * the `jwsRepresentation`s of `Transaction.currentEntitlements`: a
+     * valid subscription among them makes the grant a subscription's.
      */
-open func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64)throws  -> CloudHttpRequest  {
+open func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransactionJws: String, deviceVerificationId: String, timestamp: Int64, transactions: [String])throws  -> CloudHttpRequest  {
     return try  FfiConverterTypeCloudHttpRequest_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_grant_request(
@@ -1973,7 +2067,21 @@ open func cloudGrantRequest(keyId: String, proof: AppAttestProof, appTransaction
         FfiConverterTypeAppAttestProof_lower(proof),
         FfiConverterString.lower(appTransactionJws),
         FfiConverterString.lower(deviceVerificationId),
-        FfiConverterInt64.lower(timestamp),uniffiCallStatus
+        FfiConverterInt64.lower(timestamp),
+        FfiConverterSequenceString.lower(transactions),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Who computes for the stored grant (`groq`, `media`, ...), for the
+     * text the user reads before agreeing. `None` without a usable grant.
+     */
+open func cloudProcessor() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_cloud_processor(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2017,12 +2125,19 @@ open func cloudTarget() -> CloudTarget?  {
      * The cloud switch. Off by default; the app turns it on with the first
      * tap on "cloud" (that tap is the consent). Off: nothing new goes to
      * the cloud; jobs it already holds still deliver their results.
+     *
+     * `shown_processor` is the processor the text behind the (i) named
+     * when the user turned it on; only that one is agreed to. `None` (the
+     * app knew none yet): nothing is agreed to, and the first grant asks
+     * ([`CloudState::NeedsConsent`]). It is ignored when turning off or
+     * when the switch is on already.
      */
-open func setCloudEnabled(enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+open func setCloudEnabled(enabled: Bool, shownProcessor: String?)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_cloud_enabled(
             self.uniffiCloneHandle(),
-        FfiConverterBool.lower(enabled),uniffiCallStatus
+        FfiConverterBool.lower(enabled),
+        FfiConverterOptionString.lower(shownProcessor),uniffiCallStatus
     )
 }
 }
@@ -3930,6 +4045,10 @@ public struct QueueItem: Equatable, Hashable {
      * `None` until the first upload was planned.
      */
     public var origin: String?
+    /**
+     * Why a waiting cloud job waits, when the node said.
+     */
+    public var waitReason: WaitReason?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -3949,7 +4068,10 @@ public struct QueueItem: Equatable, Hashable {
         /**
          * Where the job runs or ran: the paired node's name, or `"cloud"`.
          * `None` until the first upload was planned.
-         */origin: String?) {
+         */origin: String?, 
+        /**
+         * Why a waiting cloud job waits, when the node said.
+         */waitReason: WaitReason?) {
         self.id = id
         self.job = job
         self.recording = recording
@@ -3970,6 +4092,7 @@ public struct QueueItem: Equatable, Hashable {
         self.updatedMs = updatedMs
         self.retryAtMs = retryAtMs
         self.origin = origin
+        self.waitReason = waitReason
     }
 
     
@@ -4007,7 +4130,8 @@ public struct FfiConverterTypeQueueItem: FfiConverterRustBuffer {
                 createdMs: FfiConverterUInt64.read(from: &buf), 
                 updatedMs: FfiConverterUInt64.read(from: &buf), 
                 retryAtMs: FfiConverterOptionUInt64.read(from: &buf), 
-                origin: FfiConverterOptionString.read(from: &buf)
+                origin: FfiConverterOptionString.read(from: &buf), 
+                waitReason: FfiConverterOptionTypeWaitReason.read(from: &buf)
         )
     }
 
@@ -4032,6 +4156,7 @@ public struct FfiConverterTypeQueueItem: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.updatedMs, into: &buf)
         FfiConverterOptionUInt64.write(value.retryAtMs, into: &buf)
         FfiConverterOptionString.write(value.origin, into: &buf)
+        FfiConverterOptionTypeWaitReason.write(value.waitReason, into: &buf)
     }
 }
 
@@ -5652,6 +5777,11 @@ public enum BlockReason: Equatable, Hashable {
      * The cloud blocked this allowance (403).
      */
     case cloudRefused
+    /**
+     * The grant names another processor than the user agreed to: the app
+     * asks once (`cloud_consent_accept`).
+     */
+    case cloudNeedsConsent
 
 
 
@@ -5702,6 +5832,8 @@ public struct FfiConverterTypeBlockReason: FfiConverterRustBuffer {
         case 14: return .cloudWaiting
         
         case 15: return .cloudRefused
+        
+        case 16: return .cloudNeedsConsent
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -5770,6 +5902,10 @@ public struct FfiConverterTypeBlockReason: FfiConverterRustBuffer {
         case .cloudRefused:
             writeInt(&buf, Int32(15))
         
+        
+        case .cloudNeedsConsent:
+            writeInt(&buf, Int32(16))
+        
         }
     }
 }
@@ -5803,7 +5939,8 @@ public enum CloudRefusal: Equatable, Hashable {
      */
     case reattest
     /**
-     * 403: this allowance is blocked.
+     * 403: this allowance is blocked; tried again after 24 h
+     * (`retry_at_ms`).
      */
     case blocked
     /**
@@ -5906,6 +6043,13 @@ public enum CloudState: Equatable, Hashable {
      */
     case noGrant
     /**
+     * The grant names another processor than the one the user agreed to
+     * (`media` to `groq`): nothing goes out until the app asked again and
+     * [`NurVoiceCore::cloud_consent_accept`] was called.
+     */
+    case needsConsent(processor: String
+    )
+    /**
      * A grant until `expires_at` (Unix seconds); `class` is `beta`,
      * `review`, `trial`, `subscription` or `pack`.
      */
@@ -5948,13 +6092,16 @@ public struct FfiConverterTypeCloudState: FfiConverterRustBuffer {
         
         case 3: return .noGrant
         
-        case 4: return .valid(expiresAt: try FfiConverterInt64.read(from: &buf), class: try FfiConverterString.read(from: &buf)
+        case 4: return .needsConsent(processor: try FfiConverterString.read(from: &buf)
         )
         
-        case 5: return .expiresSoon(expiresAt: try FfiConverterInt64.read(from: &buf), class: try FfiConverterString.read(from: &buf)
+        case 5: return .valid(expiresAt: try FfiConverterInt64.read(from: &buf), class: try FfiConverterString.read(from: &buf)
         )
         
-        case 6: return .refused(reason: try FfiConverterTypeCloudRefusal.read(from: &buf), status: try FfiConverterUInt16.read(from: &buf), retryAtMs: try FfiConverterOptionUInt64.read(from: &buf)
+        case 6: return .expiresSoon(expiresAt: try FfiConverterInt64.read(from: &buf), class: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 7: return .refused(reason: try FfiConverterTypeCloudRefusal.read(from: &buf), status: try FfiConverterUInt16.read(from: &buf), retryAtMs: try FfiConverterOptionUInt64.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -5977,20 +6124,25 @@ public struct FfiConverterTypeCloudState: FfiConverterRustBuffer {
             writeInt(&buf, Int32(3))
         
         
-        case let .valid(expiresAt,`class`):
+        case let .needsConsent(processor):
             writeInt(&buf, Int32(4))
-            FfiConverterInt64.write(expiresAt, into: &buf)
-            FfiConverterString.write(`class`, into: &buf)
+            FfiConverterString.write(processor, into: &buf)
             
         
-        case let .expiresSoon(expiresAt,`class`):
+        case let .valid(expiresAt,`class`):
             writeInt(&buf, Int32(5))
             FfiConverterInt64.write(expiresAt, into: &buf)
             FfiConverterString.write(`class`, into: &buf)
             
         
-        case let .refused(reason,status,retryAtMs):
+        case let .expiresSoon(expiresAt,`class`):
             writeInt(&buf, Int32(6))
+            FfiConverterInt64.write(expiresAt, into: &buf)
+            FfiConverterString.write(`class`, into: &buf)
+            
+        
+        case let .refused(reason,status,retryAtMs):
+            writeInt(&buf, Int32(7))
             FfiConverterTypeCloudRefusal.write(reason, into: &buf)
             FfiConverterUInt16.write(status, into: &buf)
             FfiConverterOptionUInt64.write(retryAtMs, into: &buf)
@@ -7220,6 +7372,113 @@ public func FfiConverterTypeVia_lower(_ value: Via) -> RustBuffer {
 }
 
 
+
+/**
+ * Why the cloud holds a job back, from the `param` of the node's waiting
+ * state. Set while the item is [`BlockReason::CloudWaiting`]; the app
+ * offers a purchase for `TrialUsed` and `MonthlyLimit`.
+ */
+
+public enum WaitReason: Equatable, Hashable {
+    
+    /**
+     * The free sample is used up: the job waits for a subscription.
+     */
+    case trialUsed
+    /**
+     * The month's allowance is used up: it runs when the next month starts.
+     */
+    case monthlyLimit
+    /**
+     * The day's allowance is used up.
+     */
+    case dailyLimit
+    /**
+     * The free capacity of the whole cloud is used up for today.
+     */
+    case budget
+    /**
+     * The processor was busy or failed; the node tries again.
+     */
+    case processorBusy
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension WaitReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeWaitReason: FfiConverterRustBuffer {
+    typealias SwiftType = WaitReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> WaitReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .trialUsed
+        
+        case 2: return .monthlyLimit
+        
+        case 3: return .dailyLimit
+        
+        case 4: return .budget
+        
+        case 5: return .processorBusy
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: WaitReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .trialUsed:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .monthlyLimit:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .dailyLimit:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .budget:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .processorBusy:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeWaitReason_lift(_ buf: RustBuffer) throws -> WaitReason {
+    return try FfiConverterTypeWaitReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeWaitReason_lower(_ value: WaitReason) -> RustBuffer {
+    return FfiConverterTypeWaitReason.lower(value)
+}
+
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -7719,6 +7978,30 @@ fileprivate struct FfiConverterOptionTypeVia: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeVia.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeWaitReason: FfiConverterRustBuffer {
+    typealias SwiftType = WaitReason?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeWaitReason.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeWaitReason.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -8433,10 +8716,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_version_vector() != 22911) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_consent_accept() != 26663) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_enabled() != 28757) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_forget_answer() != 63617) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_forget_grant() != 58985) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_forget_request() != 36743) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_answer() != 21349) {
@@ -8445,7 +8737,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_client_data() != 2944) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_request() != 47979) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_grant_request() != 64729) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_processor() != 937) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_state() != 47686) {
@@ -8457,7 +8752,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_cloud_target() != 16436) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_cloud_enabled() != 38017) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_cloud_enabled() != 39911) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_cloud_target() != 48307) {

@@ -58,6 +58,15 @@ final class AppModel {
     private(set) var lastSync: SyncReport?
     /// The cloud switch and where the cloud stands (see `AppModel+Cloud`).
     private(set) var cloud = CloudSnapshot()
+    /// The cloud subscription in StoreKit (see `AppModel+Cloud`).
+    let store = SubscriptionStore()
+    /// The purchase sheet.
+    var showPurchase = false
+    /// The processor the user is asked to agree to, once, when the grant
+    /// names another than the one agreed to.
+    var consentFrage: String?
+    /// "delete my data on the server" is running.
+    var vergisst = false
     /// A short message for the banner at the bottom.
     var toast: String?
     /// The selected tab of the root view. Kept here, not in the view, so a
@@ -292,6 +301,7 @@ final class AppModel {
         // the result card of the last run, if its recording is still there
         if let core { recorder.stelleErgebnisWiederHer { Self.recordingIsValid($0, in: core) } }
         reloadAll()
+        startStore()
         if settingsReadable { Task { await push.resume() } }
         observeRecorder()
         Task {
@@ -309,6 +319,7 @@ final class AppModel {
         reloadAll()
         applyBackupPolicy()
         Task {
+            if store.offered, store.terms.isEmpty { await store.load() }
             await renewCloudGrantIfNeeded()
             await connect()
             await pump()
@@ -1038,6 +1049,7 @@ extension AppModel {
     func showSample(_ sample: SampleData) {
         nodes = sample.nodes
         applyCloud(sample.cloud)
+        if sample == .cloudabo || sample == .cloudprobe { store.showSample([SampleData.abo], entitled: false) }
         route = sample.route
         routeProblem = sample == .standweg ? .nodeOffline : nil
         versuchteWege = sample == .standweg ? SampleData.versuchteWege : []
@@ -1096,8 +1108,8 @@ extension AppModel {
             tab = .record
             einweisung = Einweisung(schritt: .datenschutz)
         case .einstellungen: tab = .settings
-        case .cloudwartet: tab = .collection
-        case .cloudgeraete, .geraete:
+        case .cloudwartet, .cloudprobe: tab = .collection
+        case .cloudgeraete, .cloudabo, .geraete:
             tab = .settings
             settingsPath = [.seite(.geraete)]
         case .aufnahmeseite:

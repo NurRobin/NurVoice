@@ -15,6 +15,21 @@
 //! assertion counter, the 24 h window bounds how long an attestation can be
 //! presented again.
 //!
+//! A request may carry the device's signed purchase transactions
+//! (`transactions`, StoreKit 2 `Transaction.currentEntitlements`). The gate
+//! checks them with the same chain verification as the AppTransaction and
+//! turns a valid auto-renewable subscription into the class `subscription`
+//! (see `Gate::subscription_end`): bundle id, `appTransactionId` equal to
+//! the AppTransaction's, production environment on both, a product from
+//! `gate.subscription_products`, no revocation date, and the period end
+//! plus 7 days of grace still ahead. Such a grant lasts until that end,
+//! at most 30 days. Anything else is the free class (`production_class`,
+//! `trial`), and whether the free sample is used up is not decided here:
+//! the node that counts the audio keeps it (`nurvoice_node::cloud`), so
+//! the gate holds nothing a "forget my data" request would have to spare.
+//! `POST /connect/v1/grant/forget` drops a bucket's attest keys and
+//! counters after an assertion.
+//!
 //! The bucket is `HMAC-SHA256(secret, appTransactionId)`: stable for one
 //! Apple account and app, useless without the secret. Connect remembers up
 //! to five attested keys per bucket and their counters; a bucket adds at
@@ -61,6 +76,12 @@ const CLOUD_MIN_CHARGE: u64 = 256 * 1024;
 pub const MAX_KEYS_PER_BUCKET: usize = 5;
 /// New attest keys one bucket may add per 24 h; more is a 429.
 pub const MAX_NEW_KEYS_PER_DAY: usize = 3;
+/// Seconds a subscription still counts after its `expiresDate`: a renewal
+/// that is late, or an offline phone, must not cost a PC the cloud in the
+/// middle of a subscription.
+pub const SUBSCRIPTION_GRACE_S: i64 = 7 * 86_400;
+/// The longest a grant of a subscription lasts, whatever the period.
+pub const SUBSCRIPTION_MAX_TTL_S: i64 = 30 * 86_400;
 /// How far a request's timestamp may be from the gate's clock.
 pub const TIMESTAMP_WINDOW_S: i64 = 24 * 3600;
 
@@ -72,6 +93,12 @@ pub struct Gate {
     store: Store,
     bundle_id: String,
     processor: String,
+    /// Who computes for the classes that are not the beta: unset, the same
+    /// as `processor`.
+    paid_processor: Option<String>,
+    /// Product ids of the auto-renewable subscriptions that make a grant a
+    /// subscription's.
+    subscription_products: Vec<String>,
     sandbox_class: GrantClass,
     production_class: GrantClass,
     /// (anchor, lower-case bucket prefix)
@@ -88,6 +115,17 @@ pub struct Gate {
     pub limiter: RateLimiter<IpKey>,
     /// New buckets per client address and day.
     new_buckets: RateLimiter<IpKey>,
+}
+
+/// What [`Gate::read_request`] found out about a request.
+struct Proof<'a> {
+    key_id: [u8; 32],
+    txn: crate::apptxn::AppTransaction,
+    bucket: BucketId,
+    label: String,
+    /// `SHA-256(client_data)`: what App Attest signed.
+    hash: [u8; 32],
+    device_id: &'a str,
 }
 
 /// The ledger record of an upload that was let through, to give back when
@@ -234,6 +272,8 @@ impl Gate {
             store,
             bundle_id: bundle_id.to_string(),
             processor: g.processor.clone(),
+            paid_processor: g.paid_processor.clone(),
+            subscription_products: g.subscription_products.clone(),
             sandbox_class: g.sandbox_class,
             production_class: g.production_class,
             blocked,
@@ -306,45 +346,12 @@ impl Gate {
     ) -> HttpResult<GrantResponse> {
         let bad = |m: &str| fail(ErrorCode::BadRequest, m);
         let unproven = |m: &str| fail(ErrorCode::InvalidToken, m);
-
-        let device_key =
-            parse_hex32(&req.device_key).ok_or_else(|| bad("device_key is not 64 hex digits"))?;
-        let key_id: [u8; 32] = STANDARD
-            .decode(req.key_id.trim())
-            .ok()
-            .and_then(|k| k.try_into().ok())
-            .ok_or_else(|| bad("key_id is not the base64 of a SHA-256"))?;
-        if req.timestamp.abs_diff(now) > TIMESTAMP_WINDOW_S as u64 {
-            return Err(bad("timestamp is outside the accepted window"));
-        }
+        let Proof { key_id, txn, bucket, label, hash, device_id } =
+            self.read_request(req, now)?;
+        let store_err = |e: anyhow::Error| Failure::from(e);
         if req.attestation.is_some() == req.assertion.is_some() {
             return Err(bad("exactly one of attestation and assertion is needed"));
         }
-
-        let txn = self.txn.verify(&req.app_transaction, now).map_err(|e| {
-            tracing::debug!("grant: app transaction refused: {e}");
-            unproven("the app transaction is not valid")
-        })?;
-        if txn.bundle_id != self.bundle_id {
-            return Err(fail(
-                ErrorCode::Forbidden,
-                "this is not the app's transaction",
-            ));
-        }
-        let bucket = self.bucket(AnchorKind::Apple, &txn.app_transaction_id);
-        let label = bucket.label();
-        if self.is_blocked(&bucket) {
-            tracing::info!(bucket = %label, "grant refused: bucket is blocked");
-            return Err(fail(ErrorCode::Forbidden, "no grant for this installation"));
-        }
-
-        let device_id = req.device_verification_id.trim();
-        if device_id.len() != 36 || !device_id.is_ascii() {
-            return Err(bad("device_verification_id is not a UUID string"));
-        }
-        let data = client_data(&device_key, &req.app_transaction, req.timestamp, device_id);
-        let hash = sha256(&data);
-        let store_err = |e: anyhow::Error| Failure::from(e);
         if let Some(attestation) = &req.attestation {
             if !txn.is_for_device(device_id) {
                 tracing::info!(bucket = %label, "grant: receipt was not issued to this device");
@@ -393,41 +400,33 @@ impl Gate {
                 }
             }
         } else if let Some(assertion) = &req.assertion {
-            let row = self
-                .store
-                .gate_key(&key_id)
-                .map_err(store_err)?
-                .ok_or_else(|| unproven(grant::MSG_UNKNOWN_KEY))?;
-            if row.bucket != bucket {
-                // told like an unknown key: the app attests a fresh one
-                return Err(unproven(grant::MSG_UNKNOWN_KEY));
-            }
-            let counter = self
-                .attest
-                .assert(assertion, &hash, &row.public_key, row.counter)
-                .map_err(|e| {
-                    tracing::debug!(bucket = %label, "grant: assertion refused: {e}");
-                    unproven("the assertion is not valid")
-                })?;
-            if !self
-                .store
-                .gate_advance_counter(&key_id, counter)
-                .map_err(store_err)?
-            {
-                return Err(unproven("the assertion was already used"));
-            }
+            self.check_assertion(&key_id, &bucket, assertion, &hash, &label)?;
         }
 
-        let class = resolve_class(txn.environment, self.sandbox_class, self.production_class);
+        let mut class = resolve_class(txn.environment, self.sandbox_class, self.production_class);
+        let mut ttl = self.ttl_s;
+        // A subscription is read from the purchase transactions; the free
+        // class stays whatever they say, and a sandbox receipt never gets
+        // here with anything but its own class.
+        if txn.environment == Environment::Production
+            && let Some(end) = self.subscription_end(&req.transactions, &txn.app_transaction_id, now)
+        {
+            class = GrantClass::Subscription;
+            ttl = ttl.min(SUBSCRIPTION_MAX_TTL_S).min(end - now);
+        }
+        let processor = match &self.paid_processor {
+            Some(p) if class != GrantClass::Beta => p.clone(),
+            _ => self.processor.clone(),
+        };
         let grant = Grant {
             v: GRANT_VERSION,
             anchor: bucket.anchor,
             bucket: bucket.bucket.clone(),
             class,
-            processor: self.processor.clone(),
+            processor,
             device_key: req.device_key.to_ascii_lowercase(),
             issued_at: now,
-            expires_at: now + self.ttl_s,
+            expires_at: now + ttl,
             receipt_hash: Some(fingerprint_hex(&sha256(req.app_transaction.as_bytes()))),
         };
         tracing::info!(bucket = %label, class = %class, "grant issued");
@@ -436,6 +435,150 @@ impl Gate {
             expires_at: grant.expires_at,
             class,
         })
+    }
+
+    /// The end (Unix seconds, grace included) of the best valid
+    /// subscription among `transactions`, or `None`. A transaction counts
+    /// when Apple's chain and signature hold, it is for this app and this
+    /// very installation (`appTransactionId`), it was made in production,
+    /// its product is one of `subscription_products`, it is not revoked, it
+    /// was bought by this account (`PURCHASED`, not `FAMILY_SHARED`) and it
+    /// has not ended more than [`SUBSCRIPTION_GRACE_S`] ago. Any other
+    /// transaction is skipped without a word to the caller: the grant is
+    /// then the free one.
+    ///
+    /// Not checked here: a refund the client withholds (it just leaves the
+    /// transaction out of `transactions` or sends the old one). Apple's
+    /// `revoked` flag only shows if the client sends the revoked
+    /// transaction, so a refund takes effect at the end of the paid period.
+    /// That is accepted; server notifications (P4) will close it.
+    fn subscription_end(&self, transactions: &[String], app_transaction_id: &str, now: i64) -> Option<i64> {
+        if self.subscription_products.is_empty() {
+            return None;
+        }
+        transactions
+            .iter()
+            .take(grant::MAX_TRANSACTIONS)
+            .filter_map(|jws| match self.txn.verify_transaction(jws, now) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::debug!("grant: transaction ignored: {e}");
+                    None
+                }
+            })
+            .filter(|t| {
+                t.bundle_id == self.bundle_id
+                    && t.app_transaction_id.as_deref() == Some(app_transaction_id)
+                    && t.environment == Environment::Production
+                    && t.auto_renewable
+                    && !t.revoked
+                    && t.purchased
+                    && self.subscription_products.contains(&t.product_id)
+            })
+            .filter_map(|t| Some(t.expires_ms?.div_euclid(1000).saturating_add(SUBSCRIPTION_GRACE_S)))
+            .filter(|end| *end > now)
+            .max()
+    }
+
+    /// `POST` [`nurvoice_proto::endpoints::CONNECT_GRANT_FORGET`]: with the
+    /// proof of a grant request (an assertion; a first attestation is no
+    /// proof of anything held) the gate drops what it keeps for the
+    /// installation: its attest keys and counters. The record of when keys
+    /// were added stays, so forgetting does not reset the daily limit for
+    /// new keys.
+    /// What it does not keep is not there to drop: the free sample lives at
+    /// the node that counts audio and stays (see `nurvoice_node::cloud`);
+    /// the cloud mailbox ledger holds only what waits in the mailbox and
+    /// ends with the bridge TTL.
+    pub fn forget(&self, req: &GrantRequest, now: i64) -> HttpResult<nurvoice_proto::grant::ForgetResponse> {
+        let proof = self.read_request(req, now)?;
+        let Some(assertion) = &req.assertion else {
+            return Err(fail(ErrorCode::BadRequest, "forgetting needs an assertion"));
+        };
+        self.check_assertion(&proof.key_id, &proof.bucket, assertion, &proof.hash, &proof.label)?;
+        let removed = self.store.gate_forget(&proof.bucket).map_err(Failure::from)?;
+        tracing::info!(bucket = %proof.label, removed, "gate records forgotten");
+        Ok(nurvoice_proto::grant::ForgetResponse { keys_removed: removed })
+    }
+
+    /// What every request has in common: the fields in shape, the
+    /// timestamp in its window, the AppTransaction valid and for this app,
+    /// the bucket not blocked, and the data App Attest signs.
+    fn read_request<'a>(&self, req: &'a GrantRequest, now: i64) -> HttpResult<Proof<'a>> {
+        let bad = |m: &str| fail(ErrorCode::BadRequest, m);
+        let unproven = |m: &str| fail(ErrorCode::InvalidToken, m);
+        let device_key =
+            parse_hex32(&req.device_key).ok_or_else(|| bad("device_key is not 64 hex digits"))?;
+        let key_id: [u8; 32] = STANDARD
+            .decode(req.key_id.trim())
+            .ok()
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| bad("key_id is not the base64 of a SHA-256"))?;
+        if req.timestamp.abs_diff(now) > TIMESTAMP_WINDOW_S as u64 {
+            return Err(bad("timestamp is outside the accepted window"));
+        }
+        if req.transactions.len() > grant::MAX_TRANSACTIONS {
+            return Err(bad("too many transactions"));
+        }
+        let txn = self.txn.verify(&req.app_transaction, now).map_err(|e| {
+            tracing::debug!("grant: app transaction refused: {e}");
+            unproven("the app transaction is not valid")
+        })?;
+        if txn.bundle_id != self.bundle_id {
+            return Err(fail(
+                ErrorCode::Forbidden,
+                "this is not the app's transaction",
+            ));
+        }
+        let bucket = self.bucket(AnchorKind::Apple, &txn.app_transaction_id);
+        let label = bucket.label();
+        if self.is_blocked(&bucket) {
+            tracing::info!(bucket = %label, "grant refused: bucket is blocked");
+            return Err(fail(ErrorCode::Forbidden, "no grant for this installation"));
+        }
+        let device_id = req.device_verification_id.trim();
+        if device_id.len() != 36 || !device_id.is_ascii() {
+            return Err(bad("device_verification_id is not a UUID string"));
+        }
+        let data = client_data(&device_key, &req.app_transaction, req.timestamp, device_id);
+        Ok(Proof { key_id, txn, bucket, label, hash: sha256(&data), device_id })
+    }
+
+    /// An assertion of a key stored for `bucket`: the signature holds and
+    /// its counter is higher than any used before. An unknown key, or one
+    /// of another bucket, is told as "unknown key": the app attests anew.
+    fn check_assertion(
+        &self,
+        key_id: &[u8; 32],
+        bucket: &BucketId,
+        assertion: &str,
+        hash: &[u8; 32],
+        label: &str,
+    ) -> HttpResult<()> {
+        let unproven = |m: &str| fail(ErrorCode::InvalidToken, m);
+        let row = self
+            .store
+            .gate_key(key_id)
+            .map_err(Failure::from)?
+            .ok_or_else(|| unproven(grant::MSG_UNKNOWN_KEY))?;
+        if row.bucket != *bucket {
+            return Err(unproven(grant::MSG_UNKNOWN_KEY));
+        }
+        let counter = self
+            .attest
+            .assert(assertion, hash, &row.public_key, row.counter)
+            .map_err(|e| {
+                tracing::debug!(bucket = %label, "grant: assertion refused: {e}");
+                unproven("the assertion is not valid")
+            })?;
+        if !self
+            .store
+            .gate_advance_counter(key_id, counter)
+            .map_err(Failure::from)?
+        {
+            return Err(unproven("the assertion was already used"));
+        }
+        Ok(())
     }
 
     /// Whether uploads into `mailbox` need a grant ([`GateConfig::cloud_mailbox`]).
@@ -649,6 +792,7 @@ mod tests {
             device_key: fingerprint_hex(device),
             timestamp: ts,
             device_verification_id: TEST_DEVICE_ID.to_string(),
+            transactions: Vec::new(),
         }
     }
 
@@ -971,6 +1115,26 @@ mod tests {
         assert!(h.gate.issue(&req, later).is_ok());
     }
 
+    /// Forgetting drops the keys, not the record of when they were added.
+    #[test]
+    fn forgetting_does_not_reset_the_daily_limit_for_new_keys() {
+        let h = harness(cfg());
+        let t = now();
+        let j = jws(&h, "6103", "Sandbox");
+        let id = h.gate.bucket(AnchorKind::Apple, "6103");
+        let mut first = None;
+        for i in 0..MAX_NEW_KEYS_PER_DAY {
+            let (req, dev) = attest_req(&h, &[i as u8 + 60; 32], &j, t);
+            h.gate.issue(&req, t).unwrap();
+            first.get_or_insert(dev);
+        }
+        let r = h.gate.forget(&assert_req(&[60; 32], &j, t, &first.unwrap(), 1), t).unwrap();
+        assert_eq!(r.keys_removed as usize, MAX_NEW_KEYS_PER_DAY);
+        assert_eq!(h.gate.store.gate_key_count(&id).unwrap(), 0);
+        let (req, _) = attest_req(&h, &[70; 32], &j, t);
+        assert_eq!(code(h.gate.issue(&req, t + 1)), 429, "the three new keys of today still count");
+    }
+
     #[test]
     fn a_receipt_of_another_device_cannot_attest() {
         let h = harness(cfg());
@@ -1157,5 +1321,294 @@ mod tests {
         let err = Gate::open(&cfg, g).err().expect("must not start").to_string();
         assert!(err.contains("gate-signing.key"), "{err}");
         assert!(!dir.path().join("gate-signing.key").exists(), "nothing was recreated");
+    }
+
+    const PRODUCT: &str = "app.example.voice.sub.monthly";
+
+    fn paid_cfg() -> GateConfig {
+        GateConfig {
+            subscription_products: vec![PRODUCT.into()],
+            paid_processor: Some("groq".into()),
+            ..cfg()
+        }
+    }
+
+    /// A production receipt for installation `id` with `txs` attached.
+    fn with_transactions(h: &Harness, id: &str, txs: Vec<String>, t: i64) -> GrantRequest {
+        let (mut req, _) = attest_req(h, &DEV, &jws(h, id, "Production"), t);
+        req.transactions = txs;
+        req
+    }
+
+    fn sub(h: &Harness, id: &str, env: &str, expires_s: i64) -> String {
+        h.store.transaction(
+            &TxnOptions { transaction_id: id, environment: env, ..Default::default() },
+            PRODUCT,
+            expires_s * 1000,
+        )
+    }
+
+    #[test]
+    fn a_valid_subscription_makes_the_grant_a_subscription_of_the_paid_processor() {
+        let h = harness(paid_cfg());
+        let t = now();
+        // no purchase: the free sample, already on the paid processor
+        let free = h.gate.issue(&with_transactions(&h, "4000", vec![], t), t).unwrap();
+        assert_eq!(free.class, GrantClass::Trial);
+        let g = verify(&free.grant, &[h.gate.verifying_key()], t, 0).unwrap();
+        assert_eq!(g.processor, "groq");
+        // a subscription running for 10 more days: the grant lasts until it
+        // ends plus the grace, not the full 30 days
+        let day = 86_400;
+        let r = h
+            .gate
+            .issue(&with_transactions(&h, "4001", vec![sub(&h, "4001", "Production", t + 10 * day)], t), t)
+            .unwrap();
+        assert_eq!(r.class, GrantClass::Subscription);
+        assert_eq!(r.expires_at, t + 10 * day + SUBSCRIPTION_GRACE_S);
+        let g = verify(&r.grant, &[h.gate.verifying_key()], t, 0).unwrap();
+        assert_eq!((g.class, g.processor.as_str()), (GrantClass::Subscription, "groq"));
+        assert!(g.class.is_paid());
+        // a long period never makes a grant last longer than 30 days
+        let r = h
+            .gate
+            .issue(&with_transactions(&h, "4002", vec![sub(&h, "4002", "Production", t + 365 * day)], t), t)
+            .unwrap();
+        assert_eq!((r.class, r.expires_at), (GrantClass::Subscription, t + 30 * day));
+        // the best of several transactions counts; a bad one next to it does not matter
+        let junk = "not.a.jws".to_string();
+        let r = h
+            .gate
+            .issue(
+                &with_transactions(
+                    &h,
+                    "4003",
+                    vec![junk, sub(&h, "4003", "Production", t + 2 * day), sub(&h, "4003", "Production", t + 5 * day)],
+                    t,
+                ),
+                t,
+            )
+            .unwrap();
+        assert_eq!(r.expires_at, t + 5 * day + SUBSCRIPTION_GRACE_S);
+        // without the product list purchases are not read at all
+        let off = harness(cfg());
+        let r = off
+            .gate
+            .issue(&with_transactions(&off, "4004", vec![sub(&off, "4004", "Production", t + day)], t), t)
+            .unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+    }
+
+    #[test]
+    fn a_transaction_must_belong_to_this_installation() {
+        let h = harness(paid_cfg());
+        let t = now();
+        let end = t + 10 * 86_400;
+        // another account's subscription, presented with this installation's receipt
+        let r = h
+            .gate
+            .issue(&with_transactions(&h, "4100", vec![sub(&h, "other-account", "Production", end)], t), t)
+            .unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+        // no appTransactionId in the transaction at all
+        let none = h.store.transaction_with(&TxnOptions::default(), PRODUCT, end * 1000, |p| {
+            p.as_object_mut().unwrap().remove("appTransactionId");
+        });
+        let r = h.gate.issue(&with_transactions(&h, "4101", vec![none], t), t).unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+        // shared through Family Sharing, or without an ownership type
+        for owner in [Some("FAMILY_SHARED"), None] {
+            let shared = h.store.transaction_with(&TxnOptions { transaction_id: "4100", ..Default::default() }, PRODUCT, end * 1000, |p| match owner {
+                Some(o) => p["inAppOwnershipType"] = o.into(),
+                None => {
+                    p.as_object_mut().unwrap().remove("inAppOwnershipType");
+                }
+            });
+            let r = h.gate.issue(&with_transactions(&h, "4100", vec![shared], t), t).unwrap();
+            assert_eq!(r.class, GrantClass::Trial, "{owner:?}");
+        }
+        // another app, another product, not a subscription
+        for (name, jws) in [
+            (
+                "bundle",
+                h.store.transaction(
+                    &TxnOptions { bundle_id: "app.other", transaction_id: "4102", ..Default::default() },
+                    PRODUCT,
+                    end * 1000,
+                ),
+            ),
+            (
+                "product",
+                h.store.transaction(
+                    &TxnOptions { transaction_id: "4102", ..Default::default() },
+                    "app.example.voice.minutes",
+                    end * 1000,
+                ),
+            ),
+            (
+                "type",
+                h.store.transaction_with(
+                    &TxnOptions { transaction_id: "4102", ..Default::default() },
+                    PRODUCT,
+                    end * 1000,
+                    |p| p["type"] = "Consumable".into(),
+                ),
+            ),
+        ] {
+            let r = h.gate.issue(&with_transactions(&h, "4102", vec![jws], t), t).unwrap();
+            assert_eq!(r.class, GrantClass::Trial, "{name}");
+        }
+        // a transaction nobody at Apple signed
+        let forged = FakeStore::new().transaction(
+            &TxnOptions { transaction_id: "4103", ..Default::default() },
+            PRODUCT,
+            end * 1000,
+        );
+        let r = h.gate.issue(&with_transactions(&h, "4103", vec![forged], t), t).unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+        // too many to read: refused as a request
+        let many = vec![sub(&h, "4104", "Production", end); grant::MAX_TRANSACTIONS + 1];
+        assert_eq!(code(h.gate.issue(&with_transactions(&h, "4104", many, t), t)), 400);
+    }
+
+    #[test]
+    fn sandbox_never_makes_a_subscription() {
+        let h = harness(paid_cfg());
+        let t = now();
+        let end = t + 10 * 86_400;
+        // a sandbox purchase (TestFlight, Xcode) next to a production receipt
+        for env in ["Sandbox", "Xcode", "LocalTesting"] {
+            let r = h
+                .gate
+                .issue(&with_transactions(&h, "4200", vec![sub(&h, "4200", env, end)], t), t)
+                .unwrap();
+            assert_eq!(r.class, GrantClass::Trial, "{env} transaction");
+        }
+        // a production purchase next to a sandbox receipt: the receipt decides
+        for env in ["Sandbox", "Xcode"] {
+            let (mut req, _) = attest_req(&h, &DEV, &jws(&h, "4201", env), t);
+            req.transactions = vec![sub(&h, "4201", "Production", end)];
+            let r = h.gate.issue(&req, t).unwrap();
+            assert_eq!(r.class, GrantClass::Beta, "{env} receipt");
+            assert!(!r.class.is_paid());
+        }
+    }
+
+    #[test]
+    fn a_subscription_has_seven_days_of_grace_and_a_revoked_one_none() {
+        let h = harness(paid_cfg());
+        let t = now();
+        let day = 86_400;
+        // ended 6 days ago: still counts, for one more day
+        let r = h
+            .gate
+            .issue(&with_transactions(&h, "4300", vec![sub(&h, "4300", "Production", t - 6 * day)], t), t)
+            .unwrap();
+        assert_eq!((r.class, r.expires_at), (GrantClass::Subscription, t + day));
+        // ended 8 days ago: over
+        let r = h
+            .gate
+            .issue(&with_transactions(&h, "4301", vec![sub(&h, "4301", "Production", t - 8 * day)], t), t)
+            .unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+        // refunded or revoked, however long it would run
+        let revoked = h.store.transaction_with(
+            &TxnOptions { transaction_id: "4302", ..Default::default() },
+            PRODUCT,
+            (t + 20 * day) * 1000,
+            |p| {
+                p["revocationDate"] = ((t - day) * 1000).into();
+                p["revocationReason"] = 0.into();
+            },
+        );
+        let r = h.gate.issue(&with_transactions(&h, "4302", vec![revoked], t), t).unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+        // no end date: not a subscription period
+        let open = h.store.transaction_with(
+            &TxnOptions { transaction_id: "4303", ..Default::default() },
+            PRODUCT,
+            0,
+            |p| {
+                p.as_object_mut().unwrap().remove("expiresDate");
+            },
+        );
+        let r = h.gate.issue(&with_transactions(&h, "4303", vec![open], t), t).unwrap();
+        assert_eq!(r.class, GrantClass::Trial);
+    }
+
+    #[test]
+    fn a_purchase_is_read_on_every_assertion_too() {
+        let h = harness(paid_cfg());
+        let t = now();
+        let j = jws(&h, "4400", "Production");
+        let (req, dev) = attest_req(&h, &DEV, &j, t);
+        assert_eq!(h.gate.issue(&req, t).unwrap().class, GrantClass::Trial);
+        // bought later: the next renewal request carries it
+        let mut again = assert_req(&DEV, &j, t, &dev, 1);
+        again.transactions = vec![sub(&h, "4400", "Production", t + 40 * 86_400)];
+        assert_eq!(h.gate.issue(&again, t).unwrap().class, GrantClass::Subscription);
+        // and when it is gone, the grant is the free one again
+        assert_eq!(h.gate.issue(&assert_req(&DEV, &j, t, &dev, 2), t).unwrap().class, GrantClass::Trial);
+    }
+
+    #[test]
+    fn forget_drops_the_installations_rows_and_nobody_elses() {
+        let h = harness(paid_cfg());
+        let t = now();
+        let (ja, jb) = (jws(&h, "4500", "Production"), jws(&h, "4501", "Production"));
+        let other: [u8; 32] = [9; 32];
+        let (ra, da) = attest_req(&h, &DEV, &ja, t);
+        let (rb, db) = attest_req(&h, &other, &jb, t);
+        h.gate.issue(&ra, t).unwrap();
+        h.gate.issue(&rb, t).unwrap();
+        let a = h.gate.bucket(AnchorKind::Apple, "4500");
+        let b = h.gate.bucket(AnchorKind::Apple, "4501");
+        assert_eq!(h.gate.store.gate_key_count(&a).unwrap(), 1);
+
+        // an attestation is no proof here; a replayed or foreign assertion fails
+        let (att, _) = attest_req(&h, &DEV, &ja, t);
+        assert_eq!(h.gate.forget(&att, t).unwrap_err().0.code.http_status(), 400);
+        let mut foreign = assert_req(&DEV, &ja, t, &db, 1);
+        foreign.key_id = STANDARD.encode(db.key_id);
+        assert_eq!(h.gate.forget(&foreign, t).unwrap_err().0.code.http_status(), 401);
+        assert_eq!(h.gate.store.gate_key_count(&a).unwrap(), 1, "nothing was dropped");
+
+        let r = h.gate.forget(&assert_req(&DEV, &ja, t, &da, 1), t).unwrap();
+        assert_eq!(r.keys_removed, 1);
+        assert_eq!(h.gate.store.gate_key_count(&a).unwrap(), 0);
+        assert_eq!(h.gate.store.gate_key_count(&b).unwrap(), 1);
+        // the old key is unknown now: the app attests a fresh one, same bucket
+        let e = h.gate.issue(&assert_req(&DEV, &ja, t, &da, 2), t).unwrap_err();
+        assert_eq!(e.0.message, grant::MSG_UNKNOWN_KEY);
+        let (again, _) = attest_req(&h, &DEV, &ja, t);
+        let g = h.gate.issue(&again, t).unwrap();
+        assert_eq!(verify(&g.grant, &[h.gate.verifying_key()], t, 0).unwrap().bucket_id(), a);
+        // a second forget of an empty bucket needs a key, so it is refused
+        assert_eq!(code_of(h.gate.forget(&assert_req(&DEV, &ja, t, &da, 3), t)), 401);
+    }
+
+    fn code_of<T>(r: HttpResult<T>) -> u16 {
+        r.err().expect("an error").0.code.http_status()
+    }
+
+    #[test]
+    fn the_paid_classes_cannot_be_the_free_default() {
+        let g = |extra: &str| {
+            Config::from_toml(&format!(
+                "[gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"\n{extra}"
+            ))
+        };
+        let c = g("").unwrap();
+        let gc = c.gate.as_ref().unwrap();
+        assert_eq!(gc.production_class, GrantClass::Trial);
+        assert!(gc.subscription_products.is_empty() && gc.paid_processor.is_none());
+        assert!(g("production_class = \"subscription\"").is_err());
+        assert!(g("subscription_products = [\"a b\"]").is_err());
+        assert!(g("paid_processor = \"\"").is_err());
+        assert!(g("subscription_products = [\"app.sub\"]\npaid_processor = \"groq\"").is_ok());
+        // products need a paid processor of their own, never the free one
+        assert!(g("subscription_products = [\"app.sub\"]").is_err());
+        assert!(g("subscription_products = [\"app.sub\"]\npaid_processor = \"media\"").is_err());
+        assert!(g("processor = \"groq\"\nsubscription_products = [\"app.sub\"]\npaid_processor = \"groq\"").is_err());
     }
 }

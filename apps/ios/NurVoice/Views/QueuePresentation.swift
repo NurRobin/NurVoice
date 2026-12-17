@@ -7,6 +7,10 @@ import SwiftUI
 struct Weg {
     enum Loesung {
         case senden, koppeln, neuKoppeln, erneut, eilig, bruecke, relay, abholen, jetzt, rueckgaengig, zusage
+        /// Opens the purchase: the cloud waits for a subscription.
+        case kaufen
+        /// Asks whether the processor the approval names is agreed to.
+        case zustimmen
 
         var titel: String {
             switch self {
@@ -21,6 +25,8 @@ struct Weg {
             case .jetzt: String(localized: "try now")
             case .rueckgaengig: String(localized: "undo")
             case .zusage: String(localized: "try again")
+            case .kaufen: String(localized: "cloud")
+            case .zustimmen: String(localized: "review")
             }
         }
 
@@ -52,11 +58,13 @@ struct Weg {
     /// PC (it has a bridge key, a Connect server is known). `offline`: the
     /// phone has no network, so nothing can go now. `pcBeschaeftigt`: the
     /// active PC said it is busy.
-    init(_ item: QueueItem, brueckeSchaltbar: Bool = false, offline: Bool = false, pcBeschaeftigt: Bool = false) {
+    init(_ item: QueueItem, brueckeSchaltbar: Bool = false, offline: Bool = false, pcBeschaeftigt: Bool = false,
+         kaufbar: Bool = false) {
         var gesperrt = item.blocked?.key
-        // a wait that lasts into tomorrow is the daily limit
-        if gesperrt == .cloudWaiting, CloudWords.isDailyLimit(detail: item.detail, retryAtMs: item.retryAtMs) {
-            gesperrt = .cloudDailyLimit
+        // what the cloud said decides; a wait that lasts into tomorrow, with
+        // no reason given, is the daily limit
+        if gesperrt == .cloudWaiting {
+            gesperrt = CloudWords.waitBlock(item.waitReason?.key, detail: item.detail, retryAtMs: item.retryAtMs)
         }
         let block = gesperrt
         wort = QueueWords.word(stage: item.stage.key, blocked: block, position: item.position,
@@ -115,6 +123,9 @@ struct Weg {
             case .cloudGrant:
                 led = .gelb
                 loesung = .zusage
+            case .cloudConsent:
+                led = .gelb
+                loesung = .zustimmen
             case nil:
                 break
             }
@@ -133,6 +144,8 @@ struct Weg {
             }
         }
         if block == .cloudDailyLimit, loesung == .senden { loesung = nil }
+        // the sample or the month is used up: the key that opens the purchase
+        if cloudWartet, CloudWords.offersPurchase(item.waitReason?.key, canBuy: kaufbar) { loesung = .kaufen }
         if offline || block == .noNetwork, [.senden, .jetzt, .abholen].contains(loesung) {
             loesung = nil
         }
@@ -152,7 +165,7 @@ struct Weg {
     /// The fix as its own menu entry: not when the menu has it anyway, as
     /// "Try again" (retry) or "Urgent".
     static func eigeneLoesung(_ l: Weg.Loesung?) -> Weg.Loesung? {
-        l == .erneut || l == .jetzt || l == .eilig || l == .zusage ? nil : l
+        l == .erneut || l == .jetzt || l == .eilig || l == .zusage || l == .zustimmen ? nil : l
     }
 
     /// "Cancel sending" while the audio is still on its way; once the PC
@@ -197,6 +210,8 @@ extension AppModel {
         case .jetzt: retry(item)
         case .rueckgaengig: rueckgaengig(item)
         case .zusage: retryCloudGrant()
+        case .kaufen: showPurchase = true
+        case .zustimmen: consentFrage = cloud.processor
         }
     }
 
@@ -208,7 +223,8 @@ extension AppModel {
 
     /// The queue item's look with this app's state.
     func weg(_ item: QueueItem) -> Weg {
-        Weg(item, brueckeSchaltbar: brueckeSchaltbar, offline: offline, pcBeschaeftigt: route?.busy == true)
+        Weg(item, brueckeSchaltbar: brueckeSchaltbar, offline: offline, pcBeschaeftigt: route?.busy == true,
+            kaufbar: kaufMoeglich)
     }
 
     /// The phone has no network at all.

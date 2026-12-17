@@ -1,0 +1,21 @@
+[package]
+name = "nurvoice-processor"
+description = "Speech-to-text through an OpenAI-compatible /v1/audio/transcriptions endpoint (Groq by default): the processor behind the paid cloud, and asr-bench's way to measure one"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Blocking, over ureq: callers run it on a blocking thread. It reaches the
+# configured endpoint and nothing else (no redirects).
+[features]
+default = ["tls"]
+# rustls with the platform verifier, as in nurvoice-ai
+tls = ["ureq/rustls", "ureq/platform-verifier"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+getrandom = "0.4"
+ureq = { version = "3", default-features = false }

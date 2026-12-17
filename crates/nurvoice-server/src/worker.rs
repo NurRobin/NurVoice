@@ -411,7 +411,7 @@ impl AsrWorker {
 /// How many samples to decode at most for a job whose client has `left_ms`
 /// of its day left (`None`: no daily limit), and whether that is less than
 /// the longest audio taken anyway ([`decode::MAX_SAMPLES`]).
-fn sample_budget(left_ms: Option<u64>) -> (usize, bool) {
+pub(crate) fn sample_budget(left_ms: Option<u64>) -> (usize, bool) {
     let per_ms = u64::from(decode::RATE / 1000);
     match left_ms.map(|ms| ms.saturating_mul(per_ms)) {
         Some(left) if left < decode::MAX_SAMPLES as u64 => (left as usize, true),

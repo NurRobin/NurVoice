@@ -75,17 +75,26 @@ own = false
 # tokens (`Authorization: Grant <token>`). Off without this section. Only for
 # a server whose one role is worker. A grant makes a foreign client (like a
 # tester) owned by its device key and counted per bucket (Apple account).
-# Free audio of all buckets counts against `free_minutes_per_day`; beyond it,
-# or beyond a bucket's day, a job waits for the next day instead of failing.
+# Free audio of all buckets (beta, review and the free sample) counts
+# against `free_minutes_per_day`; beyond it, or beyond a bucket's allowance
+# (a day, a month, the sample), a job waits instead of failing and is not
+# charged. A subscription is never behind the free budget.
 # Take this section out before rolling back to a release without it
 # (unknown sections are refused there, as with `register_push` before).
 # [cloud]
 # gate_keys = ["<64 hex: GET /connect/v1/grant/key>"]
 # not_before = 0                    # Unix seconds; older grants are void
 # blocked_buckets = ["apple:0123abcd"]
-# beta_minutes_per_day = 60         # per bucket (also `trial`)
+# beta_minutes_per_day = 60         # per bucket
 # review_minutes_per_day = 10
-# trial_minutes_per_day = 60
+# trial_minutes_total = 60          # the free sample: once per bucket, for good
+# subscription_minutes_per_month = 900   # per bucket and calendar month (UTC)
+# # what the processor bills at least per request; default 10 with a
+# # [processor], else 0. A shorter job counts as this long.
+# min_billed_secs = 10
+# # who this node is: a grant for another processor is refused (403).
+# # Default: the name of [processor] ("groq"), else "media".
+# processor = "groq"
 # max_active_jobs = 2               # per bucket
 # free_minutes_per_day = 600        # all free classes together; unset: none
 # max_upload_mb = 50
@@ -111,6 +120,23 @@ unload_after_secs = 120
 ffmpeg = "ffmpeg"
 max_queued = 16
 max_upload_mb = 256
+
+# Instead of [worker] (never both): the audio goes to a processor behind an
+# OpenAI-compatible /v1/audio/transcriptions. The paid cloud runs this way,
+# on its own machine, not next to NurVoice Connect. Nothing of the audio
+# or the text is stored or logged. The key stays in a file, not here.
+# [processor]
+# provider = "groq"                 # or "openai-compatible"
+# endpoint = "https://api.groq.com/openai"   # https only (http: loopback)
+# model = "whisper-large-v3-turbo"
+# api_key_file = "/run/secrets/processor-key"
+# timeout_secs = 120
+# concurrency = 2                   # calls at once
+# # name = "groq"                   # what grants call it; default: provider
+# # language = "de"                 # default: the processor detects
+# ffmpeg = "ffmpeg"
+# max_queued = 16
+# max_upload_mb = 50
 
 [router]
 health_timeout_ms = 2000

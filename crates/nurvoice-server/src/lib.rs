@@ -3,6 +3,8 @@
 //!
 //! - `worker`: transcribes in the `nurvoice-asr` child, one job at a time,
 //!   the model unloaded after a while without jobs ([`worker`]).
+//!   Instead of a local model a worker can hand the audio to a processor
+//!   behind an OpenAI-compatible interface ([`processor`], `[processor]`).
 //! - `router`: hands jobs to configured nodes by their `/health`, with
 //!   failover under the same job id ([`router`]).
 //! - `cache`: keeps sync ops and blobs until every device of the swarm has
@@ -24,6 +26,8 @@ pub mod collection;
 pub mod config;
 #[cfg(feature = "worker")]
 pub mod decode;
+#[cfg(feature = "worker")]
+pub mod processor;
 pub mod qr;
 pub mod router;
 pub mod testers;

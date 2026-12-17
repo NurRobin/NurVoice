@@ -2137,12 +2137,22 @@ mod cloud {
     }
 
     fn token(device: [u8; 32], gate: &SigningKey, expires_in: i64) -> String {
+        token_of(device, gate, expires_in, GrantClass::Beta, "media")
+    }
+
+    fn token_of(
+        device: [u8; 32],
+        gate: &SigningKey,
+        expires_in: i64,
+        class: GrantClass,
+        processor: &str,
+    ) -> String {
         Grant {
             v: GRANT_VERSION,
             anchor: AnchorKind::Apple,
             bucket: "ab".repeat(32),
-            class: GrantClass::Beta,
-            processor: "media".into(),
+            class,
+            processor: processor.into(),
             device_key: fingerprint_hex(&SigningKey::from_bytes(&device).verifying_key().to_bytes()),
             issued_at: now_s() - 10,
             expires_at: now_s() + expires_in,
@@ -2194,7 +2204,7 @@ mod cloud {
         // off until the first tap, then on without a grant
         assert!(!core.cloud_enabled());
         assert_eq!(core.cloud_state().unwrap(), CloudState::Off);
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
         assert_eq!(core.cloud_support_label(), None);
 
@@ -2213,6 +2223,7 @@ mod cloud {
                 "jws".into(),
                 "AAAAAAAA-0000-4000-8000-000000000001".into(),
                 100,
+                vec![],
             )
             .unwrap();
         assert_eq!((req.method.as_str(), req.url.as_str()), ("POST", "https://connect.example/connect/v1/grant"));
@@ -2242,11 +2253,11 @@ mod cloud {
         let core = cloud_core(dir.path(), secrets.clone(), &node);
         assert!(core.cloud_enabled());
         assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
-        core.set_cloud_enabled(false).unwrap();
+        core.set_cloud_enabled(false, None).unwrap();
         assert_eq!(core.cloud_state().unwrap(), CloudState::Off);
 
         // four days left: renew
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let soon = token(DEVICE, &gate(), 4 * 86400);
         let state = core.cloud_grant_answer(200, grant_answer(&soon, 4 * 86400), None).unwrap();
         assert!(matches!(state, CloudState::ExpiresSoon { .. }), "{state:?}");
@@ -2269,7 +2280,7 @@ mod cloud {
         let dir = tempfile::tempdir().unwrap();
         let node = KeyPair::generate();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
 
         // 401 with nothing stored: attest anew
         assert_eq!(core.cloud_grant_answer(401, vec![], None).unwrap(), CloudState::NoGrant);
@@ -2314,7 +2325,7 @@ mod cloud {
         assert_eq!(waiting.blocked, Some(BlockReason::NotPaired));
         assert_eq!(waiting.origin, None);
         // on, no grant: waits for one
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
         assert_eq!(core.queue(false).unwrap()[0].blocked, Some(BlockReason::CloudNeedsGrant));
         // a grant: it runs by itself
@@ -2391,7 +2402,7 @@ mod cloud {
         let inbox = tempfile::tempdir().unwrap();
         let node = KeyPair::generate();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let it = queued(&core, inbox.path());
@@ -2456,7 +2467,7 @@ mod cloud {
             gate_key: fingerprint_hex(&gate().verifying_key().to_bytes()),
         }))
         .unwrap();
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2506,7 +2517,7 @@ mod cloud {
         node: &KeyPair,
     ) -> (Arc<NurVoiceCore>, QueueItem, nurvoice_node::bridge::BridgeUpload, TransferRequest) {
         let core = cloud_core(dir, MemorySecrets::new(), node);
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let it = queued(&core, inbox);
@@ -2528,7 +2539,7 @@ mod cloud {
             let dir = tempfile::tempdir().unwrap();
             let inbox = tempfile::tempdir().unwrap();
             let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
-            core.set_cloud_enabled(true).unwrap();
+            core.set_cloud_enabled(true, Some("media".into())).unwrap();
             let good = token(DEVICE, &gate(), 30 * 86400);
             core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
             let _ = queued(&core, inbox.path());
@@ -2555,7 +2566,7 @@ mod cloud {
         let dir = tempfile::tempdir().unwrap();
         let inbox = tempfile::tempdir().unwrap();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let it = queued(&core, inbox.path());
@@ -2634,7 +2645,7 @@ mod cloud {
         let dir = tempfile::tempdir().unwrap();
         let inbox = tempfile::tempdir().unwrap();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let _ = queued(&core, inbox.path());
@@ -2646,7 +2657,7 @@ mod cloud {
         // 503 waits
         let dir = tempfile::tempdir().unwrap();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let _ = queued(&core, inbox.path());
         let t = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
@@ -2734,7 +2745,7 @@ mod cloud {
         let dir = tempfile::tempdir().unwrap();
         let inbox = tempfile::tempdir().unwrap();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let it = queued(&core, inbox.path());
@@ -2753,7 +2764,7 @@ mod cloud {
     async fn a_stored_block_without_an_end_is_tried_again_after_a_day() {
         let dir = tempfile::tempdir().unwrap();
         let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
-        core.set_cloud_enabled(true).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
         let good = token(DEVICE, &gate(), 30 * 86400);
         core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
         let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
@@ -2800,6 +2811,7 @@ mod cloud {
         let out = core.transfer_finished(look.transfer_id.clone(), envelope(sealed)).unwrap();
         let item = out.item.unwrap();
         assert_eq!(item.blocked, Some(BlockReason::CloudWaiting));
+        assert_eq!(item.wait_reason, Some(WaitReason::DailyLimit));
         assert_eq!(item.stage, QueueStage::Waiting);
         let at = item.retry_at_ms.unwrap();
         assert!(at >= nurvoice_sync::now_ms() + 7_100_000 && at <= nurvoice_sync::now_ms() + 7_300_000);
@@ -2824,8 +2836,273 @@ mod cloud {
         let out = core.transfer_finished(next.transfer_id.clone(), envelope(res)).unwrap();
         assert_eq!(out.notice.unwrap().kind, NoticeKind::TranscriptReady);
         assert_eq!(core.queue(true).unwrap()[0].blocked, None);
+        assert_eq!(core.queue(true).unwrap()[0].wait_reason, None);
     }
 
+    fn json(r: &CloudHttpRequest) -> serde_json::Value {
+        serde_json::from_slice(&r.body).unwrap()
+    }
+
+    #[test]
+    fn a_grant_request_carries_the_transactions_and_forget_asks_with_an_assertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        let ask = |tx: Vec<String>| {
+            core.cloud_grant_request(
+                "key".into(),
+                AppAttestProof::Assertion { data: vec![1, 2, 3] },
+                "jws".into(),
+                " AAAAAAAA-0000-4000-8000-000000000001 ".into(),
+                100,
+                tx,
+            )
+        };
+        let r = ask(vec![]).unwrap();
+        assert_eq!(r.url, format!("{CONNECT}/connect/v1/grant"));
+        assert!(json(&r).get("transactions").is_none(), "none: the field is left out");
+        let r = ask(vec!["a.b.c".into(), "d.e.f".into()]).unwrap();
+        let req: GrantRequest = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(req.transactions, ["a.b.c", "d.e.f"]);
+        assert_eq!(req.device_verification_id, "AAAAAAAA-0000-4000-8000-000000000001");
+        assert_eq!(
+            req.device_key,
+            fingerprint_hex(&SigningKey::from_bytes(&DEVICE).verifying_key().to_bytes())
+        );
+        assert!(ask(vec!["x".into(); grant::MAX_TRANSACTIONS + 1]).is_err());
+
+        let f = core
+            .cloud_forget_request("key".into(), vec![9, 9], "jws".into(), "AAAAAAAA-0000-4000-8000-000000000001".into(), 100)
+            .unwrap();
+        assert_eq!((f.method.as_str(), f.url.as_str()), ("POST", &*format!("{CONNECT}/connect/v1/grant/forget")));
+        let req: GrantRequest = serde_json::from_slice(&f.body).unwrap();
+        assert!(req.attestation.is_none() && req.assertion.is_some() && req.transactions.is_empty());
+    }
+
+    #[test]
+    fn forgetting_drops_the_grant_only_when_the_gate_said_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        let core = cloud_core(dir.path(), secrets.clone(), &KeyPair::generate());
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
+        let good = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&good, 30 * 86400), None).unwrap();
+        for status in [401u16, 429, 500] {
+            assert!(core.cloud_forget_answer(status, br#"{"error":{"message":"no"}}"#.to_vec()).is_err());
+            assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }), "{status}");
+        }
+        core.cloud_forget_answer(200, br#"{"keys_removed":1}"#.to_vec()).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NoGrant);
+        assert!(!secrets.keys().contains(&"cloud-grant".to_string()));
+    }
+
+    /// The node says the free sample is used up: the item says why, keeps
+    /// saying it after the node's time (the waiting object is written once)
+    /// and nothing is sent again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_used_up_sample_is_a_wait_for_a_purchase_and_stays_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        let out = core.transfer_finished(poll.transfer_id, answer(404, "")).unwrap();
+        let look = out.follow_up[0].transfer_id.clone();
+
+        // a node's object that is a day old already
+        let mut w = waiting_job(&it.job, 86_400, "trial_used", "the free sample is used up");
+        w.created_ms = nurvoice_sync::now_ms() - 90_000_000;
+        let sealed = nurvoice_node::bridge::seal_wait(&node, &upload, &w).unwrap();
+        let out = core.transfer_finished(look, envelope(sealed)).unwrap();
+        let item = out.item.unwrap();
+        assert_eq!(item.wait_reason, Some(WaitReason::TrialUsed));
+        assert_eq!(item.blocked, Some(BlockReason::CloudWaiting));
+        assert!(item.retry_at_ms.unwrap() > nurvoice_sync::now_ms() + 80_000_000);
+        let listed = &core.evaluate_queue(wifi()).unwrap()[0];
+        assert_eq!((listed.blocked, listed.wait_reason), (Some(BlockReason::CloudWaiting), Some(WaitReason::TrialUsed)));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().iter().all(|t| t.purpose != TransferPurpose::BridgeUpload));
+    }
+
+    /// The purchase came first, the node's "sample used up" object after:
+    /// the job restarts at once under a new id instead of waiting for a
+    /// purchase that happened.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trial_used_wait_that_arrives_after_the_purchase_restarts_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let (core, it, upload, poll) = sent(dir.path(), inbox.path(), &node);
+        let out = core.transfer_finished(poll.transfer_id, answer(404, "")).unwrap();
+        let look = out.follow_up[0].transfer_id.clone();
+
+        // bought while the upload was out: nothing waits yet to restart
+        let paid = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Subscription, "media");
+        core.cloud_grant_answer(200, grant_answer(&paid, 30 * 86400), None).unwrap();
+        assert_eq!(core.queue(false).unwrap()[0].job, it.job);
+
+        let mut w = waiting_job(&it.job, 86_400, "trial_used", "the free sample is used up");
+        w.created_ms = nurvoice_sync::now_ms() - 90_000_000;
+        let sealed = nurvoice_node::bridge::seal_wait(&node, &upload, &w).unwrap();
+        let out = core.transfer_finished(look, envelope(sealed)).unwrap();
+        let item = out.item.unwrap();
+        assert_ne!(item.job, it.job, "a new job id");
+        assert_eq!((item.stage, item.blocked, item.wait_reason, item.sent), (QueueStage::Recorded, None, None, 0));
+        assert!(out.follow_up.is_empty(), "no poll for the old job");
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert!(plan[0].url.ends_with(&format!("{}.upload", item.job)), "{}", plan[0].url);
+    }
+
+    /// A purchase: the new grant is a subscription's, the job that waited
+    /// for the sample's end goes out again under a new id and with that
+    /// grant, with no further step. Jobs that wait for other reasons stay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn after_a_purchase_the_job_of_a_used_up_sample_is_uploaded_again_under_a_new_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let node = KeyPair::generate();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &node);
+        core.set_cloud_enabled(true, Some("groq".into())).unwrap();
+        let trial = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Trial, "groq");
+        core.cloud_grant_answer(200, grant_answer(&trial, 30 * 86400), None).unwrap();
+        let first = queued(&core, inbox.path());
+        let second = one_take(&core, inbox.path(), "zweite");
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 2);
+        let mut polls = Vec::new();
+        let sealed: Vec<Vec<u8>> = plan.iter().map(|t| std::fs::read(t.body_file.as_ref().unwrap()).unwrap()).collect();
+        for t in &plan {
+            let out = core.transfer_finished(t.transfer_id.clone(), answer(201, "")).unwrap();
+            polls.push(out.follow_up[0].clone());
+        }
+        // both are announced as waiting: the first for the sample, the
+        // second for the month
+        for (item, reason) in [(&first, "trial_used"), (&second, "monthly_limit")] {
+            let poll = polls.iter().find(|p| p.url.contains(&item.job)).unwrap();
+            let out = core.transfer_finished(poll.transfer_id.clone(), answer(404, "")).unwrap();
+            let look = &out.follow_up[0];
+            let n = plan.iter().position(|t| t.url.contains(&item.job)).unwrap();
+            let up = nurvoice_node::bridge::open_upload(&node, &format!("{}.upload", item.job), &sealed[n]).unwrap();
+            let w = waiting_job(&item.job, 86_400, reason, "waits");
+            let sealed = nurvoice_node::bridge::seal_wait(&node, &up, &w).unwrap();
+            core.transfer_finished(look.transfer_id.clone(), envelope(sealed)).unwrap();
+        }
+        let items = core.queue(false).unwrap();
+        let of = |id: i64| items.iter().find(|i| i.id == id).unwrap().wait_reason;
+        assert_eq!((of(first.id), of(second.id)), (Some(WaitReason::TrialUsed), Some(WaitReason::MonthlyLimit)));
+
+        // a grant that is not a purchase changes nothing
+        let again = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Trial, "groq");
+        core.cloud_grant_answer(200, grant_answer(&again, 30 * 86400), None).unwrap();
+        assert!(core.queue(false).unwrap().iter().all(|i| i.wait_reason.is_some()));
+
+        // the purchase
+        let paid = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Subscription, "groq");
+        core.cloud_grant_answer(200, grant_answer(&paid, 30 * 86400), None).unwrap();
+        let items = core.queue(false).unwrap();
+        let a = items.iter().find(|i| i.id == first.id).unwrap();
+        let b = items.iter().find(|i| i.id == second.id).unwrap();
+        assert_ne!(a.job, first.job, "a new job id: the node writes a name once");
+        assert_eq!((a.stage, a.blocked, a.wait_reason, a.sent), (QueueStage::Recorded, None, None, 0));
+        assert_eq!((b.job.as_str(), b.wait_reason), (second.job.as_str(), Some(WaitReason::MonthlyLimit)));
+
+        // the old job's answer, still on its way, does not start a poll chain
+        let stale = polls.iter().find(|p| p.url.contains(&first.job)).unwrap();
+        let out = core.transfer_finished(stale.transfer_id.clone(), answer(404, "")).unwrap();
+        assert!(out.follow_up.is_empty());
+
+        // the next pump uploads it with the subscription grant
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        assert_eq!(plan.len(), 1, "only the restarted job goes out");
+        assert!(plan[0].url.ends_with(&format!("{}.upload", a.job)), "{}", plan[0].url);
+        let sealed = std::fs::read(plan[0].body_file.as_ref().unwrap()).unwrap();
+        let upload = nurvoice_node::bridge::open_upload(&node, &format!("{}.upload", a.job), &sealed).unwrap();
+        assert_eq!(upload.audio, b"geheim");
+        let mut cfg = nurvoice_node::CloudConfig::new(vec![gate().verifying_key()]);
+        cfg.processor = "groq".into();
+        cfg.external_processor = true;
+        let cloud = nurvoice_node::Cloud::new(cfg);
+        let proven = nurvoice_node::bridge::proven_upload(&StaticTokens::new(), Some(&cloud), &upload, now_s()).unwrap();
+        assert_eq!(proven.client.cloud.unwrap().class, GrantClass::Subscription);
+    }
+
+    /// The processor is named by the grant. A phone that agreed to the beta
+    /// machine is asked once when `groq` comes, and nothing goes out before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_processor_is_asked_for_once_and_nothing_goes_out_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        // agreed before processors were named: the beta machine
+        let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+        db.execute("INSERT INTO m_kv (key, value) VALUES ('cloud_enabled', '1')", []).unwrap();
+        drop(db);
+        let core = {
+            drop(core);
+            cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate())
+        };
+        assert!(core.cloud_enabled());
+        let beta = token(DEVICE, &gate(), 30 * 86400);
+        core.cloud_grant_answer(200, grant_answer(&beta, 30 * 86400), None).unwrap();
+        assert_eq!(core.cloud_processor().as_deref(), Some("media"));
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+
+        let it = queued(&core, inbox.path());
+        let groq = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Trial, "groq");
+        let state = core.cloud_grant_answer(200, grant_answer(&groq, 30 * 86400), None).unwrap();
+        assert_eq!(state, CloudState::NeedsConsent { processor: "groq".into() });
+        assert_eq!(core.cloud_processor().as_deref(), Some("groq"));
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+        assert_eq!(core.queue(false).unwrap()[0].blocked, Some(BlockReason::CloudNeedsConsent));
+        assert_eq!(core.queue(false).unwrap()[0].job, it.job);
+
+        // agreeing to a processor that was not the one named changes nothing
+        assert!(core.cloud_consent_accept("media".into()).is_err());
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NeedsConsent { processor: "groq".into() });
+        assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
+
+        let state = core.cloud_consent_accept("groq".into()).unwrap();
+        assert!(matches!(state, CloudState::Valid { .. }));
+        assert_eq!(core.next_transfers(wifi(), vec![], 4).unwrap().len(), 1);
+        // asked once: a renewal does not ask again
+        core.cloud_grant_answer(200, grant_answer(&groq, 30 * 86400), None).unwrap();
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+    }
+
+    /// Turning the switch on agrees only to the processor the text named. A
+    /// first grant with another one asks; with none shown, any grant asks.
+    #[test]
+    fn turning_the_switch_on_agrees_only_to_the_processor_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = cloud_core(dir.path(), MemorySecrets::new(), &KeyPair::generate());
+        assert!(core.cloud_consent_accept("groq".into()).is_err(), "no grant, nothing to agree to");
+
+        // the text named the beta machine, the first grant names groq
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
+        let groq = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Trial, "groq");
+        let state = core.cloud_grant_answer(200, grant_answer(&groq, 30 * 86400), None).unwrap();
+        assert_eq!(state, CloudState::NeedsConsent { processor: "groq".into() });
+        assert!(matches!(core.cloud_consent_accept("groq".into()).unwrap(), CloudState::Valid { .. }));
+
+        // the shown one is the grant's: no question
+        core.set_cloud_enabled(false, None).unwrap();
+        core.set_cloud_enabled(true, Some("groq".into())).unwrap();
+        assert!(matches!(core.cloud_state().unwrap(), CloudState::Valid { .. }));
+
+        // nothing shown: whatever the grant names is asked, also media
+        core.set_cloud_enabled(false, None).unwrap();
+        core.set_cloud_enabled(true, None).unwrap();
+        assert_eq!(core.cloud_state().unwrap(), CloudState::NeedsConsent { processor: "groq".into() });
+        let beta = token(DEVICE, &gate(), 30 * 86400);
+        let state = core.cloud_grant_answer(200, grant_answer(&beta, 30 * 86400), None).unwrap();
+        assert_eq!(state, CloudState::NeedsConsent { processor: "media".into() });
+        assert!(matches!(core.cloud_consent_accept("media".into()).unwrap(), CloudState::Valid { .. }));
+
+        // a first grant after forgetting names a third one: asked, not adopted
+        core.cloud_forget_grant().unwrap();
+        core.set_cloud_enabled(false, None).unwrap();
+        core.set_cloud_enabled(true, Some("media".into())).unwrap();
+        let other = token_of(DEVICE, &gate(), 30 * 86400, GrantClass::Trial, "mistral");
+        let state = core.cloud_grant_answer(200, grant_answer(&other, 30 * 86400), None).unwrap();
+        assert_eq!(state, CloudState::NeedsConsent { processor: "mistral".into() });
+    }
 }
 
 #[test]

@@ -292,6 +292,11 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         nc.max_queued = w.max_queued;
         nc.max_upload_bytes = w.max_upload_mb << 20;
     }
+    if let Some(p) = &cfg.processor {
+        nc.max_queued = p.max_queued;
+        nc.max_upload_bytes = p.max_upload_mb << 20;
+        nc.concurrency = p.concurrency;
+    }
     let push = Arc::new(nurvoice_node::PushBook::open(&cfg.data_dir.join("push.json")));
     let notifier = {
         let book = push.clone();
@@ -299,7 +304,16 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
             .on_target_gone(move |t| book.forget(t))
     };
     // seconds per client and day, nothing of the audio
-    let usage = Arc::new(nurvoice_node::AudioUsage::open(&cfg.data_dir.join("usage.json")));
+    // With [cloud] a ledger that cannot be read must not start empty: that
+    // would give every client a new allowance, the used-up free samples too.
+    let usage_path = cfg.data_dir.join("usage.json");
+    let usage = if cfg.cloud.as_ref().is_some_and(|_| takes_cloud(cfg)) {
+        nurvoice_node::AudioUsage::open_checked(&usage_path)
+            .map_err(|e| anyhow::anyhow!("{e}. Not starting: put a backup of usage.json back, or start again to begin with an empty ledger"))?
+    } else {
+        nurvoice_node::AudioUsage::open(&usage_path)
+    };
+    let usage = Arc::new(usage);
     let mut b = Node::builder(nc)
         .tokens(tokens.clone())
         .notifier(notifier)
@@ -307,7 +321,7 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         .usage(usage);
 
     if let Some(c) = cfg.cloud.as_ref().filter(|_| takes_cloud(cfg)) {
-        let mut cc = c.to_config()?;
+        let mut cc = c.to_config_for(cfg.processor.as_ref())?;
         cc.quota_secret =
             nurvoice_node::cloud::load_or_create_quota_secret(&cfg.data_dir.join("cloud-quota.secret"))
                 .context("cloud-quota.secret")?;
@@ -410,6 +424,18 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
 #[cfg(feature = "worker")]
 fn worker(cfg: &Config) -> Result<Arc<dyn nurvoice_node::Transcriber>> {
     use crate::worker::{AsrWorker, WorkerConfig};
+    if let Some(p) = &cfg.processor {
+        use crate::processor::{ProcessorConfig, ProcessorWorker};
+        let worker = ProcessorWorker::new(ProcessorConfig {
+            settings: p.settings(),
+            ffmpeg: Some(p.ffmpeg.trim()).filter(|s| !s.is_empty()).map(Into::into),
+            language: p.language.clone(),
+            max_request_bytes: p.max_request_mb.saturating_mul(1024 * 1024),
+        })
+        .map_err(|e| anyhow::anyhow!("[processor]: {e}"))?;
+        log::info!("transcribing through the processor {:?} ({})", p.name(), p.model);
+        return Ok(Arc::new(worker));
+    }
     let w = cfg.worker.as_ref().expect("checked");
     let asr = match &w.asr {
         Some(p) => p.clone(),
