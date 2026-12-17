@@ -1193,6 +1193,7 @@ extension AppModel {
             tab = .collection
             collectionPath = [.stand]
         case .koppeln, .gekoppelt, .zuordnung: showPairing = true
+        case .zuordnungBlatt: showOwnership = true
         case .detail, .jog, .scheibezu, .detailvorab, .detailwartet, .export:
             tab = .collection
             collectionPath = [.recording("r-einkauf")]

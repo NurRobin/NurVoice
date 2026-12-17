@@ -293,11 +293,8 @@ struct PairingView: View {
     /// "my pc" or "someone else's machine". What the machine says of itself
     /// only preselects; nothing is sent to it before this is answered.
     private var zuordnen: some View {
-        Optionen(String(localized: "whose machine?"), auswahl: $zuordnung, optionen: [
-            (Ownership.mine, String(localized: "my pc")),
-            (Ownership.foreign, String(localized: "someone else’s machine")),
-        ])
-        .padding(.top, 4)
+        ZuordnungsWahl(titel: String(localized: "whose machine?"), auswahl: $zuordnung)
+            .padding(.top, 4)
     }
 
     private func detailZeile(_ label: String, _ wert: String) -> some View {
