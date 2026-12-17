@@ -140,9 +140,20 @@ impl Measure {
     }
 }
 
-/// The measures by peer and model name; the model `""` stands for a peer
-/// that did not say which model ran.
-type Measures = HashMap<(usize, String), Measure>;
+/// The measure by peer. Not by the model name a peer reports, which a peer
+/// could pick to dodge its measure; of several jobs the slowest counts.
+type Measures = HashMap<usize, Measure>;
+
+/// Keeps `m` for peer `i` unless a slower one is held.
+fn record(measured: &mut Measures, i: usize, m: Measure) {
+    let slower = |a: &Measure, b: &Measure| a.took_s / a.audio_s > b.took_s / b.audio_s;
+    match measured.get(&i) {
+        Some(old) if !slower(&m, old) => {}
+        _ => {
+            measured.insert(i, m);
+        }
+    }
+}
 
 struct Seen {
     at: Instant,
@@ -259,7 +270,7 @@ impl Inner {
         // a job that went there tells better than the peer does
         let speeds = speeds
             .into_iter()
-            .map(|s| match measured.get(&(i, s.model.clone())).or_else(|| measured.get(&(i, String::new()))) {
+            .map(|s| match measured.get(&i) {
                 Some(m) => m.over(&s),
                 None => s,
             })
@@ -389,7 +400,7 @@ impl Inner {
             Ok(p) => {
                 let m = Measure { audio_s, took_s: p.transcript.elapsed.as_secs_f64() };
                 if m.usable() {
-                    self.measured.lock().unwrap_or_else(|e| e.into_inner()).insert((i, p.model.clone()), m);
+                    record(&mut self.measured.lock().unwrap_or_else(|e| e.into_inner()), i, m);
                 }
                 Placement::Remote(p)
             }
@@ -462,17 +473,20 @@ mod tests {
         assert_eq!(claimed.speeds[0].rate, placement::MAX_RATE, "the claim is capped");
         assert_eq!(pick(&claimed).as_deref(), Some("1"));
         // that job took 40 s for 10 s of audio: now it is slower than here
-        measured.insert((1, "large-v3".into()), Measure { audio_s, took_s: 40.0 });
+        measured.insert(1, Measure { audio_s, took_s: 40.0 });
         let timed = Inner::peer_candidate(1, &seen(1e9), bytes, &measured);
         assert!((timed.speeds[0].rate - 0.25).abs() < 1e-9);
         assert_eq!(pick(&timed).as_deref(), Some("local"));
-        // also when the peer did not say which model ran, and for a measure of another peer or model nothing changes
+        // it holds for every model the peer reports, and a measure of another peer changes nothing
         measured.clear();
-        measured.insert((1, String::new()), Measure { audio_s, took_s: 40.0 });
-        assert_eq!(pick(&Inner::peer_candidate(1, &seen(1e9), bytes, &measured)).as_deref(), Some("local"));
+        measured.insert(1, Measure { audio_s, took_s: 40.0 });
+        let mut two = seen(1e9);
+        if let Some(h) = two.health.as_mut() {
+            h.speeds.push(NodeSpeed { rate: 1e9, loaded: true, samples: 5, measured_at: 1, ..NodeSpeed::new("tiny") });
+        }
+        assert!(Inner::peer_candidate(1, &two, bytes, &measured).speeds.iter().all(|s| (s.rate - 0.25).abs() < 1e-9));
         measured.clear();
-        measured.insert((2, "large-v3".into()), Measure { audio_s, took_s: 40.0 });
-        measured.insert((1, "tiny".into()), Measure { audio_s, took_s: 40.0 });
+        measured.insert(2, Measure { audio_s, took_s: 40.0 });
         assert_eq!(pick(&Inner::peer_candidate(1, &seen(1e9), bytes, &measured)).as_deref(), Some("1"));
         // a measure that says nothing usable is not recorded
         assert!(!Measure { audio_s: 10.0, took_s: 0.0 }.usable() && !Measure { audio_s: f64::NAN, took_s: 1.0 }.usable());
@@ -488,5 +502,18 @@ mod tests {
         let finish = 5.0 / m.over(&NodeSpeed { rate: 100.0, ..NodeSpeed::new("large-v3") }).rate;
         assert!((finish - 5.5).abs() < 1e-9);
         assert!(!dictation_goes_out(local_s, finish), "no clear gain: it stays here");
+    }
+
+    #[test]
+    fn the_slowest_measure_of_a_peer_counts_whatever_model_it_names() {
+        let mut measured = Measures::new();
+        record(&mut measured, 1, Measure { audio_s: 10.0, took_s: 2.0 });
+        record(&mut measured, 1, Measure { audio_s: 10.0, took_s: 40.0 });
+        // a later, faster job (of a model the peer names as it likes) does not lift it
+        record(&mut measured, 1, Measure { audio_s: 10.0, took_s: 1.0 });
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[&1].took_s, 40.0);
+        let reported = seen(1e9).health.unwrap().speeds[0].clone();
+        assert!((measured[&1].over(&reported).rate - 0.25).abs() < 1e-9);
     }
 }
