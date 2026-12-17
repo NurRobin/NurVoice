@@ -200,6 +200,8 @@ struct Counted {
     audio: [u8; 32],
     free_left: u8,
     at_ms: u64,
+    /// The job ended as done: a repeat has nothing left to make up for.
+    delivered: bool,
 }
 
 #[derive(Debug, Default)]
@@ -367,7 +369,11 @@ impl AudioUsage {
     pub(crate) fn free_repeat(&self, client: &str, job: &str, audio: [u8; 32], now_ms: u64) -> bool {
         let mut m = self.counted.lock().unwrap_or_else(|p| p.into_inner());
         match m.get_mut(&(client.to_string(), job.to_string())) {
-            Some(c) if c.audio == audio && now_ms.saturating_sub(c.at_ms) < REPEAT_KEEP_MS && c.free_left > 0 => {
+            Some(c) if c.audio == audio
+                && !c.delivered
+                && now_ms.saturating_sub(c.at_ms) < REPEAT_KEEP_MS
+                && c.free_left > 0 =>
+            {
                 c.free_left -= 1;
                 true
             }
@@ -392,11 +398,19 @@ impl AudioUsage {
         match m.entry((client.to_string(), job.to_string())) {
             Entry::Occupied(e) if e.get().audio == audio && now_ms.saturating_sub(e.get().at_ms) < REPEAT_KEEP_MS => {}
             Entry::Occupied(mut e) => {
-                e.insert(Counted { audio, free_left: FREE_REPEATS, at_ms: now_ms });
+                e.insert(Counted { audio, free_left: FREE_REPEATS, at_ms: now_ms, delivered: false });
             }
             Entry::Vacant(e) => {
-                e.insert(Counted { audio, free_left: FREE_REPEATS, at_ms: now_ms });
+                e.insert(Counted { audio, free_left: FREE_REPEATS, at_ms: now_ms, delivered: false });
             }
+        }
+    }
+
+    /// The job ended as done: its free repeats are over, a repeat counts.
+    fn note_delivered(&self, client: &str, job: &str) {
+        let mut m = self.counted.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(c) = m.get_mut(&(client.to_string(), job.to_string())) {
+            c.delivered = true;
         }
     }
 
@@ -710,7 +724,8 @@ impl AudioMeter {
     }
 
     /// The job ended as done with `secs` of audio: counts it now if its
-    /// engine never said how long the audio is.
+    /// engine never said how long the audio is. A job that delivered a
+    /// result has no free repeats left.
     pub(crate) fn done(&self, secs: f64, now_ms: u64) {
         let mut charged = self.charged();
         if charged.is_none() {
@@ -720,6 +735,9 @@ impl AudioMeter {
                 self.note(now_ms);
                 *charged = Some(Charged { ms, repeat: false });
             }
+        }
+        if let Some((job, _)) = &self.repeat {
+            self.usage.note_delivered(&self.client, job);
         }
     }
 
@@ -1052,6 +1070,26 @@ mod tests {
         assert_eq!(u.used_ms("c", NOON), 200_000);
         // the memory ends after its keep time
         assert!(!u.free_repeat("c", "j3", [3; 32], NOON + REPEAT_KEEP_MS));
+    }
+
+    #[test]
+    fn a_job_that_delivered_has_no_free_repeats() {
+        let u = Arc::new(AudioUsage::in_memory());
+        let meter = || AudioMeter::new(u.clone(), "c", 1000).with_cloud().with_repeat("j", [1; 32]);
+        // no result yet: the repeat is free
+        let m = meter();
+        m.charge(40.0, NOON).unwrap();
+        let again = meter();
+        again.charge(40.0, NOON).unwrap();
+        assert_eq!(u.used_ms("c", NOON), 40_000, "free while nothing was delivered");
+        // the job ends as done: the next run counts
+        again.done(40.0, NOON);
+        let after = meter();
+        after.charge(40.0, NOON).unwrap();
+        assert_eq!(u.used_ms("c", NOON), 80_000, "counted after a result");
+        // and the allowance is checked for it
+        let tight = AudioMeter::new(u.clone(), "c", 100).with_cloud().with_repeat("j", [1; 32]);
+        assert!(tight.charge(40.0, NOON).is_err());
     }
 
     #[test]
