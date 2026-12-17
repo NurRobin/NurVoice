@@ -186,7 +186,9 @@ struct Rekorder: View {
                     .mask { Rectangle().padding(.horizontal, -T.Raum.x2) }
                     StadienLeiste(mikro: stadium(stadien.microphone), handy: stadium(stadien.phone),
                                   wolke: stadium(stadien.cloud), pc: stadium(stadien.pc),
-                                  wolkeTipp: { model.openSettings(.geraete) }, pcTipp: { model.openSettings(.geraete) })
+                                  wolkeTipp: model.einweisung == nil ? { model.openSettings(.geraete) } : nil,
+                                  pcTipp: model.einweisung == nil ? { model.openSettings(.geraete) } : nil,
+                                  tippHinweis: String(localized: "opens processing settings"))
                 }
             }
             .frame(minHeight: Self.displayHoehe, maxHeight: typeSize.isAccessibilitySize ? nil : Self.displayHoehe)

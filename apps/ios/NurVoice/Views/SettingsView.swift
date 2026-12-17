@@ -55,7 +55,8 @@ struct SettingsView: View {
     private func wert(_ seite: Seite) -> some View {
         switch seite {
         case .geraete:
-            if model.cloudIstWeg || (model.cloud.enabled && !model.nodes.contains(where: \.active)) {
+            if model.cloudIstWeg || (model.cloudOffered && model.cloud.enabled && model.cloudLine.kind != .unavailable
+                && !model.nodes.contains(where: \.active)) {
                 RailWert(String(localized: "cloud"))
             } else {
                 RailWert(model.nodes.first(where: \.active)?.name ?? model.nodes.first?.name ?? String(localized: "no pc"))

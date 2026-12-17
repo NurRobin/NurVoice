@@ -230,9 +230,7 @@ enum SampleData: String {
         if self == .zuordnungBlatt {
             var offen = Self.gaming
             offen.claimsOwn = nil
-            var gesagt = Self.node
-            gesagt.own = nil
-            return [gesagt, offen].map { var n = $0; n.own = nil; return n }
+            return [Self.node, offen].map { var n = $0; n.own = nil; return n }
         }
         return mitErgebnis ? [Self.node, Self.laptop, Self.nas] : [Self.node, Self.nas]
     }

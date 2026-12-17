@@ -933,6 +933,32 @@ final class AppModel {
         reloadAll()
     }
 
+    /// The answers of the start sheet: every answer is written first, in one
+    /// go without waiting (a PC answered in the settings meanwhile keeps that
+    /// answer), then the connecting and syncing happens once.
+    func setOwnerships(_ answers: OwnershipAnswers) async {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core else { return }
+        let writes = answers.writes(stillUnasked: Set(unaskedNodes.map(\.id)))
+        var own = false, foreign = false
+        for w in writes {
+            do { try core.setNodeOwn(device: w.device, own: w.own) } catch {
+                toast = userMessage(error)
+                continue
+            }
+            if w.own { own = true } else { foreign = true }
+        }
+        guard own || foreign else { return }
+        reloadAll()
+        if foreign { route = nil }
+        await connect()
+        await pump()
+        if own { await syncNow(quiet: true) }
+        reloadAll()
+    }
+
     /// The switch of a machine that is not the user's own.
     func setNodeEnabled(_ device: String, _ enabled: Bool) async {
         #if DEBUG

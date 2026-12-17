@@ -13,7 +13,6 @@ struct ZuordnungsBlatt: View {
     /// `model.unaskedNodes`, and the rows must not vanish under the user.
     @State private var geraete: [DeviceInfo] = []
     @State private var antworten = OwnershipAnswers([])
-    @State private var busy = false
 
     var body: some View {
         ScrollView {
@@ -24,14 +23,15 @@ struct ZuordnungsBlatt: View {
                             .nvStil(.textTitel)
                             .foregroundStyle(T.ink)
                             .lineLimit(2)
-                        ZuordnungsWahl(titel: String(localized: "whose machine?"), auswahl: Binding(
+                            .accessibilityAddTraits(.isHeader)
+                        ZuordnungsWahl(titel: String(localized: "whose machine?"), geraet: device.name, auswahl: Binding(
                             get: { antworten[device.id] },
                             set: { antworten[device.id] = $0 }
                         ))
                     }
                 }
                 Taste(String(localized: "continue"), art: .primary, breit: true, hoehe: 47) { speichern() }
-                    .disabled(!antworten.complete || busy)
+                    .disabled(!antworten.complete)
             }
             .padding(.horizontal, T.Raum.rand)
             .padding(.top, 24)
@@ -56,14 +56,11 @@ struct ZuordnungsBlatt: View {
     }
 
     private func speichern() {
-        busy = true
-        let fragen = geraete.filter { antworten[$0.id] != .unasked }.map { ($0.id, antworten[$0.id]) }
-        // close at once: connecting and syncing to the answered nodes goes on
-        // in the model, the sheet has nothing more to show
+        let antworten = antworten
+        // close at once: the answers are written in one go, connecting and
+        // syncing to the answered nodes goes on in the model
         schliessen()
-        Task {
-            for (id, antwort) in fragen { await model.setOwnership(id, antwort) }
-        }
+        Task { await model.setOwnerships(antworten) }
     }
 }
 

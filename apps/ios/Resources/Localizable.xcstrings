@@ -4127,6 +4127,16 @@
         }
       }
     },
+    "opens processing settings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "öffnet die einstellungen zur verarbeitung"
+          }
+        }
+      }
+    },
     "processing" : {
       "localizations" : {
         "de" : {

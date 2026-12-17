@@ -7,6 +7,7 @@ import SwiftUI
 /// by the start sheet, so both look alike.
 struct ZuordnungsWahl: View {
     let titel: String
+    var geraet: String? = nil
     @Binding var auswahl: Ownership
 
     var body: some View {
@@ -14,9 +15,8 @@ struct ZuordnungsWahl: View {
             wahl(.mine, String(localized: "my pc"))
             wahl(.foreign, String(localized: "someone else’s machine"))
         }
-        .haptik(.auswahl, trigger: auswahl)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(titel)
+        .accessibilityLabel(geraet.map { "\($0), \(titel)" } ?? titel)
     }
 
     private func wahl(_ wert: Ownership, _ text: String) -> some View {

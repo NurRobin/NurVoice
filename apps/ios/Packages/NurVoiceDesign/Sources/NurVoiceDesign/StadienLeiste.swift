@@ -16,10 +16,12 @@ public struct StadienLeiste: View {
     let pc: Stadium
     let wolkeTipp: (() -> Void)?
     let pcTipp: (() -> Void)?
+    let tippHinweis: String?
 
     /// `wolkeTipp` / `pcTipp`: a tap on that stage opens where it is set up.
     public init(mikro: Stadium, handy: Stadium, wolke: Stadium, pc: Stadium,
-                wolkeTipp: (() -> Void)? = nil, pcTipp: (() -> Void)? = nil) {
+                wolkeTipp: (() -> Void)? = nil, pcTipp: (() -> Void)? = nil, tippHinweis: String? = nil) {
+        self.tippHinweis = tippHinweis
         self.wolkeTipp = wolkeTipp
         self.pcTipp = pcTipp
         self.mikro = mikro
@@ -45,9 +47,11 @@ public struct StadienLeiste: View {
         let symbol = StadiumSymbol(art: art, label: label, zustand: zustand, farbe: farbe)
         if let tipp {
             Button(action: tipp) {
-                symbol.frame(minWidth: T.treffer, minHeight: T.treffer).contentShape(Rectangle())
+                // the hit area grows past the symbol, the layout does not
+                symbol.contentShape(Rectangle().inset(by: -max(0, (T.treffer - T.Stadien.feld) / 2)))
             }
             .buttonStyle(.plain)
+            .accessibilityHint(tippHinweis ?? "")
             .frame(maxWidth: .infinity)
         } else {
             symbol.frame(maxWidth: .infinity)
