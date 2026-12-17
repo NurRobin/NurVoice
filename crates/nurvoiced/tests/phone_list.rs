@@ -73,7 +73,9 @@ async fn a_phone_paired_by_code_syncs_the_list_introduces_a_device_and_removes_o
 
     // another device of the user, known to the node
     let (g, gk) = garage(3, DeviceRole::Full);
-    book.announce_self(NewDevice { ticket: String::new(), ..g.clone() }, &gk, 1).unwrap();
+    // (the node scanned it, and it signed its own entry: only then do others take it)
+    book.announce(NewDevice { ticket: String::new(), ..g.clone() }, 1).unwrap();
+    book.announce_self(NewDevice { ticket: String::new(), ..g.clone() }, &gk, 2).unwrap();
 
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused, r.unreachable), (1, 0, 0), "{r:?}");

@@ -2989,7 +2989,7 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_goes_to_a_peer_only_when_the_share_mode_lets_it_leave_and_never_for_a_hotkey_dictation() {
+    fn the_audio_goes_to_a_peer_only_when_the_share_mode_lets_it_leave_and_a_dictation_only_unless_switched_off() {
         use crate::config::ShareMode;
         use nurvoice_base::ipc::ShareMark;
         let model = "placement-by-share-test";
@@ -3028,14 +3028,20 @@ mod tests {
         let (plain, local) = (memo(None), memo(Some(ShareMark::Local)));
         assert!(asked(&mut worker, plain, false), "blacklist, no mark: it may leave");
         assert!(!asked(&mut worker, local, false), "marked local");
-        assert!(!asked(&mut worker, plain, true), "a hotkey dictation stays here");
+        assert!(asked(&mut worker, plain, true), "a hotkey dictation may go as well");
+        assert!(!asked(&mut worker, local, true), "but not one marked local");
+        worker.cfg.node.place_dictation = Some(false);
+        assert!(!asked(&mut worker, plain, true), "node.place_dictation = false keeps dictations here");
+        assert!(asked(&mut worker, plain, false), "and does not touch the other jobs");
+        worker.cfg.node.place_dictation = None;
         assert!(asked(&mut worker, 9999, false), "no row: the default of the mode");
         archive.set_share_mode(ShareMode::Whitelist);
         let (plain, shared) = (memo(None), memo(Some(ShareMark::Shared)));
         assert!(!asked(&mut worker, plain, false), "whitelist, no mark");
         assert!(!asked(&mut worker, 9999, false), "whitelist: a dictation without a row stays");
         assert!(asked(&mut worker, shared, false), "marked shared");
-        assert!(!asked(&mut worker, shared, true), "a hotkey dictation never goes");
+        assert!(asked(&mut worker, shared, true), "a dictation marked shared goes too");
+        assert!(!asked(&mut worker, plain, true), "and one without the mark does not, under the whitelist");
         crate::place::install(None, None);
     }
 
