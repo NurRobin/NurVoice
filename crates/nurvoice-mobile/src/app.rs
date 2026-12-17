@@ -708,10 +708,20 @@ impl NurVoiceCore {
             params![t.device.to_string(), pairing::stored_form(t), now as i64],
         )
         .map_err(storage)?;
-        store::kv_set(db, KV_ACTIVE, Some(&t.device.to_string())).map_err(storage)?;
+        // a node that only computes has no archive to sync with: it does not
+        // take the place of one that has
+        let keeps = !t.roles.contains(nurvoice_proto::api::Roles::COLLECTION)
+            && Self::stored_ticket_in(&r)?
+                .is_some_and(|(a, _)| a.roles.contains(nurvoice_proto::api::Roles::COLLECTION));
+        let db = conn(&r);
+        if !keeps {
+            store::kv_set(db, KV_ACTIVE, Some(&t.device.to_string())).map_err(storage)?;
+        }
         drop(r);
-        self.forget_route();
-        Ok(pairing::view(t, now, true))
+        if !keeps {
+            self.forget_route();
+        }
+        Ok(pairing::view(t, now, !keeps))
     }
 
     /// The home network addresses of the active node that worked before in
@@ -779,8 +789,11 @@ impl NurVoiceCore {
 
     /// Whether `device` is the node the app syncs with.
     pub(crate) fn is_active(&self, device: DeviceId) -> bool {
-        store::kv_get(conn(&self.lock()), KV_ACTIVE).ok().flatten().as_deref()
-            == Some(&device.to_string())
+        self.is_active_in(&self.lock(), device)
+    }
+
+    pub(crate) fn is_active_in(&self, r: &Replica<SqliteStore>, device: DeviceId) -> bool {
+        store::kv_get(conn(r), KV_ACTIVE).ok().flatten().as_deref() == Some(&device.to_string())
     }
 
     /// Finds the way to the node `ticket` names. The way is kept as that
@@ -823,6 +836,8 @@ impl NurVoiceCore {
                     target,
                     info: net::route_info(&sel, now_ms()),
                 };
+                // it answered: no earlier failure counts against it
+                crate::place::with_stats(&self.lock(), |s| s.nodes.entry(key.clone()).or_default().ok_ms = now_ms());
                 if !active {
                     self.others
                         .lock()
@@ -952,6 +967,8 @@ impl NurVoiceCore {
     async fn sync_inner(&self) -> Result<SyncReport, MobileError> {
         let link = self.current_link().await?;
         let mut device = self.lock().device();
+        // a node that only computes has no archive: nothing to sync with
+        let archive = link.info.roles.contains(&Role::Collection) || link.info.roles.contains(&Role::Router);
         let mut report = SyncReport {
             rounds: 0,
             sent_ops: 0,
@@ -965,6 +982,9 @@ impl NurVoiceCore {
             clock_skewed: 0,
             unconfirmed_stubs: 0,
         };
+        if !archive {
+            return Ok(report);
+        }
         let mut changed: BTreeSet<Uid> = BTreeSet::new();
         let mut want: Vec<BlobHash> = Vec::new();
         let mut snapshots = Vec::new();
@@ -1397,16 +1417,35 @@ impl NurVoiceCore {
         db.execute("DELETE FROM m_nodes WHERE device = ?1", [&device])
             .map_err(storage)?;
         if store::kv_get(db, KV_ACTIVE).map_err(storage)?.as_deref() == Some(&device) {
-            let next: Option<String> = db
-                .query_row(
-                    "SELECT device FROM m_nodes ORDER BY paired_ms DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(storage)?;
+            let rest: Vec<(String, String)> = {
+                let mut st = db
+                    .prepare("SELECT device, ticket FROM m_nodes ORDER BY paired_ms DESC")
+                    .map_err(storage)?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(storage)?
+                    .collect::<Result<_, _>>()
+                    .map_err(storage)?
+            };
+            // the newest node that has an archive, else the newest
+            let next = rest
+                .iter()
+                .find(|(_, t)| {
+                    pairing::parse_stored(t)
+                        .is_ok_and(|t| t.roles.contains(nurvoice_proto::api::Roles::COLLECTION))
+                })
+                .or(rest.first())
+                .map(|(d, _)| d.clone());
             store::kv_set(db, KV_ACTIVE, next.as_deref()).map_err(storage)?;
         }
+        // jobs not sent yet that were placed there are placed again
+        db.execute(
+            "UPDATE m_queue SET node = NULL WHERE node = ?1 AND stage = 'recorded'",
+            [&device],
+        )
+        .map_err(storage)?;
+        crate::place::with_stats(&r, |s| {
+            s.nodes.remove(&device);
+        });
         drop(r);
         self.forget_route();
         Ok(())

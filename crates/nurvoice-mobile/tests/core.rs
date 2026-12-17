@@ -2441,10 +2441,12 @@ mod cloud {
         assert!(core.next_transfers(wifi(), vec![], 4).unwrap().is_empty());
     }
 
-    /// A paired node keeps its jobs (P1): the cloud is asked when no node
-    /// is there, and never in front of one.
+    /// The fastest place takes the job, own node or cloud (KN-5951): a node
+    /// nothing is known about counts slow, the cloud counts 50 times
+    /// real time, so with the cloud on it takes the job; with it off the
+    /// node keeps it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_paired_node_keeps_its_jobs() {
+    async fn the_cloud_takes_a_job_only_when_it_is_on_and_faster() {
         let dir = tempfile::tempdir().unwrap();
         let inbox = tempfile::tempdir().unwrap();
         let cloud_node = KeyPair::generate();
@@ -2477,10 +2479,21 @@ mod cloud {
         let _ = queued(&core, inbox.path());
         let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
         assert_eq!(plan.len(), 1);
+        let cloud_box = nurvoice_proto::connect::bridge_mailbox(&cloud_node.public());
+        assert!(plan[0].url.contains(&cloud_box), "{}", plan[0].url);
+        assert!(header(&plan[0], "authorization").is_some());
+        assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("cloud"));
+
+        // switched off, the cloud is never a candidate: the next job goes to the node
+        core.set_cloud_enabled(false).unwrap();
+        let inbox2 = tempfile::tempdir().unwrap();
+        let second = queued(&core, inbox2.path());
+        let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
+        let mine = plan.iter().find(|p| p.item_id == Some(second.id)).unwrap();
         let own_box = nurvoice_proto::connect::bridge_mailbox(&own.public());
-        assert!(plan[0].url.contains(&own_box), "{}", plan[0].url);
-        assert!(header(&plan[0], "authorization").is_none());
-        let item = &core.queue(false).unwrap()[0];
+        assert!(mine.url.contains(&own_box), "{}", mine.url);
+        assert!(header(mine, "authorization").is_none());
+        let item = core.queue(false).unwrap().into_iter().find(|i| i.id == second.id).unwrap();
         assert_eq!(item.origin.as_deref(), Some("desk"));
     }
 

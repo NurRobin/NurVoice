@@ -122,6 +122,11 @@ impl Timing {
         }
     }
 
+    /// When the upload's first bytes moved (phone clock), if they did.
+    pub(crate) fn started_ms(&self) -> Option<u64> {
+        self.start.map(|s| s.at_ms)
+    }
+
     pub(crate) fn planned(event: Station) -> Self {
         Self {
             route: event.transfer.map(|t| t.route),
