@@ -1947,7 +1947,7 @@ impl NurVoiceCore {
                         // object; else wait again
                         let at_the_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN)
                             && awaiting_result(it.stage)
-                            && !it.retry_at_ms.is_some_and(|t| t > now_ms());
+                            && it.retry_at_ms.is_none_or(|t| t <= now_ms());
                         match (at_the_cloud, self.config().connect_url) {
                             (true, Some(u)) => out.follow_up.push(self.bridge_wait(&r, &u, &it)?),
                             _ => out.follow_up.extend(self.follow_poll(&r, &it, None)?),

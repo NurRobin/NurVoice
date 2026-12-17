@@ -128,7 +128,7 @@ pub struct CloudTag {
     pub bucket: BucketId,
     pub class: GrantClass,
     /// The bucket's name in the usage ledger ([`quota_key`]).
-    pub quota: String,
+    pub quota: std::sync::Arc<str>,
 }
 
 /// The key under which the global free budget is counted in the ledger. It
@@ -285,7 +285,7 @@ impl Cloud {
                 no_urgent: true,
             },
             cloud: Some(CloudTag {
-                quota: quota_key(&self.cfg.quota_secret, &g.bucket_id()),
+                quota: quota_key(&self.cfg.quota_secret, &g.bucket_id()).into(),
                 bucket: g.bucket_id(),
                 class: g.class,
             }),

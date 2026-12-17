@@ -182,7 +182,7 @@ impl ClientInfo {
     /// counted under: its bucket for a cloud client, else its id.
     pub fn quota_key(&self) -> String {
         match &self.cloud {
-            Some(c) => c.quota.clone(),
+            Some(c) => c.quota.to_string(),
             None => self.id.clone(),
         }
     }
