@@ -343,7 +343,7 @@ impl NurVoiceCore {
         Ok(())
     }
 
-    fn staging(&self, name: &str) -> PathBuf {
+    pub(crate) fn staging(&self, name: &str) -> PathBuf {
         self.dirs.staging.join(name)
     }
 

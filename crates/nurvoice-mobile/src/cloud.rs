@@ -188,7 +188,7 @@ impl NurVoiceCore {
             .and_then(|s| serde_json::from_str(&s).ok())
     }
 
-    fn cloud_enabled_in(r: &Replica<SqliteStore>) -> bool {
+    pub(crate) fn cloud_enabled_in(r: &Replica<SqliteStore>) -> bool {
         store::kv_get(conn(r), KV_ENABLED).ok().flatten().as_deref() == Some("1")
     }
 

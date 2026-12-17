@@ -1,0 +1,420 @@
+//! The phone's copy of the device list: which devices belong together.
+//!
+//! The list is replicated like data ([`nurvoice_proto::devices`]); the
+//! phone keeps its copy in `m_kv`, brings it level with every paired node
+//! over `POST /v1/devices` and writes to it with its own device key (the
+//! phone's iroh key): its own entry, signed, and the tombstone of a device
+//! the user removes. After a scan it introduces the new device to the
+//! others ([`nurvoice_net::introduce::connect_new`]).
+//!
+//! The phone's token at a node is an app token, bound to no device. A node
+//! with a list lets only bound tokens use it, and binds a token only to an
+//! entry that was on its list before, on a [`BindProof`] by that entry's
+//! key. So each exchange carries the proof; it takes effect as soon as an
+//! own device has listed the phone with its key. Until then the node
+//! answers 403 and the phone's list stays what it read elsewhere.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use hyper::Method;
+use nurvoice_net::introduce::{Hop, connect_new};
+use nurvoice_proto::devices::{BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, NewDevice};
+use nurvoice_proto::endpoints::DEVICES;
+use nurvoice_proto::grant::SigningKey;
+use nurvoice_proto::sync::DeviceId;
+use nurvoice_sync::{Replica, SqliteStore, now_ms};
+
+use crate::MobileError;
+use crate::app::{NurVoiceCore, conn, invalid, runtime, storage};
+use crate::place::{self, DeviceRoleKind, PlaceKind};
+use crate::store;
+
+const KV_LIST: &str = "device_list";
+const KV_NAME: &str = "device_name";
+const DEFAULT_NAME: &str = "iphone";
+
+/// The phone's copy of the list.
+pub(crate) fn list_in(r: &Replica<SqliteStore>) -> DeviceList {
+    let records: Vec<DeviceRecord> = store::kv_get(conn(r), KV_LIST)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    DeviceList::from_records(records)
+}
+
+fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
+    let all: Vec<&DeviceRecord> = list.records().collect();
+    let json = serde_json::to_string(&all).map_err(storage)?;
+    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)
+}
+
+/// The role of a live device on the phone's list.
+pub(crate) fn role_in(r: &Replica<SqliteStore>, id: DeviceId) -> Option<DeviceRole> {
+    list_in(r).role_of(&id)
+}
+
+/// A device of the list as the app shows it.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DeviceInfo {
+    /// The device id.
+    pub id: String,
+    pub name: String,
+    pub role: DeviceRoleKind,
+    /// The phone holds a token for it (it can send jobs there).
+    pub paired: bool,
+    /// The node the app syncs with.
+    pub active: bool,
+    /// On the list (as opposed to paired only).
+    pub listed: bool,
+    /// Can take a job now.
+    pub reachable: bool,
+    /// No measurement behind the numbers yet.
+    pub measuring: bool,
+    /// Audio seconds per compute second.
+    pub rate: Option<f64>,
+    /// Seconds until a minute of audio is transcribed there.
+    pub minute_s: Option<f64>,
+}
+
+/// What [`NurVoiceCore::sync_devices`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct DevicesReport {
+    /// Nodes whose list was brought level.
+    pub reached: u32,
+    /// Nodes that turned the phone away: its token is bound to no device
+    /// of their list (yet), or the node takes no part.
+    pub refused: u32,
+    /// Nodes without a device list.
+    pub no_list: u32,
+    /// Nodes that did not answer.
+    pub unreachable: u32,
+}
+
+/// What [`NurVoiceCore::introduce_new`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct IntroduceReport {
+    /// Names of the devices the new one is linked with now.
+    pub linked: Vec<String>,
+    /// Names of the devices it could not be linked with.
+    pub failed: Vec<String>,
+}
+
+/// What [`NurVoiceCore::remove_device`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct RemoveReport {
+    /// The device was on the list, so a signed tombstone was written.
+    pub listed: bool,
+    /// Nodes that took the tombstone in.
+    pub told: u32,
+}
+
+enum Contact {
+    Reached,
+    Refused,
+    NoList,
+    Unreachable,
+}
+
+/// Reaches a device of the list through the phone's own token there.
+struct PhoneHop<'a>(&'a NurVoiceCore);
+
+impl Hop for PhoneHop<'_> {
+    fn post(
+        &self,
+        device: DeviceId,
+        path: &'static str,
+        body: Vec<u8>,
+    ) -> impl Future<Output = Result<(u16, Vec<u8>), String>> + Send {
+        async move {
+            let link = self.0.link_to(&device.to_string()).await.map_err(|e| e.to_string())?;
+            let me = self.0.lock().device();
+            let a = link
+                .json(Method::POST, path, me, Some(body))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((a.status.as_u16(), a.body.to_vec()))
+        }
+    }
+}
+
+impl NurVoiceCore {
+    fn device_name_in(r: &Replica<SqliteStore>) -> String {
+        store::kv_get(conn(r), KV_NAME)
+            .ok()
+            .flatten()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_NAME.into())
+    }
+
+    /// This phone's id and key as the list knows it, with its own entry on
+    /// `list` (signed; written only when it is missing or the name changed).
+    fn me_in(
+        &self,
+        r: &Replica<SqliteStore>,
+        list: &mut DeviceList,
+    ) -> Result<(DeviceId, SigningKey), MobileError> {
+        let me = r.device();
+        let key = self.device_signing_key()?;
+        let name = Self::device_name_in(r);
+        let current = list.live(&me).map(|rec| (rec.body.name.clone(), rec.body.role));
+        if current.as_ref() != Some(&(name.clone(), DeviceRole::Full)) {
+            let d = NewDevice {
+                id: me,
+                key: key.verifying_key().to_bytes(),
+                name,
+                role: DeviceRole::Full,
+                ticket: String::new(),
+            };
+            list.announce_self(d, &key, now_ms()).map_err(|e| invalid(format!("device list: {e:?}")))?;
+        }
+        Ok((me, key))
+    }
+
+    /// One exchange with a node: the phone's list and the proof that binds
+    /// its token; the node's answer joins the phone's list. Once the node
+    /// let the phone in for the first time, a second exchange hands over
+    /// what the first could not (a node that binds a token takes nothing
+    /// else from that message).
+    async fn exchange_node(&self, node: &str) -> Contact {
+        let Ok(node_id) = DeviceId::parse(node) else {
+            return Contact::Unreachable;
+        };
+        let was_bound = place::stats_in(&self.lock()).nodes.get(node).is_some_and(|s| s.bound);
+        let mut rounds = if was_bound { 1 } else { 2 };
+        while rounds > 0 {
+            rounds -= 1;
+            let (me, body) = {
+                let r = self.lock();
+                let mut list = list_in(&r);
+                let Ok((me, key)) = self.me_in(&r, &mut list) else {
+                    return Contact::Unreachable;
+                };
+                if save_list(&r, &list).is_err() {
+                    return Contact::Unreachable;
+                }
+                let mut msg = list.message(me);
+                msg.bind = Some(BindProof::sign(&key, me, node_id));
+                match serde_json::to_vec(&msg) {
+                    Ok(b) => (me, b),
+                    Err(_) => return Contact::Unreachable,
+                }
+            };
+            let link = match self.link_to(node).await {
+                Ok(l) => l,
+                Err(_) => return Contact::Unreachable,
+            };
+            let a = match link.json(Method::POST, DEVICES, me, Some(body)).await {
+                Ok(a) => a,
+                Err(_) => {
+                    self.drop_link(node);
+                    return Contact::Unreachable;
+                }
+            };
+            match a.status.as_u16() {
+                200 => {}
+                404 => {
+                    place::with_stats(&self.lock(), |s| s.nodes.entry(node.into()).or_default().no_list = true);
+                    return Contact::NoList;
+                }
+                403 => {
+                    place::with_stats(&self.lock(), |s| s.nodes.entry(node.into()).or_default().bound = false);
+                    return Contact::Refused;
+                }
+                _ => return Contact::Unreachable,
+            }
+            let Ok(answer) = a.json::<DevicesMessage>() else {
+                return Contact::Unreachable;
+            };
+            let r = self.lock();
+            // only a node's own answer joins the list
+            if answer.device == node_id {
+                let mut list = list_in(&r);
+                list.merge(answer.records);
+                let _ = save_list(&r, &list);
+            }
+            place::with_stats(&r, |s| {
+                let st = s.nodes.entry(node.into()).or_default();
+                st.bound = true;
+                st.no_list = false;
+            });
+        }
+        Contact::Reached
+    }
+
+    /// Brings the list level with the nodes in `nodes`, in parallel.
+    async fn exchange_nodes(self: &Arc<Self>, nodes: Vec<String>) -> DevicesReport {
+        let mut set = tokio::task::JoinSet::new();
+        for node in nodes {
+            let this = self.clone();
+            set.spawn(async move { this.exchange_node(&node).await });
+        }
+        let mut report = DevicesReport::default();
+        while let Some(c) = set.join_next().await {
+            match c {
+                Ok(Contact::Reached) => report.reached += 1,
+                Ok(Contact::Refused) => report.refused += 1,
+                Ok(Contact::NoList) => report.no_list += 1,
+                _ => report.unreachable += 1,
+            }
+        }
+        report
+    }
+
+    fn paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
+        let db = conn(r);
+        let Ok(mut st) = db.prepare("SELECT device FROM m_nodes ORDER BY paired_ms") else {
+            return Vec::new();
+        };
+        st.query_map([], |row| row.get(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[uniffi::export]
+impl NurVoiceCore {
+    /// The name this phone has on the list; `iphone` until the app sets one.
+    pub fn device_name(&self) -> String {
+        Self::device_name_in(&self.lock())
+    }
+
+    /// Sets the name this phone has on the list. It is written to the list
+    /// with the next exchange.
+    pub fn set_device_name(&self, name: String) -> Result<(), MobileError> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 100 {
+            return Err(invalid("a device name has 1 to 100 characters"));
+        }
+        store::kv_set(conn(&self.lock()), KV_NAME, Some(name)).map_err(storage)
+    }
+
+    /// The devices of the user: every live device on the list (this phone
+    /// not) and every paired node, with name, role and the measured number
+    /// for it. Reads what is kept; no network.
+    pub fn devices(&self) -> Result<Vec<DeviceInfo>, MobileError> {
+        let places = self.placement()?;
+        let r = self.lock();
+        let list = list_in(&r);
+        let me = r.device();
+        let active = store::kv_get(conn(&r), "active_node").map_err(storage)?;
+        let mut out: Vec<DeviceInfo> = Vec::new();
+        for n in Self::paired_devices(&r) {
+            let Some((t, _)) = Self::stored_ticket_for(&r, &n)? else { continue };
+            let id = DeviceId::parse(&n).ok();
+            let rec = id.and_then(|i| list.live(&i));
+            let p = places.iter().find(|p| p.id == n && p.kind == PlaceKind::Own);
+            let compute = p.is_some();
+            out.push(DeviceInfo {
+                active: active.as_deref() == Some(n.as_str()),
+                paired: true,
+                listed: rec.is_some(),
+                name: rec.map_or(t.name.clone(), |x| x.body.name.clone()),
+                role: p.map(|p| p.role).unwrap_or_else(|| {
+                    rec.map_or(DeviceRoleKind::Full, |x| x.body.role.into())
+                }),
+                reachable: p.is_some_and(|p| p.reachable),
+                measuring: !compute || p.is_some_and(|p| p.measuring),
+                rate: p.and_then(|p| p.rate),
+                minute_s: p.and_then(|p| p.minute_s),
+                id: n,
+            });
+        }
+        for rec in list.live_records().filter(|rec| rec.id != me) {
+            let id = rec.id.to_string();
+            if out.iter().any(|d| d.id == id) {
+                continue;
+            }
+            out.push(DeviceInfo {
+                id,
+                name: rec.body.name.clone(),
+                role: rec.body.role.into(),
+                paired: false,
+                active: false,
+                listed: true,
+                reachable: false,
+                measuring: true,
+                rate: None,
+                minute_s: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Brings the phone's device list level with every paired node (each
+    /// exchange also carries the proof that binds the phone's token to
+    /// its device, which a node takes once an own device has listed the
+    /// phone). Call it with every sync.
+    pub async fn sync_devices(self: Arc<Self>) -> Result<DevicesReport, MobileError> {
+        let this = self.clone();
+        runtime()
+            .spawn(async move {
+                let nodes = Self::paired_devices(&this.lock());
+                this.exchange_nodes(nodes).await
+            })
+            .await
+            .map_err(|e| MobileError::Network { message: e.to_string() })
+    }
+
+    /// After a scan: links the new device `device` with every other device
+    /// of the list that is listed with a ticket and has the full role (each
+    /// of them issues a one-time code, the new one redeems it). Never
+    /// fails for a device that cannot be reached; those are in `failed`.
+    pub async fn introduce_new(self: Arc<Self>, device: String) -> Result<IntroduceReport, MobileError> {
+        let new = DeviceId::parse(&device).map_err(|_| invalid(format!("not a device id: {device}")))?;
+        let this = self.clone();
+        runtime()
+            .spawn(async move {
+                let nodes = Self::paired_devices(&this.lock());
+                this.exchange_nodes(nodes).await;
+                let (list, me) = {
+                    let r = this.lock();
+                    (list_in(&r), r.device())
+                };
+                let name_of = |id: DeviceId| {
+                    list.get(&id).map_or_else(|| id.to_string(), |rec| rec.body.name.clone())
+                };
+                let report = connect_new(&PhoneHop(&this), &list, new, me).await;
+                IntroduceReport {
+                    linked: report.linked.iter().map(|(a, _)| name_of(*a)).collect(),
+                    failed: report.failed.iter().map(|(a, _, _)| name_of(*a)).collect(),
+                }
+            })
+            .await
+            .map_err(|e| MobileError::Network { message: e.to_string() })
+    }
+
+    /// Removes a device of the user: a tombstone signed with the phone's
+    /// key goes to every other node, which end the device's pairing; the
+    /// phone forgets its token for the device too. Removing is final until
+    /// a new scan at the device itself.
+    pub async fn remove_device(self: Arc<Self>, device: String) -> Result<RemoveReport, MobileError> {
+        let id = DeviceId::parse(&device).map_err(|_| invalid(format!("not a device id: {device}")))?;
+        let this = self.clone();
+        runtime()
+            .spawn(async move {
+                let listed = {
+                    let r = this.lock();
+                    if r.device() == id {
+                        return Err(invalid("this phone is not removed from its own list"));
+                    }
+                    let mut list = list_in(&r);
+                    let (me, key) = this.me_in(&r, &mut list)?;
+                    let listed = list.get(&id).is_some();
+                    if listed {
+                        list.remove(id, &key, me, now_ms()).map_err(|e| invalid(format!("device list: {e:?}")))?;
+                    }
+                    save_list(&r, &list)?;
+                    listed
+                };
+                let others: Vec<String> =
+                    Self::paired_devices(&this.lock()).into_iter().filter(|n| *n != device).collect();
+                let told = if listed { this.exchange_nodes(others).await.reached } else { 0 };
+                this.unpair(device)?;
+                Ok(RemoveReport { listed, told })
+            })
+            .await
+            .map_err(|e| MobileError::Network { message: e.to_string() })?
+    }
+}

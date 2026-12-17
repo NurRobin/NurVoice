@@ -1,0 +1,754 @@
+//! Where the phone sends a job: the fastest instance first.
+//!
+//! The phone submits, so it decides, per job, with the shared rating in
+//! [`nurvoice_proto::placement`]: every paired own node and, when the switch
+//! is on and a grant is valid, the cloud. What it needs:
+//!
+//! - the speed of each node: its `/health` (`speeds`), asked only when a
+//!   job is waiting to be placed ([`NurVoiceCore::place_jobs`]), never in
+//!   idle time;
+//! - the way to each node: latency and upload rate per route kind,
+//!   measured here (a timed `/health`, the uploads that ran), smoothed and
+//!   kept in `m_kv`;
+//! - the cloud's speed: learned from its last job, starting from an
+//!   assumption. The cloud is never asked and never a candidate while its
+//!   switch is off.
+//!
+//! The choice itself ([`NurVoiceCore::place_item`]) reads only what is
+//! kept, so the sync planning of transfers needs no network. A job placed
+//! on a node that then fails goes to the next candidate with the same job
+//! id, except when it went through the bridge: that result object is
+//! written once, so the new try gets a new id (PAIN-113).
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use hyper::Method;
+use nurvoice_proto::api::{Health, Roles};
+use nurvoice_proto::endpoints::HEALTH;
+use nurvoice_proto::placement::{
+    self, BYTES_PER_AUDIO_S, Candidate, CandidateKind, ModelClass, NodeSpeed, UNKNOWN_AUDIO_S,
+};
+use nurvoice_proto::sync::DeviceId;
+use nurvoice_sync::{Replica, SqliteStore, now_ms};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::app::{NurVoiceCore, conn, runtime};
+use crate::cloud::CLOUD_ORIGIN;
+use crate::store;
+use crate::types::{LanService, PathKind, QueueItem};
+use crate::MobileError;
+
+/// The `m_queue.node` value of a job placed on the cloud.
+pub const CLOUD_NODE: &str = "cloud";
+
+const KV_STATS: &str = "place_stats";
+/// What the cloud is taken to do until its first job: audio seconds per
+/// compute second, and seconds to get there and back.
+pub const CLOUD_RATE: f64 = 50.0;
+pub const CLOUD_PATH_S: f64 = 4.0;
+const CLOUD_MODEL: &str = "whisper-large-v3-turbo";
+/// A node's `/health` this young is not asked again.
+const HEALTH_FRESH_MS: u64 = 30_000;
+/// A node that failed is left out this long, unless a probe reaches it.
+const DOWN_MS: u64 = 60_000;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const ALPHA: f64 = 0.3;
+/// Uploads below this size say little about the rate.
+const MIN_RATE_BYTES: u64 = 128 * 1024;
+/// A way that takes longer than this for a result is not a measurement.
+const MAX_PATH_S: f64 = 120.0;
+
+/// The way to a node or the cloud as measured here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Path {
+    /// Seconds one request takes there and back.
+    pub latency_s: f64,
+    /// Upload bytes per second; 0 until an upload was measured.
+    pub up_bps: f64,
+    pub samples: u32,
+    pub at_ms: u64,
+}
+
+fn smooth(old: f64, new: f64, first: bool) -> f64 {
+    if first { new } else { old + ALPHA * (new - old) }
+}
+
+impl Path {
+    pub(crate) fn note_latency(&mut self, secs: f64, now: u64) {
+        if secs.is_finite() && secs >= 0.0 {
+            self.latency_s = smooth(self.latency_s, secs, self.samples == 0);
+            self.samples += 1;
+            self.at_ms = now;
+        }
+    }
+
+    /// An upload of `bytes` that took `secs` on the wire.
+    pub(crate) fn note_upload(&mut self, bytes: u64, secs: f64, now: u64) {
+        if bytes < MIN_RATE_BYTES || !(secs.is_finite() && secs > 0.05) {
+            return;
+        }
+        let bps = bytes as f64 / secs;
+        self.up_bps = smooth(self.up_bps, bps, self.up_bps == 0.0);
+        self.at_ms = now;
+    }
+
+    /// Seconds to get `bytes` there; `default_bps` stands in for an upload
+    /// rate not measured yet (0: no size term).
+    pub(crate) fn seconds(&self, bytes: u64, default_bps: f64) -> f64 {
+        let bps = if self.up_bps > 0.0 { self.up_bps } else { default_bps };
+        let size = if bps > 0.0 { bytes as f64 / bps } else { 0.0 };
+        self.latency_s.max(0.0) + size
+    }
+}
+
+/// Upload bytes per second assumed for a way of this kind until measured.
+fn default_bps(kind: &str) -> f64 {
+    match kind {
+        "lan" => 10_000_000.0,
+        "url" => 2_000_000.0,
+        _ => 1_000_000.0,
+    }
+}
+
+/// The key of a route kind in [`NodeStat::paths`].
+pub(crate) fn kind_key(k: PathKind) -> &'static str {
+    match k {
+        PathKind::HomeNetwork => "lan",
+        PathKind::Url => "url",
+        PathKind::Iroh => "iroh",
+    }
+}
+
+/// What is known about one paired node.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct NodeStat {
+    pub speeds: Vec<NodeSpeed>,
+    /// When `/health` was read.
+    pub health_ms: u64,
+    /// Last time the node answered, and last time it failed.
+    pub ok_ms: u64,
+    pub down_ms: u64,
+    pub paths: BTreeMap<String, Path>,
+    pub last_kind: Option<String>,
+    /// The node's token is bound to this phone's device on its list.
+    pub bound: bool,
+    /// The node has no device list (a headless server, an older version).
+    pub no_list: bool,
+}
+
+impl NodeStat {
+    fn reachable(&self, now: u64) -> bool {
+        !(self.down_ms > self.ok_ms && now.saturating_sub(self.down_ms) < DOWN_MS)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CloudStat {
+    pub speed: NodeSpeed,
+    pub path: Path,
+    pub down_ms: u64,
+}
+
+impl Default for CloudStat {
+    fn default() -> Self {
+        let mut speed = NodeSpeed::new(CLOUD_MODEL);
+        speed.rate = CLOUD_RATE;
+        speed.loaded = true;
+        let path = Path { latency_s: CLOUD_PATH_S, ..Path::default() };
+        Self { speed, path, down_ms: 0 }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Stats {
+    pub nodes: BTreeMap<String, NodeStat>,
+    #[serde(default)]
+    pub cloud: CloudStat,
+}
+
+pub(crate) fn stats_in(r: &Replica<SqliteStore>) -> Stats {
+    store::kv_get(conn(r), KV_STATS)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_stats(r: &Replica<SqliteStore>, s: &Stats) {
+    if let Ok(json) = serde_json::to_string(s)
+        && let Err(e) = store::kv_set(conn(r), KV_STATS, Some(&json))
+    {
+        log::warn!("placement: numbers not kept: {e}");
+    }
+}
+
+/// Reads, changes and keeps the numbers.
+pub(crate) fn with_stats<T>(r: &Replica<SqliteStore>, f: impl FnOnce(&mut Stats) -> T) -> T {
+    let mut s = stats_in(r);
+    let out = f(&mut s);
+    save_stats(r, &s);
+    out
+}
+
+/// What a place is for the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum PlaceKind {
+    /// A paired node of the user.
+    Own,
+    /// The cloud.
+    Cloud,
+}
+
+/// What a device does in the group of the user's devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceRoleKind {
+    /// Archive and sync.
+    Full,
+    /// Computes jobs only: no archive, no sync.
+    ComputeOnly,
+}
+
+impl From<nurvoice_proto::devices::DeviceRole> for DeviceRoleKind {
+    fn from(r: nurvoice_proto::devices::DeviceRole) -> Self {
+        match r {
+            nurvoice_proto::devices::DeviceRole::Full => Self::Full,
+            nurvoice_proto::devices::DeviceRole::ComputeOnly => Self::ComputeOnly,
+        }
+    }
+}
+
+/// One place a job may go, with the number the app shows.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PlaceCandidate {
+    /// The node's device id, or `"cloud"`.
+    pub id: String,
+    pub name: String,
+    pub kind: PlaceKind,
+    pub role: DeviceRoleKind,
+    /// Can take a job now.
+    pub reachable: bool,
+    /// No measurement behind the numbers yet.
+    pub measuring: bool,
+    /// Audio seconds per compute second of its best model.
+    pub rate: Option<f64>,
+    /// Seconds until a minute of audio is transcribed there, all in
+    /// (wait, load, compute, way).
+    pub minute_s: Option<f64>,
+}
+
+/// Audio seconds assumed for a job whose length is unknown.
+fn audio_seconds(duration_ms: Option<i64>, bytes: u64) -> f64 {
+    match duration_ms.filter(|d| *d > 0) {
+        Some(d) => d as f64 / 1000.0,
+        None if bytes > 0 => bytes as f64 / BYTES_PER_AUDIO_S,
+        None => UNKNOWN_AUDIO_S,
+    }
+}
+
+/// A paired node as placement sees it.
+pub(crate) struct NodeRow {
+    pub device: String,
+    pub name: String,
+    pub roles: Roles,
+    pub bridge: bool,
+}
+
+impl NurVoiceCore {
+    /// The paired nodes that can compute (or route to one).
+    pub(crate) fn compute_nodes_in(r: &Replica<SqliteStore>) -> Vec<NodeRow> {
+        let db = conn(r);
+        let Ok(mut st) = db.prepare("SELECT device, ticket FROM m_nodes ORDER BY paired_ms") else {
+            return Vec::new();
+        };
+        let rows: Vec<(String, String)> = st
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        rows.into_iter()
+            .filter_map(|(device, ticket)| {
+                let t = crate::pairing::parse_stored(&ticket).ok()?;
+                (t.roles.contains(Roles::COMPUTE) || t.roles.contains(Roles::ROUTER)).then(|| NodeRow {
+                    device,
+                    name: t.name.clone(),
+                    roles: t.roles,
+                    bridge: t.bridge_key.is_some(),
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a job for `node` can be sent at all: it has a way (a kept
+    /// link) or the bridge reaches it.
+    fn node_usable(&self, r: &Replica<SqliteStore>, n: &NodeRow) -> bool {
+        let cfg = self.config();
+        let bridge = n.bridge && cfg.bridge_enabled && cfg.connect_url.is_some();
+        bridge || self.link_of_in(r, &n.device).is_some()
+    }
+
+    /// The candidates for a job of `bytes`, from what is kept; no network.
+    /// `cloud` says whether the cloud may take it (switch on, grant valid).
+    pub(crate) fn candidates_in(
+        &self,
+        r: &Replica<SqliteStore>,
+        bytes: u64,
+        cloud: bool,
+        now: u64,
+    ) -> Vec<Candidate> {
+        let stats = stats_in(r);
+        let mut out = Vec::new();
+        for n in Self::compute_nodes_in(r) {
+            let stat = stats.nodes.get(&n.device).cloned().unwrap_or_default();
+            let link = self.link_of_in(r, &n.device);
+            let kind = link
+                .as_ref()
+                .map(|l| kind_key(l.info.path).to_string())
+                .or(stat.last_kind.clone())
+                .unwrap_or_else(|| "url".into());
+            let path_s = stat
+                .paths
+                .get(&kind)
+                .map_or(0.5, |p| p.seconds(bytes, default_bps(&kind)));
+            let speeds = if stat.speeds.is_empty() {
+                vec![NodeSpeed::assumed("", true)]
+            } else {
+                stat.speeds.clone()
+            };
+            out.push(Candidate {
+                id: n.device.clone(),
+                kind: CandidateKind::Own,
+                reachable: stat.reachable(now) && self.node_usable(r, &n),
+                path_s,
+                speeds,
+            });
+        }
+        if cloud {
+            out.push(Candidate {
+                id: CLOUD_NODE.into(),
+                kind: CandidateKind::Cloud,
+                reachable: stats.cloud.down_ms == 0
+                    || now.saturating_sub(stats.cloud.down_ms) >= DOWN_MS,
+                path_s: stats.cloud.path.seconds(bytes, 0.0),
+                speeds: vec![stats.cloud.speed.clone()],
+            });
+        }
+        out
+    }
+
+    /// Whether the cloud may take a job now: on, and a valid grant.
+    pub(crate) fn cloud_usable(&self, r: &Replica<SqliteStore>) -> bool {
+        self.cloud_status(r, (now_ms() / 1000) as i64)
+            .map(|(_, route)| route.is_some())
+            .unwrap_or(false)
+    }
+
+    /// The node an item was placed on: a device id or `"cloud"`.
+    pub(crate) fn item_node(r: &Replica<SqliteStore>, id: i64) -> Option<String> {
+        conn(r)
+            .query_row("SELECT node FROM m_queue WHERE id = ?1", [id], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+    }
+
+    pub(crate) fn set_item_node(r: &Replica<SqliteStore>, id: i64, node: Option<&str>) {
+        if let Err(e) = conn(r).execute("UPDATE m_queue SET node = ?2 WHERE id = ?1", params![id, node]) {
+            log::warn!("placement: item {id}: {e}");
+        }
+    }
+
+    /// Whether an item runs at the cloud: placed there, or from before
+    /// placement existed and marked so.
+    pub(crate) fn item_at_cloud(r: &Replica<SqliteStore>, it: &QueueItem) -> bool {
+        match Self::item_node(r, it.id) {
+            Some(n) => n == CLOUD_NODE,
+            None => it.origin.as_deref() == Some(CLOUD_ORIGIN),
+        }
+    }
+
+    /// The audio seconds of an item: its recording's length, else its size.
+    fn item_audio_s(r: &Replica<SqliteStore>, it: &QueueItem) -> f64 {
+        let ms: Option<i64> = conn(r)
+            .query_row("SELECT duration_ms FROM m_recordings WHERE uid = ?1", [&it.recording], |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        audio_seconds(ms, it.size)
+    }
+
+    /// The best place for an item from what is kept: its id and the
+    /// expected seconds until it is done.
+    pub(crate) fn choose_cached(&self, r: &Replica<SqliteStore>, it: &QueueItem) -> Option<(String, f64)> {
+        let cloud = self.cloud_usable(r);
+        let cands = self.candidates_in(r, it.size, cloud, now_ms());
+        placement::choose(&cands, Self::item_audio_s(r, it), None, cloud)
+            .map(|(id, t)| (id.to_string(), t))
+    }
+
+    /// Places an item that has no place yet: the earliest expected finish
+    /// among the own nodes and the cloud (when on). `false`: nothing can
+    /// take it now; it stays unplaced and is asked again.
+    pub(crate) fn place_item(&self, r: &Replica<SqliteStore>, it: &mut QueueItem) -> bool {
+        if Self::item_node(r, it.id).is_some() {
+            return true;
+        }
+        let Some((id, finish)) = self.choose_cached(r, it) else {
+            return false;
+        };
+        Self::set_item_node(r, it.id, Some(&id));
+        it.origin = Some(self.place_name(r, &id));
+        log::debug!("placement: item {} goes to {id}, done in {finish:.1} s", it.id);
+        true
+    }
+
+    /// The name shown for a place: the node's, or the cloud's.
+    pub(crate) fn place_name(&self, r: &Replica<SqliteStore>, id: &str) -> String {
+        if id == CLOUD_NODE {
+            return CLOUD_ORIGIN.into();
+        }
+        Self::stored_ticket_for(r, id)
+            .ok()
+            .flatten()
+            .map(|(t, _)| t.name)
+            .unwrap_or_default()
+    }
+
+    /// A job could not be sent to `node` (no answer, or a server error): it
+    /// is left out for a while and the item is free for the next candidate.
+    /// With the same job id, except after a try over the bridge.
+    pub(crate) fn note_node_down(&self, r: &Replica<SqliteStore>, it: &mut QueueItem) {
+        let Some(node) = Self::item_node(r, it.id).or_else(|| {
+            (it.origin.as_deref() == Some(CLOUD_ORIGIN)).then(|| CLOUD_NODE.to_string())
+        }) else {
+            return;
+        };
+        let now = now_ms();
+        with_stats(r, |s| {
+            if node == CLOUD_NODE {
+                s.cloud.down_ms = now;
+            } else {
+                s.nodes.entry(node.clone()).or_default().down_ms = now;
+            }
+        });
+        Self::set_item_node(r, it.id, None);
+        if it.via == Some(crate::types::Via::Bridge) || node == CLOUD_NODE {
+            // the node may hold or have run the first try: its result object
+            // is written once, so the next try is a new job
+            self.remove_staging(&format!("{}.nvb", it.job));
+            it.job = nurvoice_proto::api::JobId::new().to_string();
+            if let Err(e) = conn(r).execute("UPDATE m_queue SET job = ?2 WHERE id = ?1", params![it.id, it.job]) {
+                log::warn!("placement: item {}: {e}", it.id);
+            }
+        }
+        it.origin = None;
+    }
+
+    /// Folds a finished cloud job into what is known of the cloud: its
+    /// speed from the job's own run, its way from the total time on the
+    /// phone minus the time at the node.
+    pub(crate) fn learn_cloud(
+        r: &Replica<SqliteStore>,
+        job: &nurvoice_proto::api::Job,
+        upload_started_ms: Option<u64>,
+        bytes: u64,
+    ) {
+        let (Some(done), Some(result)) = (&job.finished_ms, &job.result) else {
+            return;
+        };
+        let now = now_ms();
+        with_stats(r, |s| {
+            if let Some(started) = job.started_ms {
+                let compute = done.saturating_sub(started) as f64 / 1000.0;
+                placement::update(&mut s.cloud.speed, result.duration, compute, now);
+            }
+            s.cloud.down_ms = 0;
+            if let Some(from) = upload_started_ms {
+                let total = now.saturating_sub(from) as f64 / 1000.0;
+                let at_node = done.saturating_sub(job.created_ms) as f64 / 1000.0;
+                let way = total - at_node;
+                if way.is_finite() && (0.0..MAX_PATH_S).contains(&way) {
+                    let p = &mut s.cloud.path;
+                    if bytes <= MIN_RATE_BYTES * 4 {
+                        // the first measurement replaces the assumption
+                        let first = p.samples == 0;
+                        p.latency_s = smooth(p.latency_s, way, first);
+                        p.samples += 1;
+                        p.at_ms = now;
+                    } else {
+                        p.note_upload(bytes, (way - p.latency_s).max(0.1), now);
+                    }
+                }
+            }
+        });
+    }
+
+    /// An upload to `device` over `kind` finished: its rate counts.
+    pub(crate) fn learn_upload(r: &Replica<SqliteStore>, device: &str, kind: PathKind, bytes: u64, secs: f64) {
+        let now = now_ms();
+        with_stats(r, |s| {
+            s.nodes
+                .entry(device.to_string())
+                .or_default()
+                .paths
+                .entry(kind_key(kind).to_string())
+                .or_default()
+                .note_upload(bytes, secs, now);
+        });
+    }
+
+    /// Asks one node how it stands: finds the way, reads its `/health`
+    /// timed. The answer's numbers and the round trip are kept; a node
+    /// that does not answer is marked.
+    pub(crate) async fn probe_node(&self, device: String, lan: Vec<LanService>) {
+        let ticket = {
+            let r = self.lock();
+            self.ticket_for_in(&r, &device).ok().flatten()
+        };
+        let Some(ticket) = ticket else {
+            return;
+        };
+        let me = self.lock().device();
+        let reached = async {
+            let link = self.select_route_to(ticket, lan).await?;
+            let t0 = Instant::now();
+            let a = link.json(Method::GET, HEALTH, me, None).await?;
+            let rtt = t0.elapsed().as_secs_f64();
+            if !a.ok() {
+                return Err(a.error());
+            }
+            Ok::<_, MobileError>((link, a.json::<Health>()?, rtt))
+        };
+        let result = match tokio::time::timeout(PROBE_TIMEOUT, reached).await {
+            Ok(r) => r,
+            Err(_) => Err(MobileError::Network { message: "no answer in time".into() }),
+        };
+        let now = now_ms();
+        let r = self.lock();
+        match result {
+            Ok((link, health, rtt)) => {
+                let kind = kind_key(link.info.path).to_string();
+                with_stats(&r, |s| {
+                    let st = s.nodes.entry(device).or_default();
+                    st.speeds = health.speeds;
+                    if st.speeds.is_empty() {
+                        let model = health.model.as_ref().map(|m| m.name.clone()).unwrap_or_default();
+                        st.speeds = vec![NodeSpeed::assumed(model, true)];
+                    }
+                    st.health_ms = now;
+                    st.ok_ms = now;
+                    st.paths.entry(kind.clone()).or_default().note_latency(rtt, now);
+                    st.last_kind = Some(kind);
+                });
+            }
+            Err(e) => {
+                log::debug!("placement: {device} does not answer: {e}");
+                with_stats(&r, |s| s.nodes.entry(device).or_default().down_ms = now);
+            }
+        }
+    }
+
+    /// Reads the numbers of every paired node whose own are old, in
+    /// parallel. Only called with a job waiting.
+    async fn probe_nodes(self: &std::sync::Arc<Self>, lan: Vec<LanService>) {
+        let now = now_ms();
+        let todo: Vec<String> = {
+            let r = self.lock();
+            let stats = stats_in(&r);
+            Self::compute_nodes_in(&r)
+                .into_iter()
+                .filter(|n| {
+                    let st = stats.nodes.get(&n.device);
+                    let fresh = st.is_some_and(|s| now.saturating_sub(s.health_ms) < HEALTH_FRESH_MS);
+                    // numbers read a moment ago are not read again for the
+                    // next job of the same burst
+                    !(fresh && self.link_of_in(&r, &n.device).is_some())
+                })
+                .map(|n| n.device)
+                .collect()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for device in todo {
+            let this = self.clone();
+            let lan = lan.clone();
+            set.spawn(async move { this.probe_node(device, lan).await });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// Items that wait for a place.
+    fn unplaced(r: &Replica<SqliteStore>) -> Vec<i64> {
+        let db = conn(r);
+        let Ok(mut st) = db.prepare(
+            "SELECT id FROM m_queue WHERE stage = 'recorded' AND node IS NULL ORDER BY id",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |row| row.get(0))
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[uniffi::export]
+impl NurVoiceCore {
+    /// Reads the speed and the way of the paired nodes, when a job waits
+    /// for a place (never otherwise), and places the waiting jobs. Returns
+    /// how many were placed. Call it before `next_transfers`; the cloud is
+    /// not asked.
+    pub async fn place_jobs(self: std::sync::Arc<Self>, lan: Vec<LanService>) -> Result<u32, MobileError> {
+        let this = self.clone();
+        runtime()
+            .spawn(async move {
+                if Self::unplaced(&this.lock()).is_empty() {
+                    return Ok(0);
+                }
+                this.probe_nodes(lan).await;
+                let r = this.lock();
+                let mut placed = 0;
+                for id in Self::unplaced(&r) {
+                    let Ok(mut it) = Self::item_in(&r, id) else { continue };
+                    if this.place_item(&r, &mut it) {
+                        placed += 1;
+                    }
+                }
+                Ok(placed)
+            })
+            .await
+            .map_err(|e| MobileError::Network { message: e.to_string() })?
+    }
+
+    /// The places a job may go now with the number measured for each:
+    /// every paired node that can compute and, when its switch is on, the
+    /// cloud. Reads what is kept; no network.
+    pub fn placement(&self) -> Result<Vec<PlaceCandidate>, MobileError> {
+        let r = self.lock();
+        let now = now_ms();
+        let cloud_on = Self::cloud_enabled_in(&r);
+        let cands = self.candidates_in(&r, 0, self.cloud_usable(&r), now);
+        let minute = |c: &Candidate| c.best(60.0, None);
+        let mut out = Vec::new();
+        for n in Self::compute_nodes_in(&r) {
+            let Some(c) = cands.iter().find(|c| c.id == n.device) else { continue };
+            out.push(self.line(c, &n.name, PlaceKind::Own, role_of(&r, &n), now, minute(c)));
+        }
+        if cloud_on {
+            let stats = stats_in(&r);
+            let mut c = Candidate {
+                id: CLOUD_NODE.into(),
+                kind: CandidateKind::Cloud,
+                reachable: cands.iter().any(|c| c.id == CLOUD_NODE),
+                path_s: stats.cloud.path.seconds(0, 0.0),
+                speeds: vec![stats.cloud.speed.clone()],
+            };
+            if !c.reachable {
+                // shown with its number even while it cannot take a job
+                c.reachable = false;
+            }
+            out.push(self.line(&c, CLOUD_ORIGIN, PlaceKind::Cloud, DeviceRoleKind::Full, now, c.best_ignoring_reach(60.0)));
+        }
+        Ok(out)
+    }
+}
+
+fn role_of(r: &Replica<SqliteStore>, n: &NodeRow) -> DeviceRoleKind {
+    DeviceId::parse(&n.device)
+        .ok()
+        .and_then(|d| crate::devices::role_in(r, d))
+        .map(Into::into)
+        .unwrap_or(if n.roles.contains(Roles::COLLECTION) {
+            DeviceRoleKind::Full
+        } else {
+            DeviceRoleKind::ComputeOnly
+        })
+}
+
+impl NurVoiceCore {
+    fn line(
+        &self,
+        c: &Candidate,
+        name: &str,
+        kind: PlaceKind,
+        role: DeviceRoleKind,
+        _now: u64,
+        minute: Option<(ModelClass, f64)>,
+    ) -> PlaceCandidate {
+        let best = c
+            .speeds
+            .iter()
+            .filter(|s| s.rate > 0.0)
+            .max_by(|a, b| a.model_class.cmp(&b.model_class).then(a.rate.total_cmp(&b.rate)));
+        let measured = best.is_some_and(|s| s.samples > 0);
+        PlaceCandidate {
+            id: c.id.clone(),
+            name: name.to_string(),
+            kind,
+            role,
+            reachable: c.reachable,
+            measuring: !measured,
+            rate: best.map(|s| s.rate).filter(|_| measured),
+            minute_s: minute.map(|m| m.1).filter(|_| measured),
+        }
+    }
+}
+
+trait BestIgnoringReach {
+    fn best_ignoring_reach(&self, audio_s: f64) -> Option<(ModelClass, f64)>;
+}
+
+impl BestIgnoringReach for Candidate {
+    fn best_ignoring_reach(&self, audio_s: f64) -> Option<(ModelClass, f64)> {
+        Candidate { reachable: true, ..self.clone() }.best(audio_s, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_latency_plus_the_upload_and_learns_smoothed() {
+        let mut p = Path::default();
+        p.note_latency(0.2, 1);
+        p.note_latency(0.4, 2);
+        assert!((p.latency_s - 0.26).abs() < 1e-9, "{}", p.latency_s);
+        // no measured rate: the assumption stands in
+        assert!((p.seconds(2_000_000, 1_000_000.0) - 2.26).abs() < 1e-9);
+        p.note_upload(4_000_000, 2.0, 3);
+        assert_eq!(p.up_bps, 2_000_000.0);
+        p.note_upload(4_000_000, 1.0, 4);
+        assert!((p.up_bps - 2_600_000.0).abs() < 1.0);
+        // too small or instant uploads are not measurements
+        p.note_upload(1000, 1.0, 5);
+        p.note_upload(4_000_000, 0.0, 5);
+        assert!((p.up_bps - 2_600_000.0).abs() < 1.0);
+        // no assumption, no measurement: latency only
+        assert!((Path { latency_s: 4.0, ..Path::default() }.seconds(60_000_000, 0.0) - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn audio_length_falls_back_to_the_size_then_to_a_minute() {
+        assert_eq!(audio_seconds(Some(30_000), 1), 30.0);
+        assert_eq!(audio_seconds(Some(0), 160_000), 10.0);
+        assert_eq!(audio_seconds(None, 0), UNKNOWN_AUDIO_S);
+    }
+
+    #[test]
+    fn a_node_that_failed_is_left_out_until_it_answers_or_the_wait_is_over() {
+        let mut st = NodeStat { down_ms: 1_000, ..NodeStat::default() };
+        assert!(!st.reachable(1_000 + DOWN_MS - 1));
+        assert!(st.reachable(1_000 + DOWN_MS));
+        st.ok_ms = 2_000;
+        assert!(st.reachable(2_001), "it answered after it failed");
+    }
+
+    #[test]
+    fn the_cloud_starts_from_the_assumption() {
+        let c = CloudStat::default();
+        assert_eq!(c.speed.rate, CLOUD_RATE);
+        assert_eq!(c.path.latency_s, CLOUD_PATH_S);
+        assert_eq!(c.speed.samples, 0);
+        assert_eq!(c.speed.model_class, ModelClass::WhisperLarge);
+    }
+}
