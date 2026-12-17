@@ -190,7 +190,7 @@ impl Inner {
     }
 
     fn local_candidate(&self, job: &PlaceJob<'_>) -> Candidate {
-        let mut s = self.speeds.get(job.model).unwrap_or_else(|| NodeSpeed::assumed(job.model, job.loaded));
+        let mut s = self.speeds.get(job.model).map_or_else(|| NodeSpeed::assumed(job.model, job.loaded), |s| s.from_report());
         s.loaded = job.loaded;
         Candidate { id: "local".into(), kind: CandidateKind::Own, reachable: true, path_s: 0.0, speeds: vec![s] }
     }
@@ -201,7 +201,7 @@ impl Inner {
             return Candidate { id, kind: CandidateKind::Own, reachable: false, path_s: 0.0, speeds: Vec::new() };
         };
         let speeds = if !h.speeds.is_empty() {
-            h.speeds.clone()
+            h.speeds.iter().map(NodeSpeed::from_report).collect()
         } else {
             // a node that reports no speeds: a slow guess, so measured ones go first
             h.model.iter().map(|m| NodeSpeed::assumed(&m.name, m.loaded)).collect()

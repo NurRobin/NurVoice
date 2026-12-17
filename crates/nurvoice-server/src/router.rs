@@ -633,13 +633,7 @@ impl Router {
         let mut speeds: Vec<NodeSpeed> = h
             .speeds
             .iter()
-            .map(|s| {
-                if s.rate.is_finite() && s.rate > 0.0 {
-                    s.clone()
-                } else {
-                    NodeSpeed { queued_audio_s: s.queued_audio_s, ..NodeSpeed::assumed(&s.model, s.loaded) }
-                }
-            })
+            .map(NodeSpeed::from_report)
             .collect();
         if speeds.is_empty() {
             // an older node: its waiting jobs have no length, count them as this one

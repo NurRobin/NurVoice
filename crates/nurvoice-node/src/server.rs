@@ -520,6 +520,14 @@ impl Node {
         self.shared.queue.set_dictation_active(active);
     }
 
+    /// The engine has its model in memory (a load that no job of this node
+    /// caused, such as the daemon's own dictation or a download that was
+    /// loaded): the speed benchmark runs now when the node has no rate for
+    /// that model yet and the queue is empty, instead of after the next job.
+    pub fn model_ready(&self) {
+        self.shared.queue.model_ready();
+    }
+
     /// The full health report (what an authorized caller gets).
     pub fn health(&self) -> Health {
         self.shared.health()

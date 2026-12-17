@@ -88,6 +88,11 @@ impl ModelClass {
     }
 }
 
+/// The largest rate (audio seconds per compute second) taken from a node's
+/// report; a faster claim is capped, so no node can outbid every other by
+/// sending a huge number.
+pub const MAX_RATE: f64 = 500.0;
+
 /// What a node reports about one of its models (`/health`, `speeds`).
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct NodeSpeed {
@@ -133,6 +138,35 @@ impl NodeSpeed {
 
     fn usable(&self) -> bool {
         self.rate.is_finite() && self.rate > 0.0
+    }
+
+    /// A speed as a node reported it, fit to rate it by. What the node says
+    /// of the class of its model is ignored: it is derived from the name
+    /// here, so a node cannot claim a better class. The rate is capped at
+    /// [`MAX_RATE`] and numbers that are not finite and positive count as
+    /// zero. A rate of zero (the node has not measured this model yet, no job
+    /// and no benchmark) counts as the assumed slow guess, [`NodeSpeed::assumed`],
+    /// so such a node is still a candidate; its `samples` stay 0 and so it
+    /// shows as not measured.
+    pub fn from_report(&self) -> NodeSpeed {
+        let pos = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let rate = pos(self.rate).min(MAX_RATE);
+        let live = NodeSpeed {
+            model: self.model.clone(),
+            model_class: ModelClass::of(&self.model),
+            rate,
+            fixed_s: pos(self.fixed_s),
+            cold_load_s: pos(self.cold_load_s),
+            loaded: self.loaded,
+            queued_audio_s: pos(self.queued_audio_s),
+            samples: self.samples,
+            measured_at: self.measured_at,
+        };
+        if rate > 0.0 {
+            live
+        } else {
+            NodeSpeed { samples: 0, measured_at: 0, ..NodeSpeed { rate: NodeSpeed::assumed("", false).rate, ..live } }
+        }
     }
 
     /// Seconds until a job of `audio_s` is done on this model, without the
@@ -374,6 +408,27 @@ mod tests {
             cand("own", CandidateKind::Own, 0.0, vec![speed("whisper-turbo", 10.0)]),
         ];
         assert_eq!(pick(&c, 60.0, true), "own");
+    }
+
+    #[test]
+    fn a_report_is_fit_to_rate_by_what_the_node_says_of_itself_only_as_far_as_it_may() {
+        // the class comes from the model name, whatever the node claims
+        let lie = NodeSpeed { model_class: ModelClass::WhisperLarge, ..speed("parakeet-v3-int8", 90.0) };
+        assert_eq!(lie.from_report().model_class, ModelClass::of("parakeet-v3-int8"));
+        assert_ne!(lie.from_report().model_class, ModelClass::WhisperLarge);
+        // an absurd rate is capped, nonsense is zero
+        assert_eq!(speed("whisper-turbo", 1e9).from_report().rate, MAX_RATE);
+        let nan = NodeSpeed { queued_audio_s: f64::NAN, fixed_s: -3.0, ..speed("whisper-turbo", 10.0) };
+        let fit = nan.from_report();
+        assert_eq!((fit.queued_audio_s, fit.fixed_s), (0.0, 0.0));
+        // a node that has measured nothing yet counts as the slow guess and is still a candidate
+        let unmeasured = NodeSpeed { loaded: true, ..NodeSpeed::new("whisper-turbo") };
+        let fit = unmeasured.from_report();
+        assert_eq!((fit.rate, fit.samples, fit.measured_at), (3.0, 0, 0));
+        let c = cand("n", CandidateKind::Own, 0.0, vec![fit]);
+        assert!(choose(&[c], 30.0, None, false).is_some());
+        // a measured one is left as it is
+        assert_eq!(speed("whisper-turbo", 20.0).from_report().rate, 20.0);
     }
 
     #[test]

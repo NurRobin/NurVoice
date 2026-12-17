@@ -155,3 +155,33 @@ async fn the_benchmark_is_off_unless_asked_for() {
     assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
     assert!(book.get("whisper-turbo-q8").is_none_or(|s| s.rate == 0.0));
 }
+
+/// The model gets loaded by something that is not a job of this node (the
+/// daemon's own dictation, a download that was loaded): the benchmark runs
+/// then, once, with no job and no timer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_benchmark_runs_when_the_model_is_loaded_not_only_after_a_job() {
+    let engine = Arc::new(Timed::default());
+    let book = Arc::new(SpeedBook::in_memory());
+    let n = node(engine.clone(), book.clone(), true);
+    // nothing was told: nothing runs, however long it waits
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.calls.load(Ordering::SeqCst), 0);
+    assert!(book.get("whisper-turbo-q8").is_none());
+
+    n.model_ready();
+    for _ in 0..200 {
+        if book.get("whisper-turbo-q8").is_some_and(|s| s.rate > 0.0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let s = book.get("whisper-turbo-q8").expect("the benchmark ran");
+    assert!(s.rate > 10.0, "{s:?}");
+    assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+
+    // measured: a further load changes nothing
+    n.model_ready();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+}

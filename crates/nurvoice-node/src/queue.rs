@@ -891,9 +891,18 @@ impl Queue {
         self.bench_if_due();
     }
 
+    /// The model is in memory now (it was loaded, or downloaded and loaded),
+    /// whether a job of this queue did it or not: the benchmark is due when
+    /// the node has no rate for it and nothing runs. One call per such event,
+    /// no timer.
+    pub(crate) fn model_ready(self: &Arc<Self>) {
+        self.bench_if_due();
+    }
+
     /// Once the model of a node without a measured rate is warm and the
     /// queue is idle, rates it on the built-in clip. At most once per model
-    /// and process; never on a timer, only after a job ended.
+    /// and process; never on a timer: after a job ended, or when the model
+    /// was loaded ([`Self::model_ready`]).
     fn bench_if_due(self: &Arc<Self>) {
         if !self.bench {
             return;

@@ -53,6 +53,8 @@ pub enum Ev {
     /// A new version with these parameters, by another model if given.
     Retranscribe(i64, AsrParams, Option<ChildSpec>),
     JobDone { id: i64, short: bool, result: Result<String, String> },
+    /// The speech model was loaded into memory (by whatever asked for it).
+    ModelLoaded,
     /// A locally imported memo has both audio and a transcript.
     FileKept { id: i64, forced: bool },
     /// The transcript of dictation `id`, whose text went out before it was
@@ -606,6 +608,7 @@ impl Worker {
                     st.asr_model = Some(spec.model_name());
                     st.asr_caps = p.caps();
                     st.asr_error = None;
+                    let _ = self.events.send(Ev::ModelLoaded);
                 }
                 Err(e) => st.asr_error = Some(format!("{e:#}")),
             }
@@ -1798,6 +1801,12 @@ impl Service {
                 self.forced.remove(&id);
                 // counts as a running queued job so the scheduler does not start a second one
                 self.queued_running.get_or_insert(id);
+            }
+            Ev::ModelLoaded => {
+                // the node rates its speed once the model is warm, not only after a job it ran
+                if let Some(n) = &self.node {
+                    n.model_ready();
+                }
             }
             Ev::FileKept { id, forced } => {
                 self.vault_refresh(id);

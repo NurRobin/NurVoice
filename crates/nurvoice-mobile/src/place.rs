@@ -556,7 +556,9 @@ impl NurVoiceCore {
                 let kind = kind_key(link.info.path).to_string();
                 with_stats(&r, |s| {
                     let st = s.nodes.entry(device).or_default();
-                    st.speeds = health.speeds;
+                    // what the node says of itself, fit to rate by (class from the
+                    // model name, rate capped, unmeasured as the assumed guess)
+                    st.speeds = health.speeds.iter().map(NodeSpeed::from_report).collect();
                     if st.speeds.is_empty() {
                         let model = health.model.as_ref().map(|m| m.name.clone()).unwrap_or_default();
                         st.speeds = vec![NodeSpeed::assumed(model, true)];

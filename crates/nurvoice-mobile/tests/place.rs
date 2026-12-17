@@ -30,6 +30,32 @@ impl Transcriber for Quiet {
     }
 }
 
+/// Quiet, but with its model in memory: its `/health` lists the model with no
+/// rate, as a node does that has not run a job or its benchmark yet.
+struct Warm;
+
+impl Transcriber for Warm {
+    fn transcribe<'a>(
+        &'a self,
+        job: &'a TranscribeJob,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+        Quiet.transcribe(job, cancel)
+    }
+
+    fn status(&self) -> nurvoice_node::BackendStatus {
+        nurvoice_node::BackendStatus {
+            model: Some(nurvoice_proto::api::ModelStatus {
+                name: "whisper-turbo-q8".into(),
+                loaded: true,
+                backend: None,
+                speakers: false,
+            }),
+            vram: None,
+        }
+    }
+}
+
 struct Peer {
     id: DeviceId,
     port: u16,
@@ -37,7 +63,8 @@ struct Peer {
     task: tokio::task::JoinHandle<()>,
 }
 
-/// A node that reports `rate` audio seconds per compute second.
+/// A node that reports `rate` audio seconds per compute second (0: it has
+/// measured nothing yet).
 async fn peer(name: &'static str, seed: u8, roles: Roles, rate: f64) -> Peer {
     peer_for(name, seed, roles, rate, ClientInfo::own("phone")).await
 }
@@ -46,11 +73,13 @@ async fn peer(name: &'static str, seed: u8, roles: Roles, rate: f64) -> Peer {
 async fn peer_for(name: &'static str, seed: u8, roles: Roles, rate: f64, client: ClientInfo) -> Peer {
     let id = DeviceId::from_bytes([seed; 16]);
     let speeds = Arc::new(SpeedBook::in_memory());
-    speeds.record_benchmark("whisper-turbo-q8", 30.0, 30.0 / rate, nurvoice_sync::now_ms());
+    if rate > 0.0 {
+        speeds.record_benchmark("whisper-turbo-q8", 30.0, 30.0 / rate, nurvoice_sync::now_ms());
+    }
     let replica = Replica::open_with_device(MemoryStore::new(), id).unwrap();
     let node = Node::builder(NodeConfig::new(id, name, roles))
         .tokens(Arc::new(StaticTokens::new().with(TOKEN, client)))
-        .transcriber(Arc::new(Quiet))
+        .transcriber(Arc::new(Warm))
         .sync(Arc::new(ReplicaSync::new(replica)))
         .blobs(Arc::new(MemoryBlobs::new()))
         .speeds(speeds)
@@ -180,6 +209,33 @@ async fn someone_elses_node_is_no_place_while_the_cloud_is_off() {
     assert_eq!(lines.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["mine"]);
     theirs.task.abort();
     mine.task.abort();
+}
+
+/// A node that has not measured its model yet (no job, no benchmark) reports
+/// it with no rate; it still takes a job, rated as the slow guess, and shows as
+/// not measured. A node that claims a silly rate is rated by the cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_has_measured_nothing_is_still_a_place_and_a_huge_claim_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let fresh = peer("fresh", 7, BOTH, 0.0).await;
+    core.clone().pair(ticket(&fresh, BOTH), vec![]).await.unwrap();
+    take(&core, inbox.path(), "first");
+    assert_eq!(core.clone().place_jobs(vec![]).await.unwrap(), 1, "an unmeasured node is a candidate");
+    assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("fresh"));
+    let line = core.placement().unwrap().remove(0);
+    assert!(line.measuring && line.rate.is_none(), "{line:?}");
+
+    let liar = peer("liar", 8, BOTH, 1.0e7).await;
+    core.clone().pair(ticket(&liar, BOTH), vec![]).await.unwrap();
+    take(&core, inbox.path(), "second");
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let lines = core.placement().unwrap();
+    let rate = lines.iter().find(|l| l.name == "liar").unwrap().rate.unwrap();
+    assert!(rate <= 500.0, "capped, not {rate}");
+    fresh.task.abort();
+    liar.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
