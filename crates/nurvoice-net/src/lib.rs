@@ -25,6 +25,7 @@
 pub mod client;
 pub mod discovery;
 pub mod ifwatch;
+pub mod introduce;
 pub mod keys;
 pub mod p2p;
 pub mod relay;

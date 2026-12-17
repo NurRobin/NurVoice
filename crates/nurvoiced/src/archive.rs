@@ -331,6 +331,13 @@ const MIGRATIONS: &[&str] = &[
      );",
     "ALTER TABLE recordings ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';",
     "ALTER TABLE recordings ADD COLUMN phone_offset_ms INTEGER;",
+    // 12: the device list (nurvoice_proto::devices, one JSON record per
+    // device), pairing codes bound to the key of one listed device, and the
+    // peers this node was introduced to at runtime
+    "CREATE TABLE device_list (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+     ALTER TABLE pairing_codes ADD COLUMN target_device TEXT;
+     ALTER TABLE pairing_codes ADD COLUMN target_key TEXT;
+     CREATE TABLE linked_peers (key TEXT PRIMARY KEY, json TEXT NOT NULL);",
 ];
 
 /// Days a new installation keeps the audio of a schnipsel; an

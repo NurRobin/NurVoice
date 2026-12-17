@@ -26,6 +26,7 @@ pub mod auth;
 pub mod backend;
 pub mod bridge;
 pub mod config;
+pub mod devices;
 pub mod error;
 pub mod cloud;
 pub mod format;
@@ -55,6 +56,7 @@ pub use backend::{
     RecordingForgetter, TranscribeJob, Transcriber,
 };
 pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit, Period};
+pub use devices::{DeviceBook, DeviceRows, Introductions, MemoryRows};
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};

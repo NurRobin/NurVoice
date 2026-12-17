@@ -1,0 +1,278 @@
+//! The device list across real nodes on loopback: introductions bound to a
+//! device key, tombstones that strike tokens, rejoin, migration and the
+//! compute-only role. No audio hardware; the engine is absent.
+
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Request;
+use nurvoice_net::client::{TcpRoute, read_body};
+use nurvoice_net::introduce::{Hop, connect_new};
+use nurvoice_node::TokenStore;
+use nurvoice_proto::devices::*;
+use nurvoice_proto::endpoints::{DEVICES, PAIR_ACCEPT, PAIR_INTRODUCE, PAIR_REDEEM, SYNC};
+use nurvoice_proto::grant::SigningKey;
+use nurvoice_proto::pairing::{RedeemAnswer, RedeemRequest};
+use nurvoice_proto::sync::DeviceId;
+use nurvoiced::archive::Archive;
+use nurvoiced::config::NodeSettings;
+use nurvoiced::node::{HostOptions, NodeHost};
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("nurvoice-devices-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn start(root: &Path, name: &str, role: Option<DeviceRole>) -> NodeHost {
+    let port = free_port();
+    let settings = NodeSettings {
+        enabled: true,
+        name: Some(name.into()),
+        bind: vec![format!("127.0.0.1:{port}")],
+        tls_bind: vec![],
+        urls: vec![format!("http://127.0.0.1:{port}")],
+        bonjour: false,
+        iroh: false,
+        role,
+        ..Default::default()
+    };
+    NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: None, daemon: None, watch: None }).unwrap()
+}
+
+fn route(h: &NodeHost) -> TcpRoute {
+    TcpRoute::parse(&format!("http://{}", h.reachable().local[0]), None).unwrap()
+}
+
+async fn post(route: &TcpRoute, token: Option<&str>, path: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+    let mut req = Request::post(path).header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = route.send(req.body(Full::new(Bytes::from(body))).unwrap()).await.unwrap();
+    let status = resp.status().as_u16();
+    (status, read_body(resp, 1 << 20).await.unwrap().to_vec())
+}
+
+fn json<T: serde::Serialize>(v: &T) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap()
+}
+
+/// The device key of a node (what iroh would use), from its key file.
+fn device_key(root: &Path) -> SigningKey {
+    let b = std::fs::read(root.join("node/iroh.key")).unwrap();
+    SigningKey::from_bytes(&b.try_into().unwrap())
+}
+
+fn device_of(root: &Path) -> DeviceId {
+    Archive::open(root).unwrap().device()
+}
+
+/// The member M: one own token at each node, routes to them.
+struct Member {
+    hops: Vec<(DeviceId, TcpRoute, String)>,
+}
+
+impl Hop for Member {
+    async fn post(&self, device: DeviceId, path: &'static str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String> {
+        let (_, route, token) = self.hops.iter().find(|(d, ..)| *d == device).ok_or("no token there")?;
+        Ok(post(route, Some(token), path, body).await)
+    }
+}
+
+struct Pair {
+    ra: PathBuf,
+    rb: PathBuf,
+    a: NodeHost,
+    b: NodeHost,
+    member: Member,
+    m_id: DeviceId,
+    ta: String,
+    tb: String,
+}
+
+/// Two full nodes A and B, a member M with an own token at both, and M's
+/// merged list sent to both (the state after M scanned them).
+async fn two_nodes(tag: &str) -> Pair {
+    let (ra, rb) = (dir(&format!("{tag}-a")), dir(&format!("{tag}-b")));
+    let (a, b) = (start(&ra, "alpha", None), start(&rb, "beta", None));
+    let m_id = DeviceId::from_bytes([77; 16]);
+    let ta = a.tokens().add("m", true, Some(m_id)).unwrap();
+    let tb = b.tokens().add("m", true, Some(m_id)).unwrap();
+    let (ia, ib) = (device_of(&ra), device_of(&rb));
+    let member = Member { hops: vec![(ia, route(&a), ta.clone()), (ib, route(&b), tb.clone())] };
+    // M collects both lists and tells both about the other
+    let mut list = DeviceList::new();
+    for (id, r, t) in &member.hops {
+        let (s, body) = post(r, Some(t), DEVICES, json(&list.message(m_id))).await;
+        assert_eq!(s, 200, "{} {}", id, String::from_utf8_lossy(&body));
+        list.merge(serde_json::from_slice::<DevicesMessage>(&body).unwrap().records);
+    }
+    for (_, r, t) in &member.hops {
+        let (s, _) = post(r, Some(t), DEVICES, json(&list.message(m_id))).await;
+        assert_eq!(s, 200);
+    }
+    assert!(list.live(&ia).is_some() && list.live(&ib).is_some());
+    Pair { ra, rb, a, b, member, m_id, ta, tb }
+}
+
+fn names(h: &NodeHost) -> Vec<(String, bool)> {
+    h.tokens().list().unwrap().into_iter().map(|p| (p.name, p.own)).collect()
+}
+
+fn linked_peers(root: &Path) -> i64 {
+    let db = rusqlite::Connection::open(root.join("nurvoice.db")).unwrap();
+    db.query_row("SELECT count(*) FROM linked_peers", [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn a_member_introduces_a_new_device_to_the_others_and_a_tombstone_ends_it() {
+    let p = two_nodes("flow").await;
+    let (ia, ib) = (device_of(&p.ra), device_of(&p.rb));
+    let list = p.a.devices().unwrap().snapshot();
+
+    // B is new: every other full device (A) issues a code, B redeems it with its key
+    let report = connect_new(&p.member, &list, ib, p.m_id).await;
+    assert_eq!(report.linked, [(ia, ib)], "{report:?}");
+    assert!(report.failed.is_empty());
+    let at_a = names(&p.a);
+    assert!(at_a.iter().any(|(n, own)| n.starts_with("beta ") && *own), "B holds an own token at A: {at_a:?}");
+    assert_eq!(linked_peers(&p.rb), 1, "B keeps A as a peer");
+
+    // the tombstone arrives at A over the list exchange: B's token is gone
+    let mut theirs = p.a.devices().unwrap().snapshot();
+    theirs.remove(ib, p.m_id, 1).unwrap();
+    let (s, _) = post(&route(&p.a), Some(&p.ta), DEVICES, json(&theirs.message(p.m_id))).await;
+    assert_eq!(s, 200);
+    assert!(!names(&p.a).iter().any(|(n, _)| n.starts_with("beta ")), "the token of the removed device is struck");
+    drop((p.a, p.b));
+}
+
+#[tokio::test]
+async fn a_code_for_one_device_is_worthless_with_another_key() {
+    let p = two_nodes("key").await;
+    let (ia, ib) = (device_of(&p.ra), device_of(&p.rb));
+    let ra = route(&p.a);
+    let ask = |t: DeviceId| json(&IntroduceRequest { target: t });
+    let (s, body) = post(&ra, Some(&p.ta), PAIR_INTRODUCE, ask(ib)).await;
+    assert_eq!(s, 200);
+    let code = serde_json::from_slice::<IntroduceAnswer>(&body).unwrap().code;
+    let redeem = |proof: Option<RedeemProof>| json(&RedeemRequest { code: code.clone(), attempt: None, proof });
+
+    // a thief with the code but not B's key: no proof, a proof of its own key, a replayed one for another code
+    assert_eq!(post(&ra, None, PAIR_REDEEM, redeem(None)).await.0, 403, "no proof");
+    let thief = SigningKey::from_bytes(&[99; 32]);
+    assert_eq!(post(&ra, None, PAIR_REDEEM, redeem(Some(RedeemProof::sign(&thief, ib, ia, &code)))).await.0, 403, "foreign key");
+    let other = RedeemProof::sign(&device_key(&p.rb), ib, ia, "another code");
+    assert_eq!(post(&ra, None, PAIR_REDEEM, redeem(Some(other))).await.0, 403, "proof of another code");
+    assert!(!names(&p.a).iter().any(|(n, _)| n.starts_with("beta ")), "nothing was issued");
+
+    // the failed tries did not burn the code: B itself redeems it
+    let proof = RedeemProof::sign(&device_key(&p.rb), ib, ia, &code);
+    let (s, body) = post(&ra, None, PAIR_REDEEM, redeem(Some(proof.clone()))).await;
+    assert_eq!(s, 200);
+    let token = serde_json::from_slice::<RedeemAnswer>(&body).unwrap().token;
+    let info = p.a.tokens().authenticate(&token).unwrap();
+    assert_eq!((info.own, info.device), (true, Some(ib)), "the token belongs to B's device");
+    assert_eq!(post(&ra, None, PAIR_REDEEM, redeem(Some(proof))).await.0, 403, "once");
+}
+
+#[tokio::test]
+async fn a_tombstone_beats_an_introduction_and_only_the_device_itself_rejoins() {
+    let p = two_nodes("tomb").await;
+    let (ia, ib) = (device_of(&p.ra), device_of(&p.rb));
+    let ra = route(&p.a);
+    let (s, body) = post(&ra, Some(&p.ta), PAIR_INTRODUCE, json(&IntroduceRequest { target: ib })).await;
+    assert_eq!(s, 200);
+    let code = serde_json::from_slice::<IntroduceAnswer>(&body).unwrap().code;
+
+    // A removes B after the code was issued but before B redeemed it
+    p.a.remove_device(ib).unwrap();
+    let proof = RedeemProof::sign(&device_key(&p.rb), ib, ia, &code);
+    assert_eq!(post(&ra, None, PAIR_REDEEM, json(&RedeemRequest { code: code.clone(), attempt: None, proof: Some(proof) })).await.0, 403);
+    assert_eq!(post(&ra, Some(&p.ta), PAIR_INTRODUCE, json(&IntroduceRequest { target: ib })).await.0, 403, "no new code either");
+
+    // nobody else can lift it: a rewrite of B's entry by a member changes nothing
+    let rec = p.a.devices().unwrap().snapshot().get(&ib).unwrap().clone();
+    let mut again = DeviceList::new();
+    again
+        .announce(NewDevice { id: ib, key: rec.key, name: "beta".into(), role: DeviceRole::Full, ticket: rec.body.ticket.clone() }, p.m_id, 9_999_999_999_999)
+        .unwrap();
+    post(&ra, Some(&p.ta), DEVICES, json(&again.message(p.m_id))).await;
+    assert!(p.a.devices().unwrap().snapshot().live(&ib).is_none());
+
+    // B learns that it was removed, and only B's own rejoin lifts it
+    let (s, body) = post(&route(&p.b), Some(&p.tb), DEVICES, json(&p.a.devices().unwrap().snapshot().message(p.m_id))).await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(p.b.devices().unwrap().snapshot().live(&ib).is_none());
+    p.b.rejoin().unwrap();
+    assert!(p.b.devices().unwrap().snapshot().live(&ib).is_some());
+    let (s, _) = post(&ra, Some(&p.ta), DEVICES, json(&p.b.devices().unwrap().snapshot().message(p.m_id))).await;
+    assert_eq!(s, 200);
+    assert!(p.a.devices().unwrap().snapshot().live(&ib).is_some(), "the signed rejoin reaches A");
+    // and then A introduces it again
+    assert_eq!(post(&ra, Some(&p.ta), PAIR_INTRODUCE, json(&IntroduceRequest { target: ib })).await.0, 200);
+    drop(p.b);
+}
+
+#[tokio::test]
+async fn migration_writes_the_entry_of_a_pairing_from_before_the_list() {
+    let r = dir("migrate");
+    let h = start(&r, "alpha", None);
+    // the node itself wrote its entry at start
+    assert!(h.devices().unwrap().snapshot().live(&device_of(&r)).is_some());
+    let legacy = h.tokens().add("old-phone", true, None).unwrap();
+    assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, None);
+    let phone = NewDevice { id: DeviceId::from_bytes([5; 16]), key: [5; 32], name: "old-phone".into(), role: DeviceRole::Full, ticket: String::new() };
+    let mut l = DeviceList::new();
+    l.announce(phone.clone(), phone.id, 10).unwrap();
+    let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&l.message(phone.id))).await;
+    assert_eq!(s, 200);
+    assert!(h.devices().unwrap().snapshot().live(&phone.id).is_some());
+    assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, Some(phone.id), "the token is bound to its device now");
+    // so removing the device strikes that very token
+    h.remove_device(phone.id).unwrap();
+    assert!(h.tokens().authenticate(&legacy).is_none());
+}
+
+#[tokio::test]
+async fn a_compute_only_node_has_no_archive_no_sync_no_list_and_no_own_clients() {
+    let r = dir("cpu");
+    let h = start(&r, "worker", Some(DeviceRole::ComputeOnly));
+    assert!(h.devices().is_none());
+    let rt = route(&h);
+    let tok = h.tokens().add("laptop", true, None).unwrap();
+    let (s, _) = post(&rt, Some(&tok), SYNC, b"{}".to_vec()).await;
+    assert_eq!(s, 404, "no sync served");
+    assert_eq!(post(&rt, Some(&tok), DEVICES, b"{}".to_vec()).await.0, 404);
+    assert_eq!(post(&rt, Some(&tok), PAIR_INTRODUCE, b"{}".to_vec()).await.0, 404);
+    assert_eq!(post(&rt, Some(&tok), PAIR_ACCEPT, b"{}".to_vec()).await.0, 403);
+    // pairing a phone makes a foreign client, whatever was asked, and the
+    // ticket says compute only
+    let (ticket, _) = h.pair("iphone", true, std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(ticket.roles, nurvoice_proto::api::Roles::COMPUTE);
+    let code = ticket.pairing_code.clone().unwrap();
+    let (s, _) = post(&rt, None, PAIR_REDEEM, json(&RedeemRequest { code, attempt: None, proof: None })).await;
+    assert_eq!(s, 200);
+    assert!(names(&h).contains(&("iphone".into(), false)), "{:?}", names(&h));
+    // it syncs with nobody
+    assert!(!h.net().sync_now());
+}
+
+#[test]
+fn the_role_is_an_optional_setting_and_older_files_still_load() {
+    let s: NodeSettings = toml_like(r#"{"enabled": true}"#);
+    assert_eq!(s.role, None);
+    let s: NodeSettings = toml_like(r#"{"role": "compute_only"}"#);
+    assert_eq!(s.role, Some(DeviceRole::ComputeOnly));
+}
+
+fn toml_like<T: serde::de::DeserializeOwned>(json: &str) -> T {
+    serde_json::from_str(json).unwrap()
+}

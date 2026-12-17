@@ -230,6 +230,11 @@ pub struct NodeSettings {
     /// and the node long-polls its mailbox there for uploads the phone
     /// could not send directly. Unset: on whenever `connect_url` is set.
     pub bridge: Option<bool>,
+    /// What this PC is in the user's group of devices: `full` (the default,
+    /// archive and sync) or `compute_only`: it computes jobs for others and
+    /// takes neither archive nor sync, in both directions. Its tickets
+    /// carry only the compute role, and clients pair as foreign ones.
+    pub role: Option<nurvoice_proto::devices::DeviceRole>,
 }
 
 impl NodeSettings {
@@ -288,6 +293,7 @@ impl Default for NodeSettings {
             peer_retry_secs: 300,
             notify: NotifySettings::default(),
             bridge: None,
+            role: None,
         }
     }
 }

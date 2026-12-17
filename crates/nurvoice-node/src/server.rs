@@ -26,7 +26,7 @@ use nurvoice_proto::api::{
     TranscriptionVerbose, form,
 };
 use nurvoice_proto::endpoints::{
-    BLOBS_PREFIX, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, SYNC,
+    BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
     TRANSCRIPTIONS, PUSH, job_path,
 };
 use serde::Deserialize;
@@ -53,6 +53,7 @@ pub(crate) struct Shared {
     pub(crate) queue: Arc<Queue>,
     pub(crate) sync: Option<Arc<dyn SyncStore>>,
     pub(crate) blobs: Option<Arc<dyn BlobStore>>,
+    pub(crate) devices: Option<Arc<crate::devices::DeviceBook>>,
     pub(crate) push: Option<Arc<crate::push::PushBook>>,
     pub(crate) has_engine: bool,
     pub(crate) identity: Arc<dyn Identity>,
@@ -265,6 +266,7 @@ pub struct NodeBuilder {
     archive: Option<Arc<dyn ArchiveHook>>,
     sync: Option<Arc<dyn SyncStore>>,
     blobs: Option<Arc<dyn BlobStore>>,
+    devices: Option<Arc<crate::devices::DeviceBook>>,
     notifier: Option<Notifier>,
     push: Option<Arc<crate::push::PushBook>>,
     usage: Option<Arc<crate::usage::AudioUsage>>,
@@ -298,6 +300,12 @@ impl NodeBuilder {
     /// Serves `/v1/blobs/{hash}`; without it the path answers 404.
     pub fn blobs(mut self, b: Arc<dyn BlobStore>) -> Self {
         self.blobs = Some(b);
+        self
+    }
+    /// Serves `/v1/devices` and `/v1/pair/introduce`; without it both
+    /// answer 404 (a compute-only node, or one before the device list).
+    pub fn devices(mut self, d: Arc<crate::devices::DeviceBook>) -> Self {
+        self.devices = Some(d);
         self
     }
     pub fn notifier(mut self, n: Notifier) -> Self {
@@ -386,6 +394,7 @@ impl NodeBuilder {
             queue,
             sync: self.sync,
             blobs: self.blobs,
+            devices: self.devices,
             push: self.push,
             has_engine,
             cloud: self.cloud,
@@ -422,6 +431,7 @@ impl Node {
             archive: None,
             sync: None,
             blobs: None,
+            devices: None,
             notifier: None,
             push: None,
             usage: None,
@@ -688,6 +698,7 @@ where
 fn router(shared: Arc<Shared>) -> Router {
     let upload_limit = DefaultBodyLimit::max(shared.cfg.max_upload_bytes);
     let sync_limit = DefaultBodyLimit::max(shared.cfg.max_sync_bytes);
+    let sync_limit_small = DefaultBodyLimit::max(256 * 1024);
     Router::new()
         .route(HEALTH, get(health))
         .route(TRANSCRIPTIONS, post(transcriptions).layer(upload_limit))
@@ -704,6 +715,8 @@ fn router(shared: Arc<Shared>) -> Router {
                 .head(replica::head_blob)
                 .put(replica::put_blob),
         )
+        .route(DEVICES, post(crate::devices::post_devices).layer(sync_limit_small))
+        .route(PAIR_INTRODUCE, post(crate::devices::post_introduce).layer(DefaultBodyLimit::max(4096)))
         .route(
             PUSH,
             put(crate::push::put_push).layer(DefaultBodyLimit::max(16 * 1024)),

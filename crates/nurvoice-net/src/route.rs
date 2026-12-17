@@ -575,10 +575,36 @@ impl Selector {
         attempt: &str,
         lan: &[Found],
     ) -> Result<Redeemed, RedeemError> {
+        self.redeem_with(target, code, Some(attempt), None, lan).await
+    }
+
+    /// Redeems an introduction code: the device key signs `proof`
+    /// ([`nurvoice_proto::devices::RedeemProof::sign`]), which is what binds
+    /// the code to this device. No repeat after a lost answer: the issuer
+    /// is asked for a new code.
+    pub async fn redeem_proved(
+        &self,
+        target: &NodeTarget,
+        code: &str,
+        proof: nurvoice_proto::devices::RedeemProof,
+        lan: &[Found],
+    ) -> Result<Redeemed, RedeemError> {
+        self.redeem_with(target, code, None, Some(proof), lan).await
+    }
+
+    async fn redeem_with(
+        &self,
+        target: &NodeTarget,
+        code: &str,
+        attempt: Option<&str>,
+        proof: Option<nurvoice_proto::devices::RedeemProof>,
+        lan: &[Found],
+    ) -> Result<Redeemed, RedeemError> {
         let (cands, mut attempts) = self.candidates(target, lan);
         let body = serde_json::to_vec(&RedeemRequest {
             code: code.trim().to_string(),
-            attempt: Some(attempt.to_string()),
+            attempt: attempt.map(str::to_string),
+            proof,
         })
         .map_err(|e| RedeemError::Rejected(e.to_string()))?;
         let mut tried_iroh = false;

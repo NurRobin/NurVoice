@@ -232,6 +232,10 @@ pub struct RedeemRequest {
     /// lost one stops working) instead of "used already".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<String>,
+    /// Proof of the device key an introduction code is bound to; without
+    /// it such a code is worthless ([`crate::devices`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::devices::RedeemProof>,
 }
 
 /// How long after a redeem the same code and attempt may be redeemed again.

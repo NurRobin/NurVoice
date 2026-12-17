@@ -32,6 +32,12 @@ pub fn load_or_create_secret_key(path: &Path) -> io::Result<SecretKey> {
     }
 }
 
+/// The Ed25519 signing key of the device key, for what a device signs
+/// itself (device list rejoin, introduction proofs).
+pub fn signing_key(secret: &SecretKey) -> nurvoice_proto::grant::SigningKey {
+    nurvoice_proto::grant::SigningKey::from_bytes(&secret.to_bytes())
+}
+
 /// Writes `data` so that only the owner can read it, atomically (temp file
 /// in the same directory, then rename), creating the directory if needed.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {

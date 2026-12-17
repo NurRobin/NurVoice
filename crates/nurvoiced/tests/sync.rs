@@ -496,7 +496,7 @@ async fn pairing_over_ipc_gives_a_one_time_code_for_a_token_that_works_until_unp
         async move { call(req).await.0 }
     };
     let redeem = |code: String| {
-        let body = serde_json::to_vec(&nurvoice_proto::pairing::RedeemRequest { code, attempt: None }).unwrap();
+        let body = serde_json::to_vec(&nurvoice_proto::pairing::RedeemRequest { code, attempt: None, proof: None }).unwrap();
         let req = Request::post(nurvoice_proto::endpoints::PAIR_REDEEM)
             .header("content-type", "application/json")
             .body(Full::new(Bytes::from(body)))
