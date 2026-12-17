@@ -394,6 +394,14 @@ fn the_role_is_an_optional_setting_and_older_files_still_load() {
     assert_eq!(s.role, Some(DeviceRole::ComputeOnly));
 }
 
+#[test]
+fn handing_dictations_to_a_peer_is_on_unless_the_setting_says_otherwise() {
+    let s: NodeSettings = toml_like(r#"{"enabled": true}"#);
+    assert_eq!(s.place_dictation, None, "unset means on");
+    let s: NodeSettings = toml_like(r#"{"place_dictation": false}"#);
+    assert_eq!(s.place_dictation, Some(false));
+}
+
 fn toml_like<T: serde::de::DeserializeOwned>(json: &str) -> T {
     serde_json::from_str(json).unwrap()
 }

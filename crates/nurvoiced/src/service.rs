@@ -890,8 +890,9 @@ impl Worker {
 
     /// A faster device of the user does the job when the placement says so
     /// ([`crate::place`]): its transcript and the model it ran. `None`: run
-    /// it here. Never a hotkey dictation (a peer's text would be typed into
-    /// the focused window), and never audio the share mode keeps on this PC.
+    /// it here. A hotkey dictation goes only when `node.place_dictation` is
+    /// not off (the text comes back and is typed here like a local one),
+    /// and never audio the share mode keeps on this PC.
     fn place(
         &mut self,
         id: i64,
@@ -901,7 +902,7 @@ impl Worker {
         short: bool,
         abort: Option<&AbortSignal>,
     ) -> Result<Option<(nurvoice_base::asr_proto::Transcript, String)>> {
-        if short || !self.archive.may_place(id) {
+        if (short && self.cfg.node.place_dictation == Some(false)) || !self.archive.may_place(id) {
             return Ok(None);
         }
         let Some(placer) = crate::place::installed() else { return Ok(None) };

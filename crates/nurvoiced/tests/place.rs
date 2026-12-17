@@ -42,8 +42,29 @@ impl Transcriber for Home {
     }
 }
 
+/// A home PC whose engine never finishes on its own and says when it was cancelled.
+struct Hung(Arc<std::sync::atomic::AtomicBool>);
+
+impl Transcriber for Hung {
+    fn transcribe<'a>(&'a self, _job: &'a TranscribeJob, cancel: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Err(ApiError::new(nurvoice_proto::api::ErrorCode::Cancelled, "cancelled"))
+                }
+                _ = tokio::time::sleep(Duration::from_secs(120)) => Err(ApiError::new(nurvoice_proto::api::ErrorCode::Internal, "never")),
+            }
+        })
+    }
+}
+
 /// A node that reports `rate` for the model `whisper-turbo` in its `/health`.
 fn home_pc(root: &std::path::Path, rate: f64) -> NodeHost {
+    home_pc_with(root, rate, Arc::new(Home))
+}
+
+fn home_pc_with(root: &std::path::Path, rate: f64, engine: Arc<dyn Transcriber>) -> NodeHost {
     let node_dir = root.join("node");
     std::fs::create_dir_all(&node_dir).unwrap();
     let speed = NodeSpeed { rate, loaded: true, samples: 5, measured_at: nurvoice_sync::now_ms(), ..NodeSpeed::new("whisper-turbo") };
@@ -58,7 +79,7 @@ fn home_pc(root: &std::path::Path, rate: f64) -> NodeHost {
         iroh: false,
         ..Default::default()
     };
-    NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: Some(Arc::new(Home)), daemon: None, watch: None }).unwrap()
+    NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: Some(engine), daemon: None, watch: None }).unwrap()
 }
 
 /// The laptop's placer: its own model runs at `rate`, the home PC is its peer.
@@ -100,8 +121,10 @@ async fn a_slow_laptop_gives_a_long_job_to_the_faster_home_pc_and_transcribes_it
     assert_eq!(p.model, "whisper-turbo");
     assert_eq!(p.transcript.segments.len(), 1);
 
-    // a dictation goes the same way and its text is returned to the caller
-    assert!(matches!(place(&laptop, 3.0, true).await, Placement::Remote(p) if p.transcript.text == "vom Heim-PC"));
+    // a dictation that is clearly faster there goes the same way and its text is returned to the caller
+    assert!(matches!(place(&laptop, 6.0, true).await, Placement::Remote(p) if p.transcript.text == "vom Heim-PC"));
+    // one that gains less than a second stays here: a long wait is not what a dictation needs
+    assert!(matches!(place(&laptop, 3.0, true).await, Placement::Local), "3 s of audio takes 1 s here, the gain is under a second");
 
     // the home PC goes off: the job is done on the laptop, and the next one does not wait for it
     drop(home);
@@ -119,6 +142,41 @@ async fn a_peer_that_is_not_faster_gets_nothing() {
     // this PC is the faster one
     let laptop = laptop(&home, 200.0);
     assert!(matches!(place(&laptop, 90.0, false).await, Placement::Local));
+    drop(home);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_dictation_goes_out_only_for_a_clear_gain() {
+    use nurvoiced::place::dictation_goes_out;
+    assert!(dictation_goes_out(4.0, 1.0));
+    assert!(!dictation_goes_out(4.0, 3.0), "less than 30 % sooner");
+    assert!(!dictation_goes_out(1.2, 0.3), "under a second sooner");
+    assert!(dictation_goes_out(1.5, 0.4));
+    assert!(!dictation_goes_out(10.0, 10.0));
+}
+
+/// The peer takes too long: the deadline is the time here plus a little, then the
+/// dictation is transcribed here and the peer's job is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_at_a_peer_that_takes_too_long_runs_here_and_the_peer_job_is_cancelled() {
+    let root = dir("hung-home");
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let home = home_pc_with(&root, 70.0, Arc::new(Hung(cancelled.clone())));
+    let laptop = laptop(&home, 1.0);
+    // 6 s of audio: 6 s here, 0.1 s at the peer on paper, so it goes out; the peer never answers
+    let t0 = std::time::Instant::now();
+    assert!(matches!(place(&laptop, 6.0, true).await, Placement::Local));
+    let waited = t0.elapsed();
+    assert!(waited < Duration::from_secs(9), "gave up at the local time plus a little, not after {waited:?}");
+    assert!(waited >= Duration::from_secs(6), "and not before the time it takes here: {waited:?}");
+    for _ in 0..40 {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst), "the job at the peer was cancelled");
     drop(home);
     let _ = std::fs::remove_dir_all(root);
 }

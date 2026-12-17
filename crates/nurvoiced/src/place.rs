@@ -8,8 +8,17 @@
 //! is read when a job asks, and kept for [`FRESH`].
 //!
 //! A job that goes out comes back as text here (a dictation still lands in
-//! the window of this PC). When the peer does not answer, answers an error
-//! or is gone halfway, the caller gets `None` and transcribes itself.
+//! the window of this PC, like a local result). When the peer does not
+//! answer, answers an error or is gone halfway, the caller gets `None` and
+//! transcribes itself.
+//!
+//! A dictation (`short`) goes out only when the share mode allows it, the
+//! setting `node.place_dictation` is not off, and the peer is clearly faster:
+//! at least [`DICTATION_GAIN`] sooner and [`DICTATION_MIN_GAIN_S`] seconds
+//! sooner than here. Its deadline is the expected time here plus
+//! [`DICTATION_SLACK`]; when it passes, the peer's job is cancelled and this
+//! PC transcribes it, so the user never waits for a peer longer than
+//! for their own machine.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -36,6 +45,19 @@ const HEALTH_WAIT: Duration = Duration::from_secs(2);
 const LINK_BYTES_PER_S: f64 = 2_000_000.0;
 /// Up to this many audio seconds travel as WAV, longer ones as Ogg Opus.
 const WAV_MAX_S: f64 = 120.0;
+/// A dictation goes to a peer when it is done in at most this share of the
+/// time it takes here...
+pub const DICTATION_GAIN: f64 = 0.7;
+/// ...and that is at least this many seconds sooner.
+pub const DICTATION_MIN_GAIN_S: f64 = 1.0;
+/// Time added to the expected local time before a dictation at a peer is given up.
+pub const DICTATION_SLACK: Duration = Duration::from_secs(2);
+
+/// Whether a dictation that takes `local_s` here and `remote_s` at a peer
+/// (the way included) goes to the peer: clearly better, not just better.
+pub fn dictation_goes_out(local_s: f64, remote_s: f64) -> bool {
+    remote_s <= local_s * DICTATION_GAIN && local_s - remote_s >= DICTATION_MIN_GAIN_S
+}
 
 /// What a job tells the placer.
 pub struct PlaceJob<'a> {
@@ -227,7 +249,17 @@ impl Inner {
         Ok((r.context("encoding the audio for a peer")?, "audio/ogg"))
     }
 
-    async fn run_on(&self, client: &Client, i: usize, job: &PlaceJob<'_>, audio_s: f64, expected_s: f64) -> Result<Placed> {
+    /// Ends the job `id` at peer `i`, best effort: its result is not wanted.
+    async fn cancel_at(&self, client: &Client, i: usize, id: nurvoice_proto::api::JobId) {
+        let path = format!("{}{id}", nurvoice_proto::endpoints::JOBS_PREFIX);
+        let Ok(req) = hyper::Request::delete(path).body(http_body_util::Full::new(bytes::Bytes::new())) else { return };
+        match tokio::time::timeout(Duration::from_secs(3), Inner::send(client, &self.peers[i], req)).await {
+            Ok(Ok(_)) => {}
+            _ => log::debug!("placement: {}: the job was not cancelled", self.peers[i].route),
+        }
+    }
+
+    async fn run_on(&self, client: &Client, i: usize, job: &PlaceJob<'_>, audio_s: f64, expected_s: f64, id: nurvoice_proto::api::JobId) -> Result<Placed> {
         let (audio, mime) = Inner::encode(job.samples, audio_s)?;
         let boundary = format!("nurvoice-place-{:x}", rand_tag());
         let mut fields = vec![("response_format", "verbose_json".to_string())];
@@ -251,6 +283,8 @@ impl Inner {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let mut req = hyper::Request::post(TRANSCRIPTIONS)
             .header(hyper::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            // the job's id is ours, so it can be cancelled when it takes too long
+            .header(nurvoice_proto::endpoints::IDEMPOTENCY_KEY, id.to_string())
             .body(http_body_util::Full::new(bytes::Bytes::from(body)))?;
         // the answer comes when the job is done: three times what was expected, and a margin
         req.extensions_mut().insert(AnswerWithin::long_poll(Duration::from_secs_f64(expected_s * 3.0 + 30.0)));
@@ -291,8 +325,30 @@ impl Inner {
             return Placement::Local;
         };
         let Ok(i) = id.parse::<usize>() else { return Placement::Local };
+        // a dictation: only for a clear gain, and only for as long as it would take here
+        let deadline = if job.short {
+            let local_s = cands[0].best(audio_s, None).map_or(f64::INFINITY, |b| b.1);
+            if !dictation_goes_out(local_s, expected_s) {
+                return Placement::Local;
+            }
+            Some(Duration::from_secs_f64(local_s) + DICTATION_SLACK)
+        } else {
+            None
+        };
         log::info!("placement: {audio_s:.1} s of audio goes to {} (expected {expected_s:.1} s)", self.peers[i].route);
-        match self.run_on(client, i, job, audio_s, expected_s).await {
+        let job_id = nurvoice_proto::api::JobId::new();
+        let run = self.run_on(client, i, job, audio_s, expected_s, job_id);
+        let result = match deadline {
+            Some(d) => match tokio::time::timeout(d, run).await {
+                Ok(r) => r,
+                Err(_) => {
+                    self.cancel_at(client, i, job_id).await;
+                    Err(anyhow!("no answer within {d:.1?}"))
+                }
+            },
+            None => run.await,
+        };
+        match result {
             Ok(p) => Placement::Remote(p),
             Err(e) => {
                 // gone, busy or broken: this PC does it, and the peer rests a while

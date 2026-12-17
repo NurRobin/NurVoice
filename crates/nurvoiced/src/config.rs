@@ -244,6 +244,11 @@ pub struct NodeSettings {
     /// its peers, by their measured speed. Unset: on whenever peers exist;
     /// `false` keeps every job here.
     pub place: Option<bool>,
+    /// Whether a hotkey dictation may go to a faster peer too (when `place`
+    /// is on and the share mode lets the audio leave). Unset: on. The text
+    /// still lands in the window of this PC. A peer takes it only when it is
+    /// clearly faster, and only for as long as this PC would take itself.
+    pub place_dictation: Option<bool>,
 }
 
 /// See [`NodeSettings::share`].
@@ -314,6 +319,7 @@ impl Default for NodeSettings {
             role: None,
             share: None,
             place: None,
+            place_dictation: None,
         }
     }
 }
