@@ -146,6 +146,9 @@ struct PairingView: View {
             case .vergleichen:
                 if let node = preview {
                     PagerZeile(node.name, groesse: 22)
+                    if node.computeOnly {
+                        Beschriftung(String(localized: "computes only"), farbe: T.ink).padding(.top, 4)
+                    }
                     if let fp = node.tlsSha256, let g = Self.gruppen(fp) {
                         VStack(alignment: .leading, spacing: 0) {
                             Text(verbatim: "\(g[0]) \(g[1])")

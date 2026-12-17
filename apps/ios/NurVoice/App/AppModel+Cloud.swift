@@ -113,11 +113,12 @@ extension AppModel {
         }
     }
 
-    /// Where the newest finished transcript of a recording was made: the
-    /// PC's name or "cloud".
-    func ort(of recording: String) -> String? {
-        queue.filter { $0.recording == recording && ($0.stage == .transcribed || $0.stage == .summarized) }
-            .max { $0.updatedMs < $1.updatedMs }?.origin
+    /// The measured number of the cloud row, "1 min ≈ 2 s", the same as a
+    /// PC's; nil while the switch is off.
+    var cloudNumber: String? {
+        guard cloud.enabled, let c = places.first(where: { $0.kind == .cloud }) else { return nil }
+        return DeviceLine(name: "cloud", computeOnly: false, paired: true, reachable: c.reachable,
+                          measuring: c.measuring, minuteSeconds: c.minuteS).number
     }
 
     // MARK: purchase

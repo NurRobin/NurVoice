@@ -349,17 +349,9 @@ private struct GeraeteSeite: View {
 
     var body: some View {
         EinstellungsSeite(.geraete) {
-            SeitenAbschnitt("pcs", rechts: model.nodes.isEmpty ? nil : "\(model.nodes.count)")
-            ForEach(model.nodes, id: \.device) { node in
-                NavigationLink(value: EinstellungsZiel.geraet(node.device)) {
-                    EZeile(node.name, hinweis: node.active ? String(localized: "active") : nil) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13))
-                            .foregroundStyle(T.faint)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .buttonStyle(.zeile)
+            SeitenAbschnitt("pcs", rechts: model.devices.isEmpty ? nil : "\(model.devices.count)")
+            ForEach(model.devices, id: \.id) { device in
+                GeraeteZeile(device: device)
             }
             Taste(String(localized: "pair pc"), art: model.nodes.isEmpty ? .primary : .normal, symbol: "qrcode") {
                 model.showPairing = true
@@ -415,6 +407,48 @@ private struct GeraeteSeite: View {
     }
 }
 
+/// A device of the user: its name, the quiet word for a narrow role and
+/// the number measured for it. Dimmed while it cannot take a job. Pushes
+/// the page of a paired PC; the context menu removes the device for all.
+private struct GeraeteZeile: View {
+    @Environment(AppModel.self) private var model
+    let device: DeviceInfo
+    @State private var confirmRemove = false
+
+    var body: some View {
+        let line = device.line
+        let zeile = EZeile(line.name, hinweis: line.hint ?? (device.active ? String(localized: "active") : nil)) {
+            HStack(spacing: 8) {
+                if let number = line.number { Wert(number) }
+                if device.paired {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(T.faint)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        Group {
+            if device.paired {
+                NavigationLink(value: EinstellungsZiel.geraet(device.id)) { zeile }
+                    .buttonStyle(.zeile)
+            } else {
+                zeile
+            }
+        }
+        .opacity(line.dimmed ? 0.45 : 1)
+        .contextMenu {
+            Button(role: .destructive) { confirmRemove = true } label: {
+                Label("remove", systemImage: "trash")
+            }
+        }
+        .accessibilityAction(named: Text("remove")) { confirmRemove = true }
+        .confirmationDialog("Remove \(device.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button("Remove", role: .destructive) { Task { await model.removeDevice(device) } }
+        }
+    }
+}
+
 /// The cloud rows: the switch and the state in a word, under it the
 /// subscription with its price from the store, and the key that deletes
 /// what the server keeps. Off means nothing leaves the own devices. The
@@ -426,12 +460,15 @@ private struct CloudZeile: View {
     var body: some View {
         let line = model.cloudLine
         EZeile("cloud", hinweis: line.word(), info: Erklaerung.cloud(processor: model.cloud.processor)) {
-            Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
-                                 set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
-                .toggleStyle(.schalter)
-                .fixedSize()
-                .disabled(line.kind == .unavailable)
-                .accessibilityLabel("cloud")
+            HStack(spacing: 12) {
+                if let number = model.cloudNumber { Wert(number) }
+                Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
+                                     set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
+                    .toggleStyle(.schalter)
+                    .fixedSize()
+                    .disabled(line.kind == .unavailable)
+                    .accessibilityLabel("cloud")
+            }
         }
         if let t = model.abonnementZeile {
             EZeile(String(localized: "subscription"), hinweis: [t.introText, t.priceText].compactMap { $0 }.joined(separator: " · "),
@@ -462,6 +499,7 @@ struct NodeDetail: View {
     @Environment(\.dismiss) private var dismiss
     let node: PairedNode
     @State private var confirmUnpair = false
+    @State private var confirmRemove = false
 
     var body: some View {
         EinstellungsSeite(kopf: node.active ? String(localized: "\(node.name) · active") : node.name, titel: node.name) {
@@ -508,6 +546,18 @@ struct NodeDetail: View {
             EZeile(String(localized: "unpair")) {
                 Button("unpair") { confirmUnpair = true }
                     .buttonStyle(.textknopf(.warnung))
+            }
+            if let device = model.devices.first(where: { $0.id == node.device }) {
+                EZeile(String(localized: "remove")) {
+                    Button("remove") { confirmRemove = true }
+                        .buttonStyle(.textknopf(.warnung))
+                }
+                .confirmationDialog("Remove \(node.name)?", isPresented: $confirmRemove, titleVisibility: .visible) {
+                    Button("Remove", role: .destructive) {
+                        Task { await model.removeDevice(device) }
+                        dismiss()
+                    }
+                }
             }
         }
         .confirmationDialog("Unpair \(node.name)?", isPresented: $confirmUnpair, titleVisibility: .visible) {

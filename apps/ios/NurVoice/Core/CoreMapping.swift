@@ -166,3 +166,17 @@ func nowMs() -> UInt64 {
 extension Date {
     var unixMs: UInt64 { UInt64((timeIntervalSince1970 * 1000).rounded()) }
 }
+
+extension DeviceInfo {
+    /// The row on the devices page.
+    var line: DeviceLine {
+        DeviceLine(name: name, computeOnly: role == .computeOnly, paired: paired, reachable: reachable,
+                   measuring: measuring, minuteSeconds: minuteS)
+    }
+}
+
+extension PairedNode {
+    /// The PC only computes: no archive to sync with (shown before the
+    /// pairing is confirmed).
+    var computeOnly: Bool { !roles.contains(.collection) && roles.contains(.compute) }
+}

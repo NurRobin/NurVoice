@@ -90,6 +90,9 @@ final class TransferService: NSObject, @unchecked Sendable {
         let running = await session.allTasks.filter { $0.state == .running || $0.state == .suspended }
         let inFlight = running.compactMap(\.taskDescription)
         pins.retain(only: Set(inFlight))
+        // jobs that wait for a place: ask the PCs how they stand (only then)
+        // and send each to the fastest of them or the cloud
+        _ = try? await core.placeJobs(lan: [])
         let plans: [TransferRequest]
         do {
             plans = try core.nextTransfers(conditions: conditions, inFlight: inFlight, limit: limit)

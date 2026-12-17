@@ -26,6 +26,10 @@ final class AppModel {
         didSet { fertigGeworden(seit: oldValue) }
     }
     private(set) var nodes: [PairedNode] = []
+    /// The user's devices (the list and the paired PCs) with the number
+    /// measured for each, and the places a job may go (the cloud among them).
+    private(set) var devices: [DeviceInfo] = []
+    private(set) var places: [PlaceCandidate] = []
     private(set) var route: RouteInfo?
     private(set) var routeProblem: BlockReason?
     /// A route check (`connect`) is running.
@@ -362,6 +366,8 @@ final class AppModel {
         // trash, deletion or a tombstone from the sync took the shown recording
         recorder.pruefeErgebnis { Self.recordingIsValid($0, in: core) }
         nodes = (try? core.pairedNodes()) ?? []
+        devices = (try? core.devices()) ?? []
+        places = (try? core.placement()) ?? []
         adoptConnectServer()
         conflicts = (try? core.conflicts()) ?? []
         projects = (try? core.projects()) ?? []
@@ -781,6 +787,9 @@ final class AppModel {
         defer { syncing = false }
         do {
             lastSync = try await core.syncNow()
+            // the device list goes level with every PC, and the phone's
+            // token binds to its device where a PC has listed it
+            _ = try? await core.syncDevices()
             if secondMic.link() > 0 {
                 toast = String(localized: "Second microphone added to the PC's conversation.")
                 // the new tracks go to the PC with the next round
@@ -822,6 +831,24 @@ final class AppModel {
         try await core.sendToClipboard(text: text)
     }
 
+    // MARK: - Devices
+
+    /// Removes a device of the user for all of them: the removal is signed
+    /// here and handed to the PCs, which end the device's pairing.
+    func removeDevice(_ device: DeviceInfo) async {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core else { return }
+        do {
+            _ = try await core.removeDevice(device: device.id)
+        } catch {
+            toast = userMessage(error)
+        }
+        reloadAll()
+        await connect()
+    }
+
     // MARK: - Pairing
 
     /// Redeems the ticket's one-time code at the PC (home network first,
@@ -842,6 +869,10 @@ final class AppModel {
                 await connect()
                 await pump()
                 await syncNow(quiet: true)
+                // the new PC is linked with the others of the list, without
+                // a step of the user's
+                _ = try? await core.introduceNew(device: node.device)
+                reloadAll()
             }
             return .success(node)
         } catch {
@@ -1048,6 +1079,8 @@ extension AppModel {
     /// Shows a screenshot scene (`-nvSample`) instead of the core's data.
     func showSample(_ sample: SampleData) {
         nodes = sample.nodes
+        devices = sample.devices
+        places = sample.places
         applyCloud(sample.cloud)
         if sample == .cloudabo || sample == .cloudprobe { store.showSample([SampleData.abo], entitled: false) }
         route = sample.route
@@ -1109,7 +1142,7 @@ extension AppModel {
             einweisung = Einweisung(schritt: .datenschutz)
         case .einstellungen: tab = .settings
         case .cloudwartet, .cloudprobe: tab = .collection
-        case .cloudgeraete, .cloudabo, .geraete:
+        case .cloudgeraete, .cloudabo, .geraete, .verteilung:
             tab = .settings
             settingsPath = [.seite(.geraete)]
         case .aufnahmeseite:
