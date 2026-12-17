@@ -16,6 +16,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use nurvoice_proto::api::{Job, JobId, JobState};
 use nurvoice_proto::connect::bridge_mailbox;
 use nurvoice_proto::endpoints::CONNECT_GRANT;
 use nurvoice_proto::grant::{self, Grant, GrantRequest, GrantResponse, SigningKey, VerifyingKey};
@@ -46,6 +47,8 @@ pub const RENEW_WITHIN_S: i64 = 5 * 24 * 3600;
 /// Wait after a 429 without `Retry-After`, and after an unclear answer.
 const LATER_DEFAULT_S: u64 = 15 * 60;
 const OTHER_DEFAULT_S: u64 = 5 * 60;
+/// A blocked allowance is tried again after this long: blocklists change.
+const BLOCKED_RETRY_S: u64 = 24 * 3600;
 
 /// Who the cloud is. The mailbox is derived from `bridge_key`
 /// ([`bridge_mailbox`]); Connect's base URL is the core's `connect_url`.
@@ -70,7 +73,8 @@ pub enum CloudRefusal {
     /// 401: attest again (a new App Attest key if the gate does not know
     /// the old one), then ask for a new grant.
     Reattest,
-    /// 403: this allowance is blocked.
+    /// 403: this allowance is blocked; tried again after 24 h
+    /// (`retry_at_ms`).
     Blocked,
     /// 429: not now; `retry_at_ms` says when.
     Later,
@@ -178,6 +182,7 @@ impl NurVoiceCore {
         retry_after_s: Option<u64>,
     ) {
         let retry_at_ms = match refusal_kind(status) {
+            CloudRefusal::Blocked => Some(now_ms() + BLOCKED_RETRY_S * 1000),
             CloudRefusal::Later => {
                 Some(now_ms() + retry_after_s.unwrap_or(LATER_DEFAULT_S) * 1000)
             }
@@ -231,7 +236,11 @@ impl NurVoiceCore {
             status: rf.status,
             retry_at_ms: rf.retry_at_ms,
         };
-        if let Some(rf) = refusal.as_ref().filter(|f| f.status == 403) {
+        // blocked until its retry time, then the next upload finds out
+        if let Some(rf) = refusal
+            .as_ref()
+            .filter(|f| f.status == 403 && f.retry_at_ms.is_none_or(|t| t > now_ms()))
+        {
             return Ok((refused(rf), None));
         }
         let Some((token, g)) = self.valid_grant(&gate, now_s)? else {
@@ -290,9 +299,12 @@ impl NurVoiceCore {
         retry_after_s: Option<u64>,
         out: &mut TransferOutcome,
     ) {
-        it.detail = Some(crate::transfer::api_message(body));
+        let message = crate::transfer::api_message(body);
+        it.detail = Some(message.clone());
         match status {
-            429 | 503 => {
+            // 429: this allowance or address has uploads waiting already;
+            // 413: no allowance could hold it now. Both wait, neither fails.
+            413 | 429 | 503 => {
                 it.blocked = Some(BlockReason::CloudWaiting);
                 it.retry_at_ms = Some(now_ms() + retry_after_s.unwrap_or(LATER_DEFAULT_S) * 1000);
             }
@@ -301,17 +313,18 @@ impl NurVoiceCore {
                 it.blocked = Some(BlockReason::CloudRefused);
             }
             401 => {
-                // most often a put signed too long before it started (the
-                // session was late): signed again by the next plan. Only a
-                // refusal that keeps coming means the grant is no good.
                 it.attempts += 1;
                 it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
-                if it.attempts >= 3 {
+                // A put signed too long before it started (the session was
+                // late) is signed again by the next plan; the grant is not
+                // at fault. Only another refusal that keeps coming means
+                // the grant is no good.
+                if message != grant::MSG_STALE_TIME && it.attempts >= 3 {
                     Self::note_cloud_refusal(r, 401, None);
                     it.blocked = Some(BlockReason::CloudNeedsGrant);
                 }
             }
-            400 | 413 | 415 => {
+            400 | 415 => {
                 it.stage = QueueStage::Failed;
                 it.failure_origin = Some(FailureOrigin::Transport);
                 out.notice = Some(Notice {
@@ -325,6 +338,61 @@ impl NurVoiceCore {
                 it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
             }
         }
+    }
+
+    /// The waiting state a cloud node put for the job (queued, the time in
+    /// `retry_after_s` from its creation, the reason in the error): the item
+    /// waits, blocked as [`BlockReason::CloudWaiting`], with the node's own
+    /// message as its detail (it names the daily limit). Nothing is sent
+    /// again: the node runs the upload it holds. Returns when to ask for
+    /// the result; `None` for a state that is over already.
+    pub(crate) fn cloud_wait_until(it: &mut QueueItem, wait: &Job) -> Option<u64> {
+        if wait.id.to_string() != it.job || wait.state != JobState::Queued {
+            return None;
+        }
+        let secs = u64::from(wait.retry_after_s.filter(|s| *s > 0)?);
+        let at = wait.created_ms + secs * 1000;
+        if at <= now_ms() {
+            return None;
+        }
+        it.blocked = Some(BlockReason::CloudWaiting);
+        it.retry_at_ms = Some(at);
+        it.detail = wait.error.as_ref().map(|e| e.message.clone());
+        Some(at)
+    }
+
+    /// The node answered a cloud job with a failed result that says its
+    /// grant is refused (the gate let the put in, the node does not honour
+    /// the grant): 401 asks for a new grant, 403 blocks the allowance. The
+    /// job goes back to the start under a new id, since the failed result
+    /// stays in the mailbox, written once; it is sent again by itself as
+    /// soon as the cloud takes jobs.
+    pub(crate) fn cloud_job_refused(
+        r: &Replica<SqliteStore>,
+        it: &mut QueueItem,
+        status: u16,
+        message: String,
+    ) -> Result<(), MobileError> {
+        Self::note_cloud_refusal(r, status, None);
+        it.job = JobId::new().to_string();
+        conn(r)
+            .execute(
+                "UPDATE m_queue SET job = ?2 WHERE id = ?1",
+                rusqlite::params![it.id, it.job],
+            )
+            .map_err(storage)?;
+        it.stage = QueueStage::Recorded;
+        it.sent = 0;
+        it.node_confirmed = false;
+        it.failure_origin = None;
+        it.retry_at_ms = None;
+        it.detail = Some(message);
+        it.blocked = Some(if status == 403 {
+            BlockReason::CloudRefused
+        } else {
+            BlockReason::CloudNeedsGrant
+        });
+        Ok(())
     }
 
     /// The cloud node's bridge key, for opening its results.

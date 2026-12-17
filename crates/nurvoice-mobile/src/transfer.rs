@@ -13,6 +13,7 @@
 //! | `res:<item>` | long poll `/v1/jobs/{id}/result?wait=55` |
 //! | `bup:<item>` | sealed upload to the bridge mailbox of the node |
 //! | `bres:<item>` | sealed result from the app's own bridge mailbox |
+//! | `bwait:<item>` | sealed "waits until ..." of a cloud job from the same mailbox |
 //! | `blob:<hash>:<start>` | one piece of a resumable blob upload |
 //! | `dl:<hash>` | audio download |
 //!
@@ -99,7 +100,7 @@ impl Planned {
 /// The queue item a transfer id belongs to (`up`, `res`, `bup`, `bres`).
 fn item_of(transfer_id: &str) -> Option<i64> {
     let (kind, rest) = transfer_id.split_once(':')?;
-    if matches!(kind, "up" | "res" | "bup" | "bres") {
+    if matches!(kind, "up" | "res" | "bup" | "bres" | "bwait") {
         rest.parse().ok()
     } else {
         None
@@ -470,6 +471,33 @@ impl NurVoiceCore {
         })
     }
 
+    /// The look at the waiting state of a cloud job (no long poll): asked
+    /// when the result is not there, to learn that the node left the upload
+    /// for a used-up day.
+    fn bridge_wait(
+        &self,
+        r: &Replica<SqliteStore>,
+        connect: &str,
+        it: &QueueItem,
+    ) -> Result<TransferRequest, MobileError> {
+        let mailbox = bridge_mailbox(&self.reply()?.public());
+        Ok(TransferRequest {
+            transfer_id: format!("bwait:{}", it.id),
+            purpose: TransferPurpose::BridgeResult,
+            item_id: Some(it.id),
+            method: "GET".into(),
+            url: format!(
+                "{}{}",
+                connect.trim_end_matches('/'),
+                bridge_path(&mailbox, &bridge::object_name(&it.job, BridgeObjectKind::Wait))
+            ),
+            headers: self.owner_headers(r, connect),
+            body_file: None,
+            pinned_sha256: None,
+            not_before_ms: None,
+        })
+    }
+
     /// Plans the background transfer for one item, or says why there is none.
     /// With a paired node (`ticket`) the item goes there, as ever; without
     /// one it goes to the cloud when `cloud` is there.
@@ -794,6 +822,17 @@ impl NurVoiceCore {
         if job.id.to_string() != it.job {
             return Err(invalid("job report does not match the queue item"));
         }
+        // the cloud node does not honour the grant: not a failed job
+        if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN)
+            && job.state == nurvoice_proto::api::JobState::Failed
+            && let Some(e) = &job.error
+            && matches!(e.code.http_status(), 401 | 403)
+        {
+            self.remove_staging(&format!("{}.nvb", it.job));
+            Self::cloud_job_refused(r, it, e.code.http_status(), e.message.clone())?;
+            update(conn(r), &it.recording, |t| t.mark(Reason::Retry));
+            return Ok(());
+        }
         let mut timing = Timing::load(conn(r), it.id);
         update(conn(r), &it.recording, |t| timing.merge_job(t, &job, now_ms()));
         if job.state.is_final() {
@@ -860,6 +899,18 @@ impl NurVoiceCore {
         it: &QueueItem,
         body: &[u8],
     ) -> Result<Job, MobileError> {
+        self.open_bridge_job(r, it, body, BridgeObjectKind::Result)
+    }
+
+    /// [`Self::open_bridge_result`] for either object a node puts into the
+    /// mailbox: the result, or the waiting state of a cloud job.
+    fn open_bridge_job(
+        &self,
+        r: &Replica<SqliteStore>,
+        it: &QueueItem,
+        body: &[u8],
+        kind: BridgeObjectKind,
+    ) -> Result<Job, MobileError> {
         let crypto = |message: String| MobileError::Crypto { message };
         let settled = matches!(it.stage, QueueStage::Transcribed | QueueStage::Summarized)
             && Timing::load(conn(r), it.id).via_sync;
@@ -877,8 +928,11 @@ impl NurVoiceCore {
                 .and_then(|(t, _)| t.bridge_key)
                 .ok_or_else(|| crypto("the paired node has no bridge key".into()))?
         };
-        let plain = bridge::open_result(self.reply()?, &node_key, &it.job, body)
-            .map_err(|e| crypto(e.to_string()))?;
+        let plain = match kind {
+            BridgeObjectKind::Wait => bridge::open_wait(self.reply()?, &node_key, &it.job, body),
+            _ => bridge::open_result(self.reply()?, &node_key, &it.job, body),
+        }
+        .map_err(|e| crypto(e.to_string()))?;
         let job: Job = serde_json::from_slice(&plain)
             .map_err(|e| crypto(format!("result does not parse: {e}")))?;
         if job.id.to_string() != it.job {
@@ -1197,8 +1251,15 @@ impl NurVoiceCore {
                         some => some,
                     }
                 } else if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) {
-                    // already at the cloud: only its result is awaited
-                    (conditions.network == NetworkKind::None).then_some(BlockReason::NoNetwork)
+                    // already at the cloud: only its result is awaited, or
+                    // its node said it waits for a new day
+                    if conditions.network == NetworkKind::None {
+                        Some(BlockReason::NoNetwork)
+                    } else {
+                        (it.blocked == Some(BlockReason::CloudWaiting)
+                            && it.retry_at_ms.is_some_and(|t| t > now))
+                        .then_some(BlockReason::CloudWaiting)
+                    }
                 } else {
                     Some(BlockReason::NotPaired)
                 }
@@ -1349,7 +1410,7 @@ impl NurVoiceCore {
             }
             return Ok(None);
         }
-        if !matches!(kind, "up" | "res" | "bup" | "bres") {
+        if !matches!(kind, "up" | "res" | "bup" | "bres" | "bwait") {
             return Ok(None);
         }
         if pin_mismatch {
@@ -1793,12 +1854,12 @@ impl NurVoiceCore {
         let ok = (200..300).contains(&status);
         let retry_after = header_u64(&response.headers, RETRY_AFTER);
         match kind {
-            "up" | "res" | "bup" | "bres" => {
+            "up" | "res" | "bup" | "bres" | "bwait" => {
                 let id: i64 = rest.parse().map_err(invalid)?;
                 let body = match body_of(&response) {
                     Ok(b) => b,
                     // nothing a result can be: handled as one that does not open
-                    Err(e) if kind == "bres" => {
+                    Err(e) if matches!(kind, "bres" | "bwait") => {
                         log::warn!("bridge result: {e}");
                         Vec::new()
                     }
@@ -1807,7 +1868,7 @@ impl NurVoiceCore {
                 let mut r = self.lock();
                 let mut it = Self::item_in(&r, id)?;
                 let new_gateway_key =
-                    matches!(kind, "bup" | "bres") && self.note_gateway_key(&r, &response.headers);
+                    matches!(kind, "bup" | "bres" | "bwait") && self.note_gateway_key(&r, &response.headers);
                 if it.stage == QueueStage::Cancelled {
                     out.item = Some(it);
                     return Ok(out);
@@ -1881,7 +1942,29 @@ impl NurVoiceCore {
                         out.follow_up.extend(self.follow_poll(&r, &it, at)?);
                     }
                     ("bres", _, 204 | 404 | 408) => {
-                        // nothing there yet: wait again
+                        // nothing there yet: a cloud job may be waiting for
+                        // a new day, which its node says in a second
+                        // object; else wait again
+                        let at_the_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN)
+                            && awaiting_result(it.stage)
+                            && !it.retry_at_ms.is_some_and(|t| t > now_ms());
+                        match (at_the_cloud, self.config().connect_url) {
+                            (true, Some(u)) => out.follow_up.push(self.bridge_wait(&r, &u, &it)?),
+                            _ => out.follow_up.extend(self.follow_poll(&r, &it, None)?),
+                        }
+                    }
+                    ("bwait", true, 200) => {
+                        let at = match self.open_bridge_job(&r, &it, &body, BridgeObjectKind::Wait) {
+                            Ok(w) => Self::cloud_wait_until(&mut it, &w),
+                            Err(e) => {
+                                log::warn!("bridge wait of job {}: {e}", it.job);
+                                None
+                            }
+                        };
+                        out.follow_up.extend(self.follow_poll(&r, &it, at)?);
+                    }
+                    ("bwait", _, _) => {
+                        // none: the result is what is awaited
                         out.follow_up.extend(self.follow_poll(&r, &it, None)?);
                     }
                     ("up" | "bup", false, 409) => {
