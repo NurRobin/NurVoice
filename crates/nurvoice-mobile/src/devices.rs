@@ -399,20 +399,23 @@ impl NurVoiceCore {
     /// role, once per contact, for the suggestion of the question. A node
     /// that stays silent is asked at the next one.
     async fn learn_unknown_owners(self: &Arc<Self>) {
-        let unknown: Vec<String> = {
-            let r = self.lock();
-            let db = conn(&r);
-            let Ok(mut st) = db.prepare("SELECT device FROM m_nodes WHERE claims_own IS NULL") else {
-                return;
-            };
-            st.query_map([], |row| row.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
-        };
+        let unknown = Self::nodes_to_ask_owner(&self.lock());
         let mut set = tokio::task::JoinSet::new();
         for device in unknown {
             let this = self.clone();
             set.spawn(async move { this.learn_own(device, Vec::new()).await });
         }
         while set.join_next().await.is_some() {}
+    }
+
+    /// The paired nodes to ask over /health: those that have not said whose
+    /// they are and that the user has not answered yet.
+    fn nodes_to_ask_owner(r: &Replica<SqliteStore>) -> Vec<String> {
+        let db = conn(r);
+        let Ok(mut st) = db.prepare("SELECT device FROM m_nodes WHERE claims_own IS NULL AND own IS NULL") else {
+            return Vec::new();
+        };
+        st.query_map([], |row| row.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
     /// The paired nodes known as the user's own: the only ones the list is traded with.
@@ -579,8 +582,19 @@ impl NurVoiceCore {
 
     /// The switch of a machine that is not the user's own (off until the
     /// user turns it on). Off: jobs not sent yet go to another place.
+    /// Only for a node the user answered with "not my PC" (`own == false`).
     pub fn set_node_enabled(&self, device: String, enabled: bool) -> Result<(), MobileError> {
         let r = self.lock();
+        let own: Option<Option<bool>> = conn(&r)
+            .query_row("SELECT own FROM m_nodes WHERE device = ?1", [&device], |row| row.get(0))
+            .optional()
+            .map_err(storage)?;
+        match own {
+            None => return Err(MobileError::NotFound { message: format!("node {device}") }),
+            Some(Some(false)) => {}
+            // the switch is for other people's machines only; an own PC is always on
+            Some(_) => return Err(MobileError::InvalidInput { message: format!("node {device} is not a machine of another person") }),
+        }
         let n = conn(&r)
             .execute("UPDATE m_nodes SET enabled = ?2 WHERE device = ?1", rusqlite::params![device, enabled])
             .map_err(storage)?;
@@ -755,6 +769,56 @@ mod tests {
         assert!(core.candidates_in(&r, 0, false, now_ms()).is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_switch_is_only_for_a_machine_answered_as_not_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let ticket = PairingTicket {
+            device: NODE,
+            name: "desk".into(),
+            roles: Roles::COLLECTION | Roles::COMPUTE,
+            addrs: vec!["http://127.0.0.1:1".into()],
+            token: "t".into(),
+            pairing_code: None,
+            tls_sha256: None,
+            iroh: None,
+            bridge_key: None,
+            connect_url: None,
+        };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        // not answered yet: no switch
+        assert!(matches!(core.set_node_enabled(NODE.to_string(), true), Err(MobileError::InvalidInput { .. })));
+        // another person's machine: the switch works
+        core.set_node_own(NODE.to_string(), false).unwrap();
+        core.set_node_enabled(NODE.to_string(), true).unwrap();
+        // own PC: no switch
+        core.set_node_own(NODE.to_string(), true).unwrap();
+        assert!(matches!(core.set_node_enabled(NODE.to_string(), false), Err(MobileError::InvalidInput { .. })));
+        assert!(matches!(core.set_node_enabled("unknown".into(), true), Err(MobileError::NotFound { .. })));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answered_node_is_not_asked_for_its_owner_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        let ticket = PairingTicket {
+            device: NODE,
+            name: "desk".into(),
+            roles: Roles::COLLECTION | Roles::COMPUTE,
+            addrs: vec!["http://127.0.0.1:1".into()],
+            token: "t".into(),
+            pairing_code: None,
+            tls_sha256: None,
+            iroh: None,
+            bridge_key: None,
+            connect_url: None,
+        };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        assert_eq!(NurVoiceCore::nodes_to_ask_owner(&core.lock()), vec![NODE.to_string()]);
+        core.set_node_own(NODE.to_string(), false).unwrap();
+        assert!(NurVoiceCore::nodes_to_ask_owner(&core.lock()).is_empty());
+    }
+
     fn core_in(dir: &std::path::Path) -> Arc<NurVoiceCore> {
         let secrets = MemorySecrets::new();
         secrets.set(IROH_KEY.into(), vec![5; 32]).unwrap();
@@ -899,10 +963,7 @@ mod tests {
         assert!(!core.is_active(NODE));
         assert!(matches!(core.clone().send_to_clipboard("x".into()).await, Err(MobileError::NotPaired)));
         assert!(matches!(core.clone().set_push_handle(Some("h".into()), None).await, Err(MobileError::NotPaired)));
-        assert!(matches!(
-            core.clone().fetch_audio("0".repeat(64), dir.path().to_string_lossy().into_owned(), None).await,
-            Err(_)
-        ));
+        assert!(core.clone().fetch_audio("0".repeat(64), dir.path().to_string_lossy().into_owned(), None).await.is_err());
         // sync has nothing to do and no error
         assert_eq!(core.clone().sync_now().await.unwrap().rounds, 0);
         core.set_node_own(NODE.to_string(), true).unwrap();

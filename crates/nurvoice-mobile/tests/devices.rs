@@ -579,15 +579,19 @@ async fn a_pairing_without_a_claim_learns_it_at_the_next_contact_whatever_its_ro
     let _ = away.task.await;
     let archive = PairingTicket { roles: Roles::COLLECTION, ..ticket_of(port, TOKEN) };
     core.clone().pair(archive.to_uri(), vec![]).await.unwrap();
-    core.set_node_own(PC.to_string(), true).unwrap();
     assert_eq!(core.clone().sync_devices().await.unwrap().reached, 0, "away: nothing is traded");
     assert_eq!(core.paired_nodes().unwrap()[0].claims_own, None);
 
     // back again: no COMPUTE role, so no placement probe, yet the next contact learns the claim
+    // (only a node the user has not answered yet is asked, so the answer comes after)
     let pc = pc_on(9, "desk", TcpListener::bind(("127.0.0.1", port)).await.unwrap()).await;
     list_the_phone(&pc, &core);
+    let _ = core.clone().sync_devices().await.unwrap();
+    assert_eq!(core.paired_nodes().unwrap()[0].claims_own, Some(true));
+
+    // the user answers: from now on the list is traded with it
+    core.set_node_own(PC.to_string(), true).unwrap();
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
-    assert_eq!(core.paired_nodes().unwrap()[0].claims_own, Some(true));
     pc.task.abort();
 }
