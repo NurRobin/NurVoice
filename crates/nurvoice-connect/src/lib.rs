@@ -396,8 +396,12 @@ mod bridge_routes {
         let r = bridge_of(&s)
             .put(IpKey::from(ip), &mailbox, &object, len, body)
             .await;
-        if let (Err(_), Some(gate), Some(ticket)) = (&r, gated, ticket) {
-            gate.cloud_put_failed(ticket);
+        if let (Some(gate), Some(ticket)) = (gated, ticket) {
+            if r.is_ok() {
+                gate.cloud_put_stored(ticket);
+            } else {
+                gate.cloud_put_failed(ticket, bridge_of(&s).holds(&mailbox, &object));
+            }
         }
         r
     }

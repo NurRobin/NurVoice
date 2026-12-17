@@ -315,3 +315,75 @@ fn the_cloud_mailbox_must_be_a_mailbox_name() {
     let text = "[bridge]\nenabled = true\n[gate]\nteam_id = \"T\"\nbundle_id = \"b\"\ncloud_mailbox = \"nope\"\n";
     assert!(Config::from_toml(text).is_err());
 }
+
+/// Starts a put of `object` over raw TCP and sends all but the last bytes:
+/// the request stays in flight until the returned stream is dropped or fed.
+async fn put_in_flight(s: &Server, object: &str, grant: &str, d: &SigningKey) -> tokio::net::TcpStream {
+    let body = envelope();
+    let mut head = format!(
+        "PUT /connect/v1/bridge/{}/{object} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n",
+        s.cloud,
+        body.len()
+    );
+    for (k, v) in s.signed_for(object, grant, d, now()) {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut tcp = tokio::net::TcpStream::connect(s.addr).await.unwrap();
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(&body[..body.len() - 5]).await.unwrap();
+    tcp
+}
+
+async fn put_cloud(s: &Server, object: &str, grant: &str, d: &SigningKey) -> u16 {
+    let mut r = s.client.put(s.url_of(object)).body(envelope());
+    for (k, v) in s.signed_for(object, grant, d, now()) {
+        r = r.header(k, v);
+    }
+    r.send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn a_retry_during_an_open_upload_is_told_to_wait_and_cannot_keep_a_dropped_object() {
+    let s = start("").await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    let g = grant_for(&d, &"ab".repeat(32), now() - 10, now() + 3600);
+    let o = "0192f1e4-7a3b-7c00-8000-000000000301.upload";
+    // A holds the name and is still sending
+    let a = put_in_flight(&s, o, &g, &d).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // B, same bucket, address and size, is no "known retry": it waits
+    let mut r = s.client.put(s.url_of(o)).body(envelope());
+    for (k, v) in s.signed_for(o, &g, &d, now()) {
+        r = r.header(k, v);
+    }
+    let r = r.send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert!(r.headers().get("retry-after").is_some());
+    // A fails (connection lost): its record goes and nothing is stored
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.nothing_stored();
+    // so the retry is a fresh, charged upload
+    assert_eq!(put_cloud(&s, o, &g, &d).await, 201);
+    // and now a finished one: a repeat is known
+    assert_eq!(put_cloud(&s, o, &g, &d).await, 201);
+}
+
+#[tokio::test]
+async fn a_refused_upload_over_a_stored_object_keeps_its_charge() {
+    let s = start("cloud_bucket_max_objects = 1\n").await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    let g = grant_for(&d, &"ab".repeat(32), now() - 10, now() + 3600);
+    let o = "0192f1e4-7a3b-7c00-8000-000000000302.upload";
+    // the bridge holds other bytes under the name than the sender brings
+    let dir = s._dir.path().join("bridge").join(&s.cloud);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut other = envelope();
+    *other.last_mut().unwrap() ^= 1;
+    std::fs::write(dir.join(o), other).unwrap();
+    assert_eq!(put_cloud(&s, o, &g, &d).await, 409);
+    // the object is in the bridge, so the bucket's room stays taken
+    let o2 = "0192f1e4-7a3b-7c00-8000-000000000303.upload";
+    assert_eq!(put_cloud(&s, o2, &g, &d).await, 429);
+}

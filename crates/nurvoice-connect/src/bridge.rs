@@ -684,6 +684,11 @@ impl Bridge {
         Ok(StatusCode::CREATED)
     }
 
+    /// Whether an object is stored under this name.
+    pub fn holds(&self, mailbox: &str, object: &str) -> bool {
+        Self::check_names(mailbox, Some(object)).is_ok() && self.dir.join(mailbox).join(object).exists()
+    }
+
     fn too_large(&self) -> Failure {
         Failure::new(
             ErrorCode::PayloadTooLarge,

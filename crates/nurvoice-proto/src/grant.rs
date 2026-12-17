@@ -392,6 +392,10 @@ pub const MSG_UNKNOWN_KEY: &str = "unknown key";
 /// The message of the 401 for a put signed too long ago (or ahead): the
 /// upload is signed again, the grant is not at fault.
 pub const MSG_STALE_TIME: &str = "upload time outside window";
+/// The `param` of the failed result a node puts into the app's mailbox when
+/// it refuses the grant of an upload (401 or 403): how the app tells that
+/// from any other failure.
+pub const PARAM_GRANT_REFUSED: &str = "cloud_grant";
 
 const REQUEST_LABEL: &[u8] = b"nurvoice-cloud-request-v1\0";
 const PUT_LABEL: &[u8] = b"nurvoice-cloud-put-v1\0";

@@ -17,6 +17,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// A gate key unused for this long is forgotten (its owner attests again).
 pub const GATE_KEY_IDLE_MS: i64 = 90 * 86_400_000;
 
+/// How long a record whose upload never reported back blocks its name.
+const PENDING_MAX_S: i64 = 900;
+
 /// Characters of a handle: 128 random bits in base32.
 pub const HANDLE_LEN: usize = 26;
 
@@ -46,9 +49,12 @@ pub enum AddKey {
 pub enum CloudReserve {
     /// Room taken for the object; the nonce binds the record to this request.
     Reserved(String),
-    /// The same bucket, address and size hold a live record already (a
-    /// retry); nothing changed.
+    /// The same bucket and size hold a finished record already (a retry,
+    /// possibly from another address); nothing changed.
     Known,
+    /// The upload that reserved the name is still being received; only its
+    /// outcome tells whether a retry may pass.
+    Pending,
     /// The object name is taken by another record, or was used and deleted
     /// within the ledger's lifetime; names are not reused.
     Conflict,
@@ -200,11 +206,20 @@ impl Store {
                  size   INTEGER NOT NULL,
                  at     INTEGER NOT NULL,
                  gone   INTEGER NOT NULL DEFAULT 0,
-                 nonce  TEXT NOT NULL DEFAULT ''
+                 nonce  TEXT NOT NULL DEFAULT '',
+                 done   INTEGER NOT NULL DEFAULT 1
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS cloud_puts_bucket ON cloud_puts(anchor, bucket);
              CREATE INDEX IF NOT EXISTS cloud_puts_ip ON cloud_puts(ip);
+             CREATE TABLE IF NOT EXISTS gate_meta (key TEXT PRIMARY KEY) WITHOUT ROWID;
              PRAGMA user_version = 1;",
+        )?;
+        // The marker outlives the keys: the idle cleanup below must not make
+        // a lost signing key look like a first start. Set before the cleanup
+        // for ledgers that predate it.
+        conn.execute(
+            "INSERT OR IGNORE INTO gate_meta (key) SELECT 'keys_created' WHERE EXISTS (SELECT 1 FROM gate_keys)",
+            [],
         )?;
         // ledgers from before the nonce keep working; old rows get ''
         let has_nonce = conn
@@ -212,6 +227,13 @@ impl Store {
             .exists([])?;
         if !has_nonce {
             conn.execute("ALTER TABLE cloud_puts ADD COLUMN nonce TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        // rows from before `done` are finished uploads
+        let has_done = conn
+            .prepare("SELECT 1 FROM pragma_table_info('cloud_puts') WHERE name = 'done'")?
+            .exists([])?;
+        if !has_done {
+            conn.execute("ALTER TABLE cloud_puts ADD COLUMN done INTEGER NOT NULL DEFAULT 1", [])?;
         }
         // keys nobody used for a long time go with the next start
         conn.execute(
@@ -423,6 +445,7 @@ impl Store {
                 params![anchor, b, excess],
             )?;
         }
+        tx.execute("INSERT OR IGNORE INTO gate_meta (key) VALUES ('keys_created')", [])?;
         tx.execute(
             "INSERT INTO gate_keys (key_id, anchor, bucket, public_key, counter, seq, created, last_used)
              VALUES (?1, ?2, ?3, ?4, 0, (SELECT coalesce(max(seq), 0) + 1 FROM gate_keys), ?5, ?5)",
@@ -469,11 +492,16 @@ impl Store {
         )? == 1)
     }
 
-    /// Whether the gate ever stored a key: then a missing signing key is a
-    /// loss, not a first start.
+    /// Whether the gate ever stored a key (a durable marker, so the idle
+    /// cleanup does not undo it): then a missing signing key is a loss, not
+    /// a first start.
     pub fn gate_has_keys(&self) -> anyhow::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM gate_keys)", [], |r| r.get::<_, bool>(0))?)
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM gate_meta WHERE key = 'keys_created') OR EXISTS (SELECT 1 FROM gate_keys)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?)
     }
 
     /// Takes room for an upload of `size` bytes into the cloud mailbox for
@@ -500,18 +528,31 @@ impl Store {
             return Ok(CloudReserve::TooLarge);
         }
         let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
-        let known: Option<(String, String, String, i64, i64)> = tx
+        let known: Option<(String, String, i64, i64, i64, i64)> = tx
             .query_row(
-                "SELECT anchor, bucket, ip, size, gone FROM cloud_puts WHERE object = ?1",
+                "SELECT anchor, bucket, size, gone, done, at FROM cloud_puts WHERE object = ?1",
                 params![object],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
-        // an object name is never reused while its record lives, so the
-        // address's and bucket's consumption cannot be reset by reusing it
-        if let Some((ka, kb, kip, ksize, gone)) = known {
-            let same = ka == anchor && kb == b && kip == ip && ksize == size as i64;
-            return Ok(if same && gone == 0 { CloudReserve::Known } else { CloudReserve::Conflict });
+        // An object name is never reused while its record lives, so the
+        // address's and bucket's consumption cannot be reset by reusing it.
+        // The address is not compared: a retry after a network change must
+        // not turn into a conflict. Only a finished record is `Known`; while
+        // the first upload is in flight its outcome is open.
+        if let Some((ka, kb, ksize, gone, done, at)) = known {
+            let same = ka == anchor && kb == b && ksize == size as i64 && gone == 0;
+            if !same {
+                return Ok(CloudReserve::Conflict);
+            }
+            if done == 1 {
+                return Ok(CloudReserve::Known);
+            }
+            if now_s - at < PENDING_MAX_S {
+                return Ok(CloudReserve::Pending);
+            }
+            // an upload that never reported back (a crash) does not hold the name
+            tx.execute("DELETE FROM cloud_puts WHERE object = ?1", params![object])?;
         }
         let (objects, bytes): (i64, i64) = tx.query_row(
             "SELECT count(*), coalesce(sum(size), 0) FROM cloud_puts
@@ -532,8 +573,8 @@ impl Store {
             return Ok(CloudReserve::IpFull);
         }
         tx.execute(
-            "INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at, nonce)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at, nonce, done)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
             params![object, anchor, b, ip, size as i64, now_s, nonce],
         )?;
         tx.commit()?;
@@ -541,11 +582,22 @@ impl Store {
     }
 
     /// Gives back the room of an upload that failed, only for the request
-    /// that holds the record's nonce.
+    /// that holds the record's nonce and only while the record is pending.
     pub fn cloud_release(&self, object: &str, nonce: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
-            "DELETE FROM cloud_puts WHERE object = ?1 AND nonce = ?2 AND nonce != ''",
+            "DELETE FROM cloud_puts WHERE object = ?1 AND nonce = ?2 AND nonce != '' AND done = 0",
+            params![object, nonce],
+        )?;
+        Ok(())
+    }
+
+    /// The upload is stored: the record is finished and a retry is `Known`.
+    /// Only for the request that holds the record's nonce.
+    pub fn cloud_commit(&self, object: &str, nonce: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE cloud_puts SET done = 1 WHERE object = ?1 AND nonce = ?2 AND nonce != ''",
             params![object, nonce],
         )?;
         Ok(())
@@ -732,7 +784,10 @@ mod tests {
         let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
         let l = CloudLimits { bucket_bytes: 100, bucket_objects: 2, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
         let t = 5000;
-        assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
+        let CloudReserve::Reserved(n1) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
+            panic!("o1 reserves")
+        };
+        s.cloud_commit("o1", &n1).unwrap();
         // a retry of the same object is no second charge
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
         assert!(matches!(s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
@@ -758,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_record_is_known_only_to_the_same_bucket_address_and_size() {
+    fn a_finished_record_is_known_only_to_the_same_bucket_and_size() {
         let s = Store::open_in_memory().unwrap();
         let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
         let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
@@ -767,17 +822,55 @@ mod tests {
         let CloudReserve::Reserved(n) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
             panic!("o1 reserves")
         };
-        // another bucket, address or size gets no free pass on the name
+        // another bucket or size gets no free pass on the name
         assert_eq!(s.cloud_reserve(&b, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Conflict);
-        assert_eq!(s.cloud_reserve(&a, "ip2", "o1", 40, &l, t).unwrap(), CloudReserve::Conflict);
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 41, &l, t).unwrap(), CloudReserve::Conflict);
-        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        // while the first upload is in flight nobody else passes
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
+        assert_eq!(s.cloud_reserve(&a, "ip2", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
         // only the holder of the nonce gives the room back
         s.cloud_release("o1", "").unwrap();
         s.cloud_release("o1", "wrong").unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
+        s.cloud_commit("o1", "wrong").unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
+        s.cloud_commit("o1", &n).unwrap();
+        // finished: a retry is known, from another address too (network change)
         assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        assert_eq!(s.cloud_reserve(&a, "ip2", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        // a finished record is not released
         s.cloud_release("o1", &n).unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        // a released pending record frees the name
+        let CloudReserve::Reserved(n2) = s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap() else {
+            panic!("o2 reserves")
+        };
+        s.cloud_release("o2", &n2).unwrap();
+        assert!(matches!(s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn a_pending_retry_cannot_save_an_object_the_first_upload_then_drops() {
+        // A reserves o1; B (same bucket, address, size) must not be told
+        // "known" while A can still fail and release the record
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 5, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
+        let t = 5000;
+        let CloudReserve::Reserved(n) = s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap() else {
+            panic!("o1 reserves")
+        };
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Pending);
+        // A fails; the bridge holds nothing, so the record goes
+        s.cloud_release("o1", &n).unwrap();
+        // nothing of B's got stored under the name without a charge
         assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Reserved(_)));
+        // an upload that never reported back does not hold the name for ever
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + 10).unwrap(), CloudReserve::Pending);
+        assert!(matches!(
+            s.cloud_reserve(&a, "ip1", "o1", 40, &l, t + PENDING_MAX_S).unwrap(),
+            CloudReserve::Reserved(_)
+        ));
     }
 
     #[test]
@@ -793,6 +886,41 @@ mod tests {
         assert_eq!(s.cloud_reserve(&a, "ip1", "o2", 60, &l, t).unwrap(), CloudReserve::IpFull);
         // after the TTL the record is gone and the name is free again
         assert!(matches!(s.cloud_reserve(&a, "ip1", "o1", 60, &l, t + 1000).unwrap(), CloudReserve::Reserved(_)));
+    }
+
+    #[test]
+    fn the_first_start_marker_outlives_the_idle_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sqlite");
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let s = Store::open(&path).unwrap();
+        assert!(!s.gate_has_keys().unwrap());
+        s.gate_add_key(&a, &[1; 32], b"pk1", 5, 100, 0).unwrap();
+        drop(s);
+        let c = Connection::open(&path).unwrap();
+        c.execute("UPDATE gate_keys SET last_used = ?1", params![now_ms() - 91 * 86_400_000]).unwrap();
+        drop(c);
+        // the cleanup at open removes the key, but a lost signing key stays a loss
+        let s = Store::open(&path).unwrap();
+        assert!(s.gate_key(&[1; 32]).unwrap().is_none());
+        assert!(s.gate_has_keys().unwrap());
+    }
+
+    #[test]
+    fn keys_of_an_older_ledger_set_the_marker_before_the_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sqlite");
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let s = Store::open(&path).unwrap();
+        s.gate_add_key(&a, &[1; 32], b"pk1", 5, 100, 0).unwrap();
+        drop(s);
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch("DROP TABLE gate_meta").unwrap();
+        c.execute("UPDATE gate_keys SET last_used = ?1", params![now_ms() - 91 * 86_400_000]).unwrap();
+        drop(c);
+        let s = Store::open(&path).unwrap();
+        assert!(s.gate_key(&[1; 32]).unwrap().is_none());
+        assert!(s.gate_has_keys().unwrap());
     }
 
     #[test]

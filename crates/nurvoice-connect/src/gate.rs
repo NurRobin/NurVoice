@@ -497,6 +497,7 @@ impl Gate {
         {
             CloudReserve::Reserved(nonce) => Ok(CloudTicket { object: object.to_string(), nonce: Some(nonce) }),
             CloudReserve::Known => Ok(CloudTicket { object: object.to_string(), nonce: None }),
+            CloudReserve::Pending => Err(full("this upload is still arriving; try again shortly", 30)),
             CloudReserve::Conflict => Err(fail(ErrorCode::Conflict, "this object name is taken")),
             CloudReserve::TooLarge => Err(fail(
                 ErrorCode::PayloadTooLarge,
@@ -514,10 +515,23 @@ impl Gate {
     }
 
     /// The bridge refused an upload [`Self::check_cloud_put`] let through:
-    /// its room is given back.
-    pub fn cloud_put_failed(&self, ticket: CloudTicket) {
+    /// its room is given back, unless the bridge holds an object under the
+    /// name anyway (then the record stays and counts it).
+    pub fn cloud_put_failed(&self, ticket: CloudTicket, bridge_holds_object: bool) {
+        if bridge_holds_object {
+            return self.cloud_put_stored(ticket);
+        }
         if let Some(nonce) = &ticket.nonce
             && let Err(e) = self.store.cloud_release(&ticket.object, nonce)
+        {
+            tracing::warn!("cloud ledger: {e:#}");
+        }
+    }
+
+    /// The bridge stored the upload: its record is finished.
+    pub fn cloud_put_stored(&self, ticket: CloudTicket) {
+        if let Some(nonce) = &ticket.nonce
+            && let Err(e) = self.store.cloud_commit(&ticket.object, nonce)
         {
             tracing::warn!("cloud ledger: {e:#}");
         }

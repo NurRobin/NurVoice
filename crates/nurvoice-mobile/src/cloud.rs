@@ -40,6 +40,7 @@ pub const CLOUD_ORIGIN: &str = "cloud";
 const KV_ENABLED: &str = "cloud_enabled";
 const KV_TARGET: &str = "cloud_target";
 const KV_REFUSAL: &str = "cloud_refusal";
+const KV_NODE_401: &str = "cloud_node_401";
 
 /// A grant that ends within this many seconds is "expiring soon": the app
 /// renews it in its next run.
@@ -49,6 +50,10 @@ const LATER_DEFAULT_S: u64 = 15 * 60;
 const OTHER_DEFAULT_S: u64 = 5 * 60;
 /// A blocked allowance is tried again after this long: blocklists change.
 const BLOCKED_RETRY_S: u64 = 24 * 3600;
+/// Backoff after the node refused a fresh grant again: from the second
+/// refusal in a row 1 h, doubling, at most 24 h.
+const NODE_401_FIRST_S: u64 = 3600;
+const NODE_401_MAX_S: u64 = 24 * 3600;
 
 /// Who the cloud is. The mailbox is derived from `bridge_key`
 /// ([`bridge_mailbox`]); Connect's base URL is the core's `connect_url`.
@@ -130,6 +135,21 @@ struct StoredRefusal {
     retry_at_ms: Option<u64>,
 }
 
+/// Consecutive refusals of a fresh grant by the node, and until when the
+/// app leaves the cloud alone because of them.
+#[derive(Default, Serialize, Deserialize)]
+struct NodeRefusals {
+    count: u32,
+    until_ms: u64,
+}
+
+/// How long the app waits after the `count`-th refusal in a row; none for
+/// the first (a new grant may help).
+fn node_401_backoff_s(count: u32) -> Option<u64> {
+    let shift = count.checked_sub(2)?.min(16);
+    Some((NODE_401_FIRST_S << shift).min(NODE_401_MAX_S))
+}
+
 fn refusal_kind(status: u16) -> CloudRefusal {
     match status {
         401 => CloudRefusal::Reattest,
@@ -169,6 +189,22 @@ impl NurVoiceCore {
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    fn node_refusals_in(r: &Replica<SqliteStore>) -> NodeRefusals {
+        store::kv_get(conn(r), KV_NODE_401)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// The node took a cloud job without refusing its grant: the run of
+    /// refusals is over.
+    pub(crate) fn note_cloud_node_ok(r: &Replica<SqliteStore>) {
+        if Self::node_refusals_in(r).count > 0 {
+            let _ = store::kv_set(conn(r), KV_NODE_401, None);
+        }
     }
 
     pub(crate) fn device_signing_key(&self) -> Result<SigningKey, MobileError> {
@@ -230,7 +266,15 @@ impl NurVoiceCore {
             return Ok((CloudState::NotConfigured, None));
         };
         let gate = gate_key(&target)?;
-        let refusal = Self::cloud_refusal_in(r);
+        let mut refusal = Self::cloud_refusal_in(r);
+        // a block stored by an older app has no end: it ends a day after
+        // this first look, not never
+        if let Some(rf) = refusal.as_mut().filter(|f| f.status == 403 && f.retry_at_ms.is_none()) {
+            rf.retry_at_ms = Some(now_ms() + BLOCKED_RETRY_S * 1000);
+            if let Ok(json) = serde_json::to_string(rf) {
+                let _ = store::kv_set(conn(r), KV_REFUSAL, Some(&json));
+            }
+        }
         let refused = |rf: &StoredRefusal| CloudState::Refused {
             reason: refusal_kind(rf.status),
             status: rf.status,
@@ -242,6 +286,18 @@ impl NurVoiceCore {
             .filter(|f| f.status == 403 && f.retry_at_ms.is_none_or(|t| t > now_ms()))
         {
             return Ok((refused(rf), None));
+        }
+        // the node keeps refusing fresh grants: leave it alone for a while
+        let node = Self::node_refusals_in(r);
+        if node.until_ms > now_ms() {
+            return Ok((
+                CloudState::Refused {
+                    reason: CloudRefusal::Later,
+                    status: 401,
+                    retry_at_ms: Some(node.until_ms),
+                },
+                None,
+            ));
         }
         let Some((token, g)) = self.valid_grant(&gate, now_s)? else {
             return Ok((
@@ -303,7 +359,17 @@ impl NurVoiceCore {
         it.detail = Some(message.clone());
         match status {
             // 429: this allowance or address has uploads waiting already;
-            // 413: no allowance could hold it now. Both wait, neither fails.
+            // 413 with Retry-After: the mailbox is full for now. Both wait.
+            // A 413 without it says the upload is too large for good.
+            413 if retry_after_s.is_none() => {
+                it.stage = QueueStage::Failed;
+                it.failure_origin = Some(FailureOrigin::Transport);
+                out.notice = Some(Notice {
+                    kind: NoticeKind::JobFailed,
+                    recording: it.recording.clone(),
+                    title: None,
+                });
+            }
             413 | 429 | 503 => {
                 it.blocked = Some(BlockReason::CloudWaiting);
                 it.retry_at_ms = Some(now_ms() + retry_after_s.unwrap_or(LATER_DEFAULT_S) * 1000);
@@ -373,7 +439,21 @@ impl NurVoiceCore {
         status: u16,
         message: String,
     ) -> Result<(), MobileError> {
-        Self::note_cloud_refusal(r, status, None);
+        // The first refusal asks for a new grant. The same refusal again
+        // despite a fresh one is not helped by yet another: wait, longer
+        // each time, instead of uploading again at once.
+        let mut backoff = None;
+        if status == 401 {
+            let count = Self::node_refusals_in(r).count + 1;
+            backoff = node_401_backoff_s(count).map(|s| now_ms() + s * 1000);
+            let n = NodeRefusals { count, until_ms: backoff.unwrap_or(0) };
+            if let Ok(json) = serde_json::to_string(&n) {
+                store::kv_set(conn(r), KV_NODE_401, Some(&json)).map_err(storage)?;
+            }
+        }
+        if backoff.is_none() {
+            Self::note_cloud_refusal(r, status, None);
+        }
         it.job = JobId::new().to_string();
         conn(r)
             .execute(
@@ -385,12 +465,12 @@ impl NurVoiceCore {
         it.sent = 0;
         it.node_confirmed = false;
         it.failure_origin = None;
-        it.retry_at_ms = None;
+        it.retry_at_ms = backoff;
         it.detail = Some(message);
-        it.blocked = Some(if status == 403 {
-            BlockReason::CloudRefused
-        } else {
-            BlockReason::CloudNeedsGrant
+        it.blocked = Some(match (status, backoff) {
+            (403, _) => BlockReason::CloudRefused,
+            (_, Some(_)) => BlockReason::CloudWaiting,
+            _ => BlockReason::CloudNeedsGrant,
         });
         Ok(())
     }

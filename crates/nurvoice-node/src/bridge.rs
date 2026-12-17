@@ -243,7 +243,8 @@ pub fn cloud_refusal(
     };
     let device_key = cloud.genuine_grant(&proof.grant)?.device_key_bytes()?;
     let digest = nurvoice_bridge::audio_digest(&mut upload.audio.as_slice()).ok()?;
-    nurvoice_bridge::verify_cloud_proof(&device_key, &upload.header, &digest).then_some(e)
+    nurvoice_bridge::verify_cloud_proof(&device_key, &upload.header, &digest)
+        .then(|| e.with_param(nurvoice_proto::grant::PARAM_GRANT_REFUSED))
 }
 
 /// Seals the finished `job` of `upload` to the app's reply key,

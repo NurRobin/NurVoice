@@ -350,7 +350,7 @@ async fn the_gate_refuses_a_put_with_a_grant_and_the_wrong_device_key() {
 }
 
 #[tokio::test]
-async fn a_job_that_failed_over_the_bridge_runs_again_and_a_done_one_does_not() {
+async fn a_job_that_failed_over_the_bridge_needs_a_new_id_and_a_done_one_does_not_run_again() {
     let env = start(|_| {}).await;
     let _worker = env.worker();
     let d = dev(1);
@@ -364,33 +364,24 @@ async fn a_job_that_failed_over_the_bridge_runs_again_and_a_done_one_does_not() 
     assert_eq!(r.state, JobState::Failed);
     assert_eq!(env.engine.runs.load(Ordering::SeqCst), 1);
 
-    // the same id again (an app that keeps it on "retry"): it runs, the node
-    // does not refuse it as one that ran before. The result of
-    // the failed one is still in the app's mailbox, written once, which is
-    // why the app asks for a new id on retry.
+    // the same id again: the gate never reuses an object name while its
+    // record lives, so the app asks for a new id on retry (the failed
+    // result is still in its mailbox, written once)
     let again = put_cloud_upload(&env, &d, &d, &g, job, "versuch").await;
-    assert_eq!(again.status, 201);
-    wait_runs(&env, 2).await;
+    assert_eq!(again.status, 409);
+    assert_eq!(env.engine.runs.load(Ordering::SeqCst), 1);
 
     // a retry with a new id comes back done
     let fresh = put_cloud_upload(&env, &d, &d, &g, JobId::new(), "versuch").await;
     assert_eq!(result_of(&env, &fresh).await.unwrap().state, JobState::Done);
-    assert_eq!(env.engine.runs.load(Ordering::SeqCst), 3);
+    assert_eq!(env.engine.runs.load(Ordering::SeqCst), 2);
 
-    // a job that is done is remembered: the same upload does not run again
+    // a job that is done is not run again by the same upload either
     let again = put_cloud_upload(&env, &d, &d, &g, fresh.job, "versuch").await;
-    assert_eq!(again.status, 201);
+    assert_eq!(again.status, 409);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(env.engine.runs.load(Ordering::SeqCst), 3);
-    assert_eq!(mailbox_objects(&env).await, 0, "and its upload is cleared away");
-}
-
-async fn wait_runs(env: &Env, n: usize) {
-    let t0 = Instant::now();
-    while env.engine.runs.load(Ordering::SeqCst) < n {
-        assert!(t0.elapsed() < Duration::from_secs(15), "the engine did not run {n} times");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert_eq!(env.engine.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(mailbox_objects(&env).await, 0, "and nothing is left in the mailbox");
 }
 
 #[tokio::test]
@@ -485,7 +476,10 @@ async fn a_grant_the_node_refuses_at_pickup_is_answered_with_a_failed_result() {
     assert_eq!(s.status, 201);
     let job = result_of(&blocked, &s).await.expect("the app is told");
     assert_eq!(job.state, JobState::Failed);
-    assert_eq!(job.error.unwrap().code.http_status(), 403);
+    let e = job.error.unwrap();
+    assert_eq!(e.code.http_status(), 403);
+    // the fixed marker the app recognises the node's refusal by
+    assert_eq!(e.param.as_deref(), Some(nurvoice_proto::grant::PARAM_GRANT_REFUSED));
     assert_eq!(blocked.engine.runs.load(Ordering::SeqCst), 0);
     assert_eq!(mailbox_objects(&blocked).await, 0, "the upload is cleared away");
 
@@ -495,6 +489,8 @@ async fn a_grant_the_node_refuses_at_pickup_is_answered_with_a_failed_result() {
     let s = put_cloud_upload(&cut, &d, &d, &grant(&d, 8), JobId::new(), "zu alt").await;
     let job = result_of(&cut, &s).await.expect("the app is told");
     assert_eq!(job.state, JobState::Failed);
-    assert_eq!(job.error.unwrap().code.http_status(), 401);
+    let e = job.error.unwrap();
+    assert_eq!(e.code.http_status(), 401);
+    assert_eq!(e.param.as_deref(), Some(nurvoice_proto::grant::PARAM_GRANT_REFUSED));
     assert_eq!(cut.engine.runs.load(Ordering::SeqCst), 0);
 }

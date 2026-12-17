@@ -822,16 +822,23 @@ impl NurVoiceCore {
         if job.id.to_string() != it.job {
             return Err(invalid("job report does not match the queue item"));
         }
-        // the cloud node does not honour the grant: not a failed job
-        if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN)
+        // the cloud node does not honour the grant: not a failed job. Only
+        // the node's own refusal counts (its fixed `param`), not any 401/403
+        // a job may end with.
+        let is_cloud = it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN);
+        if is_cloud
             && job.state == nurvoice_proto::api::JobState::Failed
             && let Some(e) = &job.error
+            && e.param.as_deref() == Some(nurvoice_proto::grant::PARAM_GRANT_REFUSED)
             && matches!(e.code.http_status(), 401 | 403)
         {
             self.remove_staging(&format!("{}.nvb", it.job));
             Self::cloud_job_refused(r, it, e.code.http_status(), e.message.clone())?;
             update(conn(r), &it.recording, |t| t.mark(Reason::Retry));
             return Ok(());
+        }
+        if is_cloud {
+            Self::note_cloud_node_ok(r);
         }
         let mut timing = Timing::load(conn(r), it.id);
         update(conn(r), &it.recording, |t| timing.merge_job(t, &job, now_ms()));
@@ -1965,6 +1972,16 @@ impl NurVoiceCore {
                     }
                     ("bwait", _, _) => {
                         // none: the result is what is awaited
+                        out.follow_up.extend(self.follow_poll(&r, &it, None)?);
+                    }
+                    ("bup", false, 409) if it.origin.as_deref() == Some(crate::cloud::CLOUD_ORIGIN) => {
+                        // The cloud mailbox never reuses a name: this job's own
+                        // upload is there (or was taken already), so a new job
+                        // id would run and bill it twice. Wait for the result.
+                        self.remove_staging(&format!("{}.nvb", it.job));
+                        it.sent = it.size;
+                        it.stage = QueueStage::Waiting;
+                        it.blocked = None;
                         out.follow_up.extend(self.follow_poll(&r, &it, None)?);
                     }
                     ("up" | "bup", false, 409) => {

@@ -491,6 +491,7 @@ impl BridgeWorker {
             let there: std::collections::HashSet<&str> =
                 listing.objects.iter().map(|o| o.name.as_str()).collect();
             later.retain(|name, _| there.contains(name.as_str()));
+            sweep_announced(&mut s.announced.lock().unwrap_or_else(|e| e.into_inner()), &there);
             let mut waiting = None::<tokio::time::Instant>;
             for o in &listing.objects {
                 if taken.contains(&o.name) {
@@ -925,7 +926,10 @@ impl Shared {
     }
 
     /// The upload stays in its mailbox for the time the error names, and
-    /// the app is told once that it waits and why.
+    /// the app is told once that it waits and why. A job that waits for a
+    /// second day is not announced again: the one `.wait` object stays in
+    /// the app's mailbox (a name is written once) and still says "waiting";
+    /// `announced` keeps the job until its upload is gone.
     async fn later(&self, upload: &BridgeUpload, class: JobClass, caller: &Caller, e: &ApiError) -> Ran {
         let after = Duration::from_secs(u64::from(e.retry_after_s.unwrap_or(0)));
         log::info!(
@@ -964,14 +968,26 @@ impl Shared {
             )
             .await?;
         let status = resp.status();
-        // a result of this job is there already (put before, the upload's
-        // deletion failed): the gateway writes a name once
-        if status.is_success() || status == StatusCode::CONFLICT {
+        if put_is_accepted(status) {
             return Ok(());
         }
         let body = Connect::body(resp, 64 * 1024).await.unwrap_or_default();
         Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
     }
+}
+
+/// A put into the app's mailbox is done when stored, or when the name is
+/// there already: the gateway writes a name once, so a 409 means a result
+/// (put before, the upload's deletion failed) or the waiting state (the
+/// announcement is not repeated) exists. Neither is a failure to warn about.
+fn put_is_accepted(status: StatusCode) -> bool {
+    status.is_success() || status == StatusCode::CONFLICT
+}
+
+/// Forgets the announcements of uploads that left the mailbox (the app took
+/// them back, they expired): the set holds only what is still there.
+fn sweep_announced(announced: &mut std::collections::HashSet<String>, there: &std::collections::HashSet<&str>) {
+    announced.retain(|job| there.contains(format!("{job}.upload").as_str()));
 }
 
 /// What became of an upload handed to the queue.
@@ -1121,6 +1137,22 @@ mod tests {
         assert_eq!(later["a"].1, 2);
         forget(&mut taken, &mut later, Ok(("a".into(), Handled::Finished)));
         assert!(later.is_empty());
+    }
+
+    #[test]
+    fn a_conflict_on_the_waiting_state_counts_as_announced() {
+        assert!(put_is_accepted(StatusCode::CREATED));
+        assert!(put_is_accepted(StatusCode::CONFLICT), "already announced: no warning, no new try");
+        assert!(!put_is_accepted(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!put_is_accepted(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    #[test]
+    fn announcements_of_vanished_uploads_are_swept() {
+        let mut announced: std::collections::HashSet<String> = ["j1".to_string(), "j2".to_string()].into();
+        let there: std::collections::HashSet<&str> = ["j2.upload", "j3.upload"].into();
+        sweep_announced(&mut announced, &there);
+        assert_eq!(announced, ["j2".to_string()].into());
     }
 
     #[test]
