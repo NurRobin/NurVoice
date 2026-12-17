@@ -2499,7 +2499,7 @@ mod cloud {
         assert_eq!(core.queue(false).unwrap()[0].origin.as_deref(), Some("cloud"));
 
         // switched off, the cloud is never a candidate: the next job goes to the node
-        core.set_cloud_enabled(false).unwrap();
+        core.set_cloud_enabled(false, None).unwrap();
         let inbox2 = tempfile::tempdir().unwrap();
         let second = queued(&core, inbox2.path());
         let plan = core.next_transfers(wifi(), vec![], 4).unwrap();
