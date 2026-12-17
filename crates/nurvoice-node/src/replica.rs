@@ -174,8 +174,7 @@ impl BlobStore for MemoryBlobs {
 const CHUNK: usize = 1 << 20;
 
 /// Sync and blobs are for the user's own devices, and not for one the
-/// device list marks removed or compute-only (it gets no archive), nor for
-/// a token that belongs to no device of an existing list.
+/// device list marks removed or compute-only (it gets no archive).
 fn own_only(s: &Shared, c: &Caller) -> Result<(), Failure> {
     if !c.own() {
         return Err(Failure::new(

@@ -263,9 +263,7 @@ async fn migration_writes_the_entry_of_a_pairing_from_before_the_list() {
     let phone = NewDevice { id: DeviceId::from_bytes([5; 16]), key: pk.verifying_key().to_bytes(), name: "old-phone".into(), role: DeviceRole::Full, ticket: String::new() };
     let mut l = DeviceList::new();
     l.announce_self(phone.clone(), &pk, 10).unwrap();
-    // an unbound token uses neither the list nor sync, and a list without the proof binds nothing
-    let (s, _) = post(&route(&h), Some(&legacy), SYNC, b"{}".to_vec()).await;
-    assert_eq!(s, 403, "no sync for a token without a device");
+    // an unbound token does not use the list, and a list without the proof binds nothing
     let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&l.message(phone.id))).await;
     assert_eq!(s, 403);
     assert!(h.devices().unwrap().snapshot().get(&phone.id).is_none());

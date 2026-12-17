@@ -200,20 +200,22 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
 }
 
 #[tokio::test]
-async fn once_a_list_exists_a_token_without_a_device_uses_neither_the_list_nor_sync() {
+async fn once_a_list_exists_a_token_without_a_device_uses_neither_the_list_nor_an_introduction() {
     let (_, book, _) = setup();
     book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
     let legacy = StaticTokensNoDevice::node(book.clone());
+    // an app paired by QR code has no device key: it still syncs
     let sync = call(&legacy, From::Net(Some("legacy-token")), sync_req()).await;
-    assert_eq!(sync.status, StatusCode::FORBIDDEN, "{}", sync.text());
+    assert_eq!(sync.status, StatusCode::OK, "{}", sync.text());
+    let r = call(&legacy, From::Net(Some("legacy-token")), json_post("/v1/devices", &DevicesMessage::default())).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     let ask = json_post("/v1/pair/introduce", &IntroduceRequest { target: DeviceId::from_bytes([5; 16]) });
     assert_eq!(call(&legacy, From::Net(Some("legacy-token")), ask).await.status, StatusCode::FORBIDDEN);
-    let blob = Request::head(format!("/v1/blobs/{}", nurvoice_proto::sync::BlobHash::from_bytes([3; 32]))).body(Body::empty()).unwrap();
-    assert_eq!(call(&legacy, From::Net(Some("legacy-token")), blob).await.status, StatusCode::FORBIDDEN);
     // before any list exists nothing changes for it
     let (_, empty, _) = setup();
     let legacy = StaticTokensNoDevice::node(empty);
-    assert_eq!(call(&legacy, From::Net(Some("legacy-token")), sync_req()).await.status, StatusCode::OK);
+    let r = call(&legacy, From::Net(Some("legacy-token")), json_post("/v1/devices", &DevicesMessage::default())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
 #[tokio::test]

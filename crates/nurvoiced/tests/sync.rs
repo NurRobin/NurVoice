@@ -21,6 +21,14 @@ use nurvoiced::config::NodeSettings;
 use nurvoiced::node::{Daemon, HostOptions, NodeHost, NodeWork};
 use nurvoiced::sync::{Remote, RemoteChange, sync_with};
 
+/// An archive with the share mode applied, as the daemon does at start (an
+/// archive whose mode is unknown keeps every new recording on its device).
+fn open_shared(root: &std::path::Path) -> Archive {
+    let a = Archive::open(root).unwrap();
+    a.set_share_mode(Default::default());
+    a
+}
+
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("nurvoice-sync-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -146,7 +154,7 @@ async fn a_peer_sync_waiting_for_the_archive_does_not_stall_the_runtime() {
     let (ra, rb) = (dir("stall-a"), dir("stall-b"));
     let host = serve(&rb, Arc::new(FakeDaemon::default()));
     let token = host.tokens().add("laptop", true, None).unwrap();
-    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
+    let a = Arc::new(Mutex::new(open_shared(&ra)));
     // the node's runtime has one thread; something else holds the archive
     let ticks = Arc::new(AtomicU32::new(0));
     let ticker = tokio::spawn({
@@ -186,8 +194,8 @@ async fn two_archives_converge_also_with_concurrent_offline_edits() {
     let daemon = Arc::new(FakeDaemon::default());
     let host = serve(&rb, daemon.clone());
     let token = host.tokens().add("laptop", true, None).unwrap();
-    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
-    let b = Archive::open(&rb).unwrap();
+    let a = Arc::new(Mutex::new(open_shared(&ra)));
+    let b = open_shared(&rb);
     let client = Client::default();
     let peer = remote(&host, &token);
 
@@ -263,7 +271,7 @@ async fn two_archives_converge_also_with_concurrent_offline_edits() {
 
     // nothing left to do: a third round moves nothing
     drop(a);
-    let r = sync_with(&Arc::new(Mutex::new(Archive::open(&ra).unwrap())), &client, &peer).await.unwrap();
+    let r = sync_with(&Arc::new(Mutex::new(open_shared(&ra))), &client, &peer).await.unwrap();
     assert_eq!((r.received_ops, r.blobs_up, r.blobs_down), (0, 0, 0), "{r:?}");
     assert!(r.changes.is_empty());
     drop(host);
@@ -307,12 +315,12 @@ async fn an_upload_with_archive_lands_in_the_collection_and_syncs_on() {
     let v: TranscriptionVerbose = serde_json::from_slice(&body).unwrap();
     assert_eq!(v.text, "Hallo vom Handy");
     let uid = v.recording.expect("archived").to_string();
-    let b = Archive::open(&rb).unwrap();
+    let b = open_shared(&rb);
     let row = by_uid(&b, &uid).unwrap();
     assert_eq!((row.text.as_deref(), row.tags.clone()), (Some("Hallo vom Handy"), vec!["iphone".to_string()]));
     assert!(matches!(b.tracks(row.id).unwrap()[0].source, Source::Phone { .. }));
 
-    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
+    let a = Arc::new(Mutex::new(open_shared(&ra)));
     let r = sync_with(&a, &Client::default(), &remote(&host, &laptop)).await.unwrap();
     assert_eq!(r.blobs_down, 1);
     let a = a.lock().unwrap();
@@ -359,7 +367,7 @@ async fn m4a_and_mp3_uploads_are_transcribed_and_archived() {
         let v: TranscriptionVerbose = serde_json::from_slice(&body).unwrap();
         assert_eq!(v.text, "vom Worker", "{name}");
         assert!((0.9..=1.1).contains(&v.duration), "{name}: {} s", v.duration);
-        let b = Archive::open(&rb).unwrap();
+        let b = open_shared(&rb);
         let row = by_uid(&b, &v.recording.expect("archived").to_string()).unwrap();
         let n = b.load_audio(row.id).unwrap().len();
         assert!((15_000..=17_500).contains(&n), "{name}: archived {n} samples");
@@ -467,9 +475,9 @@ async fn pairing_over_ipc_gives_a_one_time_code_for_a_token_that_works_until_unp
     let route = TcpRoute::parse(&format!("http://{}", host.reachable().local[0]), None).unwrap();
     let (tx, _rx) = mpsc::channel();
     let pair = |name: &str, valid_for_secs: Option<u64>| IpcRequest::Pair { name: name.into(), own: true, valid_for_secs };
-    let off = nurvoiced::ipc::Daemon::new(Archive::open(&rb).unwrap(), tx.clone(), Default::default(), AsrParams::default());
+    let off = nurvoiced::ipc::Daemon::new(open_shared(&rb), tx.clone(), Default::default(), AsrParams::default());
     assert!(off.handle(pair("iphone", None)).is_err(), "no pairing while the node is off");
-    let d = nurvoiced::ipc::Daemon::new(Archive::open(&rb).unwrap(), tx, Default::default(), AsrParams::default())
+    let d = nurvoiced::ipc::Daemon::new(open_shared(&rb), tx, Default::default(), AsrParams::default())
         .with_node(Some(host.clone()));
     assert!(d.handle(pair(" ", None)).is_err());
     assert!(d.handle(pair("iphone", Some(25 * 3600))).is_err(), "at most 24 hours");
@@ -479,7 +487,7 @@ async fn pairing_over_ipc_gives_a_one_time_code_for_a_token_that_works_until_unp
     assert_eq!(info.valid_for_secs, 600, "10 minutes unless asked otherwise");
     let ticket: PairingTicket = info.uri.parse().unwrap();
     assert_eq!(ticket, info.code.parse().unwrap());
-    assert_eq!((ticket.name.as_str(), ticket.device), ("desk", Archive::open(&rb).unwrap().device()));
+    assert_eq!((ticket.name.as_str(), ticket.device), ("desk", open_shared(&rb).device()));
     assert_eq!(ticket.token, "", "no token in the ticket");
     let code = ticket.pairing_code.clone().expect("a one-time code");
 
@@ -596,7 +604,7 @@ async fn phone_track(rb: &Path, bytes: Vec<u8>, mime: &str, offset: i64) -> (Vec
     let host = serve(&rb, Arc::new(FakeDaemon::default()));
     let token = host.tokens().add("iphone", true, None).unwrap();
     let route = TcpRoute::parse(&format!("http://{}", host.reachable().local[0]), None).unwrap();
-    let b = Archive::open(&rb).unwrap();
+    let b = open_shared(&rb);
     let room = tone(4.0, 180.0);
     let meeting = b
         .add_recording(Kind::Meeting, 1, &[(Source::Mic { target: None }, room.clone()), (Source::Desktop { sink: None }, vec![0.0; room.len()])])
@@ -661,7 +669,7 @@ async fn after_a_new_device_id_health_and_tickets_name_it() {
     use nurvoice_sync::{MemoryStore, Replica};
     let rb = dir("rotate");
     let host = serve(&rb, Arc::new(FakeDaemon::default()));
-    let old = Archive::open(&rb).unwrap().device();
+    let old = open_shared(&rb).device();
     assert_eq!(host.node().health().device, Some(old));
     assert!(host.node().health().former_devices.is_empty());
 
@@ -684,7 +692,7 @@ async fn after_a_new_device_id_health_and_tickets_name_it() {
     let resp = route.send(req).await.unwrap();
     assert_eq!(resp.status(), 200);
     let resp: SyncResponse = serde_json::from_slice(&read_body(resp, 1 << 24).await.unwrap()).unwrap();
-    let new = Archive::open(&rb).unwrap().device();
+    let new = open_shared(&rb).device();
     assert_ne!(new, old, "the PC stamps under a new id");
     assert_eq!(resp.device, new);
 
@@ -720,8 +728,8 @@ async fn blacklist_keeps_marked_recordings_back_and_sharing_and_blocking_work_af
     let (ra, rb) = (dir("share-a"), dir("share-b"));
     let host = serve(&rb, Arc::new(FakeDaemon::default()));
     let token = host.tokens().add("laptop", true, None).unwrap();
-    let b = Archive::open(&rb).unwrap();
-    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
+    let b = open_shared(&rb);
+    let a = Arc::new(Mutex::new(open_shared(&ra)));
     let (client, peer) = (Client::default(), remote(&host, &token));
 
     let ((open, open_uid), (private, private_uid)) = {
@@ -796,8 +804,8 @@ async fn whitelist_gives_nothing_but_still_receives_everything() {
     let (ra, rb) = (dir("white-a"), dir("white-b"));
     let host = serve(&rb, Arc::new(FakeDaemon::default()));
     let token = host.tokens().add("laptop", true, None).unwrap();
-    let b = Archive::open(&rb).unwrap();
-    let a = Arc::new(Mutex::new(Archive::open(&ra).unwrap()));
+    let b = open_shared(&rb);
+    let a = Arc::new(Mutex::new(open_shared(&ra)));
     a.lock().unwrap().set_share_mode(nurvoiced::config::ShareMode::Whitelist);
     let (client, peer) = (Client::default(), remote(&host, &token));
 

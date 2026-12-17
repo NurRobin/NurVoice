@@ -13,8 +13,8 @@
 //! - Migration: a device paired before the list existed writes its record
 //!   at its next contact, with a [`BindProof`] signed by its device key;
 //!   only then is its token bound to its device id. A token without a
-//!   device id may not use the list or sync once a list exists, and is never
-//!   found by a name when a device is removed.
+//!   device id may not use the list or an introduction once a list exists,
+//!   and is never found by a name when a device is removed.
 //! - What a peer answers is taken only from a peer this node knows as an
 //!   own device of the list ([`ListPeer`]); see [`DeviceBook::absorb`].
 
@@ -226,11 +226,17 @@ impl DeviceBook {
         Ok(())
     }
 
-    /// Whether the token of an own client may sync and fetch blobs: bound to
-    /// a device (once a list exists), and that device is not removed or
-    /// compute-only.
+    /// Whether the token of an own client may sync and fetch blobs: not when
+    /// it is bound to a device that is removed or compute-only. A token bound
+    /// to no device still may: an app paired by QR code (a phone) has no
+    /// device key to bind with, and sync is all it does; it never reaches the
+    /// list or an introduction ([`Self::check_member`]).
     pub fn may_sync(&self, client: &ClientInfo) -> bool {
-        self.check_member_in(&self.lock(), client).is_ok()
+        let l = self.lock();
+        match client.device {
+            Some(d) => l.get(&d).is_none() || l.role_of(&d) == Some(DeviceRole::Full),
+            None => true,
+        }
     }
 
     /// A copy of the entry of a live device.
