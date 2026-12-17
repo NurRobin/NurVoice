@@ -257,12 +257,12 @@ pub fn valid_mailbox(m: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `{uuid}.upload` or `{uuid}.result`, the UUID lower-case and hyphenated.
+/// `{uuid}.upload`, `{uuid}.result` or `{uuid}.wait`, the UUID lower-case and hyphenated.
 pub fn valid_object(o: &str) -> bool {
     let Some((id, kind)) = o.split_once('.') else {
         return false;
     };
-    if kind != "upload" && kind != "result" {
+    if !matches!(kind, "upload" | "result" | "wait") {
         return false;
     }
     id.len() == 36
@@ -568,7 +568,7 @@ impl Bridge {
             && !valid_object(o)
         {
             return Err(bad(
-                "object must be {uuid}.upload or {uuid}.result",
+                "object must be {uuid}.upload, {uuid}.result or {uuid}.wait",
                 "object",
             ));
         }
@@ -984,6 +984,7 @@ mod tests {
         assert!(!valid_mailbox("../etc"));
         assert!(valid_object("0192f1e4-7a3b-7c00-8000-000000000001.upload"));
         assert!(valid_object("0192f1e4-7a3b-7c00-8000-000000000001.result"));
+        assert!(valid_object("0192f1e4-7a3b-7c00-8000-000000000001.wait"));
         assert!(!valid_object("0192f1e4-7a3b-7c00-8000-000000000001.exe"));
         assert!(!valid_object(
             "../../0192f1e4-7a3b-7c00-8000-00000000.upload"

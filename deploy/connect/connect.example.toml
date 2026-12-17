@@ -104,3 +104,9 @@ max_bytes_per_ip = 2147483648
 # # bridge key): an upload into it needs a grant signed by this gate and the
 # # device key's signature on the put, checked before the body is read.
 # cloud_mailbox = "0123456789abcdef0123456789abcdef"
+# # Limits of that mailbox (a 429 with Retry-After beyond them), all optional:
+# cloud_bucket_max_bytes = 209715200
+# cloud_bucket_max_objects = 20
+# cloud_max_bytes_per_ip = 536870912
+# # new buckets one client address may start per day
+# new_buckets_per_ip_per_day = 5

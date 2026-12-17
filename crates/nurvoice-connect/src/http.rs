@@ -86,17 +86,14 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap, proxies: &[IpCidr]) -> I
 
 /// Takes one token from `limiter` for this address or answers 429.
 pub fn guard(limiter: &RateLimiter<IpKey>, ip: IpAddr) -> HttpResult<()> {
-    limiter
-        .check(&IpKey::from(ip), Instant::now())
-        .map_err(|wait| {
-            Failure(
-                ApiError::new(
-                    ErrorCode::RateLimited,
-                    "too many requests from this address",
-                )
-                .with_retry(retry_secs(wait)),
-            )
-        })
+    guard_key(limiter, IpKey::from(ip), "too many requests from this address")
+}
+
+/// [`guard`] for an address already turned into its key, with the message.
+pub fn guard_key(limiter: &RateLimiter<IpKey>, ip: IpKey, msg: &str) -> HttpResult<()> {
+    limiter.check(&ip, Instant::now()).map_err(|wait| {
+        Failure(ApiError::new(ErrorCode::RateLimited, msg).with_retry(retry_secs(wait)))
+    })
 }
 
 /// The bearer value of `Authorization`, if any.

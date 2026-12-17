@@ -535,7 +535,7 @@ async fn a_job_longer_than_the_days_rest_waits_instead_of_failing() {
         "no failed job is left behind for it"
     );
     // a new day: the same audio goes through
-    usage.forget(&nurvoice_node::cloud::quota_key(&Mint::new(1).bucket_id()));
+    usage.forget(&nurvoice_node::cloud::quota_key(&[0; 32], &Mint::new(1).bucket_id()));
     let ok = upload(&n, &via, &g, &[b'c'; 6]).await;
     assert_eq!(wait(ok.job()).await.job().state, nurvoice_proto::api::JobState::Done);
 }
@@ -554,7 +554,7 @@ async fn the_usage_file_holds_no_bucket_id() {
     let g = id.token(&d);
     let j = upload(&n, &via, &g, b"x").await.job();
     send(&n, &via, &g, get(&format!("/v1/jobs/{}?wait=5", j.id)), 0).await;
-    let key = nurvoice_node::cloud::quota_key(&id.bucket_id());
+    let key = nurvoice_node::cloud::quota_key(&[0; 32], &id.bucket_id());
     assert!(key.starts_with("cloud/apple:abababab-"), "{key}");
     assert_eq!(key.len(), "cloud/apple:abababab-".len() + 16);
     let mut text = String::new();
@@ -567,7 +567,7 @@ async fn the_usage_file_holds_no_bucket_id() {
     }
     assert!(text.contains(&key), "{text}");
     assert!(!text.contains(&bucket(0xab)), "{text}");
-    let other = nurvoice_node::cloud::quota_key(&Mint { anchor: AnchorKind::Google, ..Mint::new(0xab) }.bucket_id());
-    let second = nurvoice_node::cloud::quota_key(&Mint::new(0xac).bucket_id());
+    let other = nurvoice_node::cloud::quota_key(&[0; 32], &Mint { anchor: AnchorKind::Google, ..Mint::new(0xab) }.bucket_id());
+    let second = nurvoice_node::cloud::quota_key(&[0; 32], &Mint::new(0xac).bucket_id());
     assert!(key != other && key != second && other != second);
 }

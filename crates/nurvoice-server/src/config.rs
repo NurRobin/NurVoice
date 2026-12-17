@@ -372,6 +372,7 @@ impl CloudSection {
             review: limit(self.review_minutes_per_day),
             trial: limit(self.trial_minutes_per_day),
             free_secs_per_day: self.free_minutes_per_day.map(|m| m * 60),
+            quota_secret: [0; 32],
             max_upload_bytes: self.max_upload_mb << 20,
             keep_finished: Duration::from_secs(self.keep_finished_secs),
         })

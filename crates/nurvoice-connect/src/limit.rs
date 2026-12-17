@@ -92,6 +92,12 @@ impl From<IpAddr> for IpKey {
     }
 }
 
+impl std::fmt::Display for IpKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Retry-After seconds for a refusal (at least 1).
 pub fn retry_secs(d: Duration) -> u32 {
     d.as_secs_f64().ceil().clamp(1.0, u32::MAX as f64) as u32

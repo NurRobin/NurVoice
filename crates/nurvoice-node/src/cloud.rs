@@ -37,6 +37,11 @@ use crate::auth::{ClientInfo, ClientLimits};
 
 pub use nurvoice_proto::grant::{HEADER_DEVICE_SIG, HEADER_DEVICE_TIME};
 
+/// `param` of the error of a deferred cloud job: the bucket's own day is used up.
+pub const WAIT_DAILY: &str = "daily_limit";
+/// `param` of the error of a deferred cloud job: the free capacity of the whole cloud is.
+pub const WAIT_BUDGET: &str = "budget";
+
 /// What an allowance of one class lets a bucket do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClassLimit {
@@ -62,6 +67,10 @@ pub struct CloudConfig {
     /// Audio per day (UTC) across all free classes together; `None`: no
     /// global budget. When it is used up, free jobs wait for the next day.
     pub free_secs_per_day: Option<u64>,
+    /// Secret of the HMAC that names buckets in the ledger of audio used
+    /// per day ([`quota_key`]); the server keeps it in a file in its data
+    /// directory ([`load_or_create_quota_secret`]).
+    pub quota_secret: [u8; 32],
     /// Largest upload of a cloud client.
     pub max_upload_bytes: usize,
     /// A finished job is forgotten this long after its end.
@@ -87,8 +96,28 @@ impl CloudConfig {
             },
             trial: tester,
             free_secs_per_day: None,
+            quota_secret: [0; 32],
             max_upload_bytes: 50 << 20,
             keep_finished: Duration::from_secs(900),
+        }
+    }
+}
+
+/// Why [`Cloud::check_grant`] refused a grant.
+#[derive(Clone, Debug)]
+pub enum Refusal {
+    /// A grant of a trusted gate that this node does not honour now: the
+    /// app is told (401 for an expired or too old grant, 403 for a blocked
+    /// bucket or a class this node does not serve).
+    Told(ApiError),
+    /// Not a grant of a trusted gate (forged, damaged): nothing to tell.
+    Invalid(ApiError),
+}
+
+impl Refusal {
+    pub fn into_error(self) -> ApiError {
+        match self {
+            Refusal::Told(e) | Refusal::Invalid(e) => e,
         }
     }
 }
@@ -98,6 +127,8 @@ impl CloudConfig {
 pub struct CloudTag {
     pub bucket: BucketId,
     pub class: GrantClass,
+    /// The bucket's name in the usage ledger ([`quota_key`]).
+    pub quota: String,
 }
 
 /// The key under which the global free budget is counted in the ledger. It
@@ -161,14 +192,31 @@ impl Cloud {
     /// blocklist and the classes it serves. Says nothing about whose it is:
     /// see [`Self::admit`].
     pub fn check(&self, token: &str, now: i64) -> Result<Grant, ApiError> {
+        self.check_grant(token, now).map_err(Refusal::into_error)
+    }
+
+    /// The grant of `token` if a trusted gate signed it at some time,
+    /// whatever else is wrong with it now (expired, before the cut-off ...).
+    pub fn genuine_grant(&self, token: &str) -> Option<Grant> {
+        let signed = grant::SignedGrant::from_token(token).ok()?;
+        let at = serde_json::from_slice::<Grant>(&signed.grant_bytes).ok()?.issued_at;
+        grant::verify(token, &self.cfg.gate_keys, at, 0).ok()
+    }
+
+    /// [`Self::check`], telling a grant the gate signed but this node
+    /// refuses now (expired, before the cut-off, blocked, class not served:
+    /// the app can be told) from one that is no grant of a trusted gate.
+    pub fn check_grant(&self, token: &str, now: i64) -> Result<Grant, Refusal> {
+        let genuine = self.genuine_grant(token).is_some();
+        let tell = |e: ApiError| if genuine { Refusal::Told(e) } else { Refusal::Invalid(e) };
         let g = grant::verify(token, &self.cfg.gate_keys, now, self.cfg.not_before).map_err(
-            |e| match e {
+            |e| tell(match e {
                 GrantError::Expired => unauthorized("the grant has expired; ask for a new one"),
                 GrantError::BeforeNotBefore => {
                     unauthorized("the grant was issued before this node's cut-off; ask for a new one")
                 }
                 e => unauthorized(e.to_string()),
-            },
+            }),
         )?;
         let id = g.bucket_id();
         if self
@@ -178,16 +226,16 @@ impl Cloud {
             .any(|(a, prefix)| *a == id.anchor && id.bucket.starts_with(prefix.as_str()))
         {
             log::info!("cloud: bucket {} is blocked", id.label());
-            return Err(ApiError::new(
+            return Err(Refusal::Told(ApiError::new(
                 ErrorCode::Forbidden,
                 "this allowance is blocked on this node",
-            ));
+            )));
         }
         if self.limit(g.class).is_none() {
-            return Err(ApiError::new(
+            return Err(Refusal::Told(ApiError::new(
                 ErrorCode::Forbidden,
                 "this node does not serve this kind of allowance",
-            ));
+            )));
         }
         Ok(g)
     }
@@ -237,6 +285,7 @@ impl Cloud {
                 no_urgent: true,
             },
             cloud: Some(CloudTag {
+                quota: quota_key(&self.cfg.quota_secret, &g.bucket_id()),
                 bucket: g.bucket_id(),
                 class: g.class,
             }),
@@ -274,11 +323,73 @@ pub fn now_s() -> i64 {
 }
 
 /// The name of a bucket in the ledger of audio used per day, which is a
-/// file on disk: the short log label plus the first 16 hex digits of the
-/// SHA-256 of the whole bucket id. Counting stays unique per bucket and
-/// anchor, but the file holds no bucket a gate's records could be matched
-/// with.
-pub fn quota_key(bucket: &BucketId) -> String {
-    let h = nurvoice_proto::sync::BlobHash::of(bucket.to_string().as_bytes()).to_string();
-    format!("cloud/{}-{}", bucket.label(), &h[..16])
+/// file on disk: the short log label plus the first 16 hex digits of
+/// `HMAC-SHA256(secret, bucket id)`. Counting stays unique per bucket and
+/// anchor, but the file holds no bucket that the gate's records, or anyone
+/// without this node's secret, could be matched with (a plain hash of the
+/// bucket id could be tested against guesses or a leaked bucket list).
+pub fn quota_key(secret: &[u8; 32], bucket: &BucketId) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let tag = ring::hmac::sign(&key, bucket.to_string().as_bytes());
+    let hex: String = tag.as_ref().iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("cloud/{}-{hex}", bucket.label())
+}
+
+/// Reads the node's 32-byte quota secret from `path`, or creates it there
+/// (owner-only) on the first start.
+#[cfg(feature = "net")]
+pub fn load_or_create_quota_secret(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use ring::rand::SecureRandom;
+    match std::fs::read(path) {
+        Ok(b) => b.try_into().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: must be exactly 32 bytes", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut secret = [0u8; 32];
+            ring::rand::SystemRandom::new()
+                .fill(&mut secret)
+                .map_err(|_| std::io::Error::other("system random failed"))?;
+            nurvoice_net::keys::write_private(path, &secret)?;
+            Ok(secret)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_quota_key_is_keyed_and_stable() {
+        let b = BucketId::new(AnchorKind::Apple, "ab".repeat(32));
+        let plain = nurvoice_proto::sync::BlobHash::of(b.to_string().as_bytes()).to_string();
+        let k = quota_key(&[1; 32], &b);
+        assert_eq!(k, quota_key(&[1; 32], &b));
+        assert_ne!(k, quota_key(&[2; 32], &b));
+        assert!(k.starts_with("cloud/apple:abababab-"), "{k}");
+        assert!(!k.contains(&plain[..16]), "not the bare SHA-256");
+        let other = BucketId::new(AnchorKind::Google, "ab".repeat(32));
+        assert_ne!(k, quota_key(&[1; 32], &other));
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn the_quota_secret_is_created_once_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-quota.secret");
+        let a = load_or_create_quota_secret(&path).unwrap();
+        assert_eq!(a, load_or_create_quota_secret(&path).unwrap());
+        assert_ne!(a, [0; 32]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        std::fs::write(&path, b"short").unwrap();
+        assert!(load_or_create_quota_secret(&path).is_err());
+    }
 }

@@ -215,13 +215,14 @@ pub(crate) fn limit_reached(limit_ms: u64, now_ms: u64) -> ApiError {
 /// in `retry_after_s`. The app reads it as "busy" and sends the upload
 /// again later (a bridge upload stays in its mailbox), so the job runs on
 /// the next day or as soon as there is room.
-pub(crate) fn waits_for_tomorrow(what: &str, now_ms: u64) -> ApiError {
+pub(crate) fn waits_for_tomorrow(what: &str, reason: &str, now_ms: u64) -> ApiError {
     let left_s = (DAY_MS - now_ms % DAY_MS).div_ceil(1000);
     ApiError::new(
         ErrorCode::RateLimited,
         format!("{what} is used up for today; the job waits and runs when it starts anew at 00:00 UTC"),
     )
     .with_retry(left_s.min(u32::MAX as u64) as u32)
+    .with_param(reason)
 }
 
 /// One job's share of its client's daily audio.
@@ -275,7 +276,7 @@ impl AudioMeter {
     fn over_the_rest(&self, fits_empty_day: bool, now_ms: u64) -> ApiError {
         match (self.cloud, fits_empty_day) {
             (false, _) => limit_reached(self.limit_ms, now_ms),
-            (true, true) => waits_for_tomorrow("the rest of this account's allowance", now_ms),
+            (true, true) => waits_for_tomorrow("the rest of this account's allowance", crate::cloud::WAIT_DAILY, now_ms),
             (true, false) => {
                 // no retry time: this recording never fits
                 let mut e = limit_reached(self.limit_ms, now_ms);
@@ -314,11 +315,16 @@ impl AudioMeter {
             .then(|| self.over_the_rest(true, now_ms))
     }
 
-    /// What is left of the client's day; `None` once this job is counted
-    /// (it runs again and its audio is the same).
+    /// What the engine may decode of the client's day; `None` once this job
+    /// is counted (it runs again and its audio is the same). A cloud job
+    /// may be decoded up to a whole day's allowance, not just the rest: its
+    /// length must be known to tell "waits for tomorrow" from "never fits".
     pub(crate) fn left_ms(&self, now_ms: u64) -> Option<u64> {
         if *self.charged() {
             return None;
+        }
+        if self.cloud {
+            return Some(self.limit_ms);
         }
         Some(
             self.limit_ms
@@ -326,16 +332,16 @@ impl AudioMeter {
         )
     }
 
-    /// The job's audio is longer than what was left: counts the refused
-    /// attempt and gives the error the job ends with.
+    /// The job's audio is longer than what [`Self::left_ms`] allowed: counts
+    /// the refused attempt and gives the error the job ends with. For a
+    /// cloud job that limit is a whole day, so the audio never fits and it
+    /// fails for good; for the others, the audio is longer than the rest of
+    /// the day.
     pub(crate) fn refuse(&self, now_ms: u64) -> ApiError {
-        // the engine stopped at the day's rest: only if nothing was used
-        // yet, the audio is longer than a whole day's allowance
-        let fits = self.usage.used_ms(&self.client, now_ms) > 0;
         let _ = self
             .usage
             .charge(&self.client, u64::MAX, Some(self.limit_ms), now_ms);
-        self.over_the_rest(fits, now_ms)
+        self.over_the_rest(false, now_ms)
     }
 
     /// Counts the job's audio once; a second call (the job runs again
@@ -455,8 +461,12 @@ mod tests {
         let e = cloud().charge(250.0, NOON).unwrap_err();
         assert_eq!(e.code, ErrorCode::RateLimited);
         assert_eq!(e.retry_after_s, Some(12 * 3600));
-        // an engine that stopped decoding at the rest, with use today
-        assert_eq!(cloud().refuse(NOON).retry_after_s, Some(12 * 3600));
+        // the engine decodes up to a whole day, so its length is known
+        // before the day's rest decides
+        assert_eq!(cloud().left_ms(NOON), Some(LIMIT));
+        // one that stopped even there is longer than a day: never fits,
+        // whether or not the day is used
+        assert_eq!(cloud().refuse(NOON).retry_after_s, None);
         // more than a whole day: no retry time, a failure for good
         let e = cloud().charge(301.0, NOON).unwrap_err();
         assert_eq!((e.code, e.retry_after_s), (ErrorCode::RateLimited, None));
@@ -464,6 +474,7 @@ mod tests {
         // untouched day and still too long: never fits
         let fresh = AudioMeter::new(u.clone(), "cloud/y", 300).with_cloud();
         assert_eq!(fresh.refuse(NOON).retry_after_s, None);
+        assert!(fresh.refuse(NOON).message.contains("longer than the daily"));
         // an own client's error is as before
         let own = AudioMeter::new(u.clone(), "alex", 300);
         u.charge("alex", 100_000, Some(LIMIT), NOON).unwrap();

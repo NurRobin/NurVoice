@@ -464,13 +464,13 @@ impl Queue {
         if let Some(limit) = c.limits.max_audio_secs_per_day
             && self.usage.used_ms(&c.quota_key(), now) >= limit.saturating_mul(1000)
         {
-            return Err(crate::usage::waits_for_tomorrow("the allowance of this account", now));
+            return Err(crate::usage::waits_for_tomorrow("the allowance of this account", crate::cloud::WAIT_DAILY, now));
         }
         if crate::cloud::Cloud::is_free(tag.class)
             && let Some(budget) = cloud.config().free_secs_per_day
             && self.usage.used_ms(crate::cloud::FREE_POOL_KEY, now) >= budget.saturating_mul(1000)
         {
-            return Err(crate::usage::waits_for_tomorrow("the free capacity of the cloud", now));
+            return Err(crate::usage::waits_for_tomorrow("the free capacity of the cloud", crate::cloud::WAIT_BUDGET, now));
         }
         Ok(())
     }

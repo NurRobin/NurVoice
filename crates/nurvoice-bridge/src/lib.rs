@@ -160,11 +160,12 @@ impl std::fmt::Debug for KeyPair {
     }
 }
 
-/// Name of an object in a mailbox: `{job}.upload` or `{job}.result`.
+/// Name of an object in a mailbox: `{job}.upload`, `{job}.result` or `{job}.wait`.
 pub fn object_name(job_id: &str, kind: BridgeObjectKind) -> String {
     match kind {
         BridgeObjectKind::Upload => format!("{job_id}.upload"),
         BridgeObjectKind::Result => format!("{job_id}.result"),
+        BridgeObjectKind::Wait => format!("{job_id}.wait"),
     }
 }
 
@@ -434,6 +435,37 @@ pub fn seal_result(
         &Binding::object(job_id, BridgeObjectKind::Result),
         0,
         job_json,
+    )
+}
+
+/// Seals the waiting state of a job (see [`BridgeObjectKind::Wait`]).
+pub fn seal_wait(
+    node: &KeyPair,
+    reply_key: &[u8; 32],
+    job_id: &str,
+    job_json: &[u8],
+) -> Result<Vec<u8>, BridgeError> {
+    seal(
+        reply_key,
+        Some(node),
+        &Binding::object(job_id, BridgeObjectKind::Wait),
+        0,
+        job_json,
+    )
+}
+
+/// Opens the waiting state of `job_id`, from the node `node_key`.
+pub fn open_wait(
+    app: &KeyPair,
+    node_key: &[u8; 32],
+    job_id: &str,
+    envelope: &[u8],
+) -> Result<Vec<u8>, BridgeError> {
+    open(
+        app,
+        Some(node_key),
+        &Binding::object(job_id, BridgeObjectKind::Wait),
+        envelope,
     )
 }
 

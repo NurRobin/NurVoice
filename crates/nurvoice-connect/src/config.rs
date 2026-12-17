@@ -105,6 +105,18 @@ impl Config {
         Ok(())
     }
 
+    /// Settings that start fine but leave something unprotected; logged at
+    /// startup.
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let mut w = Vec::new();
+        if self.gate.as_ref().is_some_and(|g| g.cloud_mailbox.is_none()) {
+            w.push(
+                "[gate] is set without gate.cloud_mailbox: uploads to the cloud node need no grant and the gate's limits do not apply to them",
+            );
+        }
+        w
+    }
+
     /// The proxies whose `X-Forwarded-For` counts; empty when it never does.
     pub fn forwarded_for_from(&self) -> Vec<IpCidr> {
         if self.trust_forwarded_for {
@@ -344,6 +356,16 @@ pub struct GateConfig {
     /// byte of the body is read. Unset: the mailbox is open like any other
     /// (senders only know the public key).
     pub cloud_mailbox: Option<String>,
+    /// What one bucket may hold in the cloud mailbox at once: bytes and
+    /// objects (uploads the node has not taken yet). More is a 429.
+    pub cloud_bucket_max_bytes: u64,
+    pub cloud_bucket_max_objects: u32,
+    /// What one client address may upload into the cloud mailbox within the
+    /// bridge TTL; smaller than `bridge.max_bytes_per_ip`, which counts too.
+    pub cloud_max_bytes_per_ip: u64,
+    /// Buckets one client address may start (first attestation) per 24 h;
+    /// more is a 429.
+    pub new_buckets_per_ip_per_day: u32,
 }
 
 impl Default for GateConfig {
@@ -361,6 +383,10 @@ impl Default for GateConfig {
             grant_ttl_days: 30,
             per_ip_per_hour: 30,
             cloud_mailbox: None,
+            cloud_bucket_max_bytes: 200 * 1024 * 1024,
+            cloud_bucket_max_objects: 20,
+            cloud_max_bytes_per_ip: 512 * 1024 * 1024,
+            new_buckets_per_ip_per_day: 5,
         }
     }
 }
@@ -411,6 +437,12 @@ impl GateConfig {
                 "gate.cloud_mailbox must be 32 lower-case hex digits"
             );
         }
+        anyhow::ensure!(
+            self.cloud_bucket_max_bytes > 0
+                && self.cloud_bucket_max_objects > 0
+                && self.cloud_max_bytes_per_ip > 0,
+            "gate.cloud_bucket_max_bytes, cloud_bucket_max_objects and cloud_max_bytes_per_ip must be > 0"
+        );
         for b in &self.blocked_buckets {
             anyhow::ensure!(
                 parse_blocked(b).is_some(),
@@ -563,6 +595,15 @@ mod tests {
         assert!(c.push.enabled && c.push.apns.is_none());
         assert!(!c.relay.enabled && !c.bridge.enabled);
         assert_eq!(c.attest.mode, AttestMode::Off);
+    }
+
+    #[test]
+    fn a_gate_without_a_cloud_mailbox_is_warned_about() {
+        let gate = "[gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"\n";
+        assert!(Config::from_toml("").unwrap().warnings().is_empty());
+        assert_eq!(Config::from_toml(gate).unwrap().warnings().len(), 1);
+        let with = format!("{gate}cloud_mailbox = {:?}\n", "ab".repeat(16));
+        assert!(Config::from_toml(&with).unwrap().warnings().is_empty());
     }
 
     #[test]

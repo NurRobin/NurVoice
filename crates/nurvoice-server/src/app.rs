@@ -307,7 +307,14 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         .usage(usage);
 
     if let Some(c) = cfg.cloud.as_ref().filter(|_| takes_cloud(cfg)) {
-        b = b.cloud(Arc::new(nurvoice_node::Cloud::new(c.to_config()?)));
+        let mut cc = c.to_config()?;
+        cc.quota_secret =
+            nurvoice_node::cloud::load_or_create_quota_secret(&cfg.data_dir.join("cloud-quota.secret"))
+                .context("cloud-quota.secret")?;
+        log::warn!(
+            "[cloud] is set: the NurVoice Connect that serves this node must set gate.cloud_mailbox to this node's bridge mailbox, otherwise uploads reach it without a grant check at Connect"
+        );
+        b = b.cloud(Arc::new(nurvoice_node::Cloud::new(cc)));
     }
     if cfg.has(Role::Worker) {
         b = b.transcriber(worker(cfg)?);

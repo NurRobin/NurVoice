@@ -34,7 +34,9 @@ use serde::Deserialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
 
-use super::{BridgeUpload, KeyPair, Proven, open_upload_stream, proven_upload, seal_result};
+use super::{
+    BridgeUpload, KeyPair, Proven, cloud_refusal, open_upload_stream, proven_upload, seal_result, seal_wait,
+};
 use crate::auth::Caller;
 use crate::backend::Audio;
 use crate::queue::{Submission, now_ms};
@@ -359,6 +361,9 @@ struct Shared {
     /// mailbox owners were checked names none and wants no proof.
     gateway: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     done: Arc<std::sync::Mutex<Done>>,
+    /// Jobs whose waiting state was put into the app's mailbox already:
+    /// once per upload, not on every look at it.
+    announced: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// The bridge worker of one node. [`BridgeWorker::run`] runs until the
@@ -385,6 +390,7 @@ impl BridgeWorker {
                 connect,
                 gateway: Default::default(),
                 done: Default::default(),
+                announced: Default::default(),
             },
             on_state: None,
         })
@@ -610,6 +616,16 @@ impl Backoff {
     }
 }
 
+/// What opening an upload came to.
+enum Opened {
+    Ready(BridgeUpload, Proven),
+    /// A grant the node refuses now, proven by the device key: the app is
+    /// told with a failed result (401, 403).
+    Refused(BridgeUpload, ApiError),
+    /// Format or crypto failure, or no real grant: nothing to answer.
+    Drop(super::BridgeError),
+}
+
 /// What happened to the object's upload in the node.
 enum Outcome {
     /// The sealed result, and whether the job ended as done.
@@ -705,6 +721,10 @@ impl Shared {
                 Outcome::Later(None)
             }
         };
+        if !matches!(outcome, Outcome::Later(_)) {
+            let job = name.strip_suffix(".upload").unwrap_or(name);
+            self.announced.lock().unwrap_or_else(|e| e.into_inner()).remove(job);
+        }
         match outcome {
             Outcome::Later(after) => return Handled::Later(after),
             Outcome::Gone => return Handled::Finished,
@@ -790,17 +810,31 @@ impl Shared {
         let opened = tokio::task::spawn_blocking(move || {
             let mut input = BufReader::new(envelope);
             input.rewind().map_err(|e| format!("temporary bridge file: {e}"))?;
-            Ok::<_, String>(open_upload_stream(&key, &n, &mut input).and_then(|upload| {
-                let client = proven_upload(&*tokens, cloud.as_deref(), &upload, crate::cloud::now_s())?;
-                Ok((upload, client))
-            }))
+            let now = crate::cloud::now_s();
+            Ok::<_, String>(match open_upload_stream(&key, &n, &mut input) {
+                Err(e) => Opened::Drop(e),
+                Ok(upload) => match proven_upload(&*tokens, cloud.as_deref(), &upload, now) {
+                    Ok(client) => Opened::Ready(upload, client),
+                    // a real grant this node does not honour (expired, cut
+                    // off, blocked): the app is told, so it can act
+                    Err(e) => match cloud_refusal(cloud.as_deref(), &upload, now) {
+                        Some(refusal) => Opened::Refused(upload, refusal),
+                        None => Opened::Drop(e),
+                    },
+                },
+            })
         })
         .await
         .map_err(|e| e.to_string())??;
         let (mut upload, client) = match opened {
-            Ok(u) => u,
-            Err(e @ super::BridgeError::Io(_)) => return Err(e.to_string()),
-            Err(e) => {
+            Opened::Ready(u, c) => (u, c),
+            Opened::Refused(upload, e) => {
+                log::info!("bridge: {name} refused ({}): {}", e.code.http_status(), e.message);
+                let job = failed(&upload, JobClass::for_request(upload.header.request.priority, false), e);
+                return self.seal(upload, job, false).await;
+            }
+            Opened::Drop(e @ super::BridgeError::Io(_)) => return Err(e.to_string()),
+            Opened::Drop(e) => {
                 log::warn!("bridge: {name} dropped, not run: {e}");
                 return Ok(Outcome::Drop);
             }
@@ -814,9 +848,15 @@ impl Shared {
             }
         };
         log::info!("bridge: job {} ended as {:?}", job.id, job.state);
-        let (key, up) = (self.key.clone(), upload);
         let done = job.state == JobState::Done;
-        let sealed = tokio::task::spawn_blocking(move || seal_result(&key, &up, &job))
+        self.seal(upload, job, done).await
+    }
+
+    /// Seals the end of `job` for the app's mailbox.
+    async fn seal(&self, upload: BridgeUpload, job: Job, done: bool) -> Result<Outcome, String> {
+        let name = format!("{}.upload", upload.job);
+        let key = self.key.clone();
+        let sealed = tokio::task::spawn_blocking(move || seal_result(&key, &upload, &job))
             .await
             .map_err(|e| e.to_string())?;
         match sealed {
@@ -869,7 +909,7 @@ impl Shared {
                     // the audio is longer than what is left of the
                     // account's day: it waits in the mailbox like a used-up
                     // allowance
-                    Err(e) if is_deferral(&e, &caller) => self.later(upload, &caller, &e),
+                    Err(e) if is_deferral(&e, &caller) => self.later(upload, class, &caller, &e).await,
                     Err(e) => Ran::Ended(Box::new(failed(upload, class, e))),
                 }
             }
@@ -879,13 +919,14 @@ impl Shared {
             }
             // a cloud allowance used up for today: the job waits in the
             // mailbox until it starts anew, it does not fail
-            Err(e) if is_deferral(&e, &caller) => self.later(upload, &caller, &e),
+            Err(e) if is_deferral(&e, &caller) => self.later(upload, class, &caller, &e).await,
             Err(e) => Ran::Ended(Box::new(failed(upload, class, e))),
         }
     }
 
-    /// The upload stays in its mailbox for the time the error names.
-    fn later(&self, upload: &BridgeUpload, caller: &Caller, e: &ApiError) -> Ran {
+    /// The upload stays in its mailbox for the time the error names, and
+    /// the app is told once that it waits and why.
+    async fn later(&self, upload: &BridgeUpload, class: JobClass, caller: &Caller, e: &ApiError) -> Ran {
         let after = Duration::from_secs(u64::from(e.retry_after_s.unwrap_or(0)));
         log::info!(
             "bridge: {} from {} waits in the mailbox for {} s: {}",
@@ -894,6 +935,20 @@ impl Shared {
             after.as_secs(),
             e.message
         );
+        let job = upload.job.to_string();
+        let first = self.announced.lock().unwrap_or_else(|e| e.into_inner()).insert(job.clone());
+        if first {
+            let sealed = seal_wait(&self.key, upload, &waiting(upload, class, e.clone()));
+            let put = match &sealed {
+                Ok(w) => self.put(w).await,
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(err) = put {
+                // tried again at the next look
+                log::warn!("bridge: telling the app that {job} waits: {err}");
+                self.announced.lock().unwrap_or_else(|e| e.into_inner()).remove(&job);
+            }
+        }
         Ran::Later(Some(after))
     }
 
@@ -935,6 +990,17 @@ fn is_deferral(e: &ApiError, caller: &Caller) -> bool {
     e.code == ErrorCode::RateLimited
         && e.retry_after_s.is_some()
         && caller.client().is_some_and(|c| c.cloud.is_some())
+}
+
+/// The job as the app learns that its upload waits for a new day: queued,
+/// with the time and the reason (`error.param`, see `cloud::WAIT_DAILY`).
+fn waiting(upload: &BridgeUpload, class: JobClass, error: ApiError) -> Job {
+    Job {
+        state: JobState::Queued,
+        finished_ms: None,
+        retry_after_s: error.retry_after_s,
+        ..failed(upload, class, error)
+    }
 }
 
 /// The job as the app learns of an upload the queue refused.

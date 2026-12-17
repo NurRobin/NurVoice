@@ -19,13 +19,16 @@
 //! Apple account and app, useless without the secret. Connect remembers up
 //! to five attested keys per bucket and their counters; a bucket adds at
 //! most three new keys per 24 h, further ones get a 429. The gate holds no
-//! quantities; limits live at the node that checks the grant.
+//! quantities of audio; those limits live at the node that checks the grant.
+//! It does keep a small ledger of what each bucket and client address holds
+//! in the cloud mailbox, so one allowance cannot fill it.
 //!
 //! Errors are 400, 401, 403 and 429 only (a closed error code enum in the
 //! apps): 400 for a request that is malformed or too old, 401 when a proof
 //! does not hold (also an assertion of an unknown key, after which the app
-//! attests a fresh key), 403 for a blocked bucket, a foreign bundle or a key
-//! of another bucket. Buckets appear in logs only as their short label.
+//! attests a fresh key; the message says "unknown key", and an assertion by a
+//! key of another bucket gets the same), 403 for a blocked bucket, a foreign bundle or a key
+//! of another bucket in an attestation. Buckets appear in logs only as their short label.
 
 use std::path::Path;
 use std::time::Duration;
@@ -34,6 +37,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nurvoice_proto::api::ErrorCode;
 use nurvoice_proto::grant::{
+    self,
     AnchorKind, BucketId, GRANT_VERSION, GateKey, Grant, GrantClass, GrantRequest, GrantResponse,
     SigningKey, VerifyingKey, client_data,
 };
@@ -46,7 +50,11 @@ use crate::attest::{AppAttest, sha256};
 use crate::config::{Config, GateConfig, parse_blocked};
 use crate::http::{Failure, HttpResult};
 use crate::limit::{IpKey, RateLimiter};
-use crate::store::{AddKey, Store};
+use crate::store::{AddKey, CloudLimits, CloudReserve, Store};
+
+/// The least an object counts against its address in the cloud mailbox,
+/// like the bridge's own share.
+const CLOUD_MIN_CHARGE: u64 = 256 * 1024;
 
 /// Attest keys remembered per bucket; a sixth takes the place of the least
 /// recently used one, within [`MAX_NEW_KEYS_PER_DAY`].
@@ -72,8 +80,21 @@ pub struct Gate {
     /// The mailbox that takes uploads only with this gate's grant.
     cloud_mailbox: Option<String>,
     ttl_s: i64,
+    /// What one bucket and one address may hold in the cloud mailbox.
+    cloud_limits: CloudLimits,
+    /// How long the cloud mailbox ledger keeps a record (the bridge TTL).
+    ledger_ttl_s: i64,
     /// Per client address, on top of the general limit.
     pub limiter: RateLimiter<IpKey>,
+    /// New buckets per client address and day.
+    new_buckets: RateLimiter<IpKey>,
+}
+
+/// The ledger record of an upload that was let through, to give back when
+/// the bridge refuses it.
+pub struct CloudTicket {
+    object: String,
+    reserved: bool,
 }
 
 fn fail(code: ErrorCode, msg: &str) -> Failure {
@@ -87,14 +108,20 @@ pub fn now_s() -> i64 {
         .unwrap_or(0)
 }
 
-/// Reads 32 random bytes from `path`, or creates the file (`0600`).
-fn load_or_create_secret(path: &Path) -> anyhow::Result<[u8; 32]> {
+/// Reads 32 random bytes from `path`. A missing file is created (`0600`)
+/// only when `may_create`; otherwise it is a lost key and an error.
+fn load_or_create_secret(path: &Path, may_create: bool) -> anyhow::Result<[u8; 32]> {
     use std::io::Write;
     match std::fs::read(path) {
         Ok(b) => b
             .try_into()
             .map_err(|_| anyhow::anyhow!("{}: must be exactly 32 bytes", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::ensure!(
+                may_create,
+                "{} is missing, but the gate has attested keys stored: a lost key would invalidate every grant and bucket. Restore the file from backup (or remove the gate_keys table's rows on purpose) and start again",
+                path.display()
+            );
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
@@ -144,16 +171,21 @@ impl Gate {
             Some(p) => AppAttest::new(&std::fs::read(p)?, &ids, cfg.attest.allow_development)?,
             None => AppAttest::apple(&ids, cfg.attest.allow_development)?,
         };
-        Self::new(
+        let store = Store::open(&cfg.db_path())?;
+        // a first start has no keys yet; later on a missing file is a loss
+        let may_create = !store.gate_has_keys()?;
+        let mut gate = Self::new(
             g,
             &bundle,
-            load_or_create_secret(&cfg.gate_key_path(g))?,
-            load_or_create_secret(&cfg.gate_secret_path(g))?,
+            load_or_create_secret(&cfg.gate_key_path(g), may_create)?,
+            load_or_create_secret(&cfg.gate_secret_path(g), may_create)?,
             attest,
             AppTransactionVerifier::apple()?,
-            Store::open(&cfg.db_path())?,
+            store,
             cfg.limits.max_tracked,
-        )
+        )?;
+        gate.ledger_ttl_s = i64::try_from(cfg.bridge.ttl_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+        Ok(gate)
     }
 
     /// The parts given from outside, so tests can bring their own roots.
@@ -187,6 +219,20 @@ impl Gate {
             not_before: g.not_before,
             cloud_mailbox: g.cloud_mailbox.clone(),
             ttl_s: i64::from(g.grant_ttl_days) * 86_400,
+            cloud_limits: CloudLimits {
+                bucket_bytes: g.cloud_bucket_max_bytes,
+                bucket_objects: g.cloud_bucket_max_objects,
+                ip_bytes: g.cloud_max_bytes_per_ip,
+                min_charge: CLOUD_MIN_CHARGE,
+                ttl_s: 72 * 3600,
+            },
+            ledger_ttl_s: 72 * 3600,
+            new_buckets: RateLimiter::new(
+                g.new_buckets_per_ip_per_day,
+                Duration::from_secs(86_400),
+                g.new_buckets_per_ip_per_day,
+                max_tracked,
+            ),
             limiter: RateLimiter::new(
                 g.per_ip_per_hour,
                 Duration::from_secs(3600),
@@ -224,6 +270,18 @@ impl Gate {
 
     /// Checks a request at `now` (Unix seconds) and issues a grant.
     pub fn issue(&self, req: &GrantRequest, now: i64) -> HttpResult<GrantResponse> {
+        self.issue_from(None, req, now)
+    }
+
+    /// [`Self::issue`] for a request from `ip`: a first attestation that
+    /// starts a new bucket also counts against the address's daily share of
+    /// new buckets.
+    pub fn issue_from(
+        &self,
+        ip: Option<IpKey>,
+        req: &GrantRequest,
+        now: i64,
+    ) -> HttpResult<GrantResponse> {
         let bad = |m: &str| fail(ErrorCode::BadRequest, m);
         let unproven = |m: &str| fail(ErrorCode::InvalidToken, m);
 
@@ -277,6 +335,11 @@ impl Gate {
             if key.key_id != key_id {
                 return Err(unproven("key_id is not the attested key"));
             }
+            if let Some(ip) = ip
+                && self.store.gate_key_count(&bucket).map_err(store_err)? == 0
+            {
+                crate::http::guard_key(&self.new_buckets, ip, "too many new installations from this address today")?;
+            }
             match self
                 .store
                 .gate_add_key(
@@ -312,12 +375,10 @@ impl Gate {
                 .store
                 .gate_key(&key_id)
                 .map_err(store_err)?
-                .ok_or_else(|| unproven("unknown key, attest it first"))?;
+                .ok_or_else(|| unproven(grant::MSG_UNKNOWN_KEY))?;
             if row.bucket != bucket {
-                return Err(fail(
-                    ErrorCode::Forbidden,
-                    "this key belongs to another bucket",
-                ));
+                // told like an unknown key: the app attests a fresh one
+                return Err(unproven(grant::MSG_UNKNOWN_KEY));
             }
             let counter = self
                 .attest
@@ -365,18 +426,25 @@ impl Gate {
     /// Grant <token>` signed by this gate, not expired, issued after the
     /// gate's cut-off and for a bucket that is not blocked; and the
     /// device key named in the grant must have signed this very put
-    /// (`nurvoice_proto::grant::put_message`, the time header within five
-    /// minutes), so a grant someone saw or kept is worth nothing without
-    /// the device key. The end-to-end envelope itself stays opaque: the
-    /// node checks the upload header inside it (version 3) when it opens it.
+    /// (`nurvoice_proto::grant::put_message`, the time header within
+    /// [`grant::CLOUD_PUT_WINDOW_S`]), so a grant someone saw or kept is
+    /// worth nothing without the device key. Then the room: what the bucket
+    /// and the client address may hold in the mailbox (429 with
+    /// `Retry-After` beyond it, 413 for an object no bucket could hold).
+    /// The end-to-end envelope itself stays opaque: the node checks the
+    /// upload header inside it (version 3) when it opens it.
+    ///
+    /// The ticket goes back to [`Self::cloud_put_failed`] if the bridge
+    /// refuses the upload after all.
     pub fn check_cloud_put(
         &self,
         mailbox: &str,
         object: &str,
         headers: &axum::http::HeaderMap,
+        ip: IpKey,
+        content_length: Option<u64>,
         now: i64,
-    ) -> HttpResult<()> {
-        use nurvoice_proto::grant;
+    ) -> HttpResult<CloudTicket> {
         let unproven = |m: &str| fail(ErrorCode::InvalidToken, m);
         let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
         let token = headers
@@ -401,14 +469,63 @@ impl Gate {
         let sig = text(grant::HEADER_DEVICE_SIG)
             .and_then(grant::parse_sig_hex)
             .ok_or_else(|| unproven("the upload is not signed by the device key"))?;
-        if time.abs_diff(now) > grant::DEVICE_SIG_WINDOW_S as u64 {
-            return Err(unproven("the upload's time is too far from this gateway's clock"));
+        if time.abs_diff(now) > grant::CLOUD_PUT_WINDOW_S as u64 {
+            return Err(unproven(grant::MSG_STALE_TIME));
         }
         let device = g.device_key_bytes().expect("verify checked the device key");
         if !grant::verify_message(&device, &grant::put_message(mailbox, object, time, token), &sig) {
             return Err(unproven("the upload is not signed by the grant's device key"));
         }
-        Ok(())
+        // the size is the ledger's measure: it must be declared
+        let size = content_length.ok_or_else(|| {
+            fail(ErrorCode::BadRequest, "this mailbox needs a Content-Length")
+        })?;
+        let bucket = g.bucket_id();
+        let tag = {
+            let t = hmac::sign(&self.secret, format!("ip\0{ip}").as_bytes());
+            fingerprint_hex(t.as_ref().try_into().expect("HMAC-SHA256 is 32 bytes"))[..16].to_string()
+        };
+        let limits = CloudLimits { ttl_s: self.ledger_ttl_s, ..self.cloud_limits };
+        let full = |msg: &str, retry: u32| {
+            Failure(nurvoice_proto::api::ApiError::new(ErrorCode::RateLimited, msg).with_retry(retry))
+        };
+        match self
+            .store
+            .cloud_reserve(&bucket, &tag, object, size, &limits, now)
+            .map_err(Failure::from)?
+        {
+            CloudReserve::Reserved => Ok(CloudTicket { object: object.to_string(), reserved: true }),
+            CloudReserve::Known => Ok(CloudTicket { object: object.to_string(), reserved: false }),
+            CloudReserve::TooLarge => Err(fail(
+                ErrorCode::PayloadTooLarge,
+                "this upload is larger than one allowance may hold",
+            )),
+            CloudReserve::BucketFull => {
+                tracing::info!(bucket = %bucket.label(), "cloud upload refused: the bucket's room is full");
+                Err(full("this allowance has uploads waiting already; try again later", 600))
+            }
+            CloudReserve::IpFull => {
+                tracing::info!("cloud upload refused: this address uploaded its share");
+                Err(full("this address uploaded its share for now", 3600))
+            }
+        }
+    }
+
+    /// The bridge refused an upload [`Self::check_cloud_put`] let through:
+    /// its room is given back.
+    pub fn cloud_put_failed(&self, ticket: CloudTicket) {
+        if ticket.reserved
+            && let Err(e) = self.store.cloud_release(&ticket.object)
+        {
+            tracing::warn!("cloud ledger: {e:#}");
+        }
+    }
+
+    /// The node deleted an object of the cloud mailbox.
+    pub fn cloud_object_deleted(&self, object: &str) {
+        if let Err(e) = self.store.cloud_gone(object) {
+            tracing::warn!("cloud ledger: {e:#}");
+        }
     }
 
     /// A rate-limit check for the request's address, 429 when over.
@@ -423,6 +540,7 @@ mod tests {
     use crate::apptxn::testkit::{FakeStore, Options as TxnOptions};
     use crate::attest::testkit::{DeviceKey, FakeApple, Options as AttestOptions};
     use nurvoice_proto::grant::{GrantError, verify};
+    use nurvoice_proto::grant::BucketId;
 
     const APP_ID: &str = "TEAMID1234.app.example.voice";
 
@@ -615,7 +733,46 @@ mod tests {
         h.gate.issue(&req, t).unwrap();
         // the key of bucket 2001 with the receipt of 2002
         let moved = assert_req(&DEV, &b, t, &dev, 1);
-        assert_eq!(code(h.gate.issue(&moved, t)), 403);
+        // told like an unknown key, so the app attests a fresh one
+        let err = h.gate.issue(&moved, t).unwrap_err();
+        assert_eq!(err.0.code.http_status(), 401);
+        assert_eq!(err.0.message, grant::MSG_UNKNOWN_KEY);
+    }
+
+    #[test]
+    fn only_an_unknown_key_says_so() {
+        let h = harness(cfg());
+        let t = now();
+        let j = jws(&h, "2101", "Sandbox");
+        let (req, dev) = attest_req(&h, &DEV, &j, t);
+        // an assertion by a key the gate never saw
+        let err = h.gate.issue(&assert_req(&DEV, &j, t, &dev, 1), t).unwrap_err();
+        assert_eq!((err.0.code.http_status(), err.0.message.as_str()), (401, grant::MSG_UNKNOWN_KEY));
+        h.gate.issue(&req, t).unwrap();
+        // a known key with a bad counter is a 401 that does not say so
+        let err = h.gate.issue(&assert_req(&DEV, &j, t, &dev, 0), t).unwrap_err();
+        assert_eq!(err.0.code.http_status(), 401);
+        assert_ne!(err.0.message, grant::MSG_UNKNOWN_KEY);
+    }
+
+    #[test]
+    fn an_address_starts_a_few_buckets_per_day() {
+        let h = harness(GateConfig { new_buckets_per_ip_per_day: 2, ..cfg() });
+        let t = now();
+        let ip = IpKey::from("192.0.2.1".parse::<std::net::IpAddr>().unwrap());
+        for n in 0..2 {
+            let j = jws(&h, &format!("31{n}"), "Sandbox");
+            h.gate.issue_from(Some(ip), &attest_req(&h, &DEV, &j, t).0, t).unwrap();
+        }
+        let j = jws(&h, "319", "Sandbox");
+        let err = h.gate.issue_from(Some(ip), &attest_req(&h, &DEV, &j, t).0, t).unwrap_err();
+        assert_eq!(err.0.code.http_status(), 429);
+        assert!(err.0.retry_after_s.is_some());
+        // another address, and a new key of a bucket that exists, are fine
+        let other = IpKey::from("192.0.2.2".parse::<std::net::IpAddr>().unwrap());
+        h.gate.issue_from(Some(other), &attest_req(&h, &DEV, &j, t).0, t).unwrap();
+        let j0 = jws(&h, "310", "Sandbox");
+        h.gate.issue_from(Some(ip), &attest_req(&h, &DEV, &j0, t).0, t).unwrap();
     }
 
     #[test]
@@ -929,5 +1086,29 @@ mod tests {
         }
         std::fs::write(dir.path().join("gate-signing.key"), b"short").unwrap();
         assert!(Gate::open(&cfg, g).is_err());
+    }
+
+    #[test]
+    fn a_lost_signing_key_is_not_replaced_once_keys_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = format!(
+            "data_dir = {:?}\n[gate]\nteam_id = \"TEAMID1234\"\nbundle_id = \"app.example.voice\"",
+            dir.path().display().to_string()
+        );
+        let cfg = Config::from_toml(&toml).unwrap();
+        let g = cfg.gate.as_ref().unwrap();
+        // no keys stored yet: a missing file is a first start
+        Gate::open(&cfg, g).unwrap();
+        std::fs::remove_file(dir.path().join("gate-signing.key")).unwrap();
+        Gate::open(&cfg, g).unwrap();
+        // once the gate has attested a key, a missing file is a loss
+        let store = Store::open(&cfg.db_path()).unwrap();
+        let b = BucketId::new(AnchorKind::Apple, "ab".repeat(32));
+        store.gate_add_key(&b, &[1; 32], b"pk", 5, 3, now()).unwrap();
+        drop(store);
+        std::fs::remove_file(dir.path().join("gate-signing.key")).unwrap();
+        let err = Gate::open(&cfg, g).err().expect("must not start").to_string();
+        assert!(err.contains("gate-signing.key"), "{err}");
+        assert!(!dir.path().join("gate-signing.key").exists(), "nothing was recreated");
     }
 }

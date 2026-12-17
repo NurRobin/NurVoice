@@ -103,6 +103,20 @@ impl Server {
         format!("http://{}/connect/v1/bridge/{mailbox}/{OBJ}", self.addr)
     }
 
+    /// An object of the cloud mailbox.
+    fn url_of(&self, object: &str) -> String {
+        format!("http://{}/connect/v1/bridge/{}/{object}", self.addr, self.cloud)
+    }
+
+    fn signed_for(&self, object: &str, grant: &str, signer: &SigningKey, time: i64) -> Vec<(&'static str, String)> {
+        let sig = sign_message(signer, &put_message(&self.cloud, object, time, grant));
+        vec![
+            ("authorization", format!("Grant {grant}")),
+            (HEADER_DEVICE_TIME, time.to_string()),
+            (HEADER_DEVICE_SIG, sig_hex(&sig)),
+        ]
+    }
+
     async fn put(&self, mailbox: &str, headers: Vec<(&str, String)>) -> u16 {
         let mut r = self.client.put(self.url(mailbox)).body(envelope());
         for (k, v) in headers {
@@ -193,8 +207,8 @@ async fn an_expired_grant_a_wrong_key_and_a_stale_signature_take_nothing() {
     let g = grant_for(&x, &"ab".repeat(32), now() - 10, now() + 3600);
     // the grant of X, signed by Y
     assert_eq!(s.put(&s.cloud, s.signed(&g, &y, now())).await, 401);
-    // ten minutes old signature
-    assert_eq!(s.put(&s.cloud, s.signed(&g, &x, now() - 600)).await, 401);
+    // a signature two hours old
+    assert_eq!(s.put(&s.cloud, s.signed(&g, &x, now() - 7200)).await, 401);
     // a signature for another object or mailbox does not carry over
     let other = sign_message(&x, &put_message(&s.cloud, "0192f1e4-7a3b-7c00-8000-000000000002.upload", now(), &g));
     assert_eq!(
@@ -212,6 +226,72 @@ async fn an_expired_grant_a_wrong_key_and_a_stale_signature_take_nothing() {
     // a grant without the signature
     assert_eq!(s.put(&s.cloud, vec![("authorization", format!("Grant {g}"))]).await, 401);
     s.nothing_stored();
+}
+
+#[tokio::test]
+async fn a_put_signed_within_the_hour_is_taken_and_a_late_one_is_told_so() {
+    let s = start("").await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    let g = grant_for(&d, &"ab".repeat(32), now() - 10, now() + 7200);
+    // a background upload that started 50 minutes after it was signed
+    assert_eq!(s.put(&s.cloud, s.signed(&g, &d, now() - 3000)).await, 201);
+    let o = "0192f1e4-7a3b-7c00-8000-000000000009.upload";
+    let mut late = s.client.put(s.url_of(o)).body(envelope());
+    for (k, v) in s.signed_for(o, &g, &d, now() - 4000) {
+        late = late.header(k, v);
+    }
+    let r = late.send().await.unwrap();
+    assert_eq!(r.status(), 401);
+    let body = r.text().await.unwrap();
+    assert!(body.contains(nurvoice_proto::grant::MSG_STALE_TIME), "{body}");
+}
+
+#[tokio::test]
+async fn a_bucket_cannot_fill_the_cloud_mailbox() {
+    let s = start("cloud_bucket_max_objects = 2\n").await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    let g = grant_for(&d, &"ab".repeat(32), now() - 10, now() + 3600);
+    let obj = |n: u8| format!("0192f1e4-7a3b-7c00-8000-0000000001{n:02}.upload");
+    let put = |o: String| {
+        let mut r = s.client.put(s.url_of(&o)).body(envelope());
+        for (k, v) in s.signed_for(&o, &g, &d, now()) {
+            r = r.header(k, v);
+        }
+        async move { r.send().await.unwrap() }
+    };
+    assert_eq!(put(obj(1)).await.status(), 201);
+    assert_eq!(put(obj(2)).await.status(), 201);
+    let full = put(obj(3)).await;
+    assert_eq!(full.status(), 429);
+    assert!(full.headers().get("retry-after").is_some());
+    // another bucket is not affected
+    let other = grant_for(&d, &"cd".repeat(32), now() - 10, now() + 3600);
+    let o = obj(4);
+    let mut r = s.client.put(s.url_of(&o)).body(envelope());
+    for (k, v) in s.signed_for(&o, &other, &d, now()) {
+        r = r.header(k, v);
+    }
+    assert_eq!(r.send().await.unwrap().status(), 201);
+}
+
+#[tokio::test]
+async fn an_address_has_a_smaller_share_of_the_cloud_mailbox() {
+    // one object counts at least 256 KiB; the share holds one
+    let s = start("cloud_max_bytes_per_ip = 300000\n").await;
+    let d = SigningKey::from_bytes(&[1; 32]);
+    let obj = |n: u8| format!("0192f1e4-7a3b-7c00-8000-0000000002{n:02}.upload");
+    let mut codes = Vec::new();
+    for n in 0..2u8 {
+        // two buckets, so the bucket limits are not what answers
+        let g = grant_for(&d, &format!("{n:02x}").repeat(32), now() - 10, now() + 3600);
+        let o = obj(n);
+        let mut r = s.client.put(s.url_of(&o)).body(envelope());
+        for (k, v) in s.signed_for(&o, &g, &d, now()) {
+            r = r.header(k, v);
+        }
+        codes.push(r.send().await.unwrap().status().as_u16());
+    }
+    assert_eq!(codes, [201, 429]);
 }
 
 #[tokio::test]

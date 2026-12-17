@@ -261,6 +261,11 @@ pub enum BridgeObjectKind {
     Upload,
     /// A [`crate::api::Job`] with result, node -> app.
     Result,
+    /// A [`crate::api::Job`] that waits (state queued, `retry_after_s`, the
+    /// reason in `error`), node -> app: a cloud node left the upload in its
+    /// mailbox for a used-up day. `.result` is written once, so the interim
+    /// state has a name of its own; the final result replaces it for the app.
+    Wait,
 }
 
 /// The mailbox name of a node on the bridge: hex of the first 16 bytes of

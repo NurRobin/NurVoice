@@ -14,6 +14,9 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// A gate key unused for this long is forgotten (its owner attests again).
+pub const GATE_KEY_IDLE_MS: i64 = 90 * 86_400_000;
+
 /// Characters of a handle: 128 random bits in base32.
 pub const HANDLE_LEN: usize = 26;
 
@@ -36,6 +39,33 @@ pub enum AddKey {
     OtherBucket,
     /// The bucket already took its daily share of new keys; nothing stored.
     Limited,
+}
+
+/// What [`Store::cloud_reserve`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CloudReserve {
+    /// Room taken for the object.
+    Reserved,
+    /// The object has a record already (a retry); nothing changed.
+    Known,
+    /// The bucket holds too many bytes or objects in the mailbox.
+    BucketFull,
+    /// The client address uploaded its share into the mailbox.
+    IpFull,
+    /// One object is bigger than a bucket may hold at all.
+    TooLarge,
+}
+
+/// What a bucket and an address may take in the cloud mailbox.
+#[derive(Clone, Copy, Debug)]
+pub struct CloudLimits {
+    pub bucket_bytes: u64,
+    pub bucket_objects: u32,
+    pub ip_bytes: u64,
+    /// The least one object counts against the address.
+    pub min_charge: u64,
+    /// Records older than this are dropped (the bridge deletes by then).
+    pub ttl_s: i64,
 }
 
 pub struct GateKeyRow {
@@ -158,7 +188,23 @@ impl Store {
                  at     INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS gate_key_adds_bucket ON gate_key_adds(anchor, bucket, at);
+             CREATE TABLE IF NOT EXISTS cloud_puts (
+                 object TEXT PRIMARY KEY,
+                 anchor TEXT NOT NULL,
+                 bucket TEXT NOT NULL,
+                 ip     TEXT NOT NULL,
+                 size   INTEGER NOT NULL,
+                 at     INTEGER NOT NULL,
+                 gone   INTEGER NOT NULL DEFAULT 0
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS cloud_puts_bucket ON cloud_puts(anchor, bucket);
+             CREATE INDEX IF NOT EXISTS cloud_puts_ip ON cloud_puts(ip);
              PRAGMA user_version = 1;",
+        )?;
+        // keys nobody used for a long time go with the next start
+        conn.execute(
+            "DELETE FROM gate_keys WHERE last_used < ?1",
+            params![now_ms() - GATE_KEY_IDLE_MS],
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -332,6 +378,10 @@ impl Store {
         let now = now_ms();
         let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
         tx.execute(
+            "DELETE FROM gate_keys WHERE last_used < ?1",
+            params![now - GATE_KEY_IDLE_MS],
+        )?;
+        tx.execute(
             "DELETE FROM gate_key_adds WHERE at <= ?1",
             params![now_s - 86_400],
         )?;
@@ -405,6 +455,84 @@ impl Store {
             "UPDATE gate_keys SET counter = ?2, last_used = ?3 WHERE key_id = ?1 AND counter < ?2",
             params![key_id.as_slice(), i64::from(counter), now_ms()],
         )? == 1)
+    }
+
+    /// Whether the gate ever stored a key: then a missing signing key is a
+    /// loss, not a first start.
+    pub fn gate_has_keys(&self) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM gate_keys)", [], |r| r.get::<_, bool>(0))?)
+    }
+
+    /// Takes room for an upload of `size` bytes into the cloud mailbox for
+    /// `bucket` (and `ip`, a pseudonym of the client address). Records
+    /// older than the TTL are dropped here, on a write, not by a timer.
+    pub fn cloud_reserve(
+        &self,
+        bucket: &BucketId,
+        ip: &str,
+        object: &str,
+        size: u64,
+        l: &CloudLimits,
+        now_s: i64,
+    ) -> anyhow::Result<CloudReserve> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM cloud_puts WHERE at <= ?1", params![now_s - l.ttl_s])?;
+        if size > l.bucket_bytes {
+            return Ok(CloudReserve::TooLarge);
+        }
+        let (anchor, b) = (bucket.anchor.as_str(), bucket.bucket.as_str());
+        let known: Option<i64> = tx
+            .query_row("SELECT gone FROM cloud_puts WHERE object = ?1", params![object], |r| r.get(0))
+            .optional()?;
+        match known {
+            Some(0) => return Ok(CloudReserve::Known),
+            // taken and deleted, now sent again: counts anew
+            Some(_) => {
+                tx.execute("DELETE FROM cloud_puts WHERE object = ?1", params![object])?;
+            }
+            None => {}
+        }
+        let (objects, bytes): (i64, i64) = tx.query_row(
+            "SELECT count(*), coalesce(sum(size), 0) FROM cloud_puts
+             WHERE anchor = ?1 AND bucket = ?2 AND gone = 0",
+            params![anchor, b],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if objects >= i64::from(l.bucket_objects) || (bytes as u64).saturating_add(size) > l.bucket_bytes {
+            return Ok(CloudReserve::BucketFull);
+        }
+        let charge = size.max(l.min_charge) as i64;
+        let ip_used: i64 = tx.query_row(
+            "SELECT coalesce(sum(max(size, ?2)), 0) FROM cloud_puts WHERE ip = ?1",
+            params![ip, l.min_charge as i64],
+            |r| r.get(0),
+        )?;
+        if (ip_used as u64).saturating_add(charge as u64) > l.ip_bytes {
+            return Ok(CloudReserve::IpFull);
+        }
+        tx.execute(
+            "INSERT INTO cloud_puts (object, anchor, bucket, ip, size, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![object, anchor, b, ip, size as i64, now_s],
+        )?;
+        tx.commit()?;
+        Ok(CloudReserve::Reserved)
+    }
+
+    /// Gives back the room of an upload that failed.
+    pub fn cloud_release(&self, object: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM cloud_puts WHERE object = ?1", params![object])?;
+        Ok(())
+    }
+
+    /// The node deleted the object: it no longer fills its bucket's room
+    /// (the address's share stays charged until the record ages out).
+    pub fn cloud_gone(&self, object: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("UPDATE cloud_puts SET gone = 1 WHERE object = ?1", params![object])?;
+        Ok(())
     }
 
     pub fn gate_key_count(&self, bucket: &BucketId) -> anyhow::Result<usize> {
@@ -538,6 +666,69 @@ mod tests {
         assert!(s.gate_key(&id(4)).unwrap().is_some());
         assert_eq!(s.gate_key_count(&b).unwrap(), 2);
         assert_eq!(s.gate_key(&id(4)).unwrap().unwrap().bucket, a);
+    }
+
+    #[test]
+    fn keys_unused_for_90_days_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.sqlite");
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let id = |n: u8| [n; 32];
+        let s = Store::open(&path).unwrap();
+        s.gate_add_key(&a, &id(1), b"pk1", 5, 100, 0).unwrap();
+        s.gate_add_key(&a, &id(2), b"pk2", 5, 100, 0).unwrap();
+        drop(s);
+        // key 1 was last used 91 days ago
+        let c = Connection::open(&path).unwrap();
+        c.execute(
+            "UPDATE gate_keys SET last_used = ?1 WHERE key_id = ?2",
+            params![now_ms() - 91 * 86_400_000, id(1).as_slice()],
+        )
+        .unwrap();
+        drop(c);
+        let s = Store::open(&path).unwrap();
+        assert!(s.gate_key(&id(1)).unwrap().is_none(), "removed at start");
+        assert!(s.gate_key(&id(2)).unwrap().is_some());
+        // and on a write
+        let s = Store::open_in_memory().unwrap();
+        s.gate_add_key(&a, &id(3), b"pk3", 5, 100, 0).unwrap();
+        s.conn.lock().unwrap().execute(
+            "UPDATE gate_keys SET last_used = ?1 WHERE key_id = ?2",
+            params![now_ms() - 91 * 86_400_000, id(3).as_slice()],
+        ).unwrap();
+        s.gate_add_key(&a, &id(4), b"pk4", 5, 100, 0).unwrap();
+        assert!(s.gate_key(&id(3)).unwrap().is_none());
+        assert!(s.gate_key(&id(4)).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_cloud_mailbox_ledger_limits_bucket_and_address() {
+        let s = Store::open_in_memory().unwrap();
+        let a = BucketId::new(AnchorKind::Apple, "aa".repeat(32));
+        let b = BucketId::new(AnchorKind::Apple, "bb".repeat(32));
+        let l = CloudLimits { bucket_bytes: 100, bucket_objects: 2, ip_bytes: 1000, min_charge: 10, ttl_s: 1000 };
+        let t = 5000;
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Reserved);
+        // a retry of the same object is no second charge
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o1", 40, &l, t).unwrap(), CloudReserve::Known);
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o2", 40, &l, t).unwrap(), CloudReserve::Reserved);
+        // objects, then bytes
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o3", 1, &l, t).unwrap(), CloudReserve::BucketFull);
+        assert_eq!(s.cloud_reserve(&b, "ip2", "o4", 90, &l, t).unwrap(), CloudReserve::Reserved);
+        assert_eq!(s.cloud_reserve(&b, "ip2", "o5", 20, &l, t).unwrap(), CloudReserve::BucketFull);
+        assert_eq!(s.cloud_reserve(&b, "ip2", "o6", 101, &l, t).unwrap(), CloudReserve::TooLarge);
+        // the node took o1: room for another in bucket a
+        s.cloud_gone("o1").unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o3", 10, &l, t).unwrap(), CloudReserve::Reserved);
+        // a refused upload gives its room back
+        s.cloud_release("o3").unwrap();
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o7", 10, &l, t).unwrap(), CloudReserve::Reserved);
+        // the address share counts taken objects too
+        let tight = CloudLimits { ip_bytes: 100, ..l };
+        let c = BucketId::new(AnchorKind::Apple, "cc".repeat(32));
+        assert_eq!(s.cloud_reserve(&c, "ip1", "o8", 50, &tight, t).unwrap(), CloudReserve::IpFull);
+        // records age out
+        assert_eq!(s.cloud_reserve(&a, "ip1", "o9", 50, &l, t + 2000).unwrap(), CloudReserve::Reserved);
     }
 
     #[test]

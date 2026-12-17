@@ -381,6 +381,17 @@ pub const HEADER_DEVICE_TIME: &str = "x-nurvoice-device-time";
 pub const HEADER_DEVICE_SIG: &str = "x-nurvoice-device-sig";
 /// How far a device-signed request's time may be from the checker's clock.
 pub const DEVICE_SIG_WINDOW_S: i64 = 300;
+/// How far a put into the gated cloud mailbox may be signed from Connect's
+/// clock: wide, since a background upload can start long after the app
+/// signed it.
+pub const CLOUD_PUT_WINDOW_S: i64 = 3600;
+/// The message of the gate's 401 for an assertion by a key it does not know
+/// (or knows only for another bucket): the app attests a fresh key. Other
+/// 401 answers carry other messages and do not make it attest again.
+pub const MSG_UNKNOWN_KEY: &str = "unknown key";
+/// The message of the 401 for a put signed too long ago (or ahead): the
+/// upload is signed again, the grant is not at fault.
+pub const MSG_STALE_TIME: &str = "upload time outside window";
 
 const REQUEST_LABEL: &[u8] = b"nurvoice-cloud-request-v1\0";
 const PUT_LABEL: &[u8] = b"nurvoice-cloud-put-v1\0";

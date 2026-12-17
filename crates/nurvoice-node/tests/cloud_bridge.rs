@@ -273,6 +273,26 @@ async fn result_of(env: &Env, s: &Sent) -> Option<Job> {
     None
 }
 
+/// The waiting state the node put into the reply mailbox, once it is there.
+async fn wait_of(env: &Env, s: &Sent) -> Option<Job> {
+    let url = format!(
+        "{}/connect/v1/bridge/{}/{}.wait",
+        env.connect,
+        bridge_mailbox(&s.reply.public()),
+        s.job
+    );
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(15) {
+        let (status, body) = http("GET", &url, &[], vec![]).await;
+        if status == 200 {
+            let plain = nurvoice_bridge::open_wait(&s.reply, &env.node_key.public(), &s.job.to_string(), &body).unwrap();
+            return Some(serde_json::from_slice(&plain).unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
 async fn mailbox_objects(env: &Env) -> usize {
     let (_, body) = http(
         "GET",
@@ -394,6 +414,11 @@ async fn with_the_free_budget_used_up_an_upload_waits_in_the_mailbox() {
     assert_eq!(env.engine.runs.load(Ordering::SeqCst), 2);
     let url = format!("{}/connect/v1/bridge/{}/{}.result", env.connect, bridge_mailbox(&s3.reply.public()), s3.job);
     assert_eq!(http("GET", &url, &[], vec![]).await.0, 404, "no failed result either");
+    // the app is told once that it waits, until when and why
+    let w = wait_of(&env, &s3).await.expect("a waiting state is put for the app");
+    assert_eq!(w.state, JobState::Queued);
+    assert!(w.retry_after_s.is_some_and(|s| s > 0));
+    assert_eq!(w.error.unwrap().param.as_deref(), Some("budget"));
 
     // budget free (a new day): the next look at the mailbox runs it
     env.usage.forget(FREE_POOL_KEY);
@@ -427,10 +452,14 @@ async fn audio_longer_than_the_days_rest_waits_in_the_mailbox_and_too_long_audio
         second.job
     );
     assert_eq!(http("GET", &url, &[], vec![]).await.0, 404, "no failed result either");
+    let w = wait_of(&env, &second).await.expect("a waiting state is put for the app");
+    assert_eq!(w.state, JobState::Queued);
+    assert!(w.retry_after_s.is_some_and(|s| s > 0));
+    assert_eq!(w.error.unwrap().param.as_deref(), Some("daily_limit"));
 
     // a day that is over: the next look at the mailbox runs it
     env.usage
-        .forget(&nurvoice_node::cloud::quota_key(&nurvoice_proto::grant::BucketId::new(AnchorKind::Apple, bucket_hex(1))));
+        .forget(&nurvoice_node::cloud::quota_key(&[0; 32], &nurvoice_proto::grant::BucketId::new(AnchorKind::Apple, bucket_hex(1))));
     _worker.abort();
     let _worker = env.worker();
     assert_eq!(result_of(&env, &second).await.expect("it runs").state, JobState::Done);
@@ -444,4 +473,28 @@ async fn audio_longer_than_the_days_rest_waits_in_the_mailbox_and_too_long_audio
     assert_eq!(job.state, JobState::Failed);
     let e = job.error.unwrap();
     assert_eq!((e.code, e.retry_after_s), (ErrorCode::RateLimited, None));
+}
+
+#[tokio::test]
+async fn a_grant_the_node_refuses_at_pickup_is_answered_with_a_failed_result() {
+    // blocked on this node only (the gate let it in): 403
+    let blocked = start(|c| c.blocked = vec![(AnchorKind::Apple, bucket_hex(7)[..16].to_string())]).await;
+    let _w = blocked.worker();
+    let d = dev(1);
+    let s = put_cloud_upload(&blocked, &d, &d, &grant(&d, 7), JobId::new(), "gesperrt").await;
+    assert_eq!(s.status, 201);
+    let job = result_of(&blocked, &s).await.expect("the app is told");
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.error.unwrap().code.http_status(), 403);
+    assert_eq!(blocked.engine.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(mailbox_objects(&blocked).await, 0, "the upload is cleared away");
+
+    // issued before this node's cut-off: 401
+    let cut = start(|c| c.not_before = now_s() + 600).await;
+    let _w = cut.worker();
+    let s = put_cloud_upload(&cut, &d, &d, &grant(&d, 8), JobId::new(), "zu alt").await;
+    let job = result_of(&cut, &s).await.expect("the app is told");
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.error.unwrap().code.http_status(), 401);
+    assert_eq!(cut.engine.runs.load(Ordering::SeqCst), 0);
 }

@@ -16,7 +16,7 @@ net = ["dep:nurvoice-net"]
 replica = ["dep:nurvoice-sync"]
 # poll the node's mailbox on a NurVoice Connect bridge (bridge::worker)
 bridge-worker = ["net", "tls", "dep:rustls-platform-verifier", "dep:tempfile", "tokio/fs"]
-apns = ["tls", "dep:ring", "dep:base64", "dep:rustls-platform-verifier", "hyper/client", "hyper/http2"]
+apns = ["tls", "dep:base64", "dep:rustls-platform-verifier", "hyper/client", "hyper/http2"]
 
 [dependencies]
 nurvoice-proto = { path = "../nurvoice-proto" }
@@ -37,7 +37,7 @@ log = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
-ring = { version = "0.17", optional = true }
+ring = "0.17"
 base64 = { version = "0.23", optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 tempfile = { version = "3", optional = true }

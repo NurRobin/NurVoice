@@ -9,7 +9,7 @@
 //! result is for the job that was uploaded, and ([`client_of`]) which
 //! paired client sent it.
 
-use nurvoice_proto::api::{Job, JobId};
+use nurvoice_proto::api::{ApiError, Job, JobId};
 use nurvoice_proto::sync::DeviceId;
 
 use crate::auth::{ClientInfo, TokenStore};
@@ -222,12 +222,54 @@ fn proven_cloud(
     })
 }
 
+/// An upload whose grant the node refuses now, but which is the real thing:
+/// a grant a trusted gate signed (expired, before the node's cut-off,
+/// blocked bucket, a class this node does not serve), the device key's
+/// signature over the upload and its audio intact. The error says what the
+/// app is told (401 or 403). `None` for anything else (a forged or damaged
+/// grant, a signature that does not hold, no cloud section): that is
+/// dropped without an answer.
+pub fn cloud_refusal(
+    cloud: Option<&crate::cloud::Cloud>,
+    upload: &BridgeUpload,
+    now: i64,
+) -> Option<ApiError> {
+    if upload.header.version != nurvoice_bridge::UPLOAD_VERSION_CLOUD {
+        return None;
+    }
+    let (cloud, proof) = (cloud?, upload.header.cloud.as_ref()?);
+    let crate::cloud::Refusal::Told(e) = cloud.check_grant(&proof.grant, now).err()? else {
+        return None;
+    };
+    let device_key = cloud.genuine_grant(&proof.grant)?.device_key_bytes()?;
+    let digest = nurvoice_bridge::audio_digest(&mut upload.audio.as_slice()).ok()?;
+    nurvoice_bridge::verify_cloud_proof(&device_key, &upload.header, &digest).then_some(e)
+}
+
 /// Seals the finished `job` of `upload` to the app's reply key,
 /// authenticated with the node's bridge key.
 pub fn seal_result(
     node: &KeyPair,
     upload: &BridgeUpload,
     job: &Job,
+) -> Result<ResultObject, BridgeError> {
+    seal_job(node, upload, job, BridgeObjectKind::Result)
+}
+
+/// Seals the waiting state of `job` (see [`BridgeObjectKind::Wait`]).
+pub fn seal_wait(
+    node: &KeyPair,
+    upload: &BridgeUpload,
+    job: &Job,
+) -> Result<ResultObject, BridgeError> {
+    seal_job(node, upload, job, BridgeObjectKind::Wait)
+}
+
+fn seal_job(
+    node: &KeyPair,
+    upload: &BridgeUpload,
+    job: &Job,
+    kind: BridgeObjectKind,
 ) -> Result<ResultObject, BridgeError> {
     if job.id != upload.job {
         return Err(format(format!(
@@ -239,8 +281,11 @@ pub fn seal_result(
     let json = serde_json::to_vec(job).map_err(|e| format(e.to_string()))?;
     Ok(ResultObject {
         mailbox: bridge_mailbox(&upload.reply_key),
-        name: nurvoice_bridge::object_name(&id, BridgeObjectKind::Result),
-        envelope: nurvoice_bridge::seal_result(node, &upload.reply_key, &id, &json)?,
+        name: nurvoice_bridge::object_name(&id, kind),
+        envelope: match kind {
+            BridgeObjectKind::Wait => nurvoice_bridge::seal_wait(node, &upload.reply_key, &id, &json)?,
+            _ => nurvoice_bridge::seal_result(node, &upload.reply_key, &id, &json)?,
+        },
     })
 }
 

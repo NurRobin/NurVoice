@@ -83,6 +83,9 @@ impl AppState {
     /// APNs key (or chooses "disabled"), the attestation verifier and the
     /// bridge store.
     pub fn from_config(cfg: &Config) -> anyhow::Result<Self> {
+        for w in cfg.warnings() {
+            tracing::warn!("{w}");
+        }
         let push = if cfg.push.enabled {
             let store = store::Store::open(&cfg.db_path())?;
             let sender: Box<dyn apns::PushSender> = match &cfg.push.apns {
@@ -251,7 +254,7 @@ async fn grant_issue(
             "not a grant request",
         )
     })?;
-    let r = gate_of(&s).issue(&req, gate::now_s())?;
+    let r = gate_of(&s).issue_from(Some(IpKey::from(ip)), &req, gate::now_s())?;
     Ok(axum::Json(r).into_response())
 }
 
@@ -374,16 +377,29 @@ mod bridge_routes {
         guard(&s.per_ip, ip)?;
         // the cloud mailbox takes no byte without a grant: refused here, on
         // the headers, before the body is touched
-        if let Some(gate) = s.gate.as_ref().filter(|g| g.guards_mailbox(&mailbox)) {
-            gate.check_cloud_put(&mailbox, &object, &headers, gate::now_s())?;
-        }
         let len = headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok());
-        bridge_of(&s)
+        let gated = s.gate.as_ref().filter(|g| g.guards_mailbox(&mailbox));
+        let ticket = match gated {
+            Some(gate) => Some(gate.check_cloud_put(
+                &mailbox,
+                &object,
+                &headers,
+                IpKey::from(ip),
+                len,
+                gate::now_s(),
+            )?),
+            None => None,
+        };
+        let r = bridge_of(&s)
             .put(IpKey::from(ip), &mailbox, &object, len, body)
-            .await
+            .await;
+        if let (Err(_), Some(gate), Some(ticket)) = (&r, gated, ticket) {
+            gate.cloud_put_failed(ticket);
+        }
+        r
     }
 
     async fn get_object(
@@ -406,7 +422,13 @@ mod bridge_routes {
     ) -> HttpResult<StatusCode> {
         guard(&s.per_ip, client_ip(peer, &headers, &s.trusted_proxies))?;
         bridge_of(&s).authorize(&mailbox, &headers)?;
-        bridge_of(&s).delete(&mailbox, &object).await
+        let r = bridge_of(&s).delete(&mailbox, &object).await;
+        if r.is_ok()
+            && let Some(gate) = s.gate.as_ref().filter(|g| g.guards_mailbox(&mailbox))
+        {
+            gate.cloud_object_deleted(&object);
+        }
+        r
     }
 
     async fn list(
