@@ -30,8 +30,8 @@ settings:
     # key (it signs the approvals) and the cloud node's bridge X25519 public
     # key. While either is empty the build has no cloud: no key on the first
     # screen, no row on the devices page.
-    NURVOICE_CLOUD_GATE_KEY: ""
-    NURVOICE_CLOUD_BRIDGE_KEY: ""
+    NURVOICE_CLOUD_GATE_KEY: "eb45cb81199d49a9034844f6215267a6a51535491a9d264276c822ff51aabd74"  # public key, gitleaks:allow
+    NURVOICE_CLOUD_BRIDGE_KEY: "4142079c1088f185a2d73b4d3cd0bf9fa8fb1eb47597f128948b016d9fbe5571"  # public key, gitleaks:allow
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
