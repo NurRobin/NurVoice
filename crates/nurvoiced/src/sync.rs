@@ -1710,6 +1710,26 @@ async fn sync_rounds(
     Ok(report)
 }
 
+/// One list exchange with a peer: sends this node's device list, joins the
+/// answer. A peer without the list (an older version, or a compute-only
+/// device) answers an error, which the caller treats as "no list there".
+pub async fn exchange_devices(
+    client: &nurvoice_net::client::Client,
+    remote: &Remote,
+    book: &nurvoice_node::DeviceBook,
+) -> Result<()> {
+    let msg = book.snapshot().message(book.device());
+    let http = hyper::Request::post(nurvoice_proto::endpoints::DEVICES)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&msg)?)))?;
+    let resp = call(client, remote, book.device(), http).await?;
+    let status = resp.status();
+    let body = nurvoice_net::client::read_body(resp, 4 << 20).await?;
+    anyhow::ensure!(status.is_success(), "device list: {status}");
+    let theirs: nurvoice_proto::devices::DevicesMessage = serde_json::from_slice(&body)?;
+    book.absorb(theirs).map_err(|e| anyhow::anyhow!("{}", e.message))
+}
+
 /// A long poll at `remote` (`SyncRequest::wait`): true once it holds ops
 /// an archive with vector `have` lacks, false when the wait ran out. The
 /// ops themselves come with the next `sync_with`.

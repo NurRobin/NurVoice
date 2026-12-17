@@ -216,6 +216,14 @@ impl DeviceBook {
         Ok(l.message(self.me))
     }
 
+    /// The answer of a peer to our own list message: joins it. No caller
+    /// check, the peer is one this node holds a token of.
+    pub fn absorb(&self, msg: DevicesMessage) -> Result<(), ApiError> {
+        let mut l = self.lock();
+        let report = l.merge(msg.records);
+        self.settle(&l, &report)
+    }
+
     /// `POST /v1/pair/introduce`: a code for `target`, bound to its key.
     pub fn introduce(&self, caller: &ClientInfo, target: DeviceId) -> Result<IntroduceAnswer, ApiError> {
         let l = self.lock();

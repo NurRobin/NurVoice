@@ -1611,7 +1611,7 @@ impl NodeHost {
                 let _ = ready_tx.send(Ok((node, reach, p2p.clone(), handle)));
                 if !peers.is_empty() {
                     let timing = (Duration::from_secs(s.sync_delay_secs), Duration::from_secs(s.peer_retry_secs.max(1)));
-                    tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone()));
+                    tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone(), book2.clone()));
                 }
                 let _ = stop_rx.await;
                 if let Some(p) = p2p {
@@ -1722,14 +1722,18 @@ impl NodeHost {
     /// tombstone travels to the other devices with the next list exchange.
     pub fn remove_device(&self, id: DeviceId) -> Result<()> {
         let book = self.book.as_ref().ok_or_else(|| anyhow!("this node takes no part in the device list"))?;
-        book.remove(id, unix_now() as u64 * 1000).map_err(|e| anyhow!("{}", e.message))
+        book.remove(id, unix_now() as u64 * 1000).map_err(|e| anyhow!("{}", e.message))?;
+        self.net.sync_now();
+        Ok(())
     }
 
     /// This device joins the list again after it was removed (a new scan at
     /// the device itself), signed with its own key.
     pub fn rejoin(&self) -> Result<()> {
         let book = self.book.as_ref().ok_or_else(|| anyhow!("this node takes no part in the device list"))?;
-        book.rejoin_self(&self.signing, unix_now() as u64 * 1000).map_err(|e| anyhow!("{}", e.message))
+        book.rejoin_self(&self.signing, unix_now() as u64 * 1000).map_err(|e| anyhow!("{}", e.message))?;
+        self.net.sync_now();
+        Ok(())
     }
 
     /// Pairs this node as a client of another one from that node's ticket
@@ -1899,6 +1903,7 @@ fn remote_of(p: &PeerSettings, own_relays: &nurvoice_net::relay::RelayPolicy) ->
 /// other devices (a phone that went through the swarm cache), which start
 /// the next round; it ends when the peer is gone and comes back with the
 /// next good round.
+#[allow(clippy::too_many_arguments)]
 async fn peer_sync(
     root: PathBuf,
     watch: Option<crate::archive::Watch>,
@@ -1907,6 +1912,7 @@ async fn peer_sync(
     p2p: Option<nurvoice_net::p2p::P2p>,
     on_remote: OnRemote,
     net: Arc<crate::netstate::NetBoard>,
+    book: Option<Arc<nurvoice_node::DeviceBook>>,
 ) {
     let archive = match Archive::open(&root) {
         Ok(a) => Arc::new(Mutex::new(a.watched(watch))),
@@ -1940,6 +1946,13 @@ async fn peer_sync(
         failed = false;
         for (i, (p, waiter)) in peers.iter().zip(waiters.iter_mut()).enumerate() {
             let r = crate::sync::sync_with(&archive, &client, p).await;
+            // the device list rides along: removals and new devices travel the same way
+            if r.is_ok()
+                && let Some(book) = &book
+                && let Err(e) = crate::sync::exchange_devices(&client, p, book).await
+            {
+                log::debug!("device list with {}: {e:#}", p.route);
+            }
             net.peer_round(i, r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
             match r {
                 Ok(r) => {

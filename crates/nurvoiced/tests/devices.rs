@@ -276,3 +276,61 @@ fn the_role_is_an_optional_setting_and_older_files_still_load() {
 fn toml_like<T: serde::de::DeserializeOwned>(json: &str) -> T {
     serde_json::from_str(json).unwrap()
 }
+
+/// A node whose peers are `peers` (url, token), syncing without delay.
+fn start_syncing(root: &Path, name: &str, peers: Vec<(String, String)>) -> NodeHost {
+    let port = free_port();
+    let settings = NodeSettings {
+        enabled: true,
+        name: Some(name.into()),
+        bind: vec![format!("127.0.0.1:{port}")],
+        tls_bind: vec![],
+        urls: vec![format!("http://127.0.0.1:{port}")],
+        bonjour: false,
+        iroh: false,
+        sync_delay_secs: 0,
+        peers: peers.into_iter().map(|(url, token)| nurvoiced::config::PeerSettings { url, token, ..Default::default() }).collect(),
+        ..Default::default()
+    };
+    NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: None, daemon: None, watch: None }).unwrap()
+}
+
+/// True once all three hosts hold the same list with `live` devices on it;
+/// nudges their peer syncs meanwhile.
+async fn wait([a, b, c]: [&NodeHost; 3], live: usize) -> bool {
+    for _ in 0..200 {
+        let snaps = [a, b, c].map(|h| h.devices().unwrap().snapshot());
+        if snaps.iter().all(|s| *s == snaps[0]) && snaps[0].live_records().count() == live {
+            return true;
+        }
+        for h in [a, b, c] {
+            h.net().sync_now();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn the_lists_of_three_devices_converge_over_the_peer_sync_and_a_removal_reaches_all() {
+    let (rc, rb, ra) = (dir("tri-c"), dir("tri-b"), dir("tri-a"));
+    // a chain A -> B -> C: nobody talks to everybody
+    let c = start_syncing(&rc, "gamma", vec![]);
+    let b = start_syncing(&rb, "beta", vec![(format!("http://{}", c.reachable().local[0]), c.tokens().add("beta", true, None).unwrap())]);
+    let a = start_syncing(&ra, "alpha", vec![(format!("http://{}", b.reachable().local[0]), b.tokens().add("alpha", true, None).unwrap())]);
+    let (ia, ib, ic) = (device_of(&ra), device_of(&rb), device_of(&rc));
+
+    assert!(wait([&a, &b, &c], 3).await, "three lists did not converge");
+    // the order of the exchanges does not matter: every device lists the others
+    for h in [&a, &b, &c] {
+        let l = h.devices().unwrap().snapshot();
+        assert!([ia, ib, ic].iter().all(|d| l.live(d).is_some()));
+    }
+
+    // A removes C: the tombstone travels the chain, C learns of its own removal
+    a.remove_device(ic).unwrap();
+    assert!(wait([&a, &b, &c], 2).await, "the removal did not reach everyone");
+    assert!(c.devices().unwrap().removed_self());
+    assert!(b.devices().unwrap().snapshot().live(&ic).is_none());
+    drop((a, b, c));
+}
