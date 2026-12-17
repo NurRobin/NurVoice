@@ -174,7 +174,8 @@ impl BlobStore for MemoryBlobs {
 const CHUNK: usize = 1 << 20;
 
 /// Sync and blobs are for the user's own devices, and not for one the
-/// device list marks removed or compute-only (it gets no archive).
+/// device list marks removed or compute-only (it gets no archive), nor for
+/// a token that belongs to no device of an existing list.
 fn own_only(s: &Shared, c: &Caller) -> Result<(), Failure> {
     if !c.own() {
         return Err(Failure::new(
@@ -182,9 +183,8 @@ fn own_only(s: &Shared, c: &Caller) -> Result<(), Failure> {
             "this token may not sync",
         ));
     }
-    if let (Some(book), Some(d)) = (&s.devices, c.client().and_then(|c| c.device))
-        && book.snapshot().get(&d).is_some()
-        && book.role_of(&d) != Some(nurvoice_proto::devices::DeviceRole::Full)
+    if let (Some(book), Some(client)) = (&s.devices, c.client())
+        && !book.may_sync(client)
     {
         return Err(Failure::new(
             ErrorCode::Forbidden,

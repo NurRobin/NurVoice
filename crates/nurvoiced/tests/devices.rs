@@ -31,15 +31,37 @@ fn free_port() -> u16 {
 }
 
 fn start(root: &Path, name: &str, role: Option<DeviceRole>) -> NodeHost {
+    start_via(root, name, role, None)
+}
+
+/// The Connect relay on loopback over plain HTTP; it stops when the first
+/// value is dropped.
+async fn local_relay() -> (impl Sized, String) {
+    nurvoice_connect::install_crypto();
+    let cfg = nurvoice_connect::config::RelayConfig {
+        enabled: true,
+        http_bind: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    };
+    let server = nurvoice_connect::relay::spawn(&cfg).await.unwrap();
+    let url = format!("http://{}", server.http_addr().unwrap());
+    (server, url)
+}
+
+/// `start` with iroh on through the relay `relay`, when given.
+fn start_via(root: &Path, name: &str, role: Option<DeviceRole>, relay: Option<&str>) -> NodeHost {
     let port = free_port();
     let settings = NodeSettings {
+        iroh: relay.is_some(),
+        relays: relay.map(|r| vec![r.to_string()]).unwrap_or_default(),
+        relay_fallback: false,
+        iroh_relay_only: relay.is_some(),
         enabled: true,
         name: Some(name.into()),
         bind: vec![format!("127.0.0.1:{port}")],
         tls_bind: vec![],
         urls: vec![format!("http://127.0.0.1:{port}")],
         bonjour: false,
-        iroh: false,
         role,
         ..Default::default()
     };
@@ -100,8 +122,12 @@ struct Pair {
 /// Two full nodes A and B, a member M with an own token at both, and M's
 /// merged list sent to both (the state after M scanned them).
 async fn two_nodes(tag: &str) -> Pair {
+    two_nodes_via(tag, None).await
+}
+
+async fn two_nodes_via(tag: &str, relay: Option<&str>) -> Pair {
     let (ra, rb) = (dir(&format!("{tag}-a")), dir(&format!("{tag}-b")));
-    let (a, b) = (start(&ra, "alpha", None), start(&rb, "beta", None));
+    let (a, b) = (start_via(&ra, "alpha", None, relay), start_via(&rb, "beta", None, relay));
     let m_id = DeviceId::from_bytes([77; 16]);
     let ta = a.tokens().add("m", true, Some(m_id)).unwrap();
     let tb = b.tokens().add("m", true, Some(m_id)).unwrap();
@@ -133,7 +159,10 @@ fn linked_peers(root: &Path) -> i64 {
 
 #[tokio::test]
 async fn a_member_introduces_a_new_device_to_the_others_and_a_tombstone_ends_it() {
-    let p = two_nodes("flow").await;
+    // iroh through a relay on loopback: the only route that shows the
+    // answering node holds the key of the list entry
+    let (_relay, relay_url) = local_relay().await;
+    let p = two_nodes_via("flow", Some(&relay_url)).await;
     let (ia, ib) = (device_of(&p.ra), device_of(&p.rb));
     let list = p.a.devices().unwrap().snapshot();
 
@@ -146,8 +175,9 @@ async fn a_member_introduces_a_new_device_to_the_others_and_a_tombstone_ends_it(
     assert_eq!(linked_peers(&p.rb), 1, "B keeps A as a peer");
 
     // the tombstone arrives at A over the list exchange: B's token is gone
+    // (signed by A, a live member of the list)
     let mut theirs = p.a.devices().unwrap().snapshot();
-    theirs.remove(ib, p.m_id, 1).unwrap();
+    theirs.remove(ib, &device_key(&p.ra), ia, 1).unwrap();
     let (s, _) = post(&route(&p.a), Some(&p.ta), DEVICES, json(&theirs.message(p.m_id))).await;
     assert_eq!(s, 200);
     assert!(!names(&p.a).iter().any(|(n, _)| n.starts_with("beta ")), "the token of the removed device is struck");
@@ -229,16 +259,61 @@ async fn migration_writes_the_entry_of_a_pairing_from_before_the_list() {
     assert!(h.devices().unwrap().snapshot().live(&device_of(&r)).is_some());
     let legacy = h.tokens().add("old-phone", true, None).unwrap();
     assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, None);
-    let phone = NewDevice { id: DeviceId::from_bytes([5; 16]), key: [5; 32], name: "old-phone".into(), role: DeviceRole::Full, ticket: String::new() };
+    let pk = SigningKey::from_bytes(&[5; 32]);
+    let phone = NewDevice { id: DeviceId::from_bytes([5; 16]), key: pk.verifying_key().to_bytes(), name: "old-phone".into(), role: DeviceRole::Full, ticket: String::new() };
     let mut l = DeviceList::new();
-    l.announce(phone.clone(), phone.id, 10).unwrap();
+    l.announce_self(phone.clone(), &pk, 10).unwrap();
+    // an unbound token uses neither the list nor sync, and a list without the proof binds nothing
+    let (s, _) = post(&route(&h), Some(&legacy), SYNC, b"{}".to_vec()).await;
+    assert_eq!(s, 403, "no sync for a token without a device");
     let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&l.message(phone.id))).await;
+    assert_eq!(s, 403);
+    assert!(h.devices().unwrap().snapshot().get(&phone.id).is_none());
+    assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, None);
+    // the device's proof binds it
+    let mut msg = l.message(phone.id);
+    msg.bind = Some(BindProof::sign(&pk, phone.id, device_of(&r)));
+    let (s, _) = post(&route(&h), Some(&legacy), DEVICES, json(&msg)).await;
     assert_eq!(s, 200);
     assert!(h.devices().unwrap().snapshot().live(&phone.id).is_some());
     assert_eq!(h.tokens().authenticate(&legacy).unwrap().device, Some(phone.id), "the token is bound to its device now");
     // so removing the device strikes that very token
     h.remove_device(phone.id).unwrap();
     assert!(h.tokens().authenticate(&legacy).is_none());
+}
+
+/// Addresses in the request of an introduction are not followed: the way to
+/// the issuer is its entry on the list.
+#[tokio::test]
+async fn an_introduction_never_follows_the_addresses_of_the_request() {
+    let p = two_nodes("accept").await;
+    let (ia, ib) = (device_of(&p.ra), device_of(&p.rb));
+    // a listener that counts who connects: where a forged ticket points
+    let attacker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    attacker.set_nonblocking(true).unwrap();
+    let forged = nurvoice_proto::pairing::PairingTicket {
+        device: ia,
+        name: "alpha".into(),
+        roles: nurvoice_proto::api::Roles::COLLECTION | nurvoice_proto::api::Roles::COMPUTE,
+        addrs: vec![format!("http://{}", attacker.local_addr().unwrap())],
+        token: String::new(),
+        pairing_code: Some("a-code".into()),
+        tls_sha256: None,
+        iroh: None,
+        bridge_key: None,
+        connect_url: None,
+    };
+    let req = json(&AcceptRequest { ticket: forged.encode() });
+    let (s, body) = post(&route(&p.b), Some(&p.tb), PAIR_ACCEPT, req.clone()).await;
+    assert_eq!(s, 403, "{}", String::from_utf8_lossy(&body));
+    assert!(attacker.accept().is_err(), "nobody connected to the address of the request");
+    assert_eq!(linked_peers(&p.rb), 0);
+
+    // a token without a device of the list is no caller either
+    let legacy = p.b.tokens().add("legacy", true, None).unwrap();
+    assert_eq!(post(&route(&p.b), Some(&legacy), PAIR_ACCEPT, req).await.0, 403);
+    assert!(attacker.accept().is_err());
+    let _ = ib;
 }
 
 #[tokio::test]
@@ -277,8 +352,8 @@ fn toml_like<T: serde::de::DeserializeOwned>(json: &str) -> T {
     serde_json::from_str(json).unwrap()
 }
 
-/// A node whose peers are `peers` (url, token), syncing without delay.
-fn start_syncing(root: &Path, name: &str, peers: Vec<(String, String)>) -> NodeHost {
+/// A node whose peers are `peers` (url, token, device), syncing without delay.
+fn start_syncing(root: &Path, name: &str, peers: Vec<(String, String, DeviceId)>) -> NodeHost {
     let port = free_port();
     let settings = NodeSettings {
         enabled: true,
@@ -289,7 +364,7 @@ fn start_syncing(root: &Path, name: &str, peers: Vec<(String, String)>) -> NodeH
         bonjour: false,
         iroh: false,
         sync_delay_secs: 0,
-        peers: peers.into_iter().map(|(url, token)| nurvoiced::config::PeerSettings { url, token, ..Default::default() }).collect(),
+        peers: peers.into_iter().map(|(url, token, d)| nurvoiced::config::PeerSettings { url, token, device: Some(d), ..Default::default() }).collect(),
         ..Default::default()
     };
     NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: None, daemon: None, watch: None }).unwrap()
@@ -311,14 +386,41 @@ async fn wait([a, b, c]: [&NodeHost; 3], live: usize) -> bool {
     false
 }
 
+/// What a scan of the devices in `others` left in the list of the node at
+/// `root`: unsigned entries, written before it starts.
+fn seed(root: &Path, others: &[&Path]) {
+    use nurvoice_node::DeviceRows;
+    let rows = nurvoiced::node::SqlRows::open(root).unwrap();
+    let mut l = DeviceList::new();
+    for o in others {
+        let key = device_key(o);
+        let d = NewDevice { id: device_of(o), key: key.verifying_key().to_bytes(), name: "other".into(), role: DeviceRole::Full, ticket: String::new() };
+        l.announce(d, device_of(root), 1).unwrap();
+    }
+    rows.save(&l.records().cloned().collect::<Vec<_>>()).unwrap();
+}
+
+/// The device key file a node would create, so its public half is known before it starts.
+fn pre_key(root: &Path) {
+    std::fs::create_dir_all(root.join("node")).unwrap();
+    nurvoice_net::keys::load_or_create_secret_key(&root.join("node/iroh.key")).unwrap();
+    Archive::open(root).unwrap();
+}
+
 #[tokio::test]
 async fn the_lists_of_three_devices_converge_over_the_peer_sync_and_a_removal_reaches_all() {
     let (rc, rb, ra) = (dir("tri-c"), dir("tri-b"), dir("tri-a"));
-    // a chain A -> B -> C: nobody talks to everybody
-    let c = start_syncing(&rc, "gamma", vec![]);
-    let b = start_syncing(&rb, "beta", vec![(format!("http://{}", c.reachable().local[0]), c.tokens().add("beta", true, None).unwrap())]);
-    let a = start_syncing(&ra, "alpha", vec![(format!("http://{}", b.reachable().local[0]), b.tokens().add("alpha", true, None).unwrap())]);
+    for r in [&rc, &rb, &ra] {
+        pre_key(r);
+    }
     let (ia, ib, ic) = (device_of(&ra), device_of(&rb), device_of(&rc));
+    // a chain A -> B -> C: nobody talks to everybody, and each knows the one it asks
+    seed(&ra, &[&rb]);
+    seed(&rb, &[&rc]);
+    let c = start_syncing(&rc, "gamma", vec![]);
+    // the tokens are those of before the list: they are bound by the first exchange
+    let b = start_syncing(&rb, "beta", vec![(format!("http://{}", c.reachable().local[0]), c.tokens().add("beta", true, None).unwrap(), ic)]);
+    let a = start_syncing(&ra, "alpha", vec![(format!("http://{}", b.reachable().local[0]), b.tokens().add("alpha", true, None).unwrap(), ib)]);
 
     assert!(wait([&a, &b, &c], 3).await, "three lists did not converge");
     // the order of the exchanges does not matter: every device lists the others
@@ -326,11 +428,23 @@ async fn the_lists_of_three_devices_converge_over_the_peer_sync_and_a_removal_re
         let l = h.devices().unwrap().snapshot();
         assert!([ia, ib, ic].iter().all(|d| l.live(d).is_some()));
     }
+    assert_eq!(c.tokens().authenticate(&c.tokens().add("probe", true, None).unwrap()).unwrap().device, None);
 
-    // A removes C: the tombstone travels the chain, C learns of its own removal
+    // A removes C: the tombstone travels to B, which stops syncing with C and
+    // asks it nothing more (C is cut off, it hears of its removal from a member)
     a.remove_device(ic).unwrap();
-    assert!(wait([&a, &b, &c], 2).await, "the removal did not reach everyone");
-    assert!(c.devices().unwrap().removed_self());
-    assert!(b.devices().unwrap().snapshot().live(&ic).is_none());
+    let mut told = false;
+    for _ in 0..200 {
+        let (la, lb) = (a.devices().unwrap().snapshot(), b.devices().unwrap().snapshot());
+        if la == lb && la.live_records().count() == 2 && lb.live(&ic).is_none() {
+            told = true;
+            break;
+        }
+        for h in [&a, &b] {
+            h.net().sync_now();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(told, "the removal did not reach B");
     drop((a, b, c));
 }

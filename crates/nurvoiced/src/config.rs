@@ -333,6 +333,11 @@ pub struct PeerSettings {
     /// SHA-256 of its certificate, 64 hex digits.
     pub fingerprint: Option<String>,
     pub token: String,
+    /// The device id of the peer on the device list. Its list answers are
+    /// taken only from this device, and only while the list has it live
+    /// with the full role; a peer without it (reached over iroh) is known
+    /// by its endpoint id instead. Set for peers made by an introduction.
+    pub device: Option<nurvoice_proto::sync::DeviceId>,
 }
 
 impl Default for Config {

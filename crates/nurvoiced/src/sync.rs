@@ -1710,15 +1710,24 @@ async fn sync_rounds(
     Ok(report)
 }
 
-/// One list exchange with a peer: sends this node's device list, joins the
-/// answer. A peer without the list (an older version, or a compute-only
-/// device) answers an error, which the caller treats as "no list there".
+/// One list exchange with a peer: sends this node's list, joins the answer.
+/// Nothing happens when this node is removed itself, or when `peer` is not an
+/// own device of the list (nobody to exchange with); the answer is taken only
+/// from that device ([`nurvoice_node::DeviceBook::absorb`]). A peer without
+/// the list (an older version, or a compute-only device) answers an error,
+/// which the caller treats as "no list there".
 pub async fn exchange_devices(
     client: &nurvoice_net::client::Client,
     remote: &Remote,
     book: &nurvoice_node::DeviceBook,
+    key: &nurvoice_proto::grant::SigningKey,
+    peer: nurvoice_node::ListPeer,
 ) -> Result<()> {
-    let msg = book.snapshot().message(book.device());
+    if book.removed_self() {
+        return Ok(());
+    }
+    let Some(device) = book.peer_device(peer) else { return Ok(()) };
+    let msg = book.message_for(key, Some(device));
     let http = hyper::Request::post(nurvoice_proto::endpoints::DEVICES)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&msg)?)))?;
@@ -1727,7 +1736,7 @@ pub async fn exchange_devices(
     let body = nurvoice_net::client::read_body(resp, 4 << 20).await?;
     anyhow::ensure!(status.is_success(), "device list: {status}");
     let theirs: nurvoice_proto::devices::DevicesMessage = serde_json::from_slice(&body)?;
-    book.absorb(theirs).map_err(|e| anyhow::anyhow!("{}", e.message))
+    book.absorb(peer, theirs).map_err(|e| anyhow::anyhow!("{}", e.message))
 }
 
 /// A long poll at `remote` (`SyncRequest::wait`): true once it holds ops

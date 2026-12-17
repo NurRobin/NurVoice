@@ -102,8 +102,12 @@ struct Seen {
     health: Option<Health>,
 }
 
+/// Whether peer `i` may take a job now (still a device of the list).
+pub type PeerLive = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+
 struct Inner {
     peers: Vec<Remote>,
+    live: Option<PeerLive>,
     speeds: Arc<SpeedBook>,
     rt: OnceLock<tokio::runtime::Handle>,
     client: OnceLock<Client>,
@@ -116,7 +120,13 @@ pub struct PeerPlacer(Arc<Inner>);
 
 impl PeerPlacer {
     pub fn new(peers: Vec<Remote>, speeds: Arc<SpeedBook>) -> Self {
-        Self(Arc::new(Inner { peers, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()) }))
+        Self::new_with(peers, speeds, None)
+    }
+
+    /// `live` is asked before each job: a peer that is no longer a device of
+    /// the list gets none.
+    pub fn new_with(peers: Vec<Remote>, speeds: Arc<SpeedBook>, live: Option<PeerLive>) -> Self {
+        Self(Arc::new(Inner { peers, live, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()) }))
     }
 
     /// The runtime and the client (with the iroh endpoint) the calls go over.
@@ -270,6 +280,10 @@ impl Inner {
         let bytes = (audio_s * if audio_s <= WAV_MAX_S { 32_000.0 } else { 16_000.0 }) as usize;
         let mut cands = vec![self.local_candidate(job)];
         for i in 0..self.peers.len() {
+            if self.live.as_ref().is_some_and(|f| !f(i)) {
+                cands.push(Inner::peer_candidate(i, &Seen { at: Instant::now(), rtt: Duration::ZERO, health: None }, bytes));
+                continue;
+            }
             let seen = self.health_of(client, i).await;
             cands.push(Inner::peer_candidate(i, &seen, bytes));
         }
