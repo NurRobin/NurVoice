@@ -34,14 +34,14 @@ extension AppModel {
         switch r {
         case .stand: String(localized: "status")
         case .recording(let id): recordings.first { $0.id == id }?.displayTitle ?? String(localized: "recording")
-        case .geraet(let device): nodes.first { $0.device == device }?.name ?? "pc"
+        case .geraet(let device): allNodes.first { $0.device == device }?.name ?? "pc"
         }
     }
 
     private func name(_ z: EinstellungsZiel) -> String {
         switch z {
         case .seite(let s): "\(s.nummer) \(s.titel)"
-        case .geraet(let device): nodes.first { $0.device == device }?.name ?? "pc"
+        case .geraet(let device): allNodes.first { $0.device == device }?.name ?? "pc"
         case .konflikte: String(localized: "conflicts")
         }
     }

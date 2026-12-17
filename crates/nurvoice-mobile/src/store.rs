@@ -127,13 +127,13 @@ const MIGRATIONS: &[&str] = &[
     // is off; the next contact fills it in.
     "ALTER TABLE m_nodes ADD COLUMN own INTEGER;",
     // `own` is now only what the user chose (1 mine, 0 someone else's, NULL
-    // not asked yet); what the node said of itself moves to `claims_own` and
-    // stays a suggestion. Pairings from before keep their value as the
-    // choice: it came from the redeem answer of the user's own code (1) or
-    // from a tester or review node saying it is not theirs (0). `enabled`
-    // is the switch of a foreign machine (off until the user turns it on).
+    // not asked yet). Until now it held what the node said of itself, which
+    // proves nothing (nothing kept says a pairing came from the user's own
+    // QR code), so that word moves to `claims_own` and stays a suggestion;
+    // `own` starts empty and the app asks once on the devices page.
+    // `enabled` is the switch of a foreign machine (off until turned on).
     "ALTER TABLE m_nodes ADD COLUMN claims_own INTEGER;
-     UPDATE m_nodes SET claims_own = own;
+     UPDATE m_nodes SET claims_own = own, own = NULL;
      ALTER TABLE m_nodes ADD COLUMN enabled INTEGER NOT NULL DEFAULT 0;",
 ];
 
@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn pairings_from_before_keep_their_value_as_the_choice_and_as_the_claim() {
+    fn pairings_from_before_keep_the_nodes_word_as_a_claim_and_are_asked_again() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         let last = MIGRATIONS.len() - 1;
@@ -324,8 +324,8 @@ mod tests {
             db.execute_batch(step).unwrap();
         }
         db.execute("INSERT INTO m_meta VALUES ('schema', ?1)", [last.to_string()]).unwrap();
-        // a pairing with the user's own code (the node took the phone as own), a tester
-        // or review ticket (the node says it is not), and one that never answered
+        // a node that took the phone as own, one that says it is not (a tester or
+        // review ticket), and one that never answered
         for (device, own) in [("mine", Some(1)), ("tester", Some(0)), ("silent", None)] {
             db.execute(
                 "INSERT INTO m_nodes (device, ticket, paired_ms, own) VALUES (?1, 't', 0, ?2)",
@@ -344,9 +344,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("mine".into(), Some(1), Some(1), 0),
+                ("mine".into(), None, Some(1), 0),
                 ("silent".into(), None, None, 0),
-                ("tester".into(), Some(0), Some(0), 0),
+                ("tester".into(), None, Some(0), 0),
             ]
         );
     }

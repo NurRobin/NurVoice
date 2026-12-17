@@ -1197,8 +1197,8 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     /**
      * Removes a device of the user: a tombstone signed with the phone's
      * key goes to every other node, which end the device's pairing; the
-     * phone forgets its token for the device too. Removing is final until
-     * a new scan at the device itself.
+     * phone forgets its token for the device too. Removing is final: the
+     * device comes back only as a new entry (a new device id) that a scan takes in.
      */
     func removeDevice(device: String) async throws  -> RemoveReport
     
@@ -1207,6 +1207,23 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * with the next exchange.
      */
     func setDeviceName(name: String) throws 
+    
+    /**
+     * The switch of a machine that is not the user's own (off until the
+     * user turns it on). Off: jobs not sent yet go to another place.
+     */
+    func setNodeEnabled(device: String, enabled: Bool) throws 
+    
+    /**
+     * The user's answer to "my PC or someone else's machine" for a paired
+     * node. Only `true` lets the node join the list, be countersigned, sync
+     * and hear of removals; `false` makes it a machine like the cloud: it
+     * takes jobs only while its row is on ([`Self::set_node_enabled`]).
+     * Changing it afterwards removes nothing from the other devices' list;
+     * the phone only stops treating the node as part of it. After `true`
+     * call `sync_devices`.
+     */
+    func setNodeOwn(device: String, own: Bool) throws 
     
     /**
      * Brings the phone's device list level with every paired node (each
@@ -2278,8 +2295,8 @@ open func introduceNew(device: String)async throws  -> IntroduceReport  {
     /**
      * Removes a device of the user: a tombstone signed with the phone's
      * key goes to every other node, which end the device's pairing; the
-     * phone forgets its token for the device too. Removing is final until
-     * a new scan at the device itself.
+     * phone forgets its token for the device too. Removing is final: the
+     * device comes back only as a new entry (a new device id) that a scan takes in.
      */
 open func removeDevice(device: String)async throws  -> RemoveReport  {
     return
@@ -2306,6 +2323,39 @@ open func setDeviceName(name: String)throws   {try rustCallWithError(FfiConverte
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_device_name(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(name),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The switch of a machine that is not the user's own (off until the
+     * user turns it on). Off: jobs not sent yet go to another place.
+     */
+open func setNodeEnabled(device: String, enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_node_enabled(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(device),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The user's answer to "my PC or someone else's machine" for a paired
+     * node. Only `true` lets the node join the list, be countersigned, sync
+     * and hear of removals; `false` makes it a machine like the cloud: it
+     * takes jobs only while its row is on ([`Self::set_node_enabled`]).
+     * Changing it afterwards removes nothing from the other devices' list;
+     * the phone only stops treating the node as part of it. After `true`
+     * call `sync_devices`.
+     */
+open func setNodeOwn(device: String, own: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_node_own(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(device),
+        FfiConverterBool.lower(own),uniffiCallStatus
     )
 }
 }
@@ -3368,6 +3418,20 @@ public struct DeviceInfo: Equatable, Hashable {
      * Seconds until a minute of audio is transcribed there.
      */
     public var minuteS: Double?
+    /**
+     * What the user chose for a paired node: `Some(true)` their own PC,
+     * `Some(false)` someone else's machine, `None` not asked yet. A device
+     * that is only on the list is always the user's.
+     */
+    public var own: Bool?
+    /**
+     * What the node said of itself; only the suggestion for the choice.
+     */
+    public var claimsOwn: Bool?
+    /**
+     * The switch of a machine that is not the user's own.
+     */
+    public var enabled: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -3395,7 +3459,18 @@ public struct DeviceInfo: Equatable, Hashable {
          */rate: Double?, 
         /**
          * Seconds until a minute of audio is transcribed there.
-         */minuteS: Double?) {
+         */minuteS: Double?, 
+        /**
+         * What the user chose for a paired node: `Some(true)` their own PC,
+         * `Some(false)` someone else's machine, `None` not asked yet. A device
+         * that is only on the list is always the user's.
+         */own: Bool?, 
+        /**
+         * What the node said of itself; only the suggestion for the choice.
+         */claimsOwn: Bool?, 
+        /**
+         * The switch of a machine that is not the user's own.
+         */enabled: Bool) {
         self.id = id
         self.name = name
         self.role = role
@@ -3406,6 +3481,9 @@ public struct DeviceInfo: Equatable, Hashable {
         self.measuring = measuring
         self.rate = rate
         self.minuteS = minuteS
+        self.own = own
+        self.claimsOwn = claimsOwn
+        self.enabled = enabled
     }
 
     
@@ -3433,7 +3511,10 @@ public struct FfiConverterTypeDeviceInfo: FfiConverterRustBuffer {
                 reachable: FfiConverterBool.read(from: &buf), 
                 measuring: FfiConverterBool.read(from: &buf), 
                 rate: FfiConverterOptionDouble.read(from: &buf), 
-                minuteS: FfiConverterOptionDouble.read(from: &buf)
+                minuteS: FfiConverterOptionDouble.read(from: &buf), 
+                own: FfiConverterOptionBool.read(from: &buf), 
+                claimsOwn: FfiConverterOptionBool.read(from: &buf), 
+                enabled: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -3448,6 +3529,9 @@ public struct FfiConverterTypeDeviceInfo: FfiConverterRustBuffer {
         FfiConverterBool.write(value.measuring, into: &buf)
         FfiConverterOptionDouble.write(value.rate, into: &buf)
         FfiConverterOptionDouble.write(value.minuteS, into: &buf)
+        FfiConverterOptionBool.write(value.own, into: &buf)
+        FfiConverterOptionBool.write(value.claimsOwn, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
     }
 }
 
@@ -4419,6 +4503,19 @@ public struct PairedNode: Equatable, Hashable {
      * The node the app talks to.
      */
     public var active: Bool
+    /**
+     * What the user chose: `Some(true)` their own PC, `Some(false)` someone
+     * else's machine, `None` not asked yet (nothing flows to it until then).
+     */
+    public var own: Bool?
+    /**
+     * What the node said of itself; only a suggestion for the choice.
+     */
+    public var claimsOwn: Bool?
+    /**
+     * The switch of a machine that is not the user's own.
+     */
+    public var enabled: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -4441,7 +4538,17 @@ public struct PairedNode: Equatable, Hashable {
          */connectUrl: String?, pairedMs: UInt64, 
         /**
          * The node the app talks to.
-         */active: Bool) {
+         */active: Bool, 
+        /**
+         * What the user chose: `Some(true)` their own PC, `Some(false)` someone
+         * else's machine, `None` not asked yet (nothing flows to it until then).
+         */own: Bool?, 
+        /**
+         * What the node said of itself; only a suggestion for the choice.
+         */claimsOwn: Bool?, 
+        /**
+         * The switch of a machine that is not the user's own.
+         */enabled: Bool) {
         self.device = device
         self.name = name
         self.roles = roles
@@ -4453,6 +4560,9 @@ public struct PairedNode: Equatable, Hashable {
         self.connectUrl = connectUrl
         self.pairedMs = pairedMs
         self.active = active
+        self.own = own
+        self.claimsOwn = claimsOwn
+        self.enabled = enabled
     }
 
     
@@ -4481,7 +4591,10 @@ public struct FfiConverterTypePairedNode: FfiConverterRustBuffer {
                 bridge: FfiConverterBool.read(from: &buf), 
                 connectUrl: FfiConverterOptionString.read(from: &buf), 
                 pairedMs: FfiConverterUInt64.read(from: &buf), 
-                active: FfiConverterBool.read(from: &buf)
+                active: FfiConverterBool.read(from: &buf), 
+                own: FfiConverterOptionBool.read(from: &buf), 
+                claimsOwn: FfiConverterOptionBool.read(from: &buf), 
+                enabled: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -4497,6 +4610,9 @@ public struct FfiConverterTypePairedNode: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.connectUrl, into: &buf)
         FfiConverterUInt64.write(value.pairedMs, into: &buf)
         FfiConverterBool.write(value.active, into: &buf)
+        FfiConverterOptionBool.write(value.own, into: &buf)
+        FfiConverterOptionBool.write(value.claimsOwn, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
     }
 }
 
@@ -9696,10 +9812,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_introduce_new() != 283) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 51143) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 47350) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_name() != 54673) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_enabled() != 34854) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_own() != 44251) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_sync_devices() != 43901) {

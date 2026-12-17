@@ -4,9 +4,10 @@ import Testing
 
 @Suite struct DeviceLineTests {
     private func line(computeOnly: Bool = false, paired: Bool = true, reachable: Bool = true,
-                      measuring: Bool = false, minute: Double? = nil) -> DeviceLine {
+                      measuring: Bool = false, minute: Double? = nil,
+                      ownership: Ownership = .mine, enabled: Bool = false) -> DeviceLine {
         DeviceLine(name: "desk", computeOnly: computeOnly, paired: paired, reachable: reachable,
-                   measuring: measuring, minuteSeconds: minute)
+                   measuring: measuring, minuteSeconds: minute, ownership: ownership, enabled: enabled)
     }
 
     @Test func aMeasuredDeviceShowsTimeForAMinute() {
@@ -37,5 +38,55 @@ import Testing
     @Test func onlyTheNarrowRoleIsNamed() {
         #expect(line(computeOnly: true).hint == "computes only")
         #expect(line().hint == nil)
+    }
+
+    @Test func aForeignMachineIsDimmedAndHasNoNumberWhileItsSwitchIsOff() {
+        let off = line(measuring: false, minute: 3, ownership: .foreign, enabled: false)
+        #expect(off.dimmed)
+        #expect(off.number == nil)
+        let on = line(minute: 3, ownership: .foreign, enabled: true)
+        #expect(!on.dimmed)
+        #expect(on.number == "1 min ≈ 3 s")
+        // the switch means nothing for the user's own PC
+        #expect(!line(minute: 3, ownership: .mine, enabled: false).dimmed)
+    }
+}
+
+@Suite struct OwnershipTests {
+    @Test func theCoreAnswerMapsBothWays() {
+        #expect(Ownership(own: true) == .mine)
+        #expect(Ownership(own: false) == .foreign)
+        #expect(Ownership(own: nil) == .unasked)
+        #expect(Ownership.mine.own == true)
+        #expect(Ownership.foreign.own == false)
+        #expect(Ownership.unasked.own == nil)
+    }
+
+    @Test func theNodesWordOnlyPreselects() {
+        #expect(Ownership.suggested(claimsOwn: true) == .mine)
+        #expect(Ownership.suggested(claimsOwn: false) == .foreign)
+        // a machine that said nothing preselects nothing
+        #expect(Ownership.suggested(claimsOwn: nil) == .unasked)
+    }
+
+    @Test func changingTheAnswerIsConfirmedAndOnlyBecomingMineSyncsTheList() throws {
+        let toMine = try #require(OwnershipChange(from: .foreign, to: .mine))
+        #expect(toMine.needsConfirmation && toMine.syncsList)
+        let toForeign = try #require(OwnershipChange(from: .mine, to: .foreign))
+        #expect(toForeign.needsConfirmation && !toForeign.syncsList)
+        // an unasked machine answered from the page is a change too
+        #expect(OwnershipChange(from: .unasked, to: .mine)?.syncsList == true)
+        // no change, and no way back to "not asked"
+        #expect(OwnershipChange(from: .mine, to: .mine) == nil)
+        #expect(OwnershipChange(from: .mine, to: .unasked) == nil)
+    }
+
+    @Test func thePageSeparatesOwnDevicesFromForeignMachinesAndThoseNotAskedAbout() {
+        let all: [(String, Ownership)] = [("desk", .mine), ("tester", .foreign), ("new", .unasked),
+                                          ("laptop", .mine), ("review", .foreign)]
+        let s = DeviceSections(all) { $0.1 }
+        #expect(s.own.map(\.0) == ["desk", "laptop"])
+        #expect(s.foreign.map(\.0) == ["tester", "review"])
+        #expect(s.unasked.map(\.0) == ["new"])
     }
 }

@@ -51,7 +51,7 @@ struct CollectionView: View {
                     case .recording(let id): RecordingDetailScreen(recordingID: id)
                     case .stand: StandView()
                     case .geraet(let device):
-                        if let node = model.nodes.first(where: { $0.device == device }) { NodeDetail(node: node) }
+                        if let node = model.allNodes.first(where: { $0.device == device }) { NodeDetail(node: node) }
                     }
                 }
                 .environment(\.krumen, model.krumen(sammlung: route))

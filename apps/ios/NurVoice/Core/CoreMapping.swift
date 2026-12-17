@@ -171,8 +171,11 @@ extension DeviceInfo {
     /// The row on the devices page.
     var line: DeviceLine {
         DeviceLine(name: name, computeOnly: role == .computeOnly, paired: paired, reachable: reachable,
-                   measuring: measuring, minuteSeconds: minuteS)
+                   measuring: measuring, minuteSeconds: minuteS, ownership: ownership, enabled: enabled)
     }
+
+    /// Whose it is, as the user said (a device only on the list is the user's).
+    var ownership: Ownership { Ownership(own: own) }
 }
 
 extension PairedNode {

@@ -14,18 +14,26 @@ public struct DeviceLine: Equatable, Sendable {
     public var measuring: Bool
     /// Seconds until a minute of audio is transcribed there.
     public var minuteSeconds: Double?
+    /// Whose it is, as the user said when pairing.
+    public var ownership: Ownership
+    /// The switch of a machine that is not the user's own.
+    public var enabled: Bool
 
-    public init(name: String, computeOnly: Bool, paired: Bool, reachable: Bool, measuring: Bool, minuteSeconds: Double?) {
+    public init(name: String, computeOnly: Bool, paired: Bool, reachable: Bool, measuring: Bool, minuteSeconds: Double?,
+                ownership: Ownership = .mine, enabled: Bool = false) {
         self.name = name
         self.computeOnly = computeOnly
         self.paired = paired
         self.reachable = reachable
         self.measuring = measuring
         self.minuteSeconds = minuteSeconds
+        self.ownership = ownership
+        self.enabled = enabled
     }
 
-    /// The row is dimmed: the device cannot take a job now.
-    public var dimmed: Bool { !reachable }
+    /// The row is dimmed: the device cannot take a job now, or it is
+    /// someone else's machine with its switch off.
+    public var dimmed: Bool { !reachable || (ownership == .foreign && !enabled) }
 
     /// The quiet word under the name; the full role says nothing.
     public var hint: String? { computeOnly ? tr("computes only") : nil }
@@ -35,6 +43,8 @@ public struct DeviceLine: Equatable, Sendable {
     /// with (it can only be told "not paired").
     public var number: String? {
         guard paired else { return tr("not paired") }
+        // a machine whose switch is off is not asked and has no number
+        if ownership == .foreign && !enabled { return nil }
         if let s = minuteSeconds { return PlaceWords.minute(seconds: s) }
         return measuring ? PlaceWords.measuring : nil
     }
@@ -53,5 +63,73 @@ public enum PlaceWords {
         guard seconds.isFinite else { return "–" }
         if seconds < 90 { return tr("%lld s", Int64(max(1, seconds.rounded()))) }
         return tr("%lld min", Int64((seconds / 60).rounded()))
+    }
+}
+
+/// Whose a paired machine is. The user says it once when pairing; what the
+/// machine says of itself is only the suggestion.
+public enum Ownership: Equatable, Hashable, Sendable {
+    /// The user's own PC: part of the group of their devices.
+    case mine
+    /// Someone else's machine: treated like the cloud.
+    case foreign
+    /// Not asked yet (nothing flows to it until the user answers).
+    case unasked
+
+    /// From the core's `own` (`nil`: not asked yet).
+    public init(own: Bool?) {
+        switch own {
+        case .some(true): self = .mine
+        case .some(false): self = .foreign
+        case .none: self = .unasked
+        }
+    }
+
+    /// The core's `own` for an answer; `nil` for no answer.
+    public var own: Bool? {
+        switch self {
+        case .mine: true
+        case .foreign: false
+        case .unasked: nil
+        }
+    }
+
+    /// What the question at pairing preselects from the machine's own word.
+    /// A machine that said nothing preselects nothing: the user has to choose.
+    public static func suggested(claimsOwn: Bool?) -> Ownership {
+        Ownership(own: claimsOwn)
+    }
+}
+
+/// What changing the answer afterwards does.
+public struct OwnershipChange: Equatable, Sendable {
+    /// Always confirmed: it changes what the machine may see and do.
+    public let needsConfirmation = true
+    /// The device list is brought level with the machine right after.
+    public let syncsList: Bool
+
+    public init?(from old: Ownership, to new: Ownership) {
+        guard new != .unasked, old != new else { return nil }
+        // a machine that becomes the user's own joins the list; one that
+        // stops being it is only left out here, the other devices keep it
+        syncsList = new == .mine
+    }
+}
+
+/// The devices page: the user's own devices, someone else's machines, and
+/// those not asked about yet, each in the order they came.
+public struct DeviceSections<Device> {
+    public var own: [Device] = []
+    public var foreign: [Device] = []
+    public var unasked: [Device] = []
+
+    public init(_ devices: [Device], ownership: (Device) -> Ownership) {
+        for d in devices {
+            switch ownership(d) {
+            case .mine: own.append(d)
+            case .foreign: foreign.append(d)
+            case .unasked: unasked.append(d)
+            }
+        }
     }
 }

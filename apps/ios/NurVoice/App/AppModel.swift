@@ -25,7 +25,10 @@ final class AppModel {
     private(set) var queue: [QueueItem] = [] {
         didSet { fertigGeworden(seit: oldValue) }
     }
+    /// The paired PCs of the user, and the ones not asked about yet.
     private(set) var nodes: [PairedNode] = []
+    /// Every paired machine, someone else's included.
+    private(set) var allNodes: [PairedNode] = []
     /// The user's devices (the list and the paired PCs) with the number
     /// measured for each, and the places a job may go (the cloud among them).
     private(set) var devices: [DeviceInfo] = []
@@ -365,7 +368,9 @@ final class AppModel {
         guard let core else { return }
         // trash, deletion or a tombstone from the sync took the shown recording
         recorder.pruefeErgebnis { Self.recordingIsValid($0, in: core) }
-        nodes = (try? core.pairedNodes()) ?? []
+        allNodes = (try? core.pairedNodes()) ?? []
+        // someone else's machine is a place like the cloud, not a PC of the user
+        nodes = allNodes.filter { $0.own != false }
         devices = (try? core.devices()) ?? []
         places = (try? core.placement()) ?? []
         adoptConnectServer()
@@ -467,7 +472,9 @@ final class AppModel {
         #if DEBUG
         if let sample = SampleData.active { return showSample(sample) }
         #endif
-        guard let core, !nodes.isEmpty else { route = nil; return }
+        // only the user's own PC is talked to: someone else's machine is no
+        // place to sync with or to hand pushes to
+        guard let core, nodes.contains(where: { $0.active && $0.own == true }) else { route = nil; return }
         prueft = true
         defer {
             prueft = false
@@ -810,7 +817,7 @@ final class AppModel {
     /// The PCs a text can go to: every paired node that is a PC (not only
     /// a router), the active one first.
     var zwischenablagePCs: [PairedNode] {
-        nodes.filter { $0.roles.contains(.collection) || $0.roles.contains(.compute) }
+        nodes.filter { $0.own == true && ($0.roles.contains(.collection) || $0.roles.contains(.compute)) }
             .sorted { $0.active && !$1.active }
     }
 
@@ -856,9 +863,11 @@ final class AppModel {
     // MARK: - Pairing
 
     /// Redeems the ticket's one-time code at the PC (home network first,
-    /// then the ticket's addresses and iroh) and keeps the node.
+    /// then the ticket's addresses and iroh) and keeps the node. Nothing
+    /// flows to it before the user said whose it is ([`setOwnership`]); the
+    /// node's own word (`claimsOwn`) is only the suggestion for that question.
     /// `askNotifications` false: the caller asks itself (the pairing sheet's
-    /// third step explains why before the system prompt).
+    /// last step explains why before the system prompt).
     func pair(code: String, askNotifications: Bool = true) async -> Result<PairedNode, Error> {
         // a sheet left open (or opened) under the lock must not pair
         guard !lock.isLocked else { return .failure(AppLockedError()) }
@@ -869,19 +878,52 @@ final class AppModel {
             let node = try await core.pair(code: code, lan: found.services)
             reloadAll()
             if askNotifications { askForNotifications() }
-            Task {
-                await connect()
-                await pump()
-                await syncNow(quiet: true)
-                // the new PC is linked with the others of the list, without
-                // a step of the user's
-                _ = try? await core.introduceNew(device: node.device)
-                reloadAll()
-            }
             return .success(node)
         } catch {
             return .failure(error)
         }
+    }
+
+    /// The answer to "my pc or someone else's machine". Only the user's own
+    /// PC syncs, joins the device list and is linked with the others; someone
+    /// else's machine takes jobs only while its row is on. `introduce`: right
+    /// after pairing, the new PC is linked with the others of the list, without
+    /// a step of the user's.
+    func setOwnership(_ device: String, _ ownership: Ownership, introduce: Bool = false) async {
+        guard let own = ownership.own else { return }
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core else { return }
+        do {
+            try core.setNodeOwn(device: device, own: own)
+        } catch {
+            toast = userMessage(error)
+            return
+        }
+        reloadAll()
+        guard own else {
+            route = nil
+            await connect()
+            await pump()
+            return
+        }
+        await connect()
+        await pump()
+        await syncNow(quiet: true)
+        if introduce { _ = try? await core.introduceNew(device: device) }
+        reloadAll()
+    }
+
+    /// The switch of a machine that is not the user's own.
+    func setNodeEnabled(_ device: String, _ enabled: Bool) async {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core else { return }
+        perform { try $0.setNodeEnabled(device: device, enabled: enabled) }
+        if enabled { await pump() }
+        _ = core
     }
 
     /// Asks for notification permission once a PC is paired, the moment
@@ -1082,7 +1124,8 @@ final class AppModel {
 extension AppModel {
     /// Shows a screenshot scene (`-nvSample`) instead of the core's data.
     func showSample(_ sample: SampleData) {
-        nodes = sample.nodes
+        allNodes = sample.nodes
+        nodes = allNodes.filter { $0.own != false }
         devices = sample.devices
         places = sample.places
         applyCloud(sample.cloud)
@@ -1131,7 +1174,7 @@ extension AppModel {
         case .stand, .standweg, .standprueft:
             tab = .collection
             collectionPath = [.stand]
-        case .koppeln, .gekoppelt: showPairing = true
+        case .koppeln, .gekoppelt, .zuordnung: showPairing = true
         case .detail, .jog, .scheibezu, .detailvorab, .detailwartet, .export:
             tab = .collection
             collectionPath = [.recording("r-einkauf")]

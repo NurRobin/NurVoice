@@ -7295,7 +7295,15 @@
     "1 min ≈ %@" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "1 min ≈ %@" } } } },
     "%lld s" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld s" } } } },
     "%lld min" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld min" } } } },
-    "Remove %@?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ entfernen?" } } } }
+    "Remove %@?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ entfernen?" } } } },
+    "whose machine?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "wessen rechner?" } } } },
+    "my pc" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "mein pc" } } } },
+    "someone else’s machine" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "fremder rechner" } } } },
+    "other machines" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "fremde rechner" } } } },
+    "continue" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "weiter" } } } },
+    "Make %@ my pc?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ zu meinem pc machen?" } } } },
+    "Make %@ someone else’s machine?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ zum fremden rechner machen?" } } } },
+    "Its operator sees sound and text while a job is processed." : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Sein Betreiber sieht Ton und Text, während ein Auftrag verarbeitet wird." } } } }
   },
   "version" : "1.0"
 }
