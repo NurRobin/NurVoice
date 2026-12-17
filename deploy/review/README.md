@@ -99,7 +99,7 @@ Run it as the user the server runs as: while the server cannot read `testers.tom
 
 ## Device list: who belongs to it
 
-Two PCs that are paired with each other over the LAN or a URL only (TCP) do not end up on each other's device list. Only a transport that proves the peer's key (iroh) lets a PC take the other's entry, and even then the entry is known but not listed until a member countersigns it (a scan, a pairing, or the peer coming in with its own token). Until then no code is redeemed for it and no job or sync goes there. To bring two PCs onto one list, pair them over iroh, or scan one with the other's phone.
+Two PCs that are paired with each other over the LAN or a URL only (TCP) do not end up on each other's device list. Only a transport that proves the peer's key (iroh) lets a PC take the other's entry, and even then the entry is known but not listed until a member countersigns it (a scan, a pairing, or the peer coming in with its own token). Until then no code is redeemed for it and no job goes there; its entries from `meet` are still synced (`peer_syncs`) but are given no jobs. To bring two PCs onto one list, pair them over iroh, or scan one with the other's phone.
 
 A removed device stays removed. Nothing lifts a removal, not even the device itself; to use it again, give it a new device id and take it in by a scan or a pairing.
 

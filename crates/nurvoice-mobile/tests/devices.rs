@@ -101,6 +101,10 @@ async fn pc() -> Pc {
 
 /// A node of the user with device id and key made of `seed`.
 async fn pc_at(seed: u8, name: &'static str) -> Pc {
+    pc_on(seed, name, TcpListener::bind("127.0.0.1:0").await.unwrap()).await
+}
+
+async fn pc_on(seed: u8, name: &'static str, l: TcpListener) -> Pc {
     let (id, key) = (DeviceId::from_bytes([seed; 16]), SigningKey::from_bytes(&[seed; 32]));
     let toks = Arc::new(Toks {
         client: Mutex::new(ClientInfo::own("phone")),
@@ -115,7 +119,6 @@ async fn pc_at(seed: u8, name: &'static str) -> Pc {
         .blobs(Arc::new(MemoryBlobs::new()))
         .devices(book.clone())
         .build();
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
         let _ = nurvoice_net::server::serve_tcp(l, node.net_handler()).await;
@@ -525,4 +528,25 @@ async fn a_node_that_only_answers_200_is_not_the_users_node_and_its_list_is_not_
     assert_eq!(names, ["desk"], "{names:?}");
     pc.task.abort();
     theirs.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_without_owner_learns_it_at_the_next_contact_whatever_its_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    // the node is away while the phone pairs: its owner stays unknown, as after an update
+    let away = pc().await;
+    let port = away.port;
+    away.task.abort();
+    let _ = away.task.await;
+    let archive = PairingTicket { roles: Roles::COLLECTION, ..ticket_of(port, TOKEN) };
+    core.clone().pair(archive.to_uri(), vec![]).await.unwrap();
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached, 0, "owner unknown: nothing is traded");
+
+    // back again: no COMPUTE role, so no placement probe, yet the next contact learns the owner
+    let pc = pc_on(9, "desk", TcpListener::bind(("127.0.0.1", port)).await.unwrap()).await;
+    list_the_phone(&pc, &core);
+    let r = core.clone().sync_devices().await.unwrap();
+    assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
+    pc.task.abort();
 }

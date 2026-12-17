@@ -364,6 +364,27 @@ impl NurVoiceCore {
             == Some(true)
     }
 
+    /// Asks every node whose owner is not known yet (a pairing from before
+    /// the column, or one that did not answer then), whatever its role, once
+    /// per contact. A node that stays silent stays unknown and is asked at
+    /// the next one.
+    async fn learn_unknown_owners(self: &Arc<Self>) {
+        let unknown: Vec<String> = {
+            let r = self.lock();
+            let db = conn(&r);
+            let Ok(mut st) = db.prepare("SELECT device FROM m_nodes WHERE own IS NULL") else {
+                return;
+            };
+            st.query_map([], |row| row.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for device in unknown {
+            let this = self.clone();
+            set.spawn(async move { this.learn_own(device, Vec::new()).await });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
     /// The paired nodes known as the user's own: the only ones the list is traded with.
     fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
         Self::paired_devices(r).into_iter().filter(|n| Self::is_own_node(r, n)).collect()
@@ -457,6 +478,7 @@ impl NurVoiceCore {
         let this = self.clone();
         runtime()
             .spawn(async move {
+                this.learn_unknown_owners().await;
                 let nodes = Self::own_paired_devices(&this.lock());
                 this.exchange_nodes(nodes).await
             })
@@ -473,6 +495,7 @@ impl NurVoiceCore {
         let this = self.clone();
         runtime()
             .spawn(async move {
+                this.learn_unknown_owners().await;
                 let nodes = Self::own_paired_devices(&this.lock());
                 this.exchange_nodes(nodes).await;
                 let (list, me) = {
@@ -515,6 +538,7 @@ impl NurVoiceCore {
                     save_list(&r, &list)?;
                     listed
                 };
+                this.learn_unknown_owners().await;
                 let others: Vec<String> =
                     Self::own_paired_devices(&this.lock()).into_iter().filter(|n| *n != device).collect();
                 // told: the nodes whose answer lists the device as removed
