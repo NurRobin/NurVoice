@@ -7303,6 +7303,7 @@
     "continue" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "weiter" } } } },
     "Make %@ my pc?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ zu meinem pc machen?" } } } },
     "Make %@ someone else’s machine?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ zum fremden rechner machen?" } } } },
+    "assign pc" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "pc zuordnen" } } } },
     "Its operator sees sound and text while a job is processed." : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Sein Betreiber sieht Ton und Text, während ein Auftrag verarbeitet wird." } } } }
   },
   "version" : "1.0"

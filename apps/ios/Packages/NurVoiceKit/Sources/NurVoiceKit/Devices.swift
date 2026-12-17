@@ -101,6 +101,43 @@ public enum Ownership: Equatable, Hashable, Sendable {
     }
 }
 
+/// What a sync says when it ends: a node not answered for yet has no sync
+/// to report, so the sync names what is missing instead of "all synced".
+public enum SyncNotice: Equatable, Sendable {
+    /// A node waits for the answer "my pc" or "someone else's machine".
+    case assignPc
+    case allSynced
+    case synced(received: Int, sent: Int)
+
+    public init(unasked: Int, received: Int, sent: Int) {
+        if unasked > 0 {
+            self = .assignPc
+        } else if received + sent == 0 {
+            self = .allSynced
+        } else {
+            self = .synced(received: received, sent: sent)
+        }
+    }
+}
+
+/// The answers the sheet at the start collects: one per node not asked yet,
+/// preselected from what the node said of itself.
+public struct OwnershipAnswers: Equatable, Sendable {
+    public private(set) var answers: [String: Ownership]
+
+    public init(_ nodes: [(device: String, claimsOwn: Bool?)]) {
+        answers = Dictionary(uniqueKeysWithValues: nodes.map { ($0.device, Ownership.suggested(claimsOwn: $0.claimsOwn)) })
+    }
+
+    public subscript(device: String) -> Ownership {
+        get { answers[device] ?? .unasked }
+        set { answers[device] = newValue }
+    }
+
+    /// Every node has an answer; only then the sheet goes on.
+    public var complete: Bool { !answers.isEmpty && !answers.values.contains(.unasked) }
+}
+
 /// What changing the answer afterwards does.
 public struct OwnershipChange: Equatable, Sendable {
     /// Always confirmed: it changes what the machine may see and do.

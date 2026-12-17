@@ -90,3 +90,23 @@ import Testing
         #expect(s.unasked.map(\.0) == ["new"])
     }
 }
+
+@Suite struct SyncNoticeTests {
+    @Test func aNodeWithoutAnswerIsNamedInsteadOfAllSynced() {
+        #expect(SyncNotice(unasked: 1, received: 0, sent: 0) == .assignPc)
+        #expect(SyncNotice(unasked: 2, received: 3, sent: 1) == .assignPc)
+        #expect(SyncNotice(unasked: 0, received: 0, sent: 0) == .allSynced)
+        #expect(SyncNotice(unasked: 0, received: 3, sent: 1) == .synced(received: 3, sent: 1))
+    }
+
+    @Test func theSheetPreselectsFromTheClaimAndNeedsEveryAnswer() {
+        var a = OwnershipAnswers([("a", true), ("b", false), ("c", nil)])
+        #expect(a["a"] == .mine)
+        #expect(a["b"] == .foreign)
+        #expect(a["c"] == .unasked)
+        #expect(!a.complete, "a node that said nothing has to be chosen for")
+        a["c"] = .foreign
+        #expect(a.complete)
+        #expect(!OwnershipAnswers([]).complete)
+    }
+}

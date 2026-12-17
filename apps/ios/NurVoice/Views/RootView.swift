@@ -93,6 +93,13 @@ struct RootView: View {
             PairingSheet(initialCode: nil)
                 .scrollBounceBehavior(.basedOnSize, axes: [.vertical, .horizontal])
         }
+        .sheet(isPresented: Binding(
+            get: { model.showOwnership && !model.showPairing && model.pendingPairingCode == nil && !model.lock.isLocked },
+            set: { model.showOwnership = $0 }
+        )) {
+            ZuordnungsBlatt()
+                .presentationDetents([.medium, .large])
+        }
         .onChange(of: model.radioMic.isStreaming) { _, streaming in
             // started by Siri or the Action button: show what is going on
             if streaming { model.showRadioMic = true }

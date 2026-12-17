@@ -61,7 +61,9 @@ async fn a_phone_paired_by_code_syncs_the_list_introduces_a_device_and_removes_o
     let host = start(&root, "alpha");
     let (ticket, _) = host.pair("iphone", true, PAIRING_VALID_DEFAULT).unwrap();
     let core = phone(&dir("own-phone"));
-    core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    let node = core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+    // the user says: my pc
+    core.set_node_own(node.device, true).unwrap();
     let me = DeviceId::parse(&core.device_id()).unwrap();
 
     // the node listed the phone when it redeemed, as its own write, and

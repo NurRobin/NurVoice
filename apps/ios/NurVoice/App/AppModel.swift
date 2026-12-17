@@ -91,6 +91,11 @@ final class AppModel {
     var pendingPairingCode: String?
     /// The pairing sheet without a code (first run, a fix, settings).
     var showPairing = false
+    /// The sheet that asks whose machine each node not answered for is. It
+    /// opens once at the start; until then (or until answered) a sync says
+    /// "assign pc" instead of "all synced".
+    var showOwnership = false
+    private var ownershipChecked = false
     /// The short hands-on tour of the recorder, while it runs.
     var einweisung: Einweisung?
     /// Bumped whenever the archive changed, so detail views reload.
@@ -378,7 +383,17 @@ final class AppModel {
         projects = (try? core.projects()) ?? []
         route = core.route()
         reloadCloud()
+        if !ownershipChecked {
+            ownershipChecked = true
+            showOwnership = !unaskedNodes.isEmpty
+        }
         revision += 1
+    }
+
+    /// Paired nodes the user has not said anything about (pairings from
+    /// before the question).
+    var unaskedNodes: [DeviceInfo] {
+        DeviceSections(devices) { $0.ownership }.unasked
     }
 
     /// The active PC's Connect server is the one in use while none is
@@ -804,8 +819,11 @@ final class AppModel {
             }
             reloadAll()
             if !quiet, let s = lastSync {
-                toast = s.receivedOps + s.sentOps == 0 ? String(localized: "All synced.") :
-                    String(localized: "Synced: \(s.receivedOps) received, \(s.sentOps) sent.")
+                switch SyncNotice(unasked: unaskedNodes.count, received: Int(s.receivedOps), sent: Int(s.sentOps)) {
+                case .assignPc: toast = String(localized: "assign pc")
+                case .allSynced: toast = String(localized: "All synced.")
+                case .synced: toast = String(localized: "Synced: \(s.receivedOps) received, \(s.sentOps) sent.")
+                }
             }
         } catch {
             if !quiet { toast = userMessage(error) }
