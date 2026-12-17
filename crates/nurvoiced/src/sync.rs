@@ -1744,22 +1744,37 @@ async fn sync_rounds(
 }
 
 /// One list exchange with a peer: sends this node's list, joins the answer.
-/// Nothing happens when this node is removed itself, or when `peer` is not an
-/// own device of the list (nobody to exchange with); the answer is taken only
-/// from that device ([`nurvoice_node::DeviceBook::absorb`]). A peer without
-/// the list (an older version, or a compute-only device) answers an error,
-/// which the caller treats as "no list there".
+/// Nothing happens when this node is removed itself, or when the peer is
+/// listed but removed or compute-only; the answer of a listed peer is taken
+/// only from that device ([`nurvoice_node::DeviceBook::absorb`]). A peer the
+/// list has not met (a pairing from before the list, or a configured peer) is
+/// asked who it is, gets the proof that binds the token it holds of this
+/// node, and its answer brings its own entry ([`nurvoice_node::DeviceBook::meet`]).
+/// A peer without the list (an older version, or a compute-only device)
+/// answers an error, which the caller treats as "no list there".
 pub async fn exchange_devices(
     client: &nurvoice_net::client::Client,
     remote: &Remote,
     book: &nurvoice_node::DeviceBook,
     key: &nurvoice_proto::grant::SigningKey,
-    peer: nurvoice_node::ListPeer,
+    peer: Option<nurvoice_node::ListPeer>,
 ) -> Result<()> {
+    use nurvoice_node::ListPeer;
     if book.removed_self() {
         return Ok(());
     }
-    let Some(device) = book.peer_device(peer) else { return Ok(()) };
+    let listed = peer.and_then(|p| book.peer_device(p));
+    if listed.is_none() && peer.is_some_and(|p| book.peer_known(p)) {
+        return Ok(());
+    }
+    let device = match listed {
+        Some(d) => d,
+        None => peer_device(client, remote, book.device()).await?,
+    };
+    let (listed, known) = (book.peer_device(ListPeer::Device(device)), book.peer_known(ListPeer::Device(device)));
+    if listed.is_none() && known {
+        return Ok(());
+    }
     let msg = book.message_for(key, Some(device));
     let http = hyper::Request::post(nurvoice_proto::endpoints::DEVICES)
         .header(hyper::header::CONTENT_TYPE, "application/json")
@@ -1769,7 +1784,23 @@ pub async fn exchange_devices(
     let body = nurvoice_net::client::read_body(resp, 4 << 20).await?;
     anyhow::ensure!(status.is_success(), "device list: {status}");
     let theirs: nurvoice_proto::devices::DevicesMessage = serde_json::from_slice(&body)?;
-    book.absorb(peer, theirs).map_err(|e| anyhow::anyhow!("{}", e.message))
+    match listed {
+        Some(_) => book.absorb(peer.filter(|p| book.peer_device(*p) == Some(device)).unwrap_or(ListPeer::Device(device)), theirs),
+        None => book.meet(peer, device, theirs),
+    }
+    .map_err(|e| anyhow::anyhow!("{}", e.message))
+}
+
+/// The device id of the node at `remote`, from its health answer (which a
+/// token of the node's own gets it in).
+async fn peer_device(client: &nurvoice_net::client::Client, remote: &Remote, me: nurvoice_proto::sync::DeviceId) -> Result<nurvoice_proto::sync::DeviceId> {
+    let http = hyper::Request::get(nurvoice_proto::endpoints::HEALTH).body(empty_body())?;
+    let resp = call(client, remote, me, http).await?;
+    let status = resp.status();
+    let body = nurvoice_net::client::read_body(resp, 1 << 16).await?;
+    anyhow::ensure!(status.is_success(), "health: {status}");
+    let h: nurvoice_proto::api::Health = serde_json::from_slice(&body)?;
+    h.device.ok_or_else(|| anyhow::anyhow!("the peer did not say which device it is"))
 }
 
 /// A long poll at `remote` (`SyncRequest::wait`): true once it holds ops

@@ -78,7 +78,7 @@ fn new_device(seed: u8, role: DeviceRole) -> NewDevice {
 
 fn setup() -> (Node, Arc<DeviceBook>, Arc<Tokens>) {
     let toks = Arc::new(Tokens::default());
-    let book = Arc::new(DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
+    let book = Arc::new(DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(key(9)), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
     let node = Node::builder(config())
         .tokens(tokens())
         .sync(Arc::new(Echo))
@@ -110,6 +110,7 @@ fn sync_req() -> Request<Body> {
 #[tokio::test]
 async fn an_introduction_code_is_issued_only_for_a_listed_device_that_is_not_removed() {
     let (node, book, toks) = setup();
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
     let target = new_device(5, DeviceRole::Full);
     let ask = |id: DeviceId| json_post("/v1/pair/introduce", &IntroduceRequest { target: id });
 
@@ -137,18 +138,22 @@ async fn an_introduction_code_is_issued_only_for_a_listed_device_that_is_not_rem
 #[tokio::test]
 async fn a_tombstone_from_a_peer_strikes_the_token_and_a_forged_rejoin_does_not_lift_it() {
     let (node, book, toks) = setup();
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
     let victim = new_device(5, DeviceRole::Full);
     // the phone (the member whose token calls) is on the list
     book.announce(new_device(1, DeviceRole::Full), 100).unwrap();
-    // the victim signed its own start (only such an entry can carry a rejoin)
-    let mut own = DeviceList::new();
-    own.announce_self(victim.clone(), &key(5), 100).unwrap();
+    // the node scanned the victim; the victim signed its own start (only such an entry can carry a rejoin)
+    book.announce(victim.clone(), 100).unwrap();
+    let mut own = book.snapshot();
+    own.announce_self(victim.clone(), &key(5), 101).unwrap();
     let r = call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &own.message(DeviceId::from_bytes(PHONE)))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(book.snapshot().live(&victim.id).is_some());
+    assert!(book.snapshot().get(&victim.id).unwrap().origin.is_some());
 
     // another own device sends a list with the tombstone, signed by the phone
     let mut theirs = book.snapshot();
+    theirs.announce_self(new_device(1, DeviceRole::Full), &key(1), 150).unwrap();
     theirs.remove(victim.id, &key(1), DeviceId::from_bytes(PHONE), 300).unwrap();
     let r = call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &theirs.message(DeviceId::from_bytes(PHONE)))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -186,15 +191,6 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
     let pc = DeviceId::from_bytes(PC);
     let good = BindProof::sign(&key(7), phone.id, pc);
 
-    // an entry the caller brings itself is no entry of this node: even with a
-    // valid proof for it nothing is bound or merged
-    let r = call(&legacy, From::Net(Some("legacy-token")), post(Some(good.clone()))).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
-    assert!(toks.bound.lock().unwrap().is_empty(), "nothing was bound");
-    assert!(book.snapshot().get(&phone.id).is_none(), "and nothing was merged");
-
-    // the entry was on this node's list before (a scan, or a peer's list)
-    book.announce(phone.clone(), 5).unwrap();
     // the entry alone binds nothing, nor does a proof of another key, for
     // another node, or a stranger's replay of the list
     for bind in [None, Some(BindProof::sign(&key(8), phone.id, pc)), Some(BindProof::sign(&key(7), phone.id, DeviceId::from_bytes([3; 16])))] {
@@ -202,8 +198,16 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
     }
     assert!(toks.bound.lock().unwrap().is_empty(), "nothing was bound");
+    assert!(book.snapshot().get(&phone.id).is_none(), "and nothing was listed");
 
-    // the device's own proof does, and brings no entry of its own along
+    // a token of someone else's never binds, whatever it proves
+    let foreign = StaticTokensNoDevice::foreign_node(book.clone());
+    let r = call(&foreign, From::Net(Some("foreign-token")), post(Some(good.clone()))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(toks.bound.lock().unwrap().is_empty() && book.snapshot().get(&phone.id).is_none());
+
+    // the device's own proof binds the own token to a device the list has not seen:
+    // this node takes it in and countersigns, and takes nothing else of the message
     let attacker = new_device(4, DeviceRole::Full);
     let mut with_extra = l.clone();
     with_extra.announce_self(attacker.clone(), &key(4), 11).unwrap();
@@ -213,8 +217,23 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(toks.bound.lock().unwrap().as_slice(), [("old-phone".to_string(), phone.id)]);
     assert!(book.snapshot().get(&attacker.id).is_none(), "the binding request merges nothing");
+    let listed = book.snapshot().live(&phone.id).cloned().expect("the device is listed now");
+    assert_eq!(listed.key, phone.key);
+    assert_eq!(listed.admission.map(|a| a.by), Some(DeviceId::from_bytes(PC)), "and countersigned by this node");
     let answer: DevicesMessage = serde_json::from_slice(&r.body).unwrap();
     assert!(answer.records.iter().any(|r| r.id == phone.id));
+    // the phone joins the answer, signs the start this node countersigned, and
+    // a third device that knows this node takes it in
+    let mut phone_list = l.clone();
+    phone_list.merge_from(Some(pc), answer.records.clone());
+    phone_list.announce_self(phone.clone(), &key(7), 20).unwrap();
+    let full = phone_list.get(&phone.id).unwrap().clone();
+    assert!(full.origin.is_some() && full.admission.is_some());
+    let mut third = DeviceList::new();
+    third.merge_from(Some(pc), answer.records.clone());
+    assert!(third.get(&phone.id).is_none(), "not before the device signed it");
+    third.merge(vec![full]);
+    assert!(third.live(&phone.id).is_some());
     drop(node);
 }
 
@@ -262,9 +281,13 @@ async fn an_answer_is_taken_only_from_an_own_device_of_the_list_that_says_it_is(
     let (peer, cpu, stranger) = (new_device(5, DeviceRole::Full), new_device(6, DeviceRole::ComputeOnly), new_device(7, DeviceRole::Full));
     book.announce(peer.clone(), 2).unwrap();
     book.announce(cpu.clone(), 2).unwrap();
+    // the peer's list: it took `extra` in (a scan) and `extra` signed its own entry
     let answer = |from: &NewDevice, extra: &NewDevice| {
-        let mut l = DeviceList::new();
-        l.announce_self(extra.clone(), &key(extra.id.as_bytes()[0]), 5).unwrap();
+        let mut l = book.snapshot();
+        if l.get(&extra.id).is_none() {
+            l.announce(extra.clone(), peer.id, &key(5), 5).unwrap();
+        }
+        l.announce_self(extra.clone(), &key(extra.id.as_bytes()[0]), 6).unwrap();
         DevicesMessage { device: from.id, records: l.records().cloned().collect(), bind: None }
     };
     // a peer that is not on the list, a compute-only one
@@ -283,8 +306,14 @@ async fn an_answer_is_taken_only_from_an_own_device_of_the_list_that_says_it_is(
     book.absorb(ListPeer::Key(peer.key), answer(&peer, &peer)).unwrap();
     assert_eq!(book.peer_device(ListPeer::Key(peer.key)), Some(peer.id));
     // a tombstone signed by a device that is not on the list is not taken
-    let mut theirs = book.snapshot();
-    theirs.remove(peer.id, &key(8), DeviceId::from_bytes([8; 16]), 9).unwrap();
+    let mut theirs = DeviceList::from_records(book.snapshot().records().cloned());
+    let outsider = new_device(8, DeviceRole::Full);
+    theirs = DeviceList::from_records(theirs.records().cloned().chain(std::iter::once({
+        let mut o = DeviceList::new();
+        o.announce_self(outsider.clone(), &key(8), 1).unwrap();
+        o.get(&outsider.id).unwrap().clone()
+    })));
+    theirs.remove(peer.id, &key(8), outsider.id, 9).unwrap();
     let msg = DevicesMessage { device: peer.id, records: theirs.records().cloned().collect(), bind: None };
     book.absorb(ListPeer::Device(peer.id), msg).unwrap();
     assert!(book.snapshot().live(&peer.id).is_some());
@@ -306,11 +335,22 @@ impl StaticTokensNoDevice {
             .devices(book)
             .build()
     }
+
+    fn foreign_node(book: Arc<DeviceBook>) -> Node {
+        let t = nurvoice_node::StaticTokens::new().with("foreign-token", nurvoice_node::ClientInfo::foreign("n8n"));
+        Node::builder(config())
+            .tokens(Arc::new(t))
+            .sync(Arc::new(Echo))
+            .blobs(Arc::new(MemoryBlobs::new()))
+            .devices(book)
+            .build()
+    }
 }
 
 #[tokio::test]
 async fn a_compute_only_device_gets_neither_sync_nor_the_list() {
     let (node, book, _) = setup();
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
     // the phone of the test token is a full device: sync works
     let mut phone = new_device(1, DeviceRole::Full);
     phone.id = DeviceId::from_bytes(PHONE);

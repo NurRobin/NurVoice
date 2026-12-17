@@ -95,7 +95,7 @@ async fn pc() -> Pc {
         client: Mutex::new(ClientInfo::own("phone")),
         offered: Mutex::new(Vec::new()),
     });
-    let book = Arc::new(DeviceBook::open(PC, Arc::new(MemoryRows::default()), toks.clone()).unwrap());
+    let book = Arc::new(DeviceBook::open(PC, Arc::new(pc_key()), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
     let replica = Replica::open_with_device(MemoryStore::new(), PC).unwrap();
     let node = Node::builder(NodeConfig::new(PC, "desk", Roles::COLLECTION | Roles::COMPUTE))
         .tokens(toks.clone())
@@ -158,27 +158,31 @@ fn list_the_phone(pc: &Pc, core: &NurVoiceCore) {
         .unwrap();
 }
 
+/// A device the node scanned (countersigned) that has signed its own entry since.
+fn scanned(pc: &Pc, d: NewDevice, key: &SigningKey) {
+    pc.book.announce(d.clone(), now_ms()).unwrap();
+    pc.book.announce_self(d, key, now_ms()).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_node_turns_the_phone_away_until_an_own_device_lists_it_then_the_proof_binds_the_token() {
+async fn an_own_phone_token_from_before_the_list_is_bound_and_listed_by_its_first_contact() {
     let dir = tempfile::tempdir().unwrap();
     let core = phone(dir.path());
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
 
-    // an app token with no entry on the node's list: no way in
-    let r = core.clone().sync_devices().await.unwrap();
-    assert_eq!((r.reached, r.refused), (0, 1), "{r:?}");
-    assert_eq!(pc.toks.client.lock().unwrap().device, None);
-
-    // an own device lists the phone with its key: the next contact binds
-    // the token by the proof the exchange carries, and the phone hands over
+    // an app token from before the list, no entry for the phone anywhere: the
+    // first exchange carries the proof of the phone's key; the node lists the
+    // phone, countersigns it and binds the token, and the phone hands over
     // its own signed entry in a second round
-    list_the_phone(&pc, &core);
+    assert_eq!(pc.toks.client.lock().unwrap().device, None);
+    assert!(pc.book.snapshot().get(&DeviceId::parse(&core.device_id()).unwrap()).is_none());
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
     let me = DeviceId::parse(&core.device_id()).unwrap();
     assert_eq!(pc.toks.client.lock().unwrap().device, Some(me));
     let mine = pc.book.snapshot().get(&me).cloned().unwrap();
+    assert_eq!(mine.admission.map(|a| a.by), Some(PC), "the node countersigned the phone");
     assert!(mine.origin.is_some(), "the node holds the phone's signed entry now");
 
     // the phone has the list: the PC with its name and role
@@ -197,22 +201,14 @@ async fn a_removal_is_signed_by_the_phone_and_the_node_takes_it() {
     let pc = pc().await;
     core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
     list_the_phone(&pc, &core);
-    // another PC of the user, on the list only
+    // another PC of the user, on the list only (the node scanned it)
     let other = DeviceId::from_bytes([4; 16]);
     let other_key = SigningKey::from_bytes(&[4; 32]);
-    pc.book
-        .announce_self(
-            NewDevice {
-                id: other,
-                key: other_key.verifying_key().to_bytes(),
-                name: "garage".into(),
-                role: DeviceRole::ComputeOnly,
-                ticket: String::new(),
-            },
-            &other_key,
-            now_ms(),
-        )
-        .unwrap();
+    scanned(
+        &pc,
+        NewDevice { id: other, key: other_key.verifying_key().to_bytes(), name: "garage".into(), role: DeviceRole::ComputeOnly, ticket: String::new() },
+        &other_key,
+    );
     core.clone().sync_devices().await.unwrap();
     let devices = core.devices().unwrap();
     let garage = devices.iter().find(|d| d.name == "garage").unwrap();
@@ -240,19 +236,17 @@ async fn after_a_scan_the_issuing_node_is_asked_for_a_code_for_the_new_device() 
     list_the_phone(&pc, &core);
     let new = DeviceId::from_bytes([3; 16]);
     let new_key = SigningKey::from_bytes(&[3; 32]);
-    pc.book
-        .announce_self(
-            NewDevice {
-                id: new,
-                key: new_key.verifying_key().to_bytes(),
-                name: "laptop".into(),
-                role: DeviceRole::Full,
-                ticket: PairingTicket { device: new, name: "laptop".into(), ..ticket_of(1, "") }.encode(),
-            },
-            &new_key,
-            now_ms(),
-        )
-        .unwrap();
+    scanned(
+        &pc,
+        NewDevice {
+            id: new,
+            key: new_key.verifying_key().to_bytes(),
+            name: "laptop".into(),
+            role: DeviceRole::Full,
+            ticket: PairingTicket { device: new, name: "laptop".into(), ..ticket_of(1, "") }.encode(),
+        },
+        &new_key,
+    );
 
     let report = core.clone().introduce_new(new.to_string()).await.unwrap();
     // the PC issued a code bound to the laptop's key; the phone holds no

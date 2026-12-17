@@ -599,7 +599,15 @@ impl nurvoice_node::DeviceRows for SqlRows {
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = db.prepare("SELECT json FROM device_list").map_err(|e| e.to_string())?;
         let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        Ok(rows.filter_map(|j| j.ok().and_then(|j| serde_json::from_str(&j).ok())).collect())
+        let mut out = Vec::new();
+        for j in rows {
+            // a row that does not read is dropped, never silently
+            match j.map_err(|e| e.to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string())) {
+                Ok(rec) => out.push(rec),
+                Err(e) => log::warn!("device list: a stored record was dropped: {e}"),
+            }
+        }
+        Ok(out)
     }
 
     fn save(&self, records: &[nurvoice_proto::devices::DeviceRecord]) -> Result<(), String> {
@@ -1532,7 +1540,7 @@ impl NodeHost {
             None
         } else {
             Some(Arc::new(
-                nurvoice_node::DeviceBook::open(device, Arc::new(SqlRows::open(&root)?), tokens.clone()).map_err(|e| anyhow!("node: device list: {e}"))?,
+                nurvoice_node::DeviceBook::open(device, signing.clone(), Arc::new(SqlRows::open(&root)?), tokens.clone()).map_err(|e| anyhow!("node: device list: {e}"))?,
             ))
         };
         let link = book.as_ref().map(|b| Arc::new(LinkCtx { book: b.clone(), key: signing.clone(), root: root.clone(), p2p: Default::default() }));
@@ -1891,11 +1899,17 @@ impl NodeHost {
     pub fn redeem_peer(&self, ticket: &str) -> Result<PeerSettings> {
         let t: PairingTicket = ticket.trim().parse().map_err(|e| anyhow!("{e}"))?;
         let p2p = self.p2p.clone();
+        // the proof of this device's key binds the token the issuer hands out
+        // to this device, so the issuer lists it and a removal reaches it
+        let proof = match (&self.book, t.pairing_code.as_deref()) {
+            (Some(book), Some(code)) => Some(RedeemProof::sign(&self.signing, book.device(), t.device, code)),
+            _ => None,
+        };
         let (tx, rx) = mpsc::channel();
         self.rt.spawn(async move {
             // ends here, not behind the caller's back: a code redeemed after
             // the caller gave up would be an answer nobody reads
-            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p, None))
+            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p, proof))
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("no answer from the other node in time; the same ticket may be tried again")));
             let _ = tx.send(r);
@@ -2139,9 +2153,7 @@ async fn peer_sync(
                 }
                 // the list goes first: a token from before the list is bound by it, and
                 // removals and new devices travel the same way
-                if let Some(id) = l.idents[i]
-                    && let Err(e) = crate::sync::exchange_devices(&client, p, &l.book, &l.key, id).await
-                {
+                if let Err(e) = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await {
                     log::debug!("device list with {}: {e:#}", p.route);
                 }
             }
@@ -2544,7 +2556,7 @@ mod tests {
         let k = nurvoice_proto::grant::SigningKey::from_bytes(&key);
         let mut l = nurvoice_proto::devices::DeviceList::new();
         let d = NewDevice { id: ticket.device, key: k.verifying_key().to_bytes(), name: "a".into(), role: DeviceRole::Full, ticket: ticket.encode() };
-        l.announce(d, ticket.device, 1).unwrap();
+        l.announce_self(d, &k, 1).unwrap();
         l.get(&ticket.device).unwrap().clone()
     }
 
@@ -2609,13 +2621,14 @@ mod tests {
             }
         }
         let me = DeviceId::from_bytes([1; 16]);
-        let book = Arc::new(DeviceBook::open(me, Arc::new(MemoryRows::default()), Arc::new(NoTokens)).unwrap());
+        let key = Arc::new(nurvoice_proto::grant::SigningKey::from_bytes(&[1; 32]));
+        let book = Arc::new(DeviceBook::open(me, key.clone(), Arc::new(MemoryRows::default()), Arc::new(NoTokens)).unwrap());
+        book.announce_self(NewDevice { id: me, key: key.verifying_key().to_bytes(), name: "me".into(), role: DeviceRole::Full, ticket: String::new() }, &key, 1).unwrap();
         let (b, c) = (DeviceId::from_bytes([2; 16]), DeviceId::from_bytes([3; 16]));
         for d in [b, c] {
             let k = nurvoice_proto::grant::SigningKey::from_bytes(&[d.as_bytes()[0]; 32]);
             book.announce(NewDevice { id: d, key: k.verifying_key().to_bytes(), name: "x".into(), role: DeviceRole::Full, ticket: String::new() }, 1).unwrap();
         }
-        let key = Arc::new(nurvoice_proto::grant::SigningKey::from_bytes(&[1; 32]));
         let link = ListLink { book: book.clone(), key: key.clone(), idents: vec![Some(ListPeer::Device(b)), Some(ListPeer::Device(c)), None] };
         assert!(link.syncs_with(0) && link.syncs_with(1) && link.syncs_with(2));
         book.remove(c, &key, 5).unwrap();
@@ -2647,8 +2660,9 @@ mod tests {
             }
         }
         let me = DeviceId::from_bytes([1; 16]);
-        let book = Arc::new(DeviceBook::open(me, Arc::new(MemoryRows::default()), Arc::new(NoTokens)).unwrap());
         let sk = |n: u8| nurvoice_proto::grant::SigningKey::from_bytes(&[n; 32]);
+        let book = Arc::new(DeviceBook::open(me, Arc::new(sk(1)), Arc::new(MemoryRows::default()), Arc::new(NoTokens)).unwrap());
+        book.announce_self(NewDevice { id: me, key: sk(1).verifying_key().to_bytes(), name: "me".into(), role: DeviceRole::Full, ticket: String::new() }, &sk(1), 1).unwrap();
         let (b, c, cpu) = (DeviceId::from_bytes([2; 16]), DeviceId::from_bytes([3; 16]), DeviceId::from_bytes([4; 16]));
         for (d, role) in [(b, DeviceRole::Full), (c, DeviceRole::Full), (cpu, DeviceRole::ComputeOnly)] {
             let k = sk(d.as_bytes()[0]).verifying_key().to_bytes();

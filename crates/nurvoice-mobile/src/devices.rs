@@ -265,11 +265,16 @@ impl NurVoiceCore {
             };
             let ended = {
                 let r = self.lock();
-                // only a node's own answer joins the list
+                // only the answer of the node this phone is bound to joins the
+                // list (its token was just taken, and it speaks for itself),
+                // and only while the list does not have that node removed or
+                // compute-only; a node the list has not seen yet brings its
+                // own entry
                 let mut ended = Vec::new();
-                if answer.device == node_id {
-                    let mut list = list_in(&r);
-                    let report = list.merge(answer.records);
+                let mut list = list_in(&r);
+                let takes_part = list.get(&node_id).is_none() || list.role_of(&node_id) == Some(DeviceRole::Full);
+                if answer.device == node_id && takes_part {
+                    let report = list.merge_from(Some(node_id), answer.records);
                     let _ = save_list(&r, &list);
                     // a device the list removed gets no more data from this
                     // phone: its pairing ends here, token and link

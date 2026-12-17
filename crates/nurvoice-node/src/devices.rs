@@ -11,12 +11,15 @@
 //!   and not removed, bound to that device's key (rules a and b); redeeming
 //!   checks the list again (rule c, [`DeviceBook::may_redeem`]).
 //! - Migration: a device paired before the list existed binds its token at
-//!   its next contact with a [`BindProof`] signed by its device key, but
-//!   only to an entry that was on this node's list before the request; a
-//!   token that brings its own new entry is turned away. A token without a
-//!   device id may not use the list or an introduction once a list exists,
+//!   its next contact with a [`BindProof`] signed by its device key. Only an
+//!   own token may: it binds to a device the list has not seen (this node
+//!   takes the device in and countersigns it, [`DeviceBook::exchange`]) or to
+//!   a live entry with that key. A foreign token never binds. A token without
+//!   a device id may not use the list or an introduction once a list exists,
 //!   may sync only when it is of the kind [`PairKind::App`], and is never
 //!   found by a name when a device is removed.
+//! - A new entry reaches the list only by a scan or a pairing at a member,
+//!   which countersigns it ([`nurvoice_proto::devices::Admission`]).
 //! - What a peer answers is taken only from a peer this node knows as an
 //!   own device of the list ([`ListPeer`]); see [`DeviceBook::absorb`].
 
@@ -92,6 +95,8 @@ impl DeviceRows for MemoryRows {
 /// The node's copy of the device list.
 pub struct DeviceBook {
     me: DeviceId,
+    /// This node's device key: it countersigns the devices it takes in.
+    key: Arc<SigningKey>,
     list: Mutex<DeviceList>,
     rows: Arc<dyn DeviceRows>,
     tokens: Arc<dyn Introductions>,
@@ -100,6 +105,12 @@ pub struct DeviceBook {
 fn internal(e: impl std::fmt::Display) -> ApiError {
     log::warn!("device list: {e}");
     ApiError::new(ErrorCode::Internal, "the device list failed")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn short(id: &DeviceId) -> String {
@@ -116,11 +127,12 @@ pub fn introduced_name(rec: &DeviceRecord) -> String {
 impl DeviceBook {
     pub fn open(
         me: DeviceId,
+        key: Arc<SigningKey>,
         rows: Arc<dyn DeviceRows>,
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        Ok(Self { me, list: Mutex::new(list), rows, tokens })
+        Ok(Self { me, key, list: Mutex::new(list), rows, tokens })
     }
 
     pub fn device(&self) -> DeviceId {
@@ -164,14 +176,16 @@ impl DeviceBook {
     }
 
     /// Lists a device this node paired (a phone that proved its key when it
-    /// redeemed a code) as this node's own write, unsigned until the device
-    /// signs its entry. An entry that is there stays as it is.
+    /// redeemed a code) as this node's own write, countersigned and unsigned
+    /// by the device until it signs its entry. An entry that is there stays
+    /// as it is, but gets the countersignature it lacks.
     pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
         let mut l = self.lock();
-        if l.get(&d.id).is_some() {
-            return Ok(());
-        }
-        let report = l.announce(d, self.me, now_ms).map_err(write_error)?;
+        let report = if l.get(&d.id).is_some() {
+            l.countersign(d.id, self.me, &self.key).map_err(write_error)?
+        } else {
+            l.announce(d, self.me, &self.key, now_ms).map_err(write_error)?
+        };
         self.settle(&l, &report)
     }
 
@@ -187,6 +201,16 @@ impl DeviceBook {
             log::info!("device {id} was removed from the list; {n} pairing(s) ended");
         }
         Ok(())
+    }
+
+    /// A member that took this node in countersigned a start of the entry
+    /// that the node has not signed: it signs that start now, so the entry
+    /// is complete (origin and countersignature) and the others take it.
+    fn sign_own_start(&self, l: &mut DeviceList) -> Result<(), ApiError> {
+        let Some(r) = l.live(&self.me).filter(|r| r.origin.is_none()) else { return Ok(()) };
+        let d = NewDevice { id: self.me, key: self.key.verifying_key().to_bytes(), name: r.body.name.clone(), role: r.body.role, ticket: r.body.ticket.clone() };
+        let report = l.announce_self(d, &self.key, now_ms()).map_err(write_error)?;
+        self.settle(l, &report)
     }
 
     /// Writes this node's own entry (name, role, ticket without token),
@@ -210,7 +234,7 @@ impl DeviceBook {
     /// Adds or updates a device as this node's own write (a scan of it).
     pub fn announce(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
         let mut l = self.lock();
-        let report = l.announce(d, self.me, now_ms).map_err(write_error)?;
+        let report = l.announce(d, self.me, &self.key, now_ms).map_err(write_error)?;
         self.settle(&l, &report)
     }
 
@@ -280,14 +304,14 @@ impl DeviceBook {
 
     /// Whether this node may sync with `peer` and place jobs on it. A peer
     /// made for a device needs that device live on the list with the full
-    /// role. A peer known by its key is the same once any entry (live or
-    /// removed, whatever its role) carries that key; a key the list does not
-    /// know at all is a peer of the configuration only and is the list's
-    /// business no further.
+    /// role once the list has an entry for it. A peer known by its key is the
+    /// same once any entry (live or removed, whatever its role) carries that
+    /// key; a device or key the list does not know at all is a peer of the
+    /// configuration only and is the list's business no further.
     pub fn peer_listed(&self, peer: ListPeer) -> bool {
         let l = self.lock();
         match peer {
-            ListPeer::Device(_) => peer_device_in(&l, peer).is_some(),
+            ListPeer::Device(d) => peer_device_in(&l, peer).is_some() || l.get(&d).is_none(),
             ListPeer::Key(k) => peer_device_in(&l, peer).is_some() || !l.records().any(|r| r.key == k),
         }
     }
@@ -297,22 +321,42 @@ impl DeviceBook {
         let mut l = self.lock();
         if caller.device.is_none() && caller.own && !l.is_empty() {
             // a token from before the list: the device proves with its key
-            // that the token is its own, on this node. It binds only to an
-            // entry this node already had, never to one this very request
-            // brings (the caller could sign that itself), and nothing of
-            // the message is taken now.
-            let proved = l.live(&msg.device).is_some_and(|r| {
-                r.body.role == DeviceRole::Full && msg.bind.as_ref().is_some_and(|b| b.verify(&r.key, msg.device, self.me))
-            });
+            // that the token is its own, on this node. Nothing of the message
+            // is taken now, but the device itself: a live entry is bound as
+            // it is; a device the list has not seen is taken in here (the
+            // token is the scan) and countersigned. Never a removed device,
+            // and only an own token gets this far.
+            let claimed = msg.device;
+            let proved = match l.get(&claimed) {
+                Some(r) if r.is_live() => {
+                    r.body.role == DeviceRole::Full && msg.bind.as_ref().is_some_and(|b| b.verify(&r.key, claimed, self.me))
+                }
+                Some(_) => false,
+                None => msg.records.iter().find(|r| r.id == claimed).is_some_and(|r| {
+                    !l.records().any(|x| x.key == r.key) && msg.bind.as_ref().is_some_and(|b| b.verify(&r.key, claimed, self.me))
+                }),
+            };
             if !proved {
                 return Err(ApiError::new(ErrorCode::Forbidden, "this token belongs to no device of the list"));
             }
-            self.tokens.bind_device(&caller.id, msg.device).map_err(internal)?;
+            if l.get(&claimed).is_none() {
+                let rec = msg.records.iter().find(|r| r.id == claimed).expect("proved above");
+                let d = NewDevice { id: claimed, key: rec.key, name: rec.body.name.clone(), role: DeviceRole::Full, ticket: String::new() };
+                let report = l.announce(d, self.me, &self.key, now_ms()).map_err(write_error)?;
+                self.settle(&l, &report)?;
+            }
+            self.tokens.bind_device(&caller.id, claimed).map_err(internal)?;
             return Ok(l.message(self.me));
         }
         self.check_member_in(&l, caller)?;
-        let report = l.merge(msg.records);
+        // a device this node holds the token of, listed before countersignatures existed
+        if let Some(d) = caller.device {
+            let report = l.countersign(d, self.me, &self.key).unwrap_or_default();
+            self.settle(&l, &report)?;
+        }
+        let report = l.merge_from(caller.device, msg.records);
         self.settle(&l, &report)?;
+        self.sign_own_start(&mut l)?;
         Ok(l.message(self.me))
     }
 
@@ -327,8 +371,44 @@ impl DeviceBook {
         if peer_device_in(&l, peer) != Some(msg.device) {
             return Err(ApiError::new(ErrorCode::Forbidden, "the answer is not from a device of the list"));
         }
-        let report = l.merge(msg.records);
-        self.settle(&l, &report)
+        let report = l.merge_from(Some(msg.device), msg.records);
+        self.settle(&l, &report)?;
+        self.sign_own_start(&mut l)
+    }
+
+    /// Whether the list knows anything of `peer`: an entry for the device,
+    /// or one with the key it is reached at, live or not.
+    pub fn peer_known(&self, peer: ListPeer) -> bool {
+        let l = self.lock();
+        match peer {
+            ListPeer::Device(d) => l.get(&d).is_some(),
+            ListPeer::Key(k) => l.records().any(|r| r.key == k),
+        }
+    }
+
+    /// The answer of a peer this list has not met (a pairing from before the
+    /// list, a configured peer): this node holds a token of it, and the
+    /// peer's own first entry joins, nothing else of another device's. A route
+    /// that is a key needs the entry to carry that key. Not for a peer the
+    /// list knows already (that is [`Self::absorb`]).
+    pub fn meet(&self, peer: Option<ListPeer>, device: DeviceId, msg: DevicesMessage) -> Result<(), ApiError> {
+        let mut l = self.lock();
+        if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
+            return Err(ApiError::new(ErrorCode::Forbidden, "this device is removed"));
+        }
+        let own = msg.records.iter().find(|r| r.id == device);
+        let consistent = msg.device == device
+            && l.get(&device).is_none()
+            && own.is_some_and(|r| r.origin_valid() && match peer {
+                Some(ListPeer::Key(k)) => r.key == k,
+                _ => true,
+            });
+        if !consistent {
+            return Err(ApiError::new(ErrorCode::Forbidden, "the answer is not from the device this node asked"));
+        }
+        let report = l.merge_from(Some(device), msg.records);
+        self.settle(&l, &report)?;
+        self.sign_own_start(&mut l)
     }
 
     /// The message to send `peer` (the device it is on the list as): this
