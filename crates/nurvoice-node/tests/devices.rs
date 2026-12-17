@@ -76,6 +76,11 @@ fn new_device(seed: u8, role: DeviceRole) -> NewDevice {
     }
 }
 
+/// The local clock: removals that come straight from their signer must be current.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
 fn setup() -> (Node, Arc<DeviceBook>, Arc<Tokens>) {
     let toks = Arc::new(Tokens::default());
     let book = Arc::new(DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(key(9)), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
@@ -154,7 +159,7 @@ async fn a_tombstone_from_a_peer_strikes_the_token_and_a_forged_rejoin_does_not_
     // another own device sends a list with the tombstone, signed by the phone
     let mut theirs = book.snapshot();
     theirs.announce_self(new_device(1, DeviceRole::Full), &key(1), 150).unwrap();
-    theirs.remove(victim.id, &key(1), DeviceId::from_bytes(PHONE), 300).unwrap();
+    theirs.remove(victim.id, &key(1), DeviceId::from_bytes(PHONE), now_ms()).unwrap();
     let r = call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &theirs.message(DeviceId::from_bytes(PHONE)))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(toks.revoked.lock().unwrap().as_slice(), [victim.id], "its token is struck at once");
@@ -224,12 +229,19 @@ async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_
     assert!(answer.records.iter().any(|r| r.id == phone.id));
     // the phone joins the answer, signs the start this node countersigned, and
     // a third device that knows this node takes it in
+    // (the phone paired with this node, so it takes the node in itself)
     let mut phone_list = l.clone();
+    phone_list.merge_from(Some(pc), answer.records.clone());
+    phone_list.countersign(pc, phone.id, &key(7)).unwrap();
     phone_list.merge_from(Some(pc), answer.records.clone());
     phone_list.announce_self(phone.clone(), &key(7), 20).unwrap();
     let full = phone_list.get(&phone.id).unwrap().clone();
     assert!(full.origin.is_some() && full.admission.is_some());
+    let third_dev = new_device(6, DeviceRole::Full);
     let mut third = DeviceList::new();
+    third.announce_self(third_dev.clone(), &key(6), 5).unwrap();
+    third.merge_from(Some(pc), answer.records.clone());
+    third.countersign(pc, third_dev.id, &key(6)).unwrap();
     third.merge_from(Some(pc), answer.records.clone());
     assert!(third.get(&phone.id).is_none(), "not before the device signed it");
     third.merge(vec![full]);
@@ -284,6 +296,7 @@ async fn an_answer_is_taken_only_from_an_own_device_of_the_list_that_says_it_is(
     // the peer's list: it took `extra` in (a scan) and `extra` signed its own entry
     let answer = |from: &NewDevice, extra: &NewDevice| {
         let mut l = book.snapshot();
+        l.announce_self(peer.clone(), &key(5), 4).unwrap();
         if l.get(&extra.id).is_none() {
             l.announce(extra.clone(), peer.id, &key(5), 5).unwrap();
         }
@@ -371,4 +384,68 @@ async fn a_compute_only_device_gets_neither_sync_nor_the_list() {
         call(&bare, From::Net(Some(OWN)), json_post("/v1/devices", &DevicesMessage { device: DeviceId::from_bytes(PHONE), records: vec![], bind: None })).await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+/// A peer's own list: its signed entry and `extra` ones.
+fn peer_message(peer: &NewDevice, extra: &[&NewDevice]) -> DevicesMessage {
+    let mut l = DeviceList::new();
+    l.announce_self(peer.clone(), &key(peer.id.as_bytes()[0]), 5).unwrap();
+    for e in extra {
+        l.announce_self((*e).clone(), &key(e.id.as_bytes()[0]), 6).unwrap();
+    }
+    l.message(peer.id)
+}
+
+#[tokio::test]
+async fn meet_takes_one_entry_of_a_peer_whose_route_proves_its_key() {
+    let (_, book, _) = setup();
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    let (peer, other, attacker) = (new_device(5, DeviceRole::Full), new_device(6, DeviceRole::Full), new_device(4, DeviceRole::Full));
+    let msg = peer_message(&peer, &[&attacker]);
+    let refused = |auth: Option<[u8; 32]>, route: Option<ListPeer>| book.meet(auth, route, peer.id, msg.clone()).is_err();
+    // a URL peer proves no key
+    assert!(refused(None, None));
+    assert!(refused(None, Some(ListPeer::Device(peer.id))));
+    // another key than the entry's
+    assert!(refused(Some(other.key), None));
+    // a route made for another device, or for another key
+    assert!(refused(Some(peer.key), Some(ListPeer::Device(other.id))));
+    assert!(refused(Some(peer.key), Some(ListPeer::Key(other.key))));
+    // an answer that is another device's
+    assert!(book.meet(Some(peer.key), None, other.id, msg.clone()).is_err());
+    assert!(book.snapshot().get(&peer.id).is_none() && book.snapshot().get(&attacker.id).is_none());
+    // the right route: the peer's own entry, nothing of the other records
+    book.meet(Some(peer.key), Some(ListPeer::Key(peer.key)), peer.id, msg.clone()).unwrap();
+    let l = book.snapshot();
+    assert!(l.live(&peer.id).is_some_and(|r| r.origin_valid() && r.admission.is_none()));
+    assert!(l.get(&attacker.id).is_none(), "the one entry only");
+    // a device the list knows is not met again, and a key it has is not taken twice
+    assert!(book.meet(Some(peer.key), None, peer.id, msg).is_err());
+    let mut twin = peer_message(&peer, &[]);
+    twin.device = other.id;
+    twin.records[0].id = other.id;
+    assert!(book.meet(Some(peer.key), None, other.id, twin).is_err());
+}
+
+#[tokio::test]
+async fn a_met_entry_removes_nobody_until_this_node_countersigned_it() {
+    let (_, book, toks) = setup();
+    let pc = DeviceId::from_bytes(PC);
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    let (peer, victim) = (new_device(5, DeviceRole::Full), new_device(3, DeviceRole::Full));
+    book.announce(victim.clone(), 2).unwrap();
+    book.meet(Some(peer.key), None, peer.id, peer_message(&peer, &[])).unwrap();
+    // the peer's list with its removal of the victim, current
+    let mut theirs = book.snapshot();
+    theirs.remove(victim.id, &key(5), peer.id, now_ms()).unwrap();
+    let msg = theirs.message(peer.id);
+    book.absorb(ListPeer::Key(peer.key), msg.clone()).unwrap();
+    assert!(book.snapshot().live(&victim.id).is_some(), "the entry is not countersigned");
+    // the peer comes in with its own token: this node countersigns it, and the removal counts
+    let client = nurvoice_node::ClientInfo { device: Some(peer.id), ..nurvoice_node::ClientInfo::own("peer") };
+    book.exchange(&client, msg).unwrap();
+    let l = book.snapshot();
+    assert_eq!(l.get(&peer.id).unwrap().admission.map(|a| a.by), Some(pc));
+    assert!(l.live(&victim.id).is_none());
+    assert_eq!(toks.revoked.lock().unwrap().as_slice(), [victim.id]);
 }

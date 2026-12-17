@@ -356,6 +356,11 @@ impl DeviceBook {
         }
         let report = l.merge_from(caller.device, msg.records);
         self.settle(&l, &report)?;
+        // and once more for one whose first entry came with this message
+        if let Some(d) = caller.device {
+            let report = l.countersign(d, self.me, &self.key).unwrap_or_default();
+            self.settle(&l, &report)?;
+        }
         self.sign_own_start(&mut l)?;
         Ok(l.message(self.me))
     }
@@ -388,25 +393,44 @@ impl DeviceBook {
 
     /// The answer of a peer this list has not met (a pairing from before the
     /// list, a configured peer): this node holds a token of it, and the
-    /// peer's own first entry joins, nothing else of another device's. A route
-    /// that is a key needs the entry to carry that key. Not for a peer the
-    /// list knows already (that is [`Self::absorb`]).
-    pub fn meet(&self, peer: Option<ListPeer>, device: DeviceId, msg: DevicesMessage) -> Result<(), ApiError> {
+    /// peer's own first entry joins, nothing else of it and nothing of another
+    /// device's. Only for a peer whose transport proved its key
+    /// (`authenticated`, the iroh endpoint): the entry must carry that key,
+    /// and a route made for a device or a key must be that one. The entry
+    /// joins without countersignature, so it takes nobody in and removes
+    /// nobody until a member countersigned it ([`Self::exchange`] does that
+    /// for a device whose token this node holds). Not for a peer the list
+    /// knows already (that is [`Self::absorb`]).
+    pub fn meet(
+        &self,
+        authenticated: Option<[u8; 32]>,
+        peer: Option<ListPeer>,
+        device: DeviceId,
+        msg: DevicesMessage,
+    ) -> Result<(), ApiError> {
         let mut l = self.lock();
         if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
             return Err(ApiError::new(ErrorCode::Forbidden, "this device is removed"));
         }
+        let Some(key) = authenticated else {
+            return Err(ApiError::new(ErrorCode::Forbidden, "the peer's key is not proven by its route"));
+        };
+        let route_fits = match peer {
+            Some(ListPeer::Device(d)) => d == device,
+            Some(ListPeer::Key(k)) => k == key,
+            None => true,
+        };
         let own = msg.records.iter().find(|r| r.id == device);
         let consistent = msg.device == device
+            && route_fits
             && l.get(&device).is_none()
-            && own.is_some_and(|r| r.origin_valid() && match peer {
-                Some(ListPeer::Key(k)) => r.key == k,
-                _ => true,
-            });
-        if !consistent {
+            && own.is_some_and(|r| r.key == key && r.origin_valid() && !l.records().any(|x| x.key == key));
+        let Some(own) = own.filter(|_| consistent) else {
             return Err(ApiError::new(ErrorCode::Forbidden, "the answer is not from the device this node asked"));
-        }
-        let report = l.merge_from(Some(device), msg.records);
+        };
+        // the one entry, as the device itself signed it
+        let entry = DeviceRecord { admission: None, rejoin: None, tomb: None, ..own.clone() };
+        let report = l.merge_from(Some(device), [entry]);
         self.settle(&l, &report)?;
         self.sign_own_start(&mut l)
     }

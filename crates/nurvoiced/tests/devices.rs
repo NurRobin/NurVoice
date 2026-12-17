@@ -296,7 +296,9 @@ async fn migration_binds_and_lists_an_own_phone_token_from_before_the_list() {
 }
 
 /// A pairing between two PCs from before the list: B has A as a peer with a
-/// token, A has an own token for B, neither list knows the other.
+/// token, A has an own token for B, neither list knows the other. B reaches A
+/// by URL, which proves no key, so only A takes B in (B proves its key with
+/// the bind proof); B does not take A's answer as A's entry.
 #[tokio::test]
 async fn migration_lists_and_binds_a_pc_pairing_from_before_the_list_and_a_removal_reaches_it() {
     let (ra, rb) = (dir("pcmig-a"), dir("pcmig-b"));
@@ -309,10 +311,10 @@ async fn migration_lists_and_binds_a_pc_pairing_from_before_the_list_and_a_remov
     let b = start_peering(&rb, "beta", vec![(url, token.clone())]);
     assert!(a.devices().unwrap().snapshot().get(&ib).is_none() && b.devices().unwrap().snapshot().get(&ia).is_none());
 
-    // one contact (B's peer sync) later both lists have both, and the token is bound
+    // one contact (B's peer sync) later A has B and the token is bound
     let mut met = false;
     for _ in 0..200 {
-        if a.devices().unwrap().snapshot().live(&ib).is_some() && b.devices().unwrap().snapshot().live(&ia).is_some() {
+        if a.devices().unwrap().snapshot().live(&ib).is_some() {
             met = true;
             break;
         }
@@ -320,6 +322,10 @@ async fn migration_lists_and_binds_a_pc_pairing_from_before_the_list_and_a_remov
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(met, "the pairing was not listed");
+    // B had its rounds, and a URL peer's answer did not bring A's entry
+    b.net().sync_now();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(b.devices().unwrap().snapshot().get(&ia).is_none(), "a URL peer proves no key");
     assert_eq!(a.tokens().authenticate(&token).unwrap().device, Some(ib), "bound to B's device");
     let at_a = a.devices().unwrap().snapshot();
     assert_eq!(at_a.get(&ib).unwrap().admission.map(|x| x.by), Some(ia));

@@ -1786,7 +1786,14 @@ pub async fn exchange_devices(
     let theirs: nurvoice_proto::devices::DevicesMessage = serde_json::from_slice(&body)?;
     match listed {
         Some(_) => book.absorb(peer.filter(|p| book.peer_device(*p) == Some(device)).unwrap_or(ListPeer::Device(device)), theirs),
-        None => book.meet(peer, device, theirs),
+        None => {
+            // only a route that proves the peer's key may bring its entry
+            let authenticated = match &remote.route {
+                nurvoice_net::client::Route::Iroh(a) => Some(*a.id.as_bytes()),
+                nurvoice_net::client::Route::Tcp(_) => None,
+            };
+            book.meet(authenticated, peer, device, theirs)
+        }
     }
     .map_err(|e| anyhow::anyhow!("{}", e.message))
 }
