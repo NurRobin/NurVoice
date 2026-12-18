@@ -284,7 +284,15 @@ fn faststart(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 }
 
 fn try_faststart(bytes: &[u8]) -> Option<Vec<u8>> {
+    // cheap checks before listing the boxes of a large upload
+    if bytes.get(4..8) != Some(b"ftyp".as_slice()) {
+        return None;
+    }
     let boxes = parse_boxes(bytes, 0, bytes.len())?;
+    // an audio file has a handful of top-level boxes
+    if boxes.len() > 64 {
+        return None;
+    }
     let ftyp = *boxes.first().filter(|b| &b.kind == b"ftyp")?;
     let mut moovs = boxes.iter().enumerate().filter(|(_, b)| &b.kind == b"moov");
     let (moov_at, moov) = moovs.next().map(|(i, b)| (i, *b))?;
@@ -297,12 +305,9 @@ fn try_faststart(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut index = bytes[moov.start + moov.header..moov.end].to_vec();
-    // the header is written again, always with an explicit size
-    let header = if index.len() + 8 <= u32::MAX as usize {
-        8
-    } else {
-        16
-    };
+    // the header is written again with an explicit size and its old width,
+    // so the box keeps its length and whatever followed it stays in place
+    let header = moov.header;
     let moov_len = header + index.len();
     let moved_from = ftyp.end as u64;
     let moved_to = moov.start as u64;
@@ -677,6 +682,39 @@ mod tests {
             for (o, c) in offs.iter().zip(CHUNKS) {
                 assert_eq!(&out[*o as usize..*o as usize + c.len()], c, "co64={co64}");
             }
+        }
+    }
+
+    /// A `moov` with a 64-bit header and media data after it: the data in
+    /// front of `moov` moves, the data behind it stays where it was.
+    #[test]
+    fn faststart_keeps_data_after_a_wide_moov_in_place() {
+        let mut file = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
+        let head = file.len() as u64 + 8;
+        file.extend(mp4_box(b"mdat", CHUNKS[0]));
+        // the tail chunk's offset depends on the moov length, fixed below
+        let mut table = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        table.extend((head as u32).to_be_bytes());
+        table.extend(0u32.to_be_bytes());
+        let stbl = mp4_box(b"stbl", &mp4_box(b"stco", &table));
+        let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"minf", &stbl)));
+        let mut moov = 1u32.to_be_bytes().to_vec();
+        moov.extend_from_slice(b"moov");
+        moov.extend(((trak.len() + 16) as u64).to_be_bytes());
+        moov.extend(trak);
+        let tail = (file.len() + moov.len() + 8) as u32;
+        let slot = moov.len() - 4;
+        moov[slot..].copy_from_slice(&tail.to_be_bytes());
+        file.extend(moov);
+        file.extend(mp4_box(b"mdat", CHUNKS[2]));
+
+        let out = faststart(&file);
+        assert!(matches!(out, std::borrow::Cow::Owned(_)));
+        assert_eq!(kinds(&out), [*b"ftyp", *b"moov", *b"mdat", *b"mdat"]);
+        assert_eq!(out.len(), file.len());
+        let offs = chunk_offsets(&out);
+        for (o, c) in offs.iter().zip([CHUNKS[0], CHUNKS[2]]) {
+            assert_eq!(&out[*o as usize..*o as usize + c.len()], c);
         }
     }
 

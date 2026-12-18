@@ -850,7 +850,13 @@ impl Shared {
         };
         match (&job.state, &job.error) {
             (JobState::Failed, Some(e)) => {
-                log::warn!("bridge: job {} ended as {:?}: {:?}: {}", job.id, job.state, e.code, e.message)
+                log::warn!(
+                    "bridge: job {} ended as {:?}: {:?}: {}",
+                    job.id,
+                    job.state,
+                    e.code,
+                    e.message
+                )
             }
             _ => log::info!("bridge: job {} ended as {:?}", job.id, job.state),
         }
