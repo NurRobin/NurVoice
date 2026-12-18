@@ -169,6 +169,177 @@ pub fn ffmpeg_args() -> [&'static str; 18] {
     ]
 }
 
+/// One box of an ISO-BMFF (MP4/M4A) file: where it lies and how long its
+/// header is.
+#[derive(Clone, Copy)]
+struct BoxRef {
+    start: usize,
+    end: usize,
+    header: usize,
+    kind: [u8; 4],
+}
+
+/// The boxes lying back to back in `data[pos..end]`. Handles the 64-bit
+/// size (`size == 1`) and "to the end" (`size == 0`) forms. `None` unless
+/// the boxes fill the range exactly.
+fn parse_boxes(data: &[u8], mut pos: usize, end: usize) -> Option<Vec<BoxRef>> {
+    let mut out = Vec::new();
+    while pos < end {
+        let left = end - pos;
+        if left < 8 {
+            return None;
+        }
+        let size32 = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
+        let kind: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
+        let (size, header) = match size32 {
+            0 => (left, 8),
+            1 => {
+                if left < 16 {
+                    return None;
+                }
+                let big = u64::from_be_bytes(data.get(pos + 8..pos + 16)?.try_into().ok()?);
+                (usize::try_from(big).ok()?, 16)
+            }
+            n => (n as usize, 8),
+        };
+        if size < header || size > left {
+            return None;
+        }
+        out.push(BoxRef {
+            start: pos,
+            end: pos + size,
+            header,
+            kind,
+        });
+        pos += size;
+    }
+    Some(out)
+}
+
+/// Boxes that lead from `moov` to the chunk offset tables.
+const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
+
+/// Applies `map` to every entry of the `stco`/`co64` tables below
+/// `buf[start..end]`, which holds the children of the box at `depth`
+/// of [`TABLE_PATH`]. `None` on malformed structure or a failing `map`.
+fn patch_tables(
+    buf: &mut [u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    map: &impl Fn(u64) -> Option<u64>,
+) -> Option<()> {
+    for b in parse_boxes(buf, start, end)? {
+        let (s, e) = (b.start + b.header, b.end);
+        if depth < TABLE_PATH.len() {
+            if b.kind == TABLE_PATH[depth] {
+                patch_tables(buf, s, e, depth + 1, map)?;
+            }
+            continue;
+        }
+        let width = match &b.kind {
+            b"stco" => 4,
+            b"co64" => 8,
+            _ => continue,
+        };
+        // version and flags, entry count, then the entries
+        if e - s < 8 {
+            return None;
+        }
+        let count = u32::from_be_bytes(buf[s + 4..s + 8].try_into().ok()?) as usize;
+        if (e - s - 8) / width < count {
+            return None;
+        }
+        for i in 0..count {
+            let at = s + 8 + i * width;
+            if width == 4 {
+                let old = u32::from_be_bytes(buf[at..at + 4].try_into().ok()?);
+                let new = u32::try_from(map(old as u64)?).ok()?;
+                buf[at..at + 4].copy_from_slice(&new.to_be_bytes());
+            } else {
+                let old = u64::from_be_bytes(buf[at..at + 8].try_into().ok()?);
+                buf[at..at + 8].copy_from_slice(&map(old)?.to_be_bytes());
+            }
+        }
+    }
+    Some(())
+}
+
+/// Moves a trailing `moov` box in front of the media data.
+///
+/// The M4A files the iPhone writes have their index (`moov`) after the audio
+/// (`mdat`). ffmpeg's mov demuxer must seek back to the index, which a pipe
+/// cannot do, so it gives up with "partial file". The upload may not touch
+/// disk, so the file is reordered in memory instead: `ftyp`, `moov`, then
+/// the remaining boxes as they were. The media data moves back by the size
+/// of `moov`, so every chunk offset in the index is corrected.
+///
+/// Anything that is not such a file, or that looks malformed, is returned
+/// unchanged; the input is untrusted.
+fn faststart(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match try_faststart(bytes) {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+fn try_faststart(bytes: &[u8]) -> Option<Vec<u8>> {
+    // cheap checks before listing the boxes of a large upload
+    if bytes.get(4..8) != Some(b"ftyp".as_slice()) {
+        return None;
+    }
+    let boxes = parse_boxes(bytes, 0, bytes.len())?;
+    // an audio file has a handful of top-level boxes
+    if boxes.len() > 64 {
+        return None;
+    }
+    let ftyp = *boxes.first().filter(|b| &b.kind == b"ftyp")?;
+    let mut moovs = boxes.iter().enumerate().filter(|(_, b)| &b.kind == b"moov");
+    let (moov_at, moov) = moovs.next().map(|(i, b)| (i, *b))?;
+    if moovs.next().is_some() {
+        return None;
+    }
+    // already index first, or no media data in front of it
+    if !boxes[..moov_at].iter().any(|b| &b.kind == b"mdat") {
+        return None;
+    }
+
+    let mut index = bytes[moov.start + moov.header..moov.end].to_vec();
+    // the header is written again with an explicit size and its old width,
+    // so the box keeps its length and whatever followed it stays in place
+    let header = moov.header;
+    let moov_len = header + index.len();
+    let moved_from = ftyp.end as u64;
+    let moved_to = moov.start as u64;
+    // what lay between `ftyp` and the old `moov` now follows the new one
+    let map = |off: u64| {
+        if (moved_from..moved_to).contains(&off) {
+            off.checked_add(moov_len as u64)
+        } else if off >= moov.end as u64 {
+            Some(off)
+        } else {
+            None
+        }
+    };
+    let len = index.len();
+    patch_tables(&mut index, 0, len, 0, &map)?;
+
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    out.extend_from_slice(&bytes[..ftyp.end]);
+    if header == 8 {
+        out.extend_from_slice(&(moov_len as u32).to_be_bytes());
+        out.extend_from_slice(b"moov");
+    } else {
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"moov");
+        out.extend_from_slice(&(moov_len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&index);
+    out.extend_from_slice(&bytes[ftyp.end..moov.start]);
+    out.extend_from_slice(&bytes[moov.end..]);
+    Some(out)
+}
+
 fn with_ffmpeg(program: &Path, bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
     let mut child = Command::new(program)
         .args(ffmpeg_args())
@@ -184,7 +355,7 @@ fn with_ffmpeg(program: &Path, bytes: &[u8], max: usize) -> Result<Vec<f32>, Api
         })?;
     let mut stdin = child.stdin.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
-    let input = bytes.to_vec();
+    let input = faststart(bytes).into_owned();
     // ffmpeg reads and writes at the same time: feed it from another thread
     let feeder = std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
@@ -429,6 +600,204 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{ext}: {}", e.message));
             assert!(s.len().abs_diff(16_000) < 2_000, "{ext}: {} samples", s.len());
         }
+    }
+
+    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    const CHUNKS: [&[u8]; 3] = [b"first-chunk", b"second", b"third-and-last-chunk"];
+
+    /// ftyp, free, mdat, moov(trak > mdia > minf > stbl > stco|co64) with
+    /// the offsets of `CHUNKS` inside mdat.
+    fn moov_at_end(co64: bool) -> Vec<u8> {
+        let mut file = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
+        file.extend(mp4_box(b"free", &[0; 40]));
+        let data = CHUNKS.concat();
+        let mdat_payload = file.len() + 8;
+        file.extend(mp4_box(b"mdat", &data));
+        let mut table = vec![0, 0, 0, 0];
+        table.extend((CHUNKS.len() as u32).to_be_bytes());
+        let mut at = mdat_payload as u64;
+        for c in CHUNKS {
+            if co64 {
+                table.extend(at.to_be_bytes());
+            } else {
+                table.extend((at as u32).to_be_bytes());
+            }
+            at += c.len() as u64;
+        }
+        let tables = mp4_box(if co64 { b"co64" } else { b"stco" }, &table);
+        let stbl = mp4_box(b"stbl", &tables);
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &minf);
+        let trak = mp4_box(b"trak", &mdia);
+        let mut moov = mp4_box(b"mvhd", &[0; 100]);
+        moov.extend(trak);
+        file.extend(mp4_box(b"moov", &moov));
+        file
+    }
+
+    fn kinds(bytes: &[u8]) -> Vec<[u8; 4]> {
+        parse_boxes(bytes, 0, bytes.len())
+            .unwrap()
+            .iter()
+            .map(|b| b.kind)
+            .collect()
+    }
+
+    /// The chunk offsets in the table of the file's single track.
+    fn chunk_offsets(bytes: &[u8]) -> Vec<u64> {
+        let mut at = (0, bytes.len());
+        for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl"] {
+            let b = parse_boxes(bytes, at.0, at.1)
+                .unwrap()
+                .into_iter()
+                .find(|b| &b.kind == kind)
+                .unwrap();
+            at = (b.start + b.header, b.end);
+        }
+        let t = parse_boxes(bytes, at.0, at.1).unwrap()[0];
+        let body = &bytes[t.start + t.header + 8..t.end];
+        let w = if &t.kind == b"co64" { 8 } else { 4 };
+        body.chunks(w)
+            .map(|c| c.iter().fold(0u64, |a, x| a << 8 | *x as u64))
+            .collect()
+    }
+
+    #[test]
+    fn faststart_moves_moov_and_patches_chunk_offsets() {
+        for co64 in [false, true] {
+            let src = moov_at_end(co64);
+            assert_eq!(kinds(&src), [*b"ftyp", *b"free", *b"mdat", *b"moov"]);
+            let out = faststart(&src);
+            assert!(matches!(out, std::borrow::Cow::Owned(_)));
+            assert_eq!(kinds(&out), [*b"ftyp", *b"moov", *b"free", *b"mdat"]);
+            assert_eq!(out.len(), src.len());
+            let offs = chunk_offsets(&out);
+            assert_eq!(offs.len(), CHUNKS.len());
+            for (o, c) in offs.iter().zip(CHUNKS) {
+                assert_eq!(&out[*o as usize..*o as usize + c.len()], c, "co64={co64}");
+            }
+        }
+    }
+
+    /// A `moov` with a 64-bit header and media data after it: the data in
+    /// front of `moov` moves, the data behind it stays where it was.
+    #[test]
+    fn faststart_keeps_data_after_a_wide_moov_in_place() {
+        let mut file = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
+        let head = file.len() as u64 + 8;
+        file.extend(mp4_box(b"mdat", CHUNKS[0]));
+        // the tail chunk's offset depends on the moov length, fixed below
+        let mut table = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        table.extend((head as u32).to_be_bytes());
+        table.extend(0u32.to_be_bytes());
+        let stbl = mp4_box(b"stbl", &mp4_box(b"stco", &table));
+        let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"minf", &stbl)));
+        let mut moov = 1u32.to_be_bytes().to_vec();
+        moov.extend_from_slice(b"moov");
+        moov.extend(((trak.len() + 16) as u64).to_be_bytes());
+        moov.extend(trak);
+        let tail = (file.len() + moov.len() + 8) as u32;
+        let slot = moov.len() - 4;
+        moov[slot..].copy_from_slice(&tail.to_be_bytes());
+        file.extend(moov);
+        file.extend(mp4_box(b"mdat", CHUNKS[2]));
+
+        let out = faststart(&file);
+        assert!(matches!(out, std::borrow::Cow::Owned(_)));
+        assert_eq!(kinds(&out), [*b"ftyp", *b"moov", *b"mdat", *b"mdat"]);
+        assert_eq!(out.len(), file.len());
+        let offs = chunk_offsets(&out);
+        for (o, c) in offs.iter().zip([CHUNKS[0], CHUNKS[2]]) {
+            assert_eq!(&out[*o as usize..*o as usize + c.len()], c);
+        }
+    }
+
+    #[test]
+    fn faststart_leaves_other_input_alone() {
+        let src = moov_at_end(false);
+        let fast = faststart(&src).into_owned();
+        // index already first
+        assert!(matches!(faststart(&fast), std::borrow::Cow::Borrowed(_)));
+        // truncated, in every position
+        for cut in [1, 7, 12, 40, src.len() - 1] {
+            let t = &src[..cut];
+            assert!(
+                matches!(faststart(t), std::borrow::Cow::Borrowed(_)),
+                "cut {cut}"
+            );
+        }
+        // box smaller than its own header, box longer than the file
+        let mut bad = src.clone();
+        bad[0..4].copy_from_slice(&4u32.to_be_bytes());
+        assert!(matches!(faststart(&bad), std::borrow::Cow::Borrowed(_)));
+        let mut bad = src.clone();
+        let moov_start = parse_boxes(&src, 0, src.len()).unwrap()[3].start;
+        bad[moov_start..moov_start + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(faststart(&bad), std::borrow::Cow::Borrowed(_)));
+        // not ISO-BMFF at all, and nothing
+        assert!(matches!(
+            faststart(b"RIFF....WAVE"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(faststart(b""), std::borrow::Cow::Borrowed(_)));
+        // a chunk offset that points into the index itself
+        let mut bad = src.clone();
+        let moov_start = parse_boxes(&src, 0, src.len()).unwrap()[3].start;
+        let pos = bad.windows(4).position(|w| w == b"stco").unwrap() + 4 + 8;
+        bad[pos..pos + 4].copy_from_slice(&(moov_start as u32 + 10).to_be_bytes());
+        assert!(matches!(faststart(&bad), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn ffmpeg_reads_an_m4a_whose_index_comes_last() {
+        let Some(ff) = ffmpeg() else {
+            eprintln!("no ffmpeg here, skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.m4a");
+        let ok = Command::new(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:duration=3")
+            // noise makes the audio too big for ffmpeg's probe buffer: only
+            // then does the missing seek on a pipe matter
+            .args(["-f", "lavfi", "-i", "anoisesrc=d=3:a=0.5"])
+            .args([
+                "-filter_complex",
+                "amix",
+                "-ac",
+                "2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "512k",
+            ])
+            .arg(&out)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("this ffmpeg cannot write aac m4a, skipped");
+            return;
+        }
+        let bytes = std::fs::read(&out).unwrap();
+        let k = kinds(&bytes);
+        let (mdat, moov) = (
+            k.iter().position(|k| k == b"mdat").unwrap(),
+            k.iter().position(|k| k == b"moov").unwrap(),
+        );
+        if moov < mdat {
+            eprintln!("this ffmpeg writes the index first, skipped");
+            return;
+        }
+        let s = to_16k_mono(&bytes, Some(&ff)).unwrap_or_else(|e| panic!("{}", e.message));
+        assert!(s.len().abs_diff(48_000) < 3_000, "{} samples", s.len());
     }
 
     #[cfg(feature = "opus")]

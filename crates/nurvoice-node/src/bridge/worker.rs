@@ -848,7 +848,18 @@ impl Shared {
                 return Ok(Outcome::Drop);
             }
         };
-        log::info!("bridge: job {} ended as {:?}", job.id, job.state);
+        match (&job.state, &job.error) {
+            (JobState::Failed, Some(e)) => {
+                log::warn!(
+                    "bridge: job {} ended as {:?}: {:?}: {}",
+                    job.id,
+                    job.state,
+                    e.code,
+                    e.message
+                )
+            }
+            _ => log::info!("bridge: job {} ended as {:?}", job.id, job.state),
+        }
         let done = job.state == JobState::Done;
         self.seal(upload, job, done).await
     }
