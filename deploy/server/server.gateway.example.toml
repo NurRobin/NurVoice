@@ -23,3 +23,8 @@ unix = "/run/nurvoice-server/server.sock"
 # Only pinned HTTPS routes are used for PCs added with join.
 # Then: nurvoicectl transcribe message.m4a
 # With LAN access: nurvoicectl pair automation --client
+
+[router]
+# After this many seconds waiting for GPU admission, try another node.
+# Without an alternative the job stays where it is.
+gpu_wait_max_secs = 60

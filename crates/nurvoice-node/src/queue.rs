@@ -141,6 +141,7 @@ pub struct QueueStats {
     /// (a running job counts for what is left of it).
     pub queued_audio_s: f64,
     pub running: Option<JobClass>,
+    pub gpu_wait_since_ms: Option<u64>,
     pub dictation_active: bool,
 }
 
@@ -352,6 +353,7 @@ impl Queue {
                 position: None,
                 progress: None,
                 gpu_wait_reason: None,
+                gpu_wait_ms: None,
                 created_ms: now_ms(),
                 started_ms: None,
                 finished_ms: None,
@@ -600,6 +602,10 @@ impl Queue {
                 .filter(|e| e.job.state == JobState::Running)
                 .map(|e| e.job.class)
                 .min(),
+            gpu_wait_since_ms: st.jobs.values()
+                .filter(|e| e.job.state == JobState::Running)
+                .filter_map(|e| e.work.as_ref()?.progress.gpu_wait().map(|w| w.since_ms))
+                .min(),
             dictation_active: st.dictation_hold || st.dictations > 0,
         }
     }
@@ -735,8 +741,11 @@ impl Queue {
             JobState::Running => {
                 if let Some(w) = &e.work {
                     j.progress = w.progress.get();
-                    if own && e.client.as_ref().is_none_or(|c| c.own) {
-                        j.gpu_wait_reason = w.progress.gpu_wait_reason();
+                    if let Some(wait) = w.progress.gpu_wait() {
+                        j.gpu_wait_ms = Some(wait.start.elapsed().as_millis() as u64);
+                        if own && e.client.as_ref().is_none_or(|c| c.own) {
+                            j.gpu_wait_reason = Some(wait.reason);
+                        }
                     }
                 }
                 j.retry_after_s = Some(self.poll_hint_s);

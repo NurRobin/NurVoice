@@ -104,6 +104,13 @@ impl CancelToken {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GpuWait {
+    pub reason: String,
+    pub since_ms: u64,
+    pub start: std::time::Instant,
+}
+
 /// Where an engine reports how far it is (0.0..=1.0); shown as
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
@@ -111,7 +118,7 @@ pub struct Progress {
     timeline: Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
     job: Option<JobId>,
     fraction: Arc<AtomicU32>,
-    gpu_wait: Arc<std::sync::Mutex<Option<String>>>,
+    gpu_wait: Arc<std::sync::Mutex<Option<GpuWait>>>,
 }
 
 impl Default for Progress {
@@ -127,9 +134,24 @@ impl Progress {
         Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default(), timeline: Arc::default(), job: None }
     }
     pub fn set_gpu_wait(&self, reason: Option<String>) {
-        *self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+        let mut wait = self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner());
+        // A fresh utilization reading changes the message, not the deadline.
+        match (wait.as_mut(), reason) {
+            (Some(current), Some(reason)) => current.reason = reason,
+            (None, Some(reason)) => {
+                *wait = Some(GpuWait {
+                    reason,
+                    since_ms: crate::queue::now_ms(),
+                    start: std::time::Instant::now(),
+                });
+            }
+            (_, None) => *wait = None,
+        }
     }
     pub fn gpu_wait_reason(&self) -> Option<String> {
+        self.gpu_wait().map(|w| w.reason)
+    }
+    pub(crate) fn gpu_wait(&self) -> Option<GpuWait> {
         self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
     pub fn for_job(id: JobId) -> Self {
@@ -342,6 +364,20 @@ mod tests {
         // already cancelled: returns at once
         t.cancelled().await;
         assert!(t.is_cancelled());
+    }
+
+    #[test]
+    fn gpu_wait_survives_updated_readings_until_admission() {
+        let progress = Progress::new();
+        progress.set_gpu_wait(Some("busy".into()));
+        let first = progress.gpu_wait().unwrap();
+        progress.set_gpu_wait(Some("still busy".into()));
+        let current = progress.gpu_wait().unwrap();
+        assert_eq!(current.start, first.start);
+        assert_eq!(current.since_ms, first.since_ms);
+        assert_eq!(current.reason, "still busy");
+        progress.set_gpu_wait(None);
+        assert!(progress.gpu_wait().is_none());
     }
 
     #[test]

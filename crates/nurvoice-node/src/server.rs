@@ -208,6 +208,7 @@ impl Shared {
             vram: backend.vram,
             queue_len: stats.queued,
             running: stats.running,
+            gpu_wait_since_ms: stats.gpu_wait_since_ms,
             dictation_active: stats.dictation_active,
             hosts: Vec::new(),
             speeds: if s.has_engine {

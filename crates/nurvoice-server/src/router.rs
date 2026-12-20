@@ -10,15 +10,15 @@
 //! Choosing a node: the configured nodes in their order, each judged by
 //! its `/health`, asked only when a job comes in and reused for
 //! [`RouterConfig::health_ttl`]. Free nodes come first, then nodes with a
-//! short queue, last nodes in the middle of a dictation (whose own queue
-//! keeps the job behind it). A node whose queue is full or that is not a
-//! compute node is skipped. When no configured node can take the job, a
+//! short queue. Prefer a node not dictating or waiting for GPU admission.
+//! Skip non-compute nodes and full queues. When no node can take the job, a
 //! fallback the client named in the [`FALLBACK_HEADER`] header is tried.
 //!
 //! Failover: when a node fails (unreachable, `503`, `500`, lost the job,
 //! failed with `model_unavailable`) the same upload goes to the next node
 //! under the same job id. The router's job turns final exactly once, so a
-//! client gets one result even if a written-off node finishes later.
+//! client gets one result even if a written-off node finishes later. A job
+//! waiting for GPU admission can also move, but only to a willing replacement.
 //!
 //! Idle cost: nothing runs without a job. A job has one task that waits on
 //! the node's long poll; `/health` answers are not refreshed in the
@@ -84,6 +84,8 @@ pub struct RouterConfig {
     pub iroh_health_timeout: Duration,
     /// A `/health` answer is reused this long (a burst of uploads asks once).
     pub health_ttl: Duration,
+    /// Try another node after this much continuous GPU admission wait.
+    pub gpu_wait_max: Duration,
     /// A node that failed is not asked again for this long.
     pub down_for: Duration,
     /// A node with this many waiting jobs takes no more.
@@ -123,6 +125,7 @@ impl Default for RouterConfig {
             health_timeout: Duration::from_secs(2),
             iroh_health_timeout: Duration::from_secs(8),
             health_ttl: Duration::from_secs(3),
+            gpu_wait_max: Duration::from_secs(60),
             down_for: Duration::from_secs(15),
             max_queue: 4,
             max_upload_bytes: 256 << 20,
@@ -241,6 +244,12 @@ struct Placement {
     node: Option<DeviceId>,
 }
 
+#[derive(Default)]
+struct Attempts {
+    excluded: HashSet<usize>,
+    tried_fallback: bool,
+}
+
 enum Fail {
     NoNode,
     Final(ApiError),
@@ -258,6 +267,7 @@ enum PostErr {
 }
 
 enum Follow {
+    Moved(Placement),
     Done(TranscriptionVerbose),
     Final(ApiError),
     Cancelled,
@@ -320,6 +330,7 @@ impl RJob {
             j.state = state;
             j.finished_ms = Some(nurvoice_sync::now_ms());
             j.gpu_wait_reason = None;
+            j.gpu_wait_ms = None;
             j.position = None;
             j.retry_after_s = None;
             if state == JobState::Done {
@@ -689,18 +700,24 @@ impl Router {
             .collect()
     }
 
-    /// 0 free of a dictation, 1 dictating; `None`: do not send.
-    fn eligible(&self, i: usize, h: &Health) -> Option<u8> {
+    /// Prefer a node that can start now, even to a faster GPU. On a
+    /// voluntary move, another blocked GPU is not an alternative.
+    fn rank(
+        h: &Health,
+        speakers: bool,
+        replacing: Option<&Placement>,
+    ) -> Option<(bool, bool, bool)> {
         if !h.roles.contains(Roles::COMPUTE) {
             return None;
         }
-        let q = h.queue_len + self.seen(i).sent;
-        let dictating = h.dictation_active || h.running == Some(JobClass::Dictation);
-        if q >= self.inner.cfg.max_queue {
-            None
-        } else {
-            Some(u8::from(dictating))
+        let waiting = h.gpu_wait_since_ms.is_some();
+        if let Some(old) = replacing
+            && (waiting || (h.device.is_some() && h.device == old.node))
+        {
+            return None;
         }
+        let dictating = h.dictation_active || h.running == Some(JobClass::Dictation);
+        Some((waiting, speakers && !h.speakers(), dictating))
     }
 
     /// How the node looks to [`placement::choose`]: what it measured, or a
@@ -735,7 +752,8 @@ impl Router {
 
     /// The node that finishes `audio_s` of audio first, `/health` asked in
     /// parallel: the best model class first, then the earliest expected
-    /// finish ([`placement::choose`]). With `speakers` (a gespräch) a node
+    /// finish ([`placement::choose`]) within the best rank. Among nodes
+    /// not waiting for a GPU, with `speakers` (a gespräch) a node
     /// that can tell voices apart goes before any that cannot, and a node
     /// busy with a dictation after any that is not; such a node still
     /// takes the job when no other can.
@@ -744,6 +762,7 @@ impl Router {
         exclude: &HashSet<usize>,
         speakers: bool,
         audio_s: f64,
+        replacing: Option<&Placement>,
     ) -> Option<(usize, Option<Route>)> {
         let probes = (0..self.slots.len())
             .filter(|i| !exclude.contains(i))
@@ -751,8 +770,10 @@ impl Router {
         let mut seen = Vec::new();
         for (i, got) in join_all(probes).await {
             let Some((h, route)) = got else { continue };
-            if let Some(t) = self.eligible(i, &h) {
-                seen.push(((speakers && !h.speakers(), t), self.candidate(i, &h, audio_s), route));
+            if h.queue_len.saturating_add(self.seen(i).sent) < self.inner.cfg.max_queue
+                && let Some(rank) = Self::rank(&h, speakers, replacing)
+            {
+                seen.push((rank, self.candidate(i, &h, audio_s), route));
             }
         }
         let best = seen.iter().map(|s| s.0).min()?;
@@ -903,14 +924,17 @@ impl Router {
         upload: &Arc<Upload>,
         fallback: Option<&Fallback>,
         sender: &Sender,
-        exclude: &mut HashSet<usize>,
-        tried_fallback: &mut bool,
+        attempts: &mut Attempts,
+        replacing: Option<&Placement>,
     ) -> Result<Placement, Fail> {
         loop {
-            let (pick, route) = match self.choose(exclude, sender.speakers, sender.audio_s).await {
+            let choice = self
+                .choose(&attempts.excluded, sender.speakers, sender.audio_s, replacing)
+                .await;
+            let (pick, route) = match choice {
                 Some((i, route)) => (Pick::Slot(i), route),
-                None if !*tried_fallback && fallback.is_some() => {
-                    *tried_fallback = true;
+                None if !attempts.tried_fallback && fallback.is_some() => {
+                    attempts.tried_fallback = true;
                     (Pick::Fallback, None)
                 }
                 None => return Err(Fail::NoNode),
@@ -920,6 +944,17 @@ impl Router {
                 .await
             {
                 Ok(job) => {
+                    // A fallback URL can lead back to the same worker.
+                    // Never cancel the only copy of an idempotent job.
+                    if let Some(old) = replacing
+                        && (matches!(job.state, JobState::Failed | JobState::Cancelled)
+                            || (job.node.is_some() && job.node == old.node))
+                    {
+                        if let Pick::Slot(i) = pick {
+                            attempts.excluded.insert(i);
+                        }
+                        continue;
+                    }
                     let node = match pick {
                         Pick::Slot(i) => match &self.slots[i].entry.link {
                             Link::Local(n) => Some(n.config().device),
@@ -934,14 +969,14 @@ impl Router {
                 Err(PostErr::Retry(why)) => {
                     log::warn!("node {} refused the upload: {why}", self.name(pick));
                     if let Pick::Slot(i) = pick {
-                        exclude.insert(i);
+                        attempts.excluded.insert(i);
                         self.mark_down(i);
                     }
                 }
                 Err(PostErr::Skip(why)) => {
                     log::info!("upload to {} broke off: {why}", self.name(pick));
                     if let Pick::Slot(i) = pick {
-                        exclude.insert(i);
+                        attempts.excluded.insert(i);
                     }
                 }
             }
@@ -956,13 +991,29 @@ impl Router {
     }
 
     /// Follows the job on its node with the long poll until it is final.
-    async fn follow(&self, job: &RJob, id: JobId, pl: &Placement) -> Follow {
+    async fn follow(
+        &self,
+        job: &RJob,
+        id: JobId,
+        pl: &Placement,
+        upload: &Arc<Upload>,
+        attempts: &mut Attempts,
+    ) -> Follow {
         let mut errors = 0;
+        let limit = self.inner.cfg.gpu_wait_max;
+        let mut remaining = limit;
+        let mut observed = None;
         loop {
-            let req = Request::get(job_result_path(&id, MAX_WAIT_SECS))
+            // Bound the existing long poll, not the transcription. Never
+            // use wait=0 (an immediate response) even for a zero limit.
+            let wait = remaining
+                .as_millis()
+                .div_ceil(1000)
+                .clamp(1, MAX_WAIT_SECS.into()) as u32;
+            let req = Request::get(job_result_path(&id, wait))
                 .body(empty_body())
                 .expect("static request");
-            let timeout = Some(Duration::from_secs(u64::from(MAX_WAIT_SECS) + 15));
+            let timeout = Some(Duration::from_secs(u64::from(wait) + 15));
             let sent = tokio::select! {
                 r = self.send(pl.pick, pl.route.as_ref(), job.fallback.as_ref(), &job.sender, req, timeout) => r,
                 _ = job.cancel.cancelled() => {
@@ -1026,15 +1077,74 @@ impl Router {
                     };
                 }
                 JobState::Cancelled => return Follow::Retry("the node cancelled it".into()),
-                JobState::Queued | JobState::Running => job.update(|j| {
-                    j.state = nj.state;
-                    j.position = nj.position;
-                    j.progress = nj.progress;
-                    j.gpu_wait_reason = nj.gpu_wait_reason;
-                    if nj.state == JobState::Running && j.started_ms.is_none() {
-                        j.started_ms = nj.started_ms.or(Some(nurvoice_sync::now_ms()));
+                JobState::Queued | JobState::Running => {
+                    // Older workers may report only the reason. Count from
+                    // first observation, never from upload or job start.
+                    let elapsed = if let Some(ms) = nj.gpu_wait_ms {
+                        Some(Duration::from_millis(ms))
+                    } else if nj.gpu_wait_reason.is_some() {
+                        Some(observed.get_or_insert_with(Instant::now).elapsed())
+                    } else {
+                        observed = None;
+                        None
+                    };
+                    job.update(|j| {
+                        j.state = nj.state;
+                        j.position = nj.position;
+                        j.progress = nj.progress;
+                        j.gpu_wait_reason = nj.gpu_wait_reason;
+                        j.gpu_wait_ms = nj.gpu_wait_ms;
+                        if nj.state == JobState::Running && j.started_ms.is_none() {
+                            j.started_ms = nj.started_ms.or(Some(nurvoice_sync::now_ms()));
+                        }
+                    });
+                    remaining = limit;
+                    if let Some(elapsed) = elapsed {
+                        if let Pick::Slot(i) = pl.pick {
+                            // A cached idle report may predate this wait.
+                            self.seen(i).checked = None;
+                        }
+                        if elapsed < limit {
+                            remaining -= elapsed;
+                            continue;
+                        }
+                        if let Some(outcome) = self.replace_waiting(job, id, pl, upload, attempts).await {
+                            return outcome;
+                        }
                     }
-                }),
+                }
+            }
+        }
+    }
+
+    /// The node is alive. Keep following it unless a different node
+    /// accepts the same upload. Never mark a worker down for waiting.
+    async fn replace_waiting(
+        &self,
+        job: &RJob,
+        id: JobId,
+        pl: &Placement,
+        upload: &Arc<Upload>,
+        attempts: &mut Attempts,
+    ) -> Option<Follow> {
+        if let Pick::Slot(i) = pl.pick {
+            attempts.excluded.insert(i);
+        }
+        if job.cancel.is_cancelled() {
+            self.cancel_on(pl, id, job).await;
+            return Some(Follow::Cancelled);
+        }
+        let next = self.place(upload, job.fallback.as_ref(), &job.sender, attempts, Some(pl));
+        tokio::pin!(next);
+        tokio::select! {
+            result = &mut next => result.ok().map(Follow::Moved),
+            _ = job.cancel.cancelled() => {
+                self.cancel_on(pl, id, job).await;
+                // The second worker may have accepted the upload already.
+                if let Ok(next) = next.await {
+                    self.cancel_on(&next, id, job).await;
+                }
+                Some(Follow::Cancelled)
             }
         }
     }
@@ -1062,14 +1172,14 @@ impl Router {
     async fn drive(
         self,
         job: Arc<RJob>,
-        first: JoinHandle<(Result<Placement, Fail>, HashSet<usize>, bool)>,
+        first: JoinHandle<(Result<Placement, Fail>, Attempts)>,
     ) {
         let id = job.view().id;
-        let (mut res, mut exclude, mut tried_fallback) = match first.await {
+        let (mut res, mut attempts) = match first.await {
             Ok(x) => x,
             Err(e) => {
                 log::warn!("job {id}: placing it failed: {e}");
-                (Err(Fail::NoNode), HashSet::new(), false)
+                (Err(Fail::NoNode), Attempts::default())
             }
         };
         let upload = job.upload.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1111,9 +1221,19 @@ impl Router {
                     job.update(|j| {
                         j.node = pl.node;
                         j.gpu_wait_reason = None;
+                        j.gpu_wait_ms = None;
                         j.state = JobState::Queued;
                     });
-                    match self.follow(&job, id, &pl).await {
+                    match self.follow(&job, id, &pl, &upload, &mut attempts).await {
+                        Follow::Moved(next) => {
+                            log::info!(
+                                "job {id}: GPU wait on {}, moving to {}",
+                                self.name(pl.pick), self.name(next.pick)
+                            );
+                            self.cancel_on(&pl, id, &job).await;
+                            res = Ok(next);
+                            continue;
+                        }
                         Follow::Done(r) => {
                             job.finish(JobState::Done, Some(r), None);
                             return;
@@ -1126,7 +1246,7 @@ impl Router {
                         Follow::Retry(why) => {
                             log::warn!("job {id}: failing over from {}: {why}", self.name(pl.pick));
                             if let Pick::Slot(i) = pl.pick {
-                                exclude.insert(i);
+                                attempts.excluded.insert(i);
                                 self.mark_down(i);
                             }
                             let (r, j, pl2) = (self.clone(), job.clone(), pl.clone());
@@ -1148,8 +1268,8 @@ impl Router {
                     &upload,
                     job.fallback.as_ref(),
                     &job.sender,
-                    &mut exclude,
-                    &mut tried_fallback,
+                    &mut attempts,
+                    None,
                 )
                 .await;
         }
@@ -1193,6 +1313,7 @@ impl Router {
             position: None,
             progress: None,
             gpu_wait_reason: None,
+            gpu_wait_ms: None,
             created_ms: nurvoice_sync::now_ms(),
             started_ms: None,
             finished_ms: None,
@@ -1594,11 +1715,11 @@ async fn post_transcriptions(
     let first = tokio::spawn({
         let (r, up, fb, sender) = (r.clone(), upload.clone(), fallback.clone(), sender.clone());
         async move {
-            let (mut exclude, mut tried) = (HashSet::new(), false);
+            let mut attempts = Attempts::default();
             let res = r
-                .place(&up, fb.as_ref(), &sender, &mut exclude, &mut tried)
+                .place(&up, fb.as_ref(), &sender, &mut attempts, None)
                 .await;
-            (res, exclude, tried)
+            (res, attempts)
         }
     });
     let mut req = ingest(&mut mp, Some(&upload), max, header_key).await?;
@@ -1678,6 +1799,19 @@ async fn cancel_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_gpu_is_a_last_resort_but_not_a_replacement() {
+        let free: Health = serde_json::from_value(serde_json::json!({
+            "protocol": 1, "version": "1", "roles": ["compute"]
+        })).unwrap();
+        let mut busy = free.clone();
+        busy.gpu_wait_since_ms = Some(42);
+        let current = Placement { pick: Pick::Slot(0), route: None, node: None };
+        assert!(Router::rank(&free, false, None).unwrap() < Router::rank(&busy, false, None).unwrap());
+        assert!(Router::rank(&busy, false, Some(&current)).is_none());
+        assert!(Router::rank(&free, false, Some(&current)).is_some());
+    }
 
     #[test]
     fn internal_addresses_in_every_spelling() {

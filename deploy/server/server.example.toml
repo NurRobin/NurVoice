@@ -148,6 +148,9 @@ max_upload_mb = 256
 
 [router]
 health_timeout_ms = 2000
+# After this many seconds waiting for GPU admission, try another node.
+# Without an alternative the job stays where it is.
+gpu_wait_max_secs = 60
 max_queue = 4
 max_upload_mb = 256
 # Clients may name their own node as the last stage (NurVoice-Fallback header):

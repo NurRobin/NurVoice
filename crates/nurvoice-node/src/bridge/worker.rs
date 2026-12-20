@@ -1041,6 +1041,7 @@ fn failed(upload: &BridgeUpload, class: JobClass, error: ApiError) -> Job {
         position: None,
         progress: None,
         gpu_wait_reason: None,
+        gpu_wait_ms: None,
         created_ms: now,
         started_ms: None,
         finished_ms: Some(now),

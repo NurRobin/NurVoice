@@ -491,6 +491,13 @@ async fn long_poll_waits_for_the_result() {
     assert_eq!(job(&r).retry_after_s, Some(0));
     assert_eq!(job(&r).gpu_wait_reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
 
+    assert!(job(&r).gpu_wait_ms.is_some());
+    let health = call(&n, From::Net(Some(OWN)), get("/health")).await.json();
+    let since = health["gpu_wait_since_ms"].as_u64().unwrap();
+    assert!(since >= j.created_ms && since <= nurvoice_sync::now_ms());
+    let public = call(&n, From::Net(None), get("/health")).await.json();
+    assert!(public.get("gpu_wait_since_ms").is_none());
+
     // the result arrives while the client waits
     let g = gate.clone();
     tokio::spawn(async move {
@@ -503,6 +510,8 @@ async fn long_poll_waits_for_the_result() {
     let done = job(&r);
     assert_eq!(done.state, JobState::Done);
     assert!(done.gpu_wait_reason.is_none());
+    assert!(done.gpu_wait_ms.is_none());
+    assert!(n.health().gpu_wait_since_ms.is_none());
     assert_eq!(done.result.unwrap().text, "lang");
     assert!(done.retry_after_s.is_none());
     assert!(r.headers.get("retry-after").is_none());

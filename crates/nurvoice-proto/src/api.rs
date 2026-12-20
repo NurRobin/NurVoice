@@ -420,6 +420,10 @@ pub struct Job {
     /// The worker has the job but is waiting for GPU admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_wait_reason: Option<String>,
+    /// Elapsed time in the current GPU wait, measured on the worker. A
+    /// router need not share its clock or have access to the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait_ms: Option<u64>,
     /// Unix ms.
     pub created_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -601,6 +605,9 @@ pub struct Health {
     /// Jobs waiting (not counting the running one).
     #[serde(default)]
     pub queue_len: u32,
+    /// Start of the oldest current wait for GPU admission (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait_since_ms: Option<u64>,
     /// Class of the job running now, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<JobClass>,
@@ -658,6 +665,7 @@ impl Health {
             vram: None,
             queue_len: 0,
             running: None,
+            gpu_wait_since_ms: None,
             dictation_active: false,
             hosts: Vec::new(),
             speeds: Vec::new(),
@@ -902,12 +910,16 @@ mod tests {
             }),
             queue_len: 2,
             running: Some(JobClass::Own),
+            gpu_wait_since_ms: Some(123),
             dictation_active: true,
             hosts: Vec::new(),
             speeds: Vec::new(),
         };
         let s = serde_json::to_string(&h).unwrap();
         assert_eq!(serde_json::from_str::<Health>(&s).unwrap(), h);
+        let mut legacy = serde_json::to_value(&h).unwrap();
+        legacy.as_object_mut().unwrap().remove("gpu_wait_since_ms");
+        assert_eq!(serde_json::from_value::<Health>(legacy).unwrap().gpu_wait_since_ms, None);
         // a router: its nodes go along, speaker separation counts from behind
         let mut router = h.clone();
         router.model = None;
@@ -958,6 +970,7 @@ mod tests {
             position: Some(1),
             progress: None,
             gpu_wait_reason: None,
+            gpu_wait_ms: None,
             created_ms: 1,
             started_ms: None,
             finished_ms: None,

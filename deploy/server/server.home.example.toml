@@ -13,6 +13,11 @@ unix = "/run/nurvoice-server/server.sock"  # for nurvoicectl join
 model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
 gpu = false
 
+[router]
+# After this many seconds waiting for GPU admission, try another node.
+# Without an alternative the job stays where it is.
+gpu_wait_max_secs = 60
+
 [cache]
 max_mb = 2048
 max_age_days = 30

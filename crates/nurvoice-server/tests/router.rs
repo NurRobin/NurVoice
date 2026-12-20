@@ -31,6 +31,53 @@ async fn result(rs: &RouterServer, id: &JobId, token: &str) -> Job {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gpu_limit_does_not_time_out_transcription() {
+    let (engine, gate) = Fake::gated("busy");
+    let first = FakeNode::start(engine, 10).await;
+    let other = FakeNode::start(Fake::new("other"), 11).await;
+    let cfg = RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() };
+    let rs = router_server(vec![first.entry(), other.entry()], cfg).await;
+    let id = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"slow").await).id;
+    let pending = job(&get(&rs.route, &job_result_path(&id, 2), Some(PHONE)).await);
+    assert_eq!(pending.state, JobState::Running);
+    assert!(pending.gpu_wait_ms.is_none());
+    gate.add_permits(1);
+    assert_eq!(result(&rs, &id, PHONE).await.node, Some(first.device));
+    assert!(other.engine.started().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_gpu_yields_to_local_but_keeps_its_job_without_an_alternative() {
+    let (engine, gate) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, Ordering::SeqCst);
+    let gpu = FakeNode::start_measured(engine, 10, Some(70.0)).await;
+    let cfg = RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() };
+    let only = router_server(vec![gpu.entry()], cfg).await;
+    let first = job(&upload(&only.route, Some(PHONE), &[("async", "true")], b"first").await);
+    until("GPU wait", || gpu.node.health().gpu_wait_since_ms.is_some()).await;
+
+    let cpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([20; 16]), "cpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(Fake::new("cpu"))
+        .build();
+    let local = NodeEntry { name: "cpu".into(), link: Link::Local(cpu) };
+    let both = router_server(vec![gpu.entry(), local], quick()).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        upload(&both.route, Some(PHONE), &[("response_format", "text")], b"second"),
+    ).await.unwrap();
+    assert_eq!(response.text(), "cpu: second\n");
+    // Past the limit the first router must still follow the original job.
+    let pending = job(&get(&only.route, &job_result_path(&first.id, 2), Some(PHONE)).await);
+    assert_eq!(pending.state, JobState::Running);
+    assert!(pending.gpu_wait_ms.unwrap() >= 1000);
+    gate.add_permits(1);
+    let done = result(&only, &first.id, PHONE).await;
+    assert_eq!(done.result.unwrap().text, "gpu: first");
+    assert_eq!(gpu.engine.started(), ["first"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nodes_are_tried_in_order() {
     let a = FakeNode::start(Fake::new("A"), 10).await;
     let b = FakeNode::start(Fake::new("B"), 11).await;

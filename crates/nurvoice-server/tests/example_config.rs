@@ -13,6 +13,7 @@ async fn the_example_configuration_binds_its_listeners() {
     let text = include_str!("../../../deploy/server/server.example.toml");
     let mut cfg: Config = toml::from_str(text).unwrap();
     cfg.check().unwrap();
+    assert_eq!(cfg.router.gpu_wait_max_secs, Some(60));
     let (http, https) = (cfg.listen.http.unwrap(), cfg.listen.https.unwrap());
     assert_ne!(http.port(), https.port(), "HTTPS takes its port on every address");
 
@@ -100,6 +101,7 @@ fn init_writes_the_checked_profile_examples_and_never_overwrites() {
         assert!(text.contains(&format!("profile = \"{profile}\"")) && text.starts_with('#'));
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.roles, roles);
+        assert_eq!(cfg.router.gpu_wait_max_secs, roles.contains(&Router).then_some(60));
         if profile == "cloud" {
             assert!(cfg.processor.is_some() && cfg.cloud.is_some());
             assert!(!nurvoice_server::app::takes_testers(&cfg));
@@ -136,6 +138,7 @@ async fn the_lean_example_still_serves_a_sync_cache_beside_the_router() {
     cfg.data_dir = dir.path().to_owned();
     cfg.check().unwrap();
     let server = nurvoice_server::app::build(&cfg, None).unwrap();
+    assert_eq!(cfg.router.gpu_wait_max_secs, Some(60));
     assert!(server.router.is_some() && server.cache.is_some());
 }
 
@@ -155,7 +158,10 @@ async fn gateway_needs_no_worker_or_paired_pc_to_accept_the_first_join() {
     cfg.check().unwrap();
     let server = nurvoice_server::app::build(&cfg, None).unwrap();
     assert_eq!(server.roles, nurvoice_proto::api::Roles::ROUTER);
-    assert!(server.router.is_some());
+    assert_eq!(server.router.unwrap().config().gpu_wait_max.as_secs(), 60);
+    cfg.router.gpu_wait_max_secs = Some(7);
+    let custom = nurvoice_server::app::build(&cfg, None).unwrap();
+    assert_eq!(custom.router.unwrap().config().gpu_wait_max.as_secs(), 7);
     let listeners = nurvoice_server::app::listen(&cfg).await.unwrap();
     assert!(listeners.unix.is_some() && listeners.https.is_some());
 }
