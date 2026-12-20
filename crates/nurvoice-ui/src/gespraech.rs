@@ -31,7 +31,7 @@ use crate::settings::Settings;
 use crate::{AppWindow, Gemerkt, Gespraech, Sprecherzeile, Stimme};
 
 /// The app config key that says the consent note was acknowledged.
-const EINWILLIGUNG: &str = "meeting_consent_seen";
+pub(crate) const EINWILLIGUNG: &str = "meeting_consent_seen";
 /// How often the open sheet asks for status and apps.
 const RUNDE: Duration = Duration::from_secs(2);
 /// How often it asks for the levels while a gespräch runs (daemon without events).

@@ -768,6 +768,7 @@ fn kopf_zeigen(ui: &AppWindow, status: Option<&nurvoice_base::ipc::StatusInfo>) 
     ui.set_dienst_zustand(zustand.into());
     ui.set_dienst_text(text.into());
     ui.set_e_modell_fehlt(status.is_some_and(|s| s.model_missing));
+    ui.set_e_konfig_fehler(status.and_then(|s| s.config_error.clone()).unwrap_or_default().into());
     // top bar, settings and assistant explain a missing permission alike
     let rechte = eigenes::rechte_fehlen(status);
     ui.set_e_rechte_fehlen(rechte);
@@ -1225,7 +1226,7 @@ struct Einst {
 }
 
 /// Config key the app sets once the empty list has played its gesture demo.
-const VORFUEHRUNG_GESEHEN: &str = "gesture_demo_seen";
+pub(crate) const VORFUEHRUNG_GESEHEN: &str = "gesture_demo_seen";
 
 /// A graphics card switch that is set only after the daemon's self-test.
 #[derive(Clone, Copy, PartialEq)]
@@ -1545,7 +1546,7 @@ fn beschleunigung_schalten(ui: &AppWindow, es: &Rc<RefCell<Einst>>, st: &Rc<RefC
 
 /// Config key set once the app ran the Vulkan self-test by itself, so a
 /// failed test does not come back on every start.
-const VULKAN_PROBIERT: &str = "vulkan_auto_tested";
+pub(crate) const VULKAN_PROBIERT: &str = "vulkan_auto_tested";
 
 /// Once per install: a card that may use the Vulkan build (the Windows setup
 /// ships no CUDA build) gets the self-test without a click, and Vulkan goes

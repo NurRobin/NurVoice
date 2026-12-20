@@ -23,8 +23,10 @@ pub fn speaker_model_ready(path: &std::path::Path) -> bool {
 }
 
 /// config.toml (nurvoice_base::paths); every field has a default, a missing file is fine.
+/// An unknown field is an error, not something to skip: a typo must not
+/// leave a setting silently unset (`Config::parse`, `Config::load_or_default`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub model: PathBuf,
     /// Engine for `model` ("whisper", "parakeet", "canary", "cohere"); unset:
@@ -166,13 +168,32 @@ pub struct Config {
     /// The node API for the phone and other devices, section `[node]`
     /// (crate::node). Off unless `enabled = true`.
     pub node: NodeSettings,
+    /// Keys only the app reads and writes (`nurvoice_base::config_keys::APP`).
+    /// The strict reader has to accept them; the daemon does nothing with
+    /// them and never writes them back.
+    #[serde(skip_serializing)]
+    pub setup_done: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub update_check: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub update_auto: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub update_channel: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub update_url: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub meeting_consent_seen: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub gesture_demo_seen: Option<toml::Value>,
+    #[serde(skip_serializing)]
+    pub vulkan_auto_tested: Option<toml::Value>,
 }
 
 /// `[node]`: the same API as the headless server (protocol v1) with the
 /// roles collection and compute. Off by default; while it is off the daemon
 /// opens no port and binds no iroh endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NodeSettings {
     pub enabled: bool,
     /// Name shown in the app and in Bonjour; unset: the host name.
@@ -276,7 +297,7 @@ impl NodeSettings {
 
 /// `[node.notify]`: notification stage 1. No transcript text goes out.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NotifySettings {
     /// URLs that get every finished job as JSON (`POST`).
     pub webhooks: Vec<HookSettings>,
@@ -289,7 +310,7 @@ pub struct NotifySettings {
 
 /// A webhook or ntfy topic; `token` goes as `Authorization: Bearer`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HookSettings {
     pub url: String,
     pub token: Option<String>,
@@ -327,7 +348,7 @@ impl Default for NodeSettings {
 
 /// A node to sync with; the token is the one its pairing gave this device.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PeerSettings {
     /// "https://host:port" (needs `fingerprint`) or "http://127.0.0.1:port".
     /// Empty when the peer is reached over iroh.
@@ -399,8 +420,23 @@ impl Default for Config {
             vault_dir: None,
             vault_audio: true,
             node: NodeSettings::default(),
+            setup_done: None,
+            update_check: None,
+            update_auto: None,
+            update_channel: None,
+            update_url: None,
+            meeting_consent_seen: None,
+            gesture_demo_seen: None,
+            vulkan_auto_tested: None,
         }
     }
+}
+
+/// What the daemon found in config.toml when it started.
+pub struct Loaded {
+    pub config: Config,
+    /// Why the file was not taken as it is; the daemon then runs on defaults.
+    pub error: Option<String>,
 }
 
 impl Config {
@@ -409,11 +445,43 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let p = Self::path();
-        match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", p.display())),
+        Self::read(&Self::path())
+    }
+
+    /// The file at `path`, read strictly; a missing file is the defaults.
+    pub fn read(path: &std::path::Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => Self::parse(&s).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// `text` as a config: every key must be known, every value of its type,
+    /// and what is checked later at start (hotkeys, replacement rules) must
+    /// hold, so a file that parses here is one the daemon can run on. The
+    /// error names the line and is kept short.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        let cfg: Self = toml::from_str(text).map_err(|e| describe(text, &e))?;
+        cfg.bindings().map_err(|e| format!("{e:#}"))?;
+        crate::replace::Replacer::new(&cfg.replacements).map_err(|e| format!("replacements: {e}"))?;
+        Ok(cfg)
+    }
+
+    /// The config at start: the file, or, when it cannot be taken, the
+    /// defaults and the reason, which the daemon keeps showing in its status.
+    pub fn load_or_default() -> Loaded {
+        Self::load_or_default_at(&Self::path())
+    }
+
+    fn load_or_default_at(path: &std::path::Path) -> Loaded {
+        match Self::read(path) {
+            Ok(config) => Loaded { config, error: None },
+            Err(e) => {
+                let error = format!("{e:#}");
+                log::error!("{error}; running on the defaults until it is fixed");
+                Loaded { config: Self::default(), error: Some(error) }
+            }
         }
     }
 
@@ -531,6 +599,17 @@ impl Config {
     }
 }
 
+/// A TOML error as one short line: the line number and what is wrong. For an
+/// unknown key, the list of the keys that would have been fine is left out.
+fn describe(text: &str, e: &toml::de::Error) -> String {
+    let msg = e.message();
+    let msg = msg.split(", expected").next().unwrap_or(msg);
+    match e.span() {
+        Some(span) => format!("line {}: {msg}", text[..span.start.min(text.len())].matches('\n').count() + 1),
+        None => msg.to_string(),
+    }
+}
+
 /// `p` with a leading `~` replaced by the user's home folder.
 pub fn expand_home(p: &std::path::Path) -> PathBuf {
     expand_home_in(p, std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
@@ -558,6 +637,81 @@ mod tests {
         assert_eq!(parse("").gpu_wait, GpuWait::Idle);
         assert_eq!(parse("gpu_wait = \"never\"").gpu_wait, GpuWait::Never);
         assert!(toml::from_str::<Config>("gpu_wait = \"sometimes\"").is_err());
+    }
+
+    fn error_of(text: &str) -> String {
+        Config::parse(text).expect_err("an error")
+    }
+
+    #[test]
+    fn a_typo_in_a_key_is_an_error_naming_the_line() {
+        let e = error_of("notify = false\nsouunds = false\n");
+        assert_eq!(e, "line 2: unknown field `souunds`");
+        // in a section, too
+        let e = error_of("[node]\nenabled = true\nirho = true\n");
+        assert!(e.starts_with("line 3: unknown field `irho`"), "{e}");
+        let e = error_of("[ai]\nenabled = true\nprovder = \"program\"\n");
+        assert!(e.contains("unknown field `provder`"), "{e}");
+        let e = error_of("[[replacements]]\nfrom = \"a\"\nto = \"b\"\nwhen = \"c\"\n");
+        assert!(e.contains("unknown field `when`"), "{e}");
+        let e = error_of("[[node.peers]]\nurl = \"http://127.0.0.1:1\"\ntokn = \"t\"\n");
+        assert!(e.contains("unknown field `tokn`"), "{e}");
+    }
+
+    #[test]
+    fn a_wrong_value_and_a_bad_chord_or_rule_are_errors_too() {
+        assert!(error_of("beam_size = \"many\"\n").starts_with("line 1:"));
+        assert!(error_of("hotkey_snippet = \"capslock\"\n").contains("capslock cannot be a hotkey"));
+        assert!(error_of("this is not toml").contains("line 1"));
+    }
+
+    #[test]
+    fn removed_and_app_keys_pass_the_strict_reader() {
+        let c = Config::parse("dbus = true\nsetup_done = true\nupdate_check = true\nupdate_auto = true\nupdate_channel = \"dev\"\n").unwrap();
+        assert_eq!(c.deprecated_keys(), ["dbus"]);
+        for key in nurvoice_base::config_keys::APP {
+            let accepted = ["true", "\"x\""].iter().any(|v| Config::parse(&format!("{key} = {v}\n")).is_ok());
+            assert!(accepted, "{key}");
+        }
+        // none of them is written back by the daemon's own serializer
+        let out = toml::to_string(&c).unwrap();
+        for key in nurvoice_base::config_keys::APP.iter().chain(nurvoice_base::config_keys::REMOVED) {
+            assert!(!out.contains(key), "{key}");
+        }
+    }
+
+    /// The list the app checks its writes against is what the reader accepts.
+    #[test]
+    fn the_key_list_matches_what_the_reader_accepts() {
+        use nurvoice_base::config_keys::{APP, DAEMON, REMOVED, known};
+        let e = toml::from_str::<Config>("zz_no_such_key = 1\n").err().unwrap().to_string();
+        let list = e.split("expected one of ").nth(1).expect("serde lists the fields").lines().next().unwrap();
+        let mut accepted: Vec<&str> = list.split(", ").map(|k| k.trim().trim_matches('`')).collect();
+        accepted.sort_unstable();
+        let mut ours: Vec<&str> = DAEMON.iter().chain(APP).chain(REMOVED).copied().collect();
+        // the old spellings the reader still takes
+        ours.extend(["note_now_max_secs", "min_short_ms"]);
+        ours.sort_unstable();
+        assert_eq!(accepted, ours);
+        assert!(known("mic") && known("setup_done") && known("dbus") && !known("zz_no_such_key"));
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_taken_starts_the_defaults_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // missing: fine, the defaults
+        let l = Config::load_or_default_at(&path);
+        assert!(l.error.is_none() && l.config.notify);
+        std::fs::write(&path, "notify = false\nsounds = flase\n").unwrap();
+        let l = Config::load_or_default_at(&path);
+        let e = l.error.expect("an error");
+        assert!(e.contains("config.toml") && e.contains("line 2"), "{e}");
+        assert!(l.config.notify, "none of the file is taken, the defaults run");
+        // fixed
+        std::fs::write(&path, "notify = false\n").unwrap();
+        let l = Config::load_or_default_at(&path);
+        assert!(l.error.is_none() && !l.config.notify);
     }
 
     #[test]

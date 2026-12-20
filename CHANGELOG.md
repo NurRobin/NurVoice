@@ -15,6 +15,7 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 ### Changed
 
 - **Desktop**: the node API no longer opens the plain-HTTP port on loopback (7472) when it is switched on; this machine's own tools use the local socket. A `config.toml` that names the port in `[node] bind` keeps it.
+- **Desktop**: `config.toml` is read strictly. An unknown key (a typo), a wrong value or a bad shortcut is an error instead of being skipped silently. The service keeps running on what it started with, or on the defaults when the file is wrong at start; the settings (top bar and service page) and `nurvoicectl status` (`config_error`) name the line, and the message goes away once the file is fixed.
 - **License**: changed from GPL-3.0-or-later to AGPL-3.0-or-later; contributions now require the [CLA](CLA.md). Version 0.1.1 is the last version under GPL-3.0-or-later and remains available under it.
 
 ## [0.1.1] - 2026-12-12

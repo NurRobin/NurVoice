@@ -40,7 +40,7 @@ pub enum ProviderKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AiConfig {
     /// No recording goes to a provider and no program gets one unless this
     /// is true. The settings' connection test (`AiTest`, `AiModels`) runs

@@ -182,16 +182,25 @@ impl Settings {
         nurvoice_base::sound::Volume::from_name(&self.string("sound_volume", "low"))
     }
 
+    /// The service reads this file strictly and refuses a key it does not
+    /// know, so the settings never write one (`nurvoice_base::config_keys`).
+    fn writes(key: &str) {
+        debug_assert!(nurvoice_base::config_keys::known(key), "config.toml key {key:?} is unknown to the service's reader");
+    }
     pub fn set_str(&mut self, key: &str, v: &str) {
+        Self::writes(key);
         self.doc[key] = value(v);
     }
     pub fn set_bool(&mut self, key: &str, v: bool) {
+        Self::writes(key);
         self.doc[key] = value(v);
     }
     pub fn set_int(&mut self, key: &str, v: i64) {
+        Self::writes(key);
         self.doc[key] = value(v);
     }
     pub fn set_float(&mut self, key: &str, v: f64) {
+        Self::writes(key);
         self.doc[key] = value(v);
     }
     /// What `[node]` sends out, as the daemon reads it; `None` while the
@@ -298,6 +307,7 @@ impl Settings {
     /// Takes over `key` from `other` as it is there, or removes it here
     /// when `other` does not have it.
     pub fn uebernehmen(&mut self, other: &Settings, key: &str) {
+        Self::writes(key);
         match other.get(key) {
             Some(i) => self.doc[key] = i.clone(),
             None => {
@@ -517,6 +527,55 @@ mod tests {
         assert_eq!(card(GpuVendor::Nvidia, &["vulkan"]).nutzbar_mb(false), None, "until Vulkan is on: processor");
         assert_eq!(card(GpuVendor::Nvidia, &["vulkan"]).nutzbar_mb(true), Some(8192));
         assert_eq!(card(GpuVendor::Nvidia, &[]).nutzbar_mb(false), Some(8192), "builds unknown: as before");
+    }
+
+    /// The service refuses a key it does not know: what the app writes into
+    /// config.toml for itself must be on the list it checks against.
+    #[test]
+    fn the_keys_the_app_writes_for_itself_are_known_to_the_service() {
+        for key in [
+            crate::assistent::MERKER,
+            crate::update::SCHLUESSEL,
+            crate::update::AUTO,
+            crate::update::KANAL,
+            crate::update::URL_SCHLUESSEL,
+            crate::gespraech::EINWILLIGUNG,
+            crate::VORFUEHRUNG_GESEHEN,
+            crate::VULKAN_PROBIERT,
+        ] {
+            assert!(nurvoice_base::config_keys::APP.contains(&key), "{key}");
+        }
+        assert_eq!(nurvoice_base::config_keys::APP.len(), 8, "a new key of the app goes on the list and into this test");
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown to the service")]
+    fn a_key_the_service_would_refuse_is_not_written() {
+        Settings::from_str("").set_bool("souunds", true);
+    }
+
+    /// What `set_ai` writes is read back by the strict reader of the service.
+    #[test]
+    fn the_ai_section_the_settings_write_passes_the_strict_reader() {
+        let mut s = Settings::from_str("");
+        let c = AiConfig {
+            enabled: true,
+            provider: Some(ProviderKind::OpenAi),
+            url: "http://localhost:11434".into(),
+            api_key_ref: Some("ollama".into()),
+            command: "claude".into(),
+            args: vec!["-p".into()],
+            title_model: "a".into(),
+            summary_model: "b".into(),
+            title_prompt: "own".into(),
+            summary_prompt: "own".into(),
+            ..AiConfig::default()
+        };
+        s.set_ai(&c);
+        s.set_node_enabled(true);
+        let doc: toml::Table = s.text().parse().unwrap();
+        let ai = toml::to_string(&doc["ai"]).unwrap();
+        assert_eq!(toml::from_str::<AiConfig>(&ai).expect("strict"), c);
     }
 
     #[test]

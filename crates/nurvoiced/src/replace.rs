@@ -3,6 +3,7 @@ use regex::Regex;
 
 /// One entry of the replacement table: what the model writes -> what the user means.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub from: String,
     pub to: String,

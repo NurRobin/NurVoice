@@ -437,8 +437,8 @@ export component AppWindow inherits Window {
     in-out property <string> toast;
     in property <bool> toast-fehler;
     // the service in the top bar: "bereit", "nimmt-auf", "erkennt", "aus",
-    // "modell" (no speech model on disk), "tasten" (runs, but the shortcuts
-    // do not work)
+    // "modell" (no speech model on disk), "konfig" (config.toml is not taken),
+    // "tasten" (runs, but the shortcuts do not work)
     in property <string> dienst-zustand: "bereit";
     in property <string> dienst-text: @tr("READY");
 
@@ -524,6 +524,8 @@ export component AppWindow inherits Window {
     in property <bool> e-rechte-fehlen;
     // the service has no speech model on disk
     in property <bool> e-modell-fehlt;
+    // why the service did not take config.toml; empty while it is fine
+    in property <string> e-konfig-fehler;
     // the settings found a graphics card
     in property <bool> e-gpu-da: true;
     in property <string> e-anleitung;
@@ -592,7 +594,7 @@ export component AppWindow inherits Window {
     // the top bar folds up in a narrow window: icons for settings and the
     // theme, the green LED without READY, a problem's text as its button,
     // and when even that does not fit, no wordmark
-    property <bool> kopf-warnt: root.dienst-zustand == "aus" || root.dienst-zustand == "tasten" || root.dienst-zustand == "modell";
+    property <bool> kopf-warnt: root.dienst-zustand == "aus" || root.dienst-zustand == "tasten" || root.dienst-zustand == "modell" || root.dienst-zustand == "konfig";
     property <bool> kopf-kompakt: root.width < (root.kopf-warnt ? 1320px : 1140px) + (root.wartend > 0 ? 120px : 0);
     property <bool> kopf-ohne-logo: root.kopf-kompakt && root.width < (root.kopf-warnt ? 1060px : 860px) + (root.wartend > 0 ? 40px : 0);
     // the open recording's bar, narrow: arrows alone to leaf through
@@ -2605,9 +2607,19 @@ export component AppWindow inherits Window {
 
                                     // ------------------------------------ dienst
                                     if root.e-seite == 7: VerticalLayout {
+                                        if root.e-konfig-fehler != "": Abschnitt {
+                                            titel: @tr("CONFIG ERROR");
+                                            erster: true;
+                                            EZeile {
+                                                titel: "config.toml";
+                                                hinweis: root.e-konfig-fehler;
+                                                trenner: false;
+                                            }
+                                        }
+
                                         if root.e-modell-fehlt: Abschnitt {
                                             titel: @tr("NO SPEECH MODEL");
-                                            erster: true;
+                                            erster: root.e-konfig-fehler == "";
                                             EZeile {
                                                 titel: @tr("speech model");
                                                 trenner: false;
@@ -2623,7 +2635,7 @@ export component AppWindow inherits Window {
 
                                         if root.e-rechte-fehlen: Abschnitt {
                                             titel: @tr("NO KEYBOARD ACCESS");
-                                            erster: !root.e-modell-fehlt;
+                                            erster: !root.e-modell-fehlt && root.e-konfig-fehler == "";
                                             Zugriff {
                                                 padding-top: 12px;
                                                 befehle: root.e-anleitung;
@@ -2632,7 +2644,7 @@ export component AppWindow inherits Window {
 
                                         Abschnitt {
                                             titel: @tr("BACKGROUND");
-                                            erster: !root.e-rechte-fehlen && !root.e-modell-fehlt;
+                                            erster: !root.e-rechte-fehlen && !root.e-modell-fehlt && root.e-konfig-fehler == "";
                                             EZeile {
                                                 titel: @tr("start at login");
                                                 schluessel: "autostart";

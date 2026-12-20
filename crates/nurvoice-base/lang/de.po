@@ -499,6 +499,9 @@ msgstr "HÄLT 1 TASTATUR"
 msgid "NO KEYBOARD"
 msgstr "KEINE TASTATUR"
 
+msgid "CONFIG ERROR"
+msgstr "KONFIG-FEHLER"
+
 msgid "NO SPEECH MODEL"
 msgstr "KEIN SPRACHMODELL"
 

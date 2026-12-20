@@ -5,6 +5,7 @@ pub mod asr;
 pub mod asr_process;
 pub use nurvoice_decode as audio_in;
 pub mod config;
+pub mod config_watch;
 pub mod diagnose;
 pub mod events;
 pub mod ipc;
