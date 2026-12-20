@@ -456,46 +456,50 @@ async fn through_relay(relay: &RelayUrl) {
     assert_eq!(peer.relays, [relay.to_string()]);
     assert!(tokio::task::block_in_place(|| b.redeem_peer(&laptop.encode())).is_err(), "the ticket works once");
     drop(b);
+    // Opening an archive runs migrations and writes schema metadata. Do
+    // that once before peer sync starts, not from a poll racing its writes.
+    let laptop_archive = Archive::open(rb.path()).unwrap();
+    let desk_archive = Archive::open(ra.path()).unwrap();
     let b_settings = NodeSettings { peers: vec![peer], ..iroh_only("laptop") };
     let b = start(rb.path(), b_settings.clone(), None);
     let b_row = until("the memo on the laptop", 60, || {
-        let r = by_uid(&Archive::open(rb.path()).unwrap(), &rec)?;
+        let r = by_uid(&laptop_archive, &rec)?;
         (r.notes.title.as_deref() == Some("Einkauf (am PC)")).then_some(r)
     })
     .await;
     assert_eq!(b_row.text.as_deref().map(str::trim), Some(HEARD));
     assert_eq!(b_row.tags, ["liste"]);
-    assert!(Archive::open(rb.path()).unwrap().timeline(b_row.id).unwrap().is_empty(), "no onward replication");
+    assert!(laptop_archive.timeline(b_row.id).unwrap().is_empty(), "no onward replication");
     let n = until("the audio on the laptop", 30, || {
-        let n = Archive::open(rb.path()).unwrap().load_audio(b_row.id).ok()?.len();
+        let n = laptop_archive.load_audio(b_row.id).ok()?.len();
         (n > 0).then_some(n)
     })
     .await;
     assert!((15_000..=17_500).contains(&n), "{n} samples");
-    // the laptop's long poll at the desk keeps its connection open
+    // The laptop reached the desk through the relay as well.
     let paths = until("the laptop's connection to the desk", 20, || b.p2p().unwrap().paths_to(a_id)).await;
     println!("laptop -> desk: {}", show(&paths));
     all_through(&paths, relay);
 
     // the phone tags the memo: the laptop waiting at the desk hears of it
     core.add_tag(rec.clone(), "eilig".into()).unwrap();
-    core.clone().sync_now().await.unwrap();
+    let rep = core.clone().sync_now().await.unwrap();
+    assert!(rep.sent_ops > 0, "{rep:?}");
+    assert!(by_uid(&desk_archive, &rec).unwrap().tags.iter().any(|t| t == "eilig"));
     until("the phone's tag on the laptop", 30, || {
-        by_uid(&Archive::open(rb.path()).unwrap(), &rec).filter(|r| r.tags.iter().any(|t| t == "eilig"))
+        by_uid(&laptop_archive, &rec).filter(|r| r.tags.iter().any(|t| t == "eilig"))
     })
     .await;
 
     // the laptop edits offline; back online, its change reaches the desk and the phone
     drop(b);
-    {
-        let bl = Archive::open(rb.path()).unwrap();
-        let mut tags = by_uid(&bl, &rec).unwrap().tags;
-        tags.push("vom-laptop".into());
-        bl.set_tags(b_row.id, &tags).unwrap();
-    }
+    let mut tags = by_uid(&laptop_archive, &rec).unwrap().tags;
+    tags.push("vom-laptop".into());
+    laptop_archive.set_tags(b_row.id, &tags).unwrap();
+    drop(laptop_archive);
     let b = start(rb.path(), b_settings, None);
     until("the laptop's tag on the desk", 60, || {
-        let r = Archive::open(ra.path()).unwrap().row(a_row, false).ok()??;
+        let r = desk_archive.row(a_row, false).ok()??;
         r.tags.iter().any(|t| t == "vom-laptop").then_some(())
     })
     .await;
