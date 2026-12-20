@@ -128,7 +128,7 @@ impl PacketLimits {
         }
         self.bytes_left = self.bytes_left.checked_sub(size.checked_mul(count)?)?;
         let cap = if track.video { 8 << 20 } else { 1 << 20 };
-        self.needs_fallback |= size > cap;
+        self.needs_fallback |= count > 0 && size > cap;
         Some(())
     }
 
@@ -672,6 +672,36 @@ mod tests {
             } else {
                 assert!(result.unwrap_err().is::<crate::OtherFormat>());
             }
+        }
+    }
+
+    #[test]
+    fn unused_fragment_defaults_never_force_a_fallback() {
+        let seed = include_bytes!("../tests/data/fragmented.mp4");
+        let expected = crate::decode(seed, None).unwrap();
+        let mut bytes = seed.to_vec();
+        let at = |kind: &[u8]| seed.windows(4).position(|k| k == kind).unwrap();
+        // Make the first run explicit, so neither its tfhd nor the movie's
+        // trex supplies a size. All later fragments have their own defaults.
+        for kind in [b"moof", b"traf", b"trun"] {
+            let pos = at(kind) - 4;
+            let size = word(seed, pos).unwrap() as u32 + 4;
+            bytes[pos..pos + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        let run = at(b"trun");
+        bytes[run + 4..run + 8].copy_from_slice(&0x201u32.to_be_bytes());
+        let offset = word(seed, run + 12).unwrap() as u32 + 4;
+        bytes[run + 12..run + 16].copy_from_slice(&offset.to_be_bytes());
+        let tfhd = at(b"tfhd") + 16;
+        bytes.splice(run + 16..run + 16, seed[tfhd..tfhd + 4].iter().copied());
+        let large = (1u32 << 20) + 1;
+        bytes.extend(mp4_box(b"free", &vec![0; large as usize]));
+        for pos in [at(b"trex") + 20, tfhd] {
+            bytes[pos..pos + 4].copy_from_slice(&large.to_be_bytes());
+            assert_eq!(crate::decode(&bytes, None).unwrap(), expected);
+            bytes[pos..pos + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert!(check_index(&bytes).unwrap_err().is::<crate::Unsupported>());
+            bytes[pos..pos + 4].copy_from_slice(&large.to_be_bytes());
         }
     }
 
