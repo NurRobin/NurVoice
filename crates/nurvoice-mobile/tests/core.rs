@@ -547,6 +547,25 @@ async fn finished_jobs_close_their_items_without_the_long_poll() {
 }
 
 #[test]
+fn a_direct_retry_with_a_cancelled_409_gets_a_fresh_job_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let item = one_take(&core, inbox.path(), "memo");
+    core.cancel(item.id).unwrap();
+    let retry = core.retry(item.id).unwrap();
+    assert_eq!(retry.job, item.job);
+    let response = answer(409, r#"{"error":{"code":"cancelled","message":"the job was cancelled"}}"#);
+    let after = core.transfer_finished(format!("up:{}", item.id), response).unwrap().item.unwrap();
+    assert_ne!(after.job, item.job);
+    assert_eq!(after.stage, QueueStage::Recorded);
+    assert_eq!(after.sent, 0);
+    assert!(!after.node_confirmed);
+    assert!(after.retry_at_ms.is_some());
+    assert_eq!(core.queue(false).unwrap()[0].job, after.job);
+}
+
+#[test]
 fn a_taken_job_id_gets_a_new_one_instead_of_endless_retries() {
     let dir = tempfile::tempdir().unwrap();
     let inbox = tempfile::tempdir().unwrap();

@@ -29,6 +29,17 @@ impl JobId {
     }
 }
 
+uuid_id! {
+    /// One router-to-worker upload. Retries keep the JobId but not this ID.
+    AttemptId
+}
+
+impl AttemptId {
+    pub fn new() -> Self {
+        Self(uuid::Uuid::now_v7())
+    }
+}
+
 // --- transcription request ---------------------------------------------------
 
 /// `response_format` as in the OpenAI API.

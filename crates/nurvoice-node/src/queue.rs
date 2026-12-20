@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::FutureExt;
 use nurvoice_proto::api::{
-    ApiError, ErrorCode, Job, JobClass, JobId, JobState, TranscriptionRequest, TranscriptionVerbose,
+    ApiError, AttemptId, ErrorCode, Job, JobClass, JobId, JobState, TranscriptionRequest, TranscriptionVerbose,
 };
 use nurvoice_proto::sync::{BlobHash, Uid};
 use tokio::sync::watch;
@@ -84,6 +84,7 @@ struct Entry {
     /// Stored state; `position`, `progress` and `retry_after_s` are filled
     /// in when read.
     job: Job,
+    attempt: Option<AttemptId>,
     seq: u64,
     owner: Owner,
     fingerprint: BlobHash,
@@ -113,40 +114,49 @@ const REFUSED_KEPT: usize = 4;
 /// fetched.
 const LIMITED_KEPT: usize = 16;
 
-// A DELETE can overtake the multipart upload on another connection.
-// Keep only unknown cancellations, scoped to the submitting identity.
+// A DELETE can overtake a multipart upload, even when a previous attempt
+// still occupies the job ID. Untagged cancellations cover the whole ID.
 const EARLY_CANCEL_TTL: Duration = Duration::from_secs(600);
 const MAX_EARLY_CANCELS: usize = 1024;
 const MAX_EARLY_CANCELS_PER_OWNER: usize = 128;
 
+struct EarlyCancel {
+    at: tokio::time::Instant,
+    owner: Owner,
+    id: JobId,
+    attempt: Option<AttemptId>,
+}
+
 #[derive(Default)]
-struct EarlyCancels(VecDeque<(tokio::time::Instant, Owner, JobId)>);
+struct EarlyCancels(VecDeque<EarlyCancel>);
 
 impl EarlyCancels {
     fn prune(&mut self) {
-        while self.0.front().is_some_and(|(at, _, _)| at.elapsed() >= EARLY_CANCEL_TTL) {
+        while self.0.front().is_some_and(|c| c.at.elapsed() >= EARLY_CANCEL_TTL) {
             self.0.pop_front();
         }
     }
 
-    fn remember(&mut self, owner: Owner, id: JobId) -> Result<(), ApiError> {
+    fn remember(&mut self, owner: Owner, id: JobId, attempt: Option<AttemptId>) -> Result<(), ApiError> {
         self.prune();
-        self.0.retain(|(_, who, job)| who != &owner || *job != id);
+        self.0.retain(|c| c.owner != owner || c.id != id || c.attempt != attempt);
         // Neither limit lets one client evict another client's cancellation.
-        let count = self.0.iter().filter(|(_, who, _)| who == &owner).count();
+        let count = self.0.iter().filter(|c| c.owner == owner).count();
         if count >= MAX_EARLY_CANCELS_PER_OWNER || self.0.len() >= MAX_EARLY_CANCELS {
-            let Some(oldest) = self.0.iter().position(|(_, who, _)| who == &owner) else {
+            let Some(oldest) = self.0.iter().position(|c| c.owner == owner) else {
                 return Err(ApiError::new(ErrorCode::Busy, "too many pending cancellations"));
             };
             self.0.remove(oldest);
         }
-        self.0.push_back((tokio::time::Instant::now(), owner, id));
+        self.0.push_back(EarlyCancel { at: tokio::time::Instant::now(), owner, id, attempt });
         Ok(())
     }
 
-    fn contains(&mut self, owner: &Owner, id: JobId) -> bool {
+    fn contains(&mut self, owner: &Owner, id: JobId, attempt: Option<AttemptId>) -> bool {
         self.prune();
-        self.0.iter().any(|(_, who, job)| who == owner && *job == id)
+        self.0.iter().any(|c| {
+            &c.owner == owner && c.id == id && (c.attempt.is_none() || c.attempt == attempt)
+        })
     }
 }
 
@@ -282,10 +292,11 @@ impl Queue {
 
     /// Queues a job, or returns the existing one with the same id
     /// (`false` in the second field). Same id with other audio or from
-    /// another client is a conflict. A job that failed or was cancelled
-    /// does not answer a repeated submit: that is a retry, and the job
-    /// runs again under its id.
-    pub(crate) fn submit(self: &Arc<Self>, mut sub: Submission) -> Result<(Job, bool), ApiError> {
+    /// another client is a conflict. A failed or cancelled job can run
+    /// again under its ID, unless this particular upload was revoked.
+    pub(crate) fn submit(
+        self: &Arc<Self>, mut sub: Submission, attempt: Option<AttemptId>,
+    ) -> Result<(Job, bool), ApiError> {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
         let own = sub.client.as_ref().is_none_or(|c| c.own);
@@ -315,7 +326,7 @@ impl Queue {
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);
-            if st.early_cancels.contains(&sub.owner, id) {
+            if st.early_cancels.contains(&sub.owner, id, attempt) {
                 return Err(cancelled_error());
             }
             let progress = Progress::for_job(id);
@@ -431,6 +442,7 @@ impl Queue {
             let mut entry = Entry {
                 destination,
                 job,
+                attempt,
                 seq,
                 owner: sub.owner,
                 fingerprint: work.audio.hash,
@@ -565,7 +577,7 @@ impl Queue {
     /// under the name next finds nothing of its predecessor.
     pub(crate) fn forget_owner(&self, client: &str) {
         let owner = Owner::Client(client.to_string());
-        self.lock().early_cancels.0.retain(|(_, who, _)| who != &owner);
+        self.lock().early_cancels.0.retain(|c| c.owner != owner);
         self.forget(|e| e.owner == owner);
     }
 
@@ -753,14 +765,23 @@ impl Queue {
         Ok(self.view(&st, &st.jobs[id], caller.own()))
     }
 
-    /// Cancels a queued or running job; a final job is returned unchanged.
-    pub(crate) fn cancel(self: &Arc<Self>, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+    /// A terminal failure or cancellation can belong to a previous upload.
+    /// Guard the incoming attempt before releasing the registration lock.
+    pub(crate) fn cancel(
+        self: &Arc<Self>, id: &JobId, caller: &Caller, attempt: Option<AttemptId>,
+    ) -> Result<Job, ApiError> {
         let mut st = self.lock();
         let Some(e) = st.jobs.get_mut(id) else {
-            st.early_cancels.remember(caller.owner(), *id)?;
+            st.early_cancels.remember(caller.owner(), *id, attempt)?;
             return Err(job_not_found());
         };
         if !caller.may_access(&e.owner) {
+            return Err(job_not_found());
+        }
+        let state = e.job.state;
+        if attempt.is_some() && e.attempt != attempt && !state.is_final() {
+            // A late DELETE must never stop a newer attempt.
+            st.early_cancels.remember(caller.owner(), *id, attempt)?;
             return Err(job_not_found());
         }
         match e.job.state {
@@ -779,7 +800,14 @@ impl Queue {
                 e.user_cancelled = true;
                 e.cancel.cancel();
             }
-            _ => {}
+            JobState::Failed | JobState::Cancelled | JobState::Done => {}
+        }
+        // A tagged DELETE also protects against a replay of this upload.
+        // Ordinary active jobs retain their existing immediate retry semantics.
+        if matches!(state, JobState::Failed | JobState::Cancelled)
+            || (attempt.is_some() && !state.is_final())
+        {
+            st.early_cancels.remember(caller.owner(), *id, attempt)?;
         }
         let e = &st.jobs[id];
         Ok(self.view(&st, e, caller.own()))
@@ -1202,37 +1230,37 @@ mod tests {
     fn early_cancellations_only_evict_the_same_owners_oldest_entry() {
         let mut cancels = EarlyCancels::default();
         let protected = JobId::new();
-        cancels.remember(Owner::Local, protected).unwrap();
+        cancels.remember(Owner::Local, protected, None).unwrap();
         let other = Owner::Client("other".into());
         let first = JobId::new();
-        cancels.remember(other.clone(), first).unwrap();
+        cancels.remember(other.clone(), first, None).unwrap();
         for _ in 1..MAX_EARLY_CANCELS_PER_OWNER {
-            cancels.remember(other.clone(), JobId::new()).unwrap();
+            cancels.remember(other.clone(), JobId::new(), None).unwrap();
         }
         let last = JobId::new();
-        cancels.remember(other.clone(), last).unwrap();
-        cancels.remember(other.clone(), last).unwrap();
+        cancels.remember(other.clone(), last, None).unwrap();
+        cancels.remember(other.clone(), last, None).unwrap();
         assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS_PER_OWNER + 1);
-        assert!(!cancels.contains(&other, first));
-        assert!(cancels.contains(&other, last));
-        assert!(cancels.contains(&Owner::Local, protected));
+        assert!(!cancels.contains(&other, first, None));
+        assert!(cancels.contains(&other, last, None));
+        assert!(cancels.contains(&Owner::Local, protected, None));
     }
 
     #[test]
     fn full_early_cancel_table_never_displaces_another_owner() {
         let mut cancels = EarlyCancels::default();
         let protected = JobId::new();
-        cancels.remember(Owner::Local, protected).unwrap();
+        cancels.remember(Owner::Local, protected, None).unwrap();
         for i in 1..MAX_EARLY_CANCELS {
-            cancels.remember(Owner::Client(i.to_string()), JobId::new()).unwrap();
+            cancels.remember(Owner::Client(i.to_string()), JobId::new(), None).unwrap();
         }
         let new = Owner::Client("new".into());
-        assert_eq!(cancels.remember(new, JobId::new()).unwrap_err().code, ErrorCode::Busy);
+        assert_eq!(cancels.remember(new, JobId::new(), None).unwrap_err().code, ErrorCode::Busy);
         let existing = Owner::Client("1".into());
         let next = JobId::new();
-        cancels.remember(existing.clone(), next).unwrap();
+        cancels.remember(existing.clone(), next, None).unwrap();
         assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS);
-        assert!(cancels.contains(&existing, next));
-        assert!(cancels.contains(&Owner::Local, protected));
+        assert!(cancels.contains(&existing, next, None));
+        assert!(cancels.contains(&Owner::Local, protected, None));
     }
 }

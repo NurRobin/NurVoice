@@ -22,11 +22,11 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nurvoice_proto::PROTOCOL_VERSION;
 use nurvoice_proto::api::{
-    ApiError, ErrorCode, Health, Job, JobId, JobState, Roles, TranscriptionRequest,
+    ApiError, AttemptId, ErrorCode, Health, Job, JobId, JobState, Roles, TranscriptionRequest,
     TranscriptionVerbose, form,
 };
 use nurvoice_proto::endpoints::{
-    BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
+    ATTEMPT_HEADER, BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
     TRANSCRIPTIONS, PUSH, job_path,
 };
 use serde::Deserialize;
@@ -460,7 +460,7 @@ impl Node {
     /// Queues a job from inside the process (e.g. a dictation with
     /// [`Submission::dictation`]). Returns the job and whether it is new.
     pub fn submit(&self, sub: Submission) -> Result<(Job, bool), ApiError> {
-        self.shared.queue.submit(sub)
+        self.shared.queue.submit(sub, None)
     }
 
     /// Waits until the job is final (as the local user).
@@ -508,7 +508,7 @@ impl Node {
     }
 
     pub fn cancel(&self, id: &JobId) -> Result<Job, ApiError> {
-        self.shared.queue.cancel(id, &Caller::Local)
+        self.shared.queue.cancel(id, &Caller::Local, None)
     }
 
     /// Takes a job out as if it had never been queued.
@@ -777,6 +777,13 @@ fn multipart_error(e: axum::extract::multipart::MultipartError) -> Failure {
     }
 }
 
+fn attempt_id(headers: &HeaderMap) -> Result<Option<AttemptId>, Failure> {
+    headers.get(ATTEMPT_HEADER).map(|value| {
+        value.to_str().ok().and_then(|v| AttemptId::parse(v).ok())
+            .ok_or_else(|| bad_request("NurVoice-Attempt must be a UUID"))
+    }).transpose()
+}
+
 async fn transcriptions(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
@@ -791,6 +798,7 @@ async fn transcriptions(
             "this node does not transcribe",
         ));
     }
+    let attempt = attempt_id(&headers)?;
     let (limit, own_limit) = s.upload_limit(&caller);
     let too_large = || Failure(crate::queue::too_large(own_limit));
     let declared = headers
@@ -856,7 +864,7 @@ async fn transcriptions(
     }
     caller.restrict(&mut req)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
-    let (job, new) = s.queue.submit(sub)?;
+    let (job, new) = s.queue.submit(sub, attempt)?;
     // The upload took its time; the pairing may have been removed since
     // the token was looked at. Looked up once more with the job in the
     // queue: a removal before this moment is found here, one after it
@@ -946,10 +954,11 @@ async fn cancel_job(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Job>, Failure> {
     let id = parse_job_id(&id)?;
     if !s.has_engine {
         return Err(crate::error::not_found("job"));
     }
-    Ok(Json(s.queue.cancel(&id, &caller)?))
+    Ok(Json(s.queue.cancel(&id, &caller, attempt_id(&headers)?)?))
 }

@@ -24,6 +24,7 @@ enum Stop {
     Probe,
     Accepted,
     BeforeSubmit,
+    BeforeRetry,
     Body,
     BadGateway,
     Refuse,
@@ -71,8 +72,8 @@ async fn intercept(State(f): State<Arc<Front>>, req: Request, next: Next) -> Res
         f.deletes.fetch_add(1, SeqCst);
     }
     if upload {
-        f.posts.fetch_add(1, SeqCst);
-        if f.stop == Stop::BeforeSubmit {
+        let previous = f.posts.fetch_add(1, SeqCst);
+        if f.stop == Stop::BeforeSubmit || (f.stop == Stop::BeforeRetry && previous == 1) {
             // Preserve a fully received request even if the router drops
             // the connection before the worker gets around to submitting it.
             let (parts, body) = req.into_parts();
@@ -229,6 +230,90 @@ async fn an_uncertain_post_cancels_the_replacement_before_or_after_registration(
             .await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_cancelled_409_skips_only_that_worker_for_this_job() {
+    let a = FakeNode::start_measured(Fake::new("A"), 10, Some(70.0)).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let rs = router_server(vec![a.entry(), b.entry()], quick()).await;
+    let id = JobId::new();
+    let route = nurvoice_net::client::TcpRoute::parse(&format!("http://{}", a.addr), None).unwrap();
+    let req = request("DELETE", &job_path(&id), Some(ROUTER_TOKEN))
+        .body(http_body_util::Full::new(bytes::Bytes::new()))
+        .unwrap();
+    assert_eq!(send(&route, req).await.status, 404);
+    let reply = upload_with(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "text")],
+        b"memo",
+        &[("Idempotency-Key", id.to_string())],
+    )
+    .await;
+    assert_eq!(reply.text(), "B: memo\n");
+    assert_eq!(b.node.job(&id).unwrap().state, JobState::Done);
+    assert!(a.engine.started().is_empty());
+    let next = upload(
+        &rs.route,
+        Some(PHONE),
+        &[("response_format", "text")],
+        b"next",
+    )
+    .await;
+    assert_eq!(next.text(), "A: next\n");
+}
+
+#[tokio::test]
+async fn a_cancelled_job_does_not_hide_the_delete_of_a_late_retry() {
+    let (a, _gate) = waiting(None).await;
+    let (engine, _blocked) = Fake::gated("B");
+    let b = FakeNode::start(engine, 11).await;
+    let (entry, f) = front(&b, Stop::BeforeRetry).await;
+    let c = FakeNode::start(Fake::new("C"), 12).await;
+    let rs = router_server(
+        vec![a.entry(), entry, c.entry()],
+        RouterConfig {
+            gpu_wait_max: Duration::ZERO,
+            health_ttl: Duration::ZERO,
+            answer_timeout: Duration::from_millis(300),
+            ..quick()
+        },
+    )
+    .await;
+    let id = JobId::new();
+    let key = [("Idempotency-Key", id.to_string())];
+    let submit = || upload_with(&rs.route, Some(PHONE), &[("async", "true")], b"memo", &key);
+    assert_eq!(submit().await.status, 202);
+    until("A handed off to B", || {
+        a.node
+            .job(&id)
+            .is_ok_and(|j| j.state == JobState::Cancelled)
+            && b.engine.started().len() == 1
+    })
+    .await;
+    cancel(&rs, id).await;
+    until("B cancelled too", || {
+        b.node.job(&id).unwrap().state == JobState::Cancelled
+    })
+    .await;
+
+    // B already has a cancelled entry when DELETE overtakes the second POST.
+    assert_eq!(submit().await.status, 202);
+    f.stopped().await;
+    let done = result(&rs, id).await;
+    assert_eq!(done.node, Some(c.device));
+    assert_eq!(done.result.unwrap().job_id, Some(id));
+    assert_eq!(f.deletes.load(SeqCst), 2);
+    f.release.notify_one();
+    until("delayed second POST answered", || {
+        f.late_status.load(SeqCst) != 0
+    })
+    .await;
+    assert_eq!(b.engine.started().len(), 1);
+    assert_eq!(f.late_status.load(SeqCst), 409);
+    assert_eq!(b.node.job(&id).unwrap().state, JobState::Cancelled);
+    assert_eq!(c.engine.started().len(), 1);
 }
 
 #[tokio::test]

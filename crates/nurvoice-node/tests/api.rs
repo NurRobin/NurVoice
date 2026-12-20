@@ -566,6 +566,40 @@ async fn an_early_delete_is_authenticated_owner_scoped_and_expires() {
 }
 
 #[tokio::test]
+async fn a_late_delete_or_post_cannot_interfere_with_a_fresh_attempt() {
+    use nurvoice_proto::{api::AttemptId, endpoints::ATTEMPT_HEADER};
+
+    let (fake, gate) = Fake::gated();
+    let n = node(fake.clone());
+    let id = JobId::new();
+    let post = |attempt: AttemptId| {
+        let mut req = upload(&[("job_id", &id.to_string()), ("async", "true")], b"memo");
+        req.headers_mut().insert(ATTEMPT_HEADER, attempt.to_string().parse().unwrap());
+        call(&n, From::Net(Some(OWN)), req)
+    };
+    let del = |attempt: AttemptId| {
+        let req = Request::delete(format!("/v1/jobs/{id}"))
+            .header(ATTEMPT_HEADER, attempt.to_string()).body(Body::empty()).unwrap();
+        call(&n, From::Net(Some(OWN)), req)
+    };
+    let (first, late, current) = (AttemptId::new(), AttemptId::new(), AttemptId::new());
+    assert_eq!(post(first).await.status, 202);
+    wait_until(|| fake.started().len() == 1).await;
+    assert_eq!(del(first).await.status, 200);
+    assert_eq!(n.wait(&id).await.unwrap().state, JobState::Cancelled);
+    assert_eq!(del(late).await.status, 200);
+    assert_eq!(post(late).await.status, 409);
+    assert_eq!(post(current).await.status, 202);
+    wait_until(|| fake.started().len() == 2).await;
+    assert_eq!(del(first).await.status, 404);
+    assert_eq!(post(first).await.status, 409);
+    assert_eq!(post(late).await.status, 409);
+    gate.add_permits(1);
+    assert_eq!(n.wait(&id).await.unwrap().state, JobState::Done);
+    assert_eq!(fake.started().len(), 2);
+}
+
+#[tokio::test]
 async fn cancel_queued_and_running() {
     let (fake, _gate) = Fake::gated();
     let n = node(fake.clone());
@@ -900,6 +934,12 @@ async fn engine_errors_reach_the_client() {
     let jobs: Vec<Job> =
         serde_json::from_slice(&call(&n, From::Local, get("/v1/jobs")).await.body).unwrap();
     assert_eq!(jobs[0].state, JobState::Failed);
+    // DELETE can precede a second submission under a failed job's ID.
+    let id = jobs[0].id;
+    assert_eq!(n.cancel(&id).unwrap().state, JobState::Failed);
+    let retry = call(&n, From::Local, upload(&[("job_id", &id.to_string())], b"kaputt")).await;
+    assert_eq!(retry.status, StatusCode::CONFLICT);
+    assert_eq!(retry.json()["error"]["code"], "cancelled");
 }
 
 #[tokio::test]

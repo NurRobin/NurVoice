@@ -44,11 +44,11 @@ use nurvoice_net::client::{Route, TcpRoute};
 use nurvoice_net::route::{NodeTarget, Selector};
 use nurvoice_node::{Caller, CancelToken, Failure, Node, Owner, Peer, TokenStore, authenticate};
 use nurvoice_proto::api::{
-    ApiError, ErrorBody, ErrorCode, Health, Host, Job, JobClass, JobId, JobState, RequestedPriority,
+    ApiError, AttemptId, ErrorBody, ErrorCode, Health, Host, Job, JobClass, JobId, JobState, RequestedPriority,
     Roles, TranscriptionRequest, TranscriptionVerbose, form,
 };
 use nurvoice_proto::endpoints::{
-    HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
+    ATTEMPT_HEADER, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
     WANTS_SPEAKERS, job_path, job_result_path,
 };
 use nurvoice_proto::pairing::parse_hex32;
@@ -239,6 +239,7 @@ enum Pick {
 
 #[derive(Clone, Debug)]
 struct Placement {
+    attempt: AttemptId,
     pick: Pick,
     route: Option<Route>,
     node: Option<DeviceId>,
@@ -271,8 +272,7 @@ enum Fail {
 enum PostErr {
     /// The node failed: try another one, pass this one over for a while.
     Retry(String),
-    /// Broke off while the client was still uploading: try another node,
-    /// but the client may be the cause, so this one is not marked down.
+    /// Skip only for this job (early disconnect or cancelled attempt).
     Skip(String),
     Final(ApiError),
     Aborted,
@@ -824,7 +824,7 @@ impl Router {
                     Link::Remote { target, .. } => target.device,
                 };
                 seen.push((rank, candidate, Placement {
-                    pick, route, node: Some(node), speakers: h.speakers(),
+                    attempt: AttemptId::new(), pick, route, node: Some(node), speakers: h.speakers(),
                 }));
             }
         }
@@ -920,6 +920,7 @@ impl Router {
         };
         let req = Request::post(TRANSCRIPTIONS)
             .header(CONTENT_TYPE, upload.content_type())
+            .header(ATTEMPT_HEADER, target.attempt.to_string())
             .body(body)
             .expect("static request");
         // the client's upload and the node's answer have separate limits:
@@ -968,6 +969,9 @@ impl Router {
             },
             Ok((status, body)) => {
                 let error = api_error(status, &body);
+                if status == StatusCode::CONFLICT && error.code == ErrorCode::Cancelled {
+                    return Err(PostErr::Skip(error.message));
+                }
                 if !retryable(error.code) {
                     return Err(PostErr::Final(error));
                 }
@@ -1004,7 +1008,7 @@ impl Router {
         if !attempts.allows(pick, replacing) {
             return None;
         }
-        let mut pl = Placement { pick, route: None, node: None, speakers: false };
+        let mut pl = Placement { attempt: AttemptId::new(), pick, route: None, node: None, speakers: false };
         if replacing.is_some() || attempts.left.contains(&pick) {
             // Use the already vetted, pinned route and only the fallback's token.
             let probe = async {
@@ -1326,7 +1330,9 @@ impl Router {
     async fn delete_on(
         &self, pl: &Placement, id: JobId, fallback: Option<&Fallback>, sender: &Sender,
     ) -> Option<Job> {
-        let req = Request::delete(job_path(&id)).body(empty_body()).expect("static request");
+        let req = Request::delete(job_path(&id))
+            .header(ATTEMPT_HEADER, pl.attempt.to_string())
+            .body(empty_body()).expect("static request");
         let answer = self.worker_job(pl, id, fallback, sender, req, Duration::from_secs(5)).await;
         if answer.is_none() {
             log::debug!("cancel of {id} on {} not confirmed", self.name(pl.pick));
@@ -1971,7 +1977,7 @@ mod tests {
         })).unwrap();
         let mut busy = free.clone();
         busy.gpu_wait_since_ms = Some(42);
-        let current = Placement { pick: Pick::Slot(0), route: None, node: None, speakers: false };
+        let current = Placement { attempt: AttemptId::new(), pick: Pick::Slot(0), route: None, node: None, speakers: false };
         assert!(Router::rank(&free, false, None).unwrap() < Router::rank(&busy, false, None).unwrap());
         assert!(Router::rank(&busy, false, Some(&current)).is_none());
         assert!(Router::rank(&free, false, Some(&current)).is_some());
