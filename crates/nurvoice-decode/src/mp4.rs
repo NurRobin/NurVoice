@@ -58,21 +58,40 @@ const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
 /// Do not let a table reserve memory from an unchecked entry count before
 /// any audio packets have gone through the sample budget.
 pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
+    let mut limits = PacketLimits::default();
     let mut pos = 0;
     while pos < data.len() {
-        let b = box_at(data, pos, data.len())
-            .ok_or_else(|| anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"))?;
+        let Some(b) = box_at(data, pos, data.len()) else {
+            if pos == 0 {
+                return Err(anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"));
+            }
+            return Err(super::Unsupported("invalid MP4 box".into()).into());
+        };
         pos = b.end;
         let valid = match &b.kind {
             b"moov" => {
-                check_tables(data, b, &TABLE_PATH).and_then(|_| check_tables(data, b, &[*b"mvex"]))
+                limits.video_ids.clear();
+                check_tables(data, b, &TABLE_PATH, &mut limits, false)
+                    .and_then(|_| check_tables(data, b, &[*b"mvex"], &mut limits, false))
             }
-            b"moof" => check_tables(data, b, &[*b"traf"]),
+            b"moof" => {
+                // The reader retains each fragment. Empty runs must not let
+                // it accumulate fragments without advancing the media.
+                limits.has_samples = false;
+                check_tables(data, b, &[*b"traf"], &mut limits, false)
+                    .filter(|_| limits.has_samples)
+            }
             _ => continue,
         };
         if valid.is_none() {
             return Err(super::Unsupported("invalid MP4 sample table".into()).into());
         }
+    }
+    // A native limit is not a malformed table. Only allow the restricted
+    // fallback after checking the rest of the container as well.
+    if limits.needs_fallback {
+        return Err(anyhow::anyhow!(super::OtherFormat)
+            .context("MP4 packet exceeds built-in decoder limit"));
     }
     Ok(())
 }
@@ -81,13 +100,43 @@ fn word(bytes: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
-// Symphonia allocates the packet before reading it. One MiB is far more
-// than an AAC access unit; even a default size must fit the upload.
-fn packet_size(size: usize, file_len: usize) -> Option<()> {
-    (size <= file_len.min(1 << 20)).then_some(())
+#[derive(Default)]
+struct PacketLimits {
+    video_ids: std::collections::HashSet<usize>,
+    needs_fallback: bool,
+    has_samples: bool,
 }
 
-fn check_run(body: &[u8], file_len: usize) -> Option<()> {
+impl PacketLimits {
+    // Symphonia allocates even the video packets it later discards. Allow
+    // large keyframes, but keep a hard file bound and a per-packet cap.
+    fn check(&mut self, size: usize, file_len: usize, video: bool) -> Option<()> {
+        if size > file_len {
+            return None;
+        }
+        let cap = if video { 8 << 20 } else { 1 << 20 };
+        self.needs_fallback |= size > cap;
+        Some(())
+    }
+
+    fn video_track(&mut self, track: &[u8]) -> bool {
+        let handler = child(track, b"mdia", 0)
+            .and_then(|mdia| child(mdia, b"hdlr", 0))
+            .and_then(|hdlr| hdlr.get(8..12));
+        if handler != Some(b"vide") {
+            return false;
+        }
+        // Fragments reference a track by tkhd ID, not by its position.
+        if let Some(header) = child(track, b"tkhd", 0)
+            && let Some(id) = word(header, if header.first() == Some(&1) { 20 } else { 12 })
+        {
+            self.video_ids.insert(id);
+        }
+        true
+    }
+}
+
+fn check_run(body: &[u8], file_len: usize, limits: &mut PacketLimits, video: bool) -> Option<()> {
     let flags = word(body, 0)?;
     let count = word(body, 4)?;
     // data_offset and first_sample_flags precede the per-sample records.
@@ -97,45 +146,60 @@ fn check_run(body: &[u8], file_len: usize) -> Option<()> {
     if count > file_len || count.checked_mul(stride)? > entries.len() {
         return None;
     }
+    limits.has_samples |= count > 0;
     if flags & 0x200 != 0 {
         let offset = if flags & 0x100 != 0 { 4 } else { 0 };
         for entry in entries.chunks_exact(stride).take(count) {
-            packet_size(word(entry, offset)?, file_len)?;
+            limits.check(word(entry, offset)?, file_len, video)?;
         }
     }
     Some(())
 }
 
-fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
+fn check_tables(
+    data: &[u8],
+    parent: BoxRef,
+    path: &[[u8; 4]],
+    limits: &mut PacketLimits,
+    video: bool,
+) -> Option<()> {
     for b in parse_boxes(data, parent.start + parent.header, parent.end)? {
+        let body = &data[b.start + b.header..b.end];
         if let Some((next, rest)) = path.split_first() {
             if b.kind == *next {
-                check_tables(data, b, rest)?;
+                let video = match &b.kind {
+                    b"trak" => limits.video_track(body),
+                    b"traf" => child(body, b"tfhd", 0)
+                        .and_then(|h| word(h, 4))
+                        .is_some_and(|id| limits.video_ids.contains(&id)),
+                    _ => video,
+                };
+                check_tables(data, b, rest, limits, video)?;
             }
             continue;
         }
-        let body = &data[b.start + b.header..b.end];
         let (count, available) = match &b.kind {
             b"stsz" => {
                 let size = word(body, 4)?;
                 let count = word(body, 8)?;
                 if let Some(available) = data.len().checked_div(size) {
-                    packet_size(size, data.len())?;
+                    limits.check(size, data.len(), video)?;
                     (count, available)
                 } else {
                     let sizes = body.get(12..)?.get(..count.checked_mul(4)?)?;
                     for &entry in sizes.as_chunks::<4>().0 {
-                        packet_size(u32::from_be_bytes(entry) as usize, data.len())?;
+                        limits.check(u32::from_be_bytes(entry) as usize, data.len(), video)?;
                     }
                     continue;
                 }
             }
             b"trun" => {
-                check_run(body, data.len())?;
+                check_run(body, data.len(), limits, video)?;
                 continue;
             }
             b"trex" => {
-                packet_size(word(body, 16)?, data.len())?;
+                let video = limits.video_ids.contains(&word(body, 4)?);
+                limits.check(word(body, 16)?, data.len(), video)?;
                 continue;
             }
             b"tfhd" => {
@@ -143,7 +207,7 @@ fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
                 if flags & 0x10 != 0 {
                     // Skip base_data_offset (64 bits), description and duration.
                     let at = 8 + 8 * (flags & 1) + 4 * (flags & 0x0a).count_ones() as usize;
-                    packet_size(word(body, at)?, data.len())?;
+                    limits.check(word(body, at)?, data.len(), video)?;
                 }
                 continue;
             }
@@ -453,7 +517,13 @@ mod tests {
             (b"moov", b"mvex", b"trex", vec![0, 1, 1, 1024, 8]),
         ] {
             let mut body: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
-            let fragment = |body: &[u8]| mp4_box(outer, &mp4_box(parent, &mp4_box(kind, body)));
+            let fragment = |body: &[u8]| {
+                let mut boxes = mp4_box(kind, body);
+                if kind == b"tfhd" {
+                    boxes.extend(mp4_box(b"trun", &1u64.to_be_bytes()));
+                }
+                mp4_box(outer, &mp4_box(parent, &boxes))
+            };
             check_index(&fragment(&body)).unwrap();
             let last = body.len() - 4;
             body[last..].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -479,6 +549,38 @@ mod tests {
             &[mp4_box(b"trak", &[]), mp4_box(b"udta", &meta)].concat(),
         );
         assert_eq!(playback(&moov, 0, 48_000), Some((2112, 48_000)));
+    }
+
+    #[test]
+    fn empty_fragments_are_not_passed_to_the_reader() {
+        let empty_run = mp4_box(b"trun", &[0; 8]);
+        let empty = mp4_box(b"moof", &mp4_box(b"traf", &empty_run));
+        assert!(check_index(&empty).unwrap_err().is::<crate::Unsupported>());
+    }
+
+    #[test]
+    fn only_video_fragments_get_the_larger_packet_limit() {
+        let mut bytes = include_bytes!("../tests/data/frame-1080p.mp4").to_vec();
+        bytes.extend(mp4_box(b"free", &vec![0; 2 << 20]));
+        // Both tracks use the same per-sample size; only the video track
+        // (ID 1) can use it without falling back to another reader.
+        for id in [1u32, 2] {
+            let header = mp4_box(b"tfhd", &u64::from(id).to_be_bytes());
+            let run: Vec<_> = [0x200u32, 1, 2 << 20]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            let fragment = mp4_box(
+                b"moof",
+                &mp4_box(b"traf", &[header, mp4_box(b"trun", &run)].concat()),
+            );
+            let result = check_index(&[bytes.as_slice(), &fragment].concat());
+            if id == 1 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().is::<crate::OtherFormat>());
+            }
+        }
     }
 
     #[test]

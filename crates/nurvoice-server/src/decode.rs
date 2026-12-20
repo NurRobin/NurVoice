@@ -1,5 +1,5 @@
-//! Adapt the shared decoder to the upload API. Only unknown containers or
-//! codecs reach the optional ffmpeg process, over restricted pipes.
+//! Adapt the shared decoder to the upload API. Unsupported formats and
+//! packet sizes can use the optional ffmpeg process over restricted pipes.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -296,6 +296,75 @@ mod tests {
         let e = to_16k_mono(&wav, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
         assert_eq!(e.code, ErrorCode::PayloadTooLarge);
         assert_eq!(e.param.as_deref(), Some("file"));
+    }
+
+    // The fixture is a single 1080p H.264 keyframe with one second of AAC.
+    // Grow the video sample with a filler-data NAL rather than checking in
+    // megabytes of noise. The first audio packet precedes the video.
+    fn large_keyframe(size: u32) -> Vec<u8> {
+        let mut bytes = include_bytes!("../../nurvoice-decode/tests/data/frame-1080p.mp4").to_vec();
+        let at = |kind: &[u8], n| {
+            bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, b)| *b == kind)
+                .nth(n)
+                .unwrap()
+                .0
+        };
+        let stsz = at(b"stsz", 0) + 8;
+        let video = at(b"stco", 0) + 12;
+        let audio = at(b"stco", 1) + 16;
+        let mdat = at(b"mdat", 0) - 4;
+        let word = |pos: usize| u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let extra = size - word(stsz);
+        let end = word(video) + word(stsz);
+        assert_eq!(word(audio), end);
+        let payload = word(mdat) + extra;
+        bytes[stsz..stsz + 4].copy_from_slice(&size.to_be_bytes());
+        bytes[audio..audio + 4].copy_from_slice(&(end + extra).to_be_bytes());
+        bytes[mdat..mdat + 4].copy_from_slice(&payload.to_be_bytes());
+        let mut nal = vec![0xff; extra as usize];
+        nal[..4].copy_from_slice(&(extra - 4).to_be_bytes());
+        nal[4] = 12;
+        *nal.last_mut().unwrap() = 0x80;
+        bytes.splice(end as usize..end as usize, nal);
+        bytes
+    }
+
+    #[test]
+    fn a_large_video_keyframe_does_not_count_against_the_audio_budget() {
+        let bytes = large_keyframe(3_200_000);
+        let samples = to_16k_mono_within(&bytes, None, 16_000).unwrap();
+        assert_eq!(samples.len(), 16_000);
+        assert!(samples.iter().any(|s| s.abs() > 0.05));
+        let err =
+            to_16k_mono_within(&bytes, Some(Path::new("no-such-ffmpeg")), 15_999).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+    }
+
+    #[test]
+    fn fallback_for_large_packets_still_checks_later_tables_and_the_sample_budget() {
+        let mut bytes = large_keyframe(9 << 20);
+        let err = nurvoice_decode::decode(&bytes, None).unwrap_err();
+        assert!(err.is::<nurvoice_decode::OtherFormat>());
+        if let Some(ff) = ffmpeg() {
+            let samples = to_16k_mono(&bytes, Some(&ff)).unwrap();
+            assert!(samples.len().abs_diff(16_000) < 350);
+            let err = to_16k_mono_within(&bytes, Some(&ff), 8_000).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+        }
+        // Corruption in the subsequent AAC table must override the fallback.
+        let audio = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"stsz")
+            .nth(1)
+            .unwrap()
+            .0;
+        bytes[audio + 16..audio + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+        let err = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedMedia);
     }
 
     #[test]

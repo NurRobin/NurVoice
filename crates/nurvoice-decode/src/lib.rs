@@ -55,8 +55,8 @@ impl std::fmt::Display for TooLong {
 
 impl std::error::Error for TooLong {}
 
-/// The container or codec was not recognized. Only these errors should be
-/// retried with another decoder, never rate or sample budget violations.
+/// The built-in reader cannot handle this container, codec or packet size.
+/// Rate and sample budget violations must never reach another decoder.
 #[derive(Debug)]
 pub struct OtherFormat;
 
