@@ -30,7 +30,7 @@ and shows it under Einstellungen › Über › Lizenzen.
 - BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License (BSD-3-Clause): 31
 - ISC License (ISC): 28
 - Unicode License v3 (Unicode-3.0): 26
-- Mozilla Public License 2.0 (MPL-2.0): 15
+- Mozilla Public License 2.0 (MPL-2.0): 16
 - GNU General Public License v3.0 only (GPL-3.0-only): 10
 - Boost Software License 1.0 (BSL-1.0): 3
 - The Unlicense (Unlicense): 3
@@ -13739,7 +13739,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### Mozilla Public License 2.0 (MPL-2.0)
 
-Used by: symphonia-bundle-mp3 0.5.5, symphonia-codec-aac 0.5.5, symphonia-core 0.5.5, symphonia-format-isomp4 0.5.5, symphonia-metadata 0.5.5, symphonia-utils-xiph 0.5.5, symphonia 0.5.5, uniffi 0.32.2, uniffi_bindgen 0.32.2, uniffi_core 0.32.2, uniffi_internal_macros 0.32.2, uniffi_macros 0.32.2, uniffi_meta 0.32.2, uniffi_pipeline 0.32.2, uniffi_udl 0.32.2
+Used by: symphonia-bundle-flac 0.5.5, symphonia-bundle-mp3 0.5.5, symphonia-codec-aac 0.5.5, symphonia-core 0.5.5, symphonia-format-isomp4 0.5.5, symphonia-metadata 0.5.5, symphonia-utils-xiph 0.5.5, symphonia 0.5.5, uniffi 0.32.2, uniffi_bindgen 0.32.2, uniffi_core 0.32.2, uniffi_internal_macros 0.32.2, uniffi_macros 0.32.2, uniffi_meta 0.32.2, uniffi_pipeline 0.32.2, uniffi_udl 0.32.2
 
 ```
 Mozilla Public License Version 2.0

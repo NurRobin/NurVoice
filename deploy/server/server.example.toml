@@ -133,7 +133,8 @@ gpu_wait = "never"
 gpu_min_free_vram_mb = 2560
 # The model leaves memory this long after the last job.
 unload_after_secs = 120
-# For m4a, mp3, webm and video uploads; "" if there is no ffmpeg.
+# Optional fallback for WebM and other formats; "" disables it. WAV, Ogg/Opus,
+# M4A/AAC, MP3 and FLAC work without ffmpeg.
 ffmpeg = "ffmpeg"
 max_queued = 16
 max_upload_mb = 256

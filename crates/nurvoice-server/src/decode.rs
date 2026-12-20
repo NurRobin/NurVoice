@@ -1,28 +1,12 @@
-//! Uploaded audio to 16 kHz mono f32, what the nurvoice-asr child takes.
-//!
-//! WAV is read here, Ogg/Opus with libopus (feature `opus`); everything
-//! else (m4a, mp3, webm, video) goes through `ffmpeg` when one is
-//! configured. Without it such an upload fails with `unsupported_media`.
-//! ffmpeg only reads stdin and only through audio demuxers
-//! ([`FFMPEG_FORMATS`]), so an upload cannot make it open other files.
+//! Adapt the shared decoder to the upload API. Unsupported formats and
+//! packet sizes can use the optional ffmpeg process over restricted pipes.
 
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use nurvoice_base::dsp::FrontEnd;
+pub use nurvoice_decode::{MAX_SAMPLES, MAX_SECONDS, RATE};
 use nurvoice_proto::api::{ApiError, ErrorCode};
-
-pub const RATE: u32 = 16_000;
-
-/// Longest audio taken from one upload, as in the daemon. A few megabytes
-/// of compressed silence decode to hours: the decoders stop at this many
-/// samples instead of filling memory.
-pub const MAX_SECONDS: u64 = 6 * 3600;
-pub const MAX_SAMPLES: usize = (MAX_SECONDS * RATE as u64) as usize;
-
-/// Lowest and highest input sample rate taken.
-const RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
 
 fn unsupported(msg: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::UnsupportedMedia, msg).with_param("file")
@@ -31,7 +15,7 @@ fn unsupported(msg: impl Into<String>) -> ApiError {
 fn too_long() -> ApiError {
     ApiError::new(
         ErrorCode::PayloadTooLarge,
-        format!("audio longer than {} hours", MAX_SECONDS / 3600),
+        "audio exceeds the allowed duration",
     )
     .with_param("file")
 }
@@ -48,94 +32,16 @@ pub fn to_16k_mono_within(
     ffmpeg: Option<&Path>,
     max: usize,
 ) -> Result<Vec<f32>, ApiError> {
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return wav(bytes, max);
-    }
-    #[cfg(feature = "opus")]
-    if bytes.starts_with(b"OggS") && bytes.windows(8).take(256).any(|w| w == b"OpusHead") {
-        match opus(bytes, max) {
-            Err(e) if e.code == ErrorCode::PayloadTooLarge => return Err(e),
-            Ok(s) => return Ok(s),
-            Err(e) if ffmpeg.is_none() => return Err(e),
-            Err(e) => log::info!(
-                "libopus could not read the upload ({}), trying ffmpeg",
-                e.message
-            ),
-        }
-    }
-    match ffmpeg {
-        Some(p) => with_ffmpeg(p, bytes, max),
-        None => Err(unsupported(
-            "this server reads WAV and Ogg/Opus only (no ffmpeg configured)",
-        )),
-    }
-}
-
-fn resample(interleaved: &[f32], rate: u32, channels: u16) -> Result<Vec<f32>, ApiError> {
-    let mut fe = FrontEnd::new(rate, channels, RATE).map_err(|e| unsupported(e.to_string()))?;
-    let frames = interleaved.len() / channels.max(1) as usize;
-    let want = (frames as u64 * RATE as u64 / rate.max(1) as u64) as usize;
-    let mut out = Vec::with_capacity(want + RATE as usize / 50);
-    fe.push(interleaved, &mut out);
-    // the resampler holds back up to one block: push silence through it
-    let pad = vec![0.0f32; (rate as usize / 50 + 1) * channels as usize];
-    fe.push(&pad, &mut out);
-    out.truncate(want);
-    Ok(out)
-}
-
-fn wav(bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
-    let r = hound::WavReader::new(std::io::Cursor::new(bytes))
-        .map_err(|e| unsupported(format!("WAV: {e}")))?;
-    let spec = r.spec();
-    if !RATES.contains(&spec.sample_rate) {
-        return Err(unsupported(format!(
-            "WAV at {} Hz (allowed {}..={})",
-            spec.sample_rate,
-            RATES.start(),
-            RATES.end()
-        )));
-    }
-    // the header's length, which hound also stops at
-    let out = u64::from(r.duration()) * u64::from(RATE) / u64::from(spec.sample_rate);
-    if out > max as u64 {
-        return Err(too_long());
-    }
-    let bad = |e: hound::Error| unsupported(format!("WAV: {e}"));
-    let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, 32) => r
-            .into_samples::<f32>()
-            .collect::<Result<_, _>>()
-            .map_err(bad)?,
-        (hound::SampleFormat::Int, bits @ 1..=32) => {
-            let scale = 1.0 / (1u64 << (bits - 1)) as f32;
-            r.into_samples::<i32>()
-                .map(|s| s.map(|v| v as f32 * scale))
-                .collect::<Result<_, _>>()
-                .map_err(bad)?
-        }
-        (f, b) => return Err(unsupported(format!("WAV with {b}-bit {f:?} samples"))),
-    };
-    resample(&samples, spec.sample_rate, spec.channels)
-}
-
-#[cfg(feature = "opus")]
-fn opus(bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
-    // straight from memory: the upload never touches the disk
-    let bad = |e: anyhow::Error| unsupported(format!("Ogg/Opus: {e:#}"));
-    let mut stream =
-        nurvoice_base::opusfile::Stream::from_reader(std::io::Cursor::new(bytes)).map_err(bad)?;
-    let mut out = Vec::new();
-    let mut buf = vec![0f32; 5760];
-    loop {
-        let n = stream.fill(&mut buf).map_err(bad)?;
-        if n == 0 {
-            return Ok(out);
-        }
-        if out.len() + n > max {
-            return Err(too_long());
-        }
-        out.extend_from_slice(&buf[..n]);
+    let max = max.min(MAX_SAMPLES);
+    match nurvoice_decode::decode_with_limit(bytes, None, max) {
+        Ok(samples) => Ok(samples),
+        Err(e) if e.is::<nurvoice_decode::TooLong>() => Err(too_long()),
+        Err(e) => match (ffmpeg, e.downcast_ref::<nurvoice_decode::OtherFormat>()) {
+            (Some(program), Some(fallback)) => {
+                with_ffmpeg(program, bytes, max, fallback.mp4_track_id)
+            }
+            _ => Err(unsupported(e.to_string())),
+        },
     }
 }
 
@@ -169,180 +75,21 @@ pub fn ffmpeg_args() -> [&'static str; 18] {
     ]
 }
 
-/// One box of an ISO-BMFF (MP4/M4A) file: where it lies and how long its
-/// header is.
-#[derive(Clone, Copy)]
-struct BoxRef {
-    start: usize,
-    end: usize,
-    header: usize,
-    kind: [u8; 4],
-}
-
-/// The boxes lying back to back in `data[pos..end]`. Handles the 64-bit
-/// size (`size == 1`) and "to the end" (`size == 0`) forms. `None` unless
-/// the boxes fill the range exactly.
-fn parse_boxes(data: &[u8], mut pos: usize, end: usize) -> Option<Vec<BoxRef>> {
-    let mut out = Vec::new();
-    while pos < end {
-        let left = end - pos;
-        if left < 8 {
-            return None;
-        }
-        let size32 = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
-        let kind: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
-        let (size, header) = match size32 {
-            0 => (left, 8),
-            1 => {
-                if left < 16 {
-                    return None;
-                }
-                let big = u64::from_be_bytes(data.get(pos + 8..pos + 16)?.try_into().ok()?);
-                (usize::try_from(big).ok()?, 16)
-            }
-            n => (n as usize, 8),
-        };
-        if size < header || size > left {
-            return None;
-        }
-        out.push(BoxRef {
-            start: pos,
-            end: pos + size,
-            header,
-            kind,
-        });
-        pos += size;
+fn with_ffmpeg(
+    program: &Path,
+    bytes: &[u8],
+    max: usize,
+    mp4_track_id: Option<u32>,
+) -> Result<Vec<f32>, ApiError> {
+    let args = ffmpeg_args();
+    let (output, options) = args.split_last().expect("output pipe");
+    let mut command = Command::new(program);
+    command.args(options);
+    if let Some(id) = mp4_track_id {
+        command.arg("-map").arg(format!("0:i:{id}"));
     }
-    Some(out)
-}
-
-/// Boxes that lead from `moov` to the chunk offset tables.
-const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
-
-/// Applies `map` to every entry of the `stco`/`co64` tables below
-/// `buf[start..end]`, which holds the children of the box at `depth`
-/// of [`TABLE_PATH`]. `None` on malformed structure or a failing `map`.
-fn patch_tables(
-    buf: &mut [u8],
-    start: usize,
-    end: usize,
-    depth: usize,
-    map: &impl Fn(u64) -> Option<u64>,
-) -> Option<()> {
-    for b in parse_boxes(buf, start, end)? {
-        let (s, e) = (b.start + b.header, b.end);
-        if depth < TABLE_PATH.len() {
-            if b.kind == TABLE_PATH[depth] {
-                patch_tables(buf, s, e, depth + 1, map)?;
-            }
-            continue;
-        }
-        let width = match &b.kind {
-            b"stco" => 4,
-            b"co64" => 8,
-            _ => continue,
-        };
-        // version and flags, entry count, then the entries
-        if e - s < 8 {
-            return None;
-        }
-        let count = u32::from_be_bytes(buf[s + 4..s + 8].try_into().ok()?) as usize;
-        if (e - s - 8) / width < count {
-            return None;
-        }
-        for i in 0..count {
-            let at = s + 8 + i * width;
-            if width == 4 {
-                let old = u32::from_be_bytes(buf[at..at + 4].try_into().ok()?);
-                let new = u32::try_from(map(old as u64)?).ok()?;
-                buf[at..at + 4].copy_from_slice(&new.to_be_bytes());
-            } else {
-                let old = u64::from_be_bytes(buf[at..at + 8].try_into().ok()?);
-                buf[at..at + 8].copy_from_slice(&map(old)?.to_be_bytes());
-            }
-        }
-    }
-    Some(())
-}
-
-/// Moves a trailing `moov` box in front of the media data.
-///
-/// The M4A files the iPhone writes have their index (`moov`) after the audio
-/// (`mdat`). ffmpeg's mov demuxer must seek back to the index, which a pipe
-/// cannot do, so it gives up with "partial file". The upload may not touch
-/// disk, so the file is reordered in memory instead: `ftyp`, `moov`, then
-/// the remaining boxes as they were. The media data moves back by the size
-/// of `moov`, so every chunk offset in the index is corrected.
-///
-/// Anything that is not such a file, or that looks malformed, is returned
-/// unchanged; the input is untrusted.
-fn faststart(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    match try_faststart(bytes) {
-        Some(v) => std::borrow::Cow::Owned(v),
-        None => std::borrow::Cow::Borrowed(bytes),
-    }
-}
-
-fn try_faststart(bytes: &[u8]) -> Option<Vec<u8>> {
-    // cheap checks before listing the boxes of a large upload
-    if bytes.get(4..8) != Some(b"ftyp".as_slice()) {
-        return None;
-    }
-    let boxes = parse_boxes(bytes, 0, bytes.len())?;
-    // an audio file has a handful of top-level boxes
-    if boxes.len() > 64 {
-        return None;
-    }
-    let ftyp = *boxes.first().filter(|b| &b.kind == b"ftyp")?;
-    let mut moovs = boxes.iter().enumerate().filter(|(_, b)| &b.kind == b"moov");
-    let (moov_at, moov) = moovs.next().map(|(i, b)| (i, *b))?;
-    if moovs.next().is_some() {
-        return None;
-    }
-    // already index first, or no media data in front of it
-    if !boxes[..moov_at].iter().any(|b| &b.kind == b"mdat") {
-        return None;
-    }
-
-    let mut index = bytes[moov.start + moov.header..moov.end].to_vec();
-    // the header is written again with an explicit size and its old width,
-    // so the box keeps its length and whatever followed it stays in place
-    let header = moov.header;
-    let moov_len = header + index.len();
-    let moved_from = ftyp.end as u64;
-    let moved_to = moov.start as u64;
-    // what lay between `ftyp` and the old `moov` now follows the new one
-    let map = |off: u64| {
-        if (moved_from..moved_to).contains(&off) {
-            off.checked_add(moov_len as u64)
-        } else if off >= moov.end as u64 {
-            Some(off)
-        } else {
-            None
-        }
-    };
-    let len = index.len();
-    patch_tables(&mut index, 0, len, 0, &map)?;
-
-    let mut out = Vec::with_capacity(bytes.len() + 8);
-    out.extend_from_slice(&bytes[..ftyp.end]);
-    if header == 8 {
-        out.extend_from_slice(&(moov_len as u32).to_be_bytes());
-        out.extend_from_slice(b"moov");
-    } else {
-        out.extend_from_slice(&1u32.to_be_bytes());
-        out.extend_from_slice(b"moov");
-        out.extend_from_slice(&(moov_len as u64).to_be_bytes());
-    }
-    out.extend_from_slice(&index);
-    out.extend_from_slice(&bytes[ftyp.end..moov.start]);
-    out.extend_from_slice(&bytes[moov.end..]);
-    Some(out)
-}
-
-fn with_ffmpeg(program: &Path, bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
-    let mut child = Command::new(program)
-        .args(ffmpeg_args())
+    let mut child = command
+        .arg(output)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -355,7 +102,7 @@ fn with_ffmpeg(program: &Path, bytes: &[u8], max: usize) -> Result<Vec<f32>, Api
         })?;
     let mut stdin = child.stdin.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
-    let input = faststart(bytes).into_owned();
+    let input = nurvoice_decode::faststart(bytes).into_owned();
     // ffmpeg reads and writes at the same time: feed it from another thread
     let feeder = std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
@@ -441,8 +188,8 @@ mod tests {
         for i in 0..frames {
             let v =
                 ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 8000.0) as i16;
-            for _ in 0..channels {
-                w.write_sample(v).unwrap();
+            for ch in 0..channels {
+                w.write_sample(if ch == 0 { v } else { 0 }).unwrap();
             }
         }
         w.finalize().unwrap();
@@ -454,7 +201,8 @@ mod tests {
         let s = to_16k_mono(&wav_bytes(48_000, 2, 48_000), None).unwrap();
         assert_eq!(s.len(), 16_000);
         let peak = s.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!((0.2..0.3).contains(&peak), "peak {peak}");
+        // The second channel is silent, so the mix is half the first channel.
+        assert!((0.120..0.125).contains(&peak), "peak {peak}");
         let s = to_16k_mono(&wav_bytes(16_000, 1, 8_000), None).unwrap();
         assert_eq!(s.len(), 8_000);
     }
@@ -469,7 +217,9 @@ mod tests {
         assert_eq!(e.code, ErrorCode::UnsupportedMedia);
 
         // ffmpeg's output is read in pieces and cut off
-        let raw: Vec<u8> = (0..10_000u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let raw: Vec<u8> = (0..10_000u32)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect();
         let mut trickle = std::io::Cursor::new(raw.clone());
         let s = read_samples(&mut trickle, 10_000).unwrap();
         assert_eq!(s.len(), 10_000);
@@ -487,7 +237,6 @@ mod tests {
         let e = read_samples(&mut endless, 50_000).unwrap_err();
         assert_eq!(e.code, ErrorCode::PayloadTooLarge);
 
-        #[cfg(feature = "opus")]
         {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("silence.opus");
@@ -496,27 +245,278 @@ mod tests {
             let e = to_16k_mono_within(&bytes, None, 16_000).unwrap_err();
             assert_eq!(e.code, ErrorCode::PayloadTooLarge);
         }
+    }
+
+    #[test]
+    fn built_in_formats_decode_without_ffmpeg_and_stop_at_the_upload_budget() {
+        let missing = Path::new("no-such-ffmpeg");
+        for (bytes, expected) in [
+            (
+                &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a")[..],
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-tail.m4a"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-5ms.m4a"),
+                80,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-1s.aac"),
+                16_384,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-1s.flac"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/two-opus.ogg"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/opus-vorbis.ogg"),
+                16_000,
+            ),
+        ] {
+            let samples = to_16k_mono(bytes, None).unwrap();
+            assert_eq!(samples.len(), expected);
+            assert!(samples.iter().any(|s| s.abs() > 0.05));
+            assert_eq!(
+                to_16k_mono_within(bytes, Some(missing), expected).unwrap(),
+                samples
+            );
+            let e = to_16k_mono_within(bytes, Some(missing), expected - 1).unwrap_err();
+            assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+            assert_eq!(e.param.as_deref(), Some("file"));
+        }
+        let e = to_16k_mono(&wav_bytes(100, 1, 100), Some(missing)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedMedia);
+    }
+
+    #[test]
+    fn over_six_hours_is_refused_before_allocating_the_wav_payload() {
+        let mut wav = wav_bytes(RATE, 1, 1);
+        let data = wav.windows(4).position(|b| b == b"data").unwrap();
+        let bytes = (6 * 3600 * RATE + 1) * 2;
+        wav[data + 4..data + 8].copy_from_slice(&bytes.to_le_bytes());
+        let e = to_16k_mono(&wav, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+        assert_eq!(e.param.as_deref(), Some("file"));
+    }
+
+    const VIDEO: &[u8] = include_bytes!("../../nurvoice-decode/tests/data/frame-1080p.mp4");
+    const TWO_TRACKS: &[u8] = include_bytes!("../../nurvoice-decode/tests/data/default-second.mp4");
+
+    // Each fixture has one H.264 keyframe and one second of AAC per track.
+    // Grow the video sample with a filler-data NAL rather than checking in
+    // megabytes of noise. The first audio packet precedes the video.
+    fn large_keyframe(seed: &[u8], size: u32) -> Vec<u8> {
+        let mut bytes = seed.to_vec();
+        let at = |kind: &[u8], n| {
+            bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, b)| *b == kind)
+                .nth(n)
+                .unwrap()
+                .0
+        };
+        let stsz = at(b"stsz", 0) + 8;
+        let video = at(b"stco", 0) + 12;
+        let mdat = at(b"mdat", 0) - 4;
+        let word = |pos: usize| u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let extra = size - word(stsz);
+        let end = word(video) + word(stsz);
+        let payload = word(mdat) + extra;
+        bytes[stsz..stsz + 4].copy_from_slice(&size.to_be_bytes());
+        // Shift every audio chunk that follows the keyframe.
+        for (i, _) in seed[..mdat]
+            .windows(4)
+            .enumerate()
+            .filter(|(_, b)| *b == b"stco")
+        {
+            let count = u32::from_be_bytes(seed[i + 8..i + 12].try_into().unwrap()) as usize;
+            for offset in bytes[i + 12..i + 12 + count * 4].as_chunks_mut::<4>().0 {
+                let old = u32::from_be_bytes(*offset);
+                if old >= end {
+                    *offset = (old + extra).to_be_bytes();
+                }
+            }
+        }
+        bytes[mdat..mdat + 4].copy_from_slice(&payload.to_be_bytes());
+        let mut nal = vec![0xff; extra as usize];
+        nal[..4].copy_from_slice(&(extra - 4).to_be_bytes());
+        nal[4] = 12;
+        *nal.last_mut().unwrap() = 0x80;
+        bytes.splice(end as usize..end as usize, nal);
+        bytes
+    }
+
+    fn assert_tone(samples: &[f32]) {
+        // Measure the magnitude at 440 Hz, independent of phase.
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (i, &s) in samples.iter().enumerate() {
+            let phase = std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE);
+            re += f64::from(s) * phase.cos();
+            im += f64::from(s) * phase.sin();
+        }
+        assert!(re.hypot(im) * 2.0 / samples.len() as f64 > 0.08);
+    }
+
+    #[test]
+    fn reordered_fragments_use_the_checked_audio_track_or_fail() {
+        let ordered = include_bytes!("../../nurvoice-decode/tests/data/ordered.mp4");
+        let reordered = include_bytes!("../../nurvoice-decode/tests/data/reordered.mp4");
+        assert_tone(&to_16k_mono(ordered, None).unwrap());
+        assert!(
+            matches!(to_16k_mono(reordered, None), Err(e) if e.code == ErrorCode::UnsupportedMedia)
+        );
+        let err = nurvoice_decode::decode(reordered, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<nurvoice_decode::OtherFormat>()
+                .unwrap()
+                .mp4_track_id,
+            Some(2)
+        );
         if let Some(ff) = ffmpeg() {
-            let flac = ffmpeg_encode(&ff, &wav_bytes(16_000, 1, 32_000), "flac");
-            if let Some(flac) = flac {
-                let e = to_16k_mono_within(&flac, Some(&ff), 16_000).unwrap_err();
-                assert_eq!(e.code, ErrorCode::PayloadTooLarge);
+            assert_tone(&to_16k_mono(reordered, Some(&ff)).unwrap());
+        }
+    }
+
+    #[test]
+    fn unsupported_ac3_uses_the_same_fallback_for_both_keyframe_sizes() {
+        let seed = include_bytes!("../../nurvoice-decode/tests/data/default-ac3.mp4");
+        let ff = ffmpeg();
+        for size in [3_200_000, 9 << 20] {
+            let bytes = large_keyframe(seed, size);
+            let err = nurvoice_decode::decode(&bytes, None).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<nurvoice_decode::OtherFormat>()
+                    .and_then(|f| f.mp4_track_id),
+                Some(2),
+                "{err}"
+            );
+            if let Some(ff) = &ff {
+                assert_tone(&to_16k_mono(&bytes, Some(ff)).unwrap());
             }
         }
     }
 
-    fn ffmpeg_encode(ff: &Path, wav: &[u8], ext: &str) -> Option<Vec<u8>> {
-        let dir = tempfile::tempdir().unwrap();
-        let (src, out) = (dir.path().join("a.wav"), dir.path().join(format!("a.{ext}")));
-        std::fs::write(&src, wav).unwrap();
-        Command::new(ff)
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
-            .arg(&src)
-            .arg(&out)
-            .status()
-            .ok()
-            .filter(|s| s.success())
-            .and_then(|_| std::fs::read(&out).ok())
+    #[test]
+    fn default_audio_is_the_tone_not_the_first_silent_track() {
+        let samples = to_16k_mono_within(TWO_TRACKS, None, 16_000).unwrap();
+        assert_eq!(samples.len(), 16_000);
+        assert_tone(&samples);
+        // If neither audio track is enabled, file order breaks the tie.
+        let mut unmarked = TWO_TRACKS.to_vec();
+        let tkhd = unmarked.windows(4).rposition(|w| w == b"tkhd").unwrap();
+        unmarked[tkhd + 7] = 2;
+        let silent = to_16k_mono(&unmarked, None).unwrap();
+        assert_eq!(silent.len(), 16_000);
+        assert!(silent.iter().all(|s| s.abs() < 0.001));
+
+        let large = large_keyframe(TWO_TRACKS, 9 << 20);
+        let err = nurvoice_decode::decode(&large, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<nurvoice_decode::OtherFormat>()
+                .unwrap()
+                .mp4_track_id,
+            Some(3)
+        );
+        if let Some(ff) = ffmpeg() {
+            assert_tone(&to_16k_mono(&large, Some(&ff)).unwrap());
+        }
+    }
+
+    #[test]
+    fn check_the_selected_audio_rate_not_the_first_rate() {
+        let mut bytes = TWO_TRACKS.to_vec();
+        let silent = bytes.windows(4).position(|w| w == b"mp4a").unwrap();
+        let tone = bytes.windows(4).rposition(|w| w == b"mp4a").unwrap();
+        // SampleEntry v0 stores its rate as a 16.16 fixed-point value.
+        for entry in [silent, tone] {
+            let rate = entry + 28;
+            assert_eq!(&bytes[rate..rate + 2], &48_000u16.to_be_bytes());
+            bytes[rate..rate + 2].copy_from_slice(&7_350u16.to_be_bytes());
+            if entry == silent {
+                assert_eq!(to_16k_mono(&bytes, None).unwrap().len(), 16_000);
+                bytes[rate..rate + 2].copy_from_slice(&48_000u16.to_be_bytes());
+            } else {
+                let err = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+                assert_eq!(err.code, ErrorCode::UnsupportedMedia);
+                assert!(err.message.contains("7350"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_out_of_range_audio_rate_cannot_escape_through_a_large_keyframe() {
+        let video = include_bytes!("../../nurvoice-decode/tests/data/rate-7350.mp4");
+        for size in [3_200_000, 9 << 20] {
+            let bytes = large_keyframe(video, size);
+            let err = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+            assert_eq!(err.code, ErrorCode::UnsupportedMedia);
+            assert!(err.message.contains("7350"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_short_budget_does_not_report_the_six_hour_ceiling() {
+        let err = to_16k_mono_within(TWO_TRACKS, None, 8_000).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+        assert_eq!(err.message, "audio exceeds the allowed duration");
+    }
+
+    #[test]
+    fn a_large_video_keyframe_does_not_count_against_the_audio_budget() {
+        let bytes = large_keyframe(VIDEO, 3_200_000);
+        let samples = to_16k_mono_within(&bytes, None, 16_000).unwrap();
+        assert_eq!(samples.len(), 16_000);
+        assert!(samples.iter().any(|s| s.abs() > 0.05));
+        let err =
+            to_16k_mono_within(&bytes, Some(Path::new("no-such-ffmpeg")), 15_999).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+    }
+
+    #[test]
+    fn fallback_for_large_packets_still_checks_later_tables_and_the_sample_budget() {
+        let mut bytes = large_keyframe(VIDEO, 9 << 20);
+        let err = nurvoice_decode::decode(&bytes, None).unwrap_err();
+        assert!(err.is::<nurvoice_decode::OtherFormat>());
+        if let Some(ff) = ffmpeg() {
+            let samples = to_16k_mono(&bytes, Some(&ff)).unwrap();
+            assert!(samples.len().abs_diff(16_000) < 350);
+            let err = to_16k_mono_within(&bytes, Some(&ff), 8_000).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+        }
+        // Corruption in the subsequent AAC table must override the fallback.
+        let audio = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"stsz")
+            .nth(1)
+            .unwrap()
+            .0;
+        bytes[audio + 16..audio + 20].copy_from_slice(&u32::MAX.to_be_bytes());
+        let err = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedMedia);
+    }
+
+    #[test]
+    fn malformed_index_is_not_retried_with_ffmpeg() {
+        let mut bytes = include_bytes!("../../nurvoice-decode/tests/data/tone-tail.m4a").to_vec();
+        let count = bytes.windows(4).position(|b| b == b"stco").unwrap() + 8;
+        bytes[count..count + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let e = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedMedia);
+        assert_eq!(e.param.as_deref(), Some("file"));
     }
 
     #[test]
@@ -564,9 +564,8 @@ mod tests {
         let secret = dir.path().join("secret.wav");
         std::fs::write(&secret, wav_bytes(16_000, 1, 16_000)).unwrap();
         let s = secret.display();
-        let hls = format!(
-            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nfile://{s}\n#EXT-X-ENDLIST\n"
-        );
+        let hls =
+            format!("#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nfile://{s}\n#EXT-X-ENDLIST\n");
         let concat = format!("ffconcat version 1.0\nfile '{s}'\n");
         for upload in [hls, concat] {
             let e = to_16k_mono(upload.as_bytes(), Some(&ff)).unwrap_err();
@@ -575,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_still_reads_audio_containers() {
+    fn webm_uses_the_optional_fallback() {
         let Some(ff) = ffmpeg() else {
             eprintln!("no ffmpeg here, skipped");
             return;
@@ -583,179 +582,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("a.wav");
         std::fs::write(&wav, wav_bytes(16_000, 1, 16_000)).unwrap();
-        for ext in ["flac", "m4a", "mp3", "webm"] {
-            let out = dir.path().join(format!("a.{ext}"));
-            let ok = Command::new(&ff)
-                .args(["-hide_banner", "-loglevel", "error", "-i"])
-                .arg(&wav)
-                .arg(&out)
-                .status()
-                .unwrap()
-                .success();
-            if !ok {
-                eprintln!("this ffmpeg cannot write {ext}, skipped");
-                continue;
-            }
-            let s = to_16k_mono(&std::fs::read(&out).unwrap(), Some(&ff))
-                .unwrap_or_else(|e| panic!("{ext}: {}", e.message));
-            assert!(s.len().abs_diff(16_000) < 2_000, "{ext}: {} samples", s.len());
-        }
-    }
-
-    fn mp4_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut b = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
-        b.extend_from_slice(kind);
-        b.extend_from_slice(payload);
-        b
-    }
-
-    const CHUNKS: [&[u8]; 3] = [b"first-chunk", b"second", b"third-and-last-chunk"];
-
-    /// ftyp, free, mdat, moov(trak > mdia > minf > stbl > stco|co64) with
-    /// the offsets of `CHUNKS` inside mdat.
-    fn moov_at_end(co64: bool) -> Vec<u8> {
-        let mut file = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
-        file.extend(mp4_box(b"free", &[0; 40]));
-        let data = CHUNKS.concat();
-        let mdat_payload = file.len() + 8;
-        file.extend(mp4_box(b"mdat", &data));
-        let mut table = vec![0, 0, 0, 0];
-        table.extend((CHUNKS.len() as u32).to_be_bytes());
-        let mut at = mdat_payload as u64;
-        for c in CHUNKS {
-            if co64 {
-                table.extend(at.to_be_bytes());
-            } else {
-                table.extend((at as u32).to_be_bytes());
-            }
-            at += c.len() as u64;
-        }
-        let tables = mp4_box(if co64 { b"co64" } else { b"stco" }, &table);
-        let stbl = mp4_box(b"stbl", &tables);
-        let minf = mp4_box(b"minf", &stbl);
-        let mdia = mp4_box(b"mdia", &minf);
-        let trak = mp4_box(b"trak", &mdia);
-        let mut moov = mp4_box(b"mvhd", &[0; 100]);
-        moov.extend(trak);
-        file.extend(mp4_box(b"moov", &moov));
-        file
-    }
-
-    fn kinds(bytes: &[u8]) -> Vec<[u8; 4]> {
-        parse_boxes(bytes, 0, bytes.len())
+        let out = dir.path().join("a.webm");
+        let ok = Command::new(&ff)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&wav)
+            .arg(&out)
+            .status()
             .unwrap()
-            .iter()
-            .map(|b| b.kind)
-            .collect()
-    }
-
-    /// The chunk offsets in the table of the file's single track.
-    fn chunk_offsets(bytes: &[u8]) -> Vec<u64> {
-        let mut at = (0, bytes.len());
-        for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl"] {
-            let b = parse_boxes(bytes, at.0, at.1)
-                .unwrap()
-                .into_iter()
-                .find(|b| &b.kind == kind)
-                .unwrap();
-            at = (b.start + b.header, b.end);
+            .success();
+        if !ok {
+            eprintln!("this ffmpeg cannot write webm, skipped");
+            return;
         }
-        let t = parse_boxes(bytes, at.0, at.1).unwrap()[0];
-        let body = &bytes[t.start + t.header + 8..t.end];
-        let w = if &t.kind == b"co64" { 8 } else { 4 };
-        body.chunks(w)
-            .map(|c| c.iter().fold(0u64, |a, x| a << 8 | *x as u64))
-            .collect()
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(
+            to_16k_mono(&bytes, None).unwrap_err().code,
+            ErrorCode::UnsupportedMedia
+        );
+        let s = to_16k_mono(&bytes, Some(&ff)).unwrap();
+        assert!(s.len().abs_diff(16_000) < 2_000, "{} samples", s.len());
+        let e = to_16k_mono_within(&bytes, Some(&ff), 8_000).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PayloadTooLarge);
     }
 
     #[test]
-    fn faststart_moves_moov_and_patches_chunk_offsets() {
-        for co64 in [false, true] {
-            let src = moov_at_end(co64);
-            assert_eq!(kinds(&src), [*b"ftyp", *b"free", *b"mdat", *b"moov"]);
-            let out = faststart(&src);
-            assert!(matches!(out, std::borrow::Cow::Owned(_)));
-            assert_eq!(kinds(&out), [*b"ftyp", *b"moov", *b"free", *b"mdat"]);
-            assert_eq!(out.len(), src.len());
-            let offs = chunk_offsets(&out);
-            assert_eq!(offs.len(), CHUNKS.len());
-            for (o, c) in offs.iter().zip(CHUNKS) {
-                assert_eq!(&out[*o as usize..*o as usize + c.len()], c, "co64={co64}");
-            }
-        }
-    }
-
-    /// A `moov` with a 64-bit header and media data after it: the data in
-    /// front of `moov` moves, the data behind it stays where it was.
-    #[test]
-    fn faststart_keeps_data_after_a_wide_moov_in_place() {
-        let mut file = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A mp42isom");
-        let head = file.len() as u64 + 8;
-        file.extend(mp4_box(b"mdat", CHUNKS[0]));
-        // the tail chunk's offset depends on the moov length, fixed below
-        let mut table = vec![0, 0, 0, 0, 0, 0, 0, 2];
-        table.extend((head as u32).to_be_bytes());
-        table.extend(0u32.to_be_bytes());
-        let stbl = mp4_box(b"stbl", &mp4_box(b"stco", &table));
-        let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mp4_box(b"minf", &stbl)));
-        let mut moov = 1u32.to_be_bytes().to_vec();
-        moov.extend_from_slice(b"moov");
-        moov.extend(((trak.len() + 16) as u64).to_be_bytes());
-        moov.extend(trak);
-        let tail = (file.len() + moov.len() + 8) as u32;
-        let slot = moov.len() - 4;
-        moov[slot..].copy_from_slice(&tail.to_be_bytes());
-        file.extend(moov);
-        file.extend(mp4_box(b"mdat", CHUNKS[2]));
-
-        let out = faststart(&file);
-        assert!(matches!(out, std::borrow::Cow::Owned(_)));
-        assert_eq!(kinds(&out), [*b"ftyp", *b"moov", *b"mdat", *b"mdat"]);
-        assert_eq!(out.len(), file.len());
-        let offs = chunk_offsets(&out);
-        for (o, c) in offs.iter().zip([CHUNKS[0], CHUNKS[2]]) {
-            assert_eq!(&out[*o as usize..*o as usize + c.len()], c);
-        }
-    }
-
-    #[test]
-    fn faststart_leaves_other_input_alone() {
-        let src = moov_at_end(false);
-        let fast = faststart(&src).into_owned();
-        // index already first
-        assert!(matches!(faststart(&fast), std::borrow::Cow::Borrowed(_)));
-        // truncated, in every position
-        for cut in [1, 7, 12, 40, src.len() - 1] {
-            let t = &src[..cut];
-            assert!(
-                matches!(faststart(t), std::borrow::Cow::Borrowed(_)),
-                "cut {cut}"
-            );
-        }
-        // box smaller than its own header, box longer than the file
-        let mut bad = src.clone();
-        bad[0..4].copy_from_slice(&4u32.to_be_bytes());
-        assert!(matches!(faststart(&bad), std::borrow::Cow::Borrowed(_)));
-        let mut bad = src.clone();
-        let moov_start = parse_boxes(&src, 0, src.len()).unwrap()[3].start;
-        bad[moov_start..moov_start + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert!(matches!(faststart(&bad), std::borrow::Cow::Borrowed(_)));
-        // not ISO-BMFF at all, and nothing
-        assert!(matches!(
-            faststart(b"RIFF....WAVE"),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        assert!(matches!(faststart(b""), std::borrow::Cow::Borrowed(_)));
-        // a chunk offset that points into the index itself
-        let mut bad = src.clone();
-        let moov_start = parse_boxes(&src, 0, src.len()).unwrap()[3].start;
-        let pos = bad.windows(4).position(|w| w == b"stco").unwrap() + 4 + 8;
-        bad[pos..pos + 4].copy_from_slice(&(moov_start as u32 + 10).to_be_bytes());
-        assert!(matches!(faststart(&bad), std::borrow::Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn ffmpeg_reads_an_m4a_whose_index_comes_last() {
+    fn both_decoders_read_a_large_m4a_whose_index_comes_last() {
         let Some(ff) = ffmpeg() else {
             eprintln!("no ffmpeg here, skipped");
             return;
@@ -787,20 +638,20 @@ mod tests {
             return;
         }
         let bytes = std::fs::read(&out).unwrap();
-        let k = kinds(&bytes);
-        let (mdat, moov) = (
-            k.iter().position(|k| k == b"mdat").unwrap(),
-            k.iter().position(|k| k == b"moov").unwrap(),
-        );
+        let mdat = bytes.windows(4).position(|k| k == b"mdat").unwrap();
+        let moov = bytes.windows(4).position(|k| k == b"moov").unwrap();
         if moov < mdat {
             eprintln!("this ffmpeg writes the index first, skipped");
             return;
         }
-        let s = to_16k_mono(&bytes, Some(&ff)).unwrap_or_else(|e| panic!("{}", e.message));
-        assert!(s.len().abs_diff(48_000) < 3_000, "{} samples", s.len());
+        let s = to_16k_mono(&bytes, None).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(s.len(), 48_000);
+        let s =
+            with_ffmpeg(&ff, &bytes, MAX_SAMPLES, None).unwrap_or_else(|e| panic!("{}", e.message));
+        // The pipe decoder can retain the final partial AAC frame.
+        assert!(s.len().abs_diff(48_000) < 400, "{} samples", s.len());
     }
 
-    #[cfg(feature = "opus")]
     #[test]
     fn opus_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -808,6 +659,6 @@ mod tests {
         let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         nurvoice_base::opusfile::write(&p, &tone).unwrap();
         let s = to_16k_mono(&std::fs::read(&p).unwrap(), None).unwrap();
-        assert!(s.len().abs_diff(16_000) < 1_000, "{} samples", s.len());
+        assert_eq!(s.len(), 16_000);
     }
 }

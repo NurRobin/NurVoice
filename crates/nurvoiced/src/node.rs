@@ -1220,7 +1220,7 @@ impl DaemonHandler {
             Ok(None) => {
                 return Err(api_error(
                     ErrorCode::UnsupportedMedia,
-                    "send the audio as audio/wav, audio/ogg, audio/mp4, audio/mpeg, audio/aac or audio/L16",
+                    "send the audio as audio/wav, audio/ogg, audio/mp4, audio/mpeg, audio/aac, audio/flac or audio/L16",
                 ));
             }
             Err(e) => return Err(api_error(ErrorCode::UnsupportedMedia, format!("{e:#}"))),

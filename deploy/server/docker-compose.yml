@@ -32,7 +32,6 @@ services:
     # RUST_LOG replaces the program's default filter (own crates at info,
     # iroh and other dependencies at warn); set it only to look closer
     tmpfs:
-      # Ogg/Opus uploads are decoded from a temporary file
       - /tmp:size=512m
     volumes:
       - ./server.toml:/etc/nurvoice-server/server.toml:ro

@@ -1,17 +1,23 @@
 //! Audio that arrives over the node API or by sync, turned into what the
 //! worker takes: 16 kHz mono f32. Formats: WAV (any channels), Ogg Opus,
 //! raw 16-bit PCM (`audio/L16`, the phone's live microphone stream), AAC in
-//! MP4/M4A (what the iPhone records, voice memos), raw AAC (ADTS) and MP3.
-//! AAC and MP3 are decoded in Rust (symphonia), no ffmpeg.
+//! MP4/M4A (what the iPhone records, voice memos), raw AAC (ADTS), MP3 and FLAC.
+//! AAC, MP3 and FLAC are decoded in Rust (symphonia), no ffmpeg.
+//! Ogg selects the first supported Opus track in the first link only.
 //!
 //! Every input is bounded before memory is taken for it: sample rates
 //! between [`MIN_RATE`] and [`MAX_RATE`], at most [`MAX_SECONDS`] of audio.
+
+mod mp4;
+pub use mp4::faststart;
 
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use nurvoice_base::audio::RATE;
+pub use nurvoice_base::audio::RATE;
+use nurvoice_base::dsp::FrontEnd;
+use nurvoice_base::opusfile;
 
 /// Lowest sample rate taken (telephone quality).
 pub const MIN_RATE: u32 = 8_000;
@@ -19,9 +25,10 @@ pub const MIN_RATE: u32 = 8_000;
 pub const MAX_RATE: u32 = 192_000;
 /// Longest audio taken from one upload or file.
 pub const MAX_SECONDS: u64 = 6 * 3600;
+pub const MAX_SAMPLES: usize = (MAX_SECONDS * RATE as u64) as usize;
 /// Local file jobs keep PCM for retries, the ASR child and optional archiving.
 /// Twenty minutes at 16 kHz mono uses at most 77 MB per copy.
-const FILE_SECONDS: u64 = 20 * 60;
+const FILE_SAMPLES: usize = 20 * 60 * RATE as usize;
 const FILE_BYTES: u64 = 64 << 20;
 
 /// What `decode` can say no to.
@@ -36,6 +43,34 @@ impl std::fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
+/// The decoded audio exceeds the caller's budget, even if the input is small.
+#[derive(Debug)]
+pub struct TooLong(usize);
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audio longer than {} seconds", self.0 as f64 / f64::from(RATE))
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+/// The built-in reader cannot handle this container, codec or packet size.
+/// Rate and sample budget violations must never reach another decoder.
+#[derive(Debug, Default)]
+pub struct OtherFormat {
+    /// Keep a fallback reader on the same MP4 track whose rate we checked.
+    pub mp4_track_id: Option<u32>,
+}
+
+impl std::fmt::Display for OtherFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unrecognized audio format")
+    }
+}
+
+impl std::error::Error for OtherFormat {}
+
 /// The formats this module reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -48,6 +83,7 @@ pub enum Format {
     /// AAC with ADTS headers, no container.
     Aac,
     Mp3,
+    Flac,
 }
 
 impl Format {
@@ -71,6 +107,7 @@ impl Format {
             }
             "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/aacp" | "video/mp4" => Format::Mp4,
             "audio/aac" | "audio/x-aac" => Format::Aac,
+            "audio/flac" | "audio/x-flac" => Format::Flac,
             "audio/mpeg" | "audio/mp3" | "audio/x-mp3" | "audio/mpeg3" => Format::Mp3,
             _ => return Ok(None),
         }))
@@ -78,12 +115,14 @@ impl Format {
 
     /// The format the first bytes tell; None for raw PCM and anything else.
     pub fn sniff(bytes: &[u8]) -> Option<Format> {
-        if bytes.starts_with(b"RIFF") {
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
             Some(Format::Wav)
         } else if bytes.starts_with(b"OggS") {
             Some(Format::OggOpus)
         } else if bytes.get(4..8) == Some(b"ftyp") {
             Some(Format::Mp4)
+        } else if bytes.starts_with(b"fLaC") {
+            Some(Format::Flac)
         } else if bytes.starts_with(b"ID3") {
             Some(Format::Mp3)
         } else if let [0xFF, b, ..] = bytes {
@@ -107,9 +146,10 @@ fn check_rate(rate: u32) -> Result<()> {
     }
 }
 
-fn check_limit(frames: u64, rate: u32, seconds: u64) -> Result<()> {
-    if frames > seconds * u64::from(rate) {
-        bail!("audio longer than {} minutes", seconds / 60);
+fn check_limit(frames: u64, rate: u32, max: usize) -> Result<()> {
+    // Match the whole samples returned by Resampler::finish().
+    if frames * u64::from(RATE) / u64::from(rate) > max as u64 {
+        return Err(TooLong(max).into());
     }
     Ok(())
 }
@@ -117,17 +157,22 @@ fn check_limit(frames: u64, rate: u32, seconds: u64) -> Result<()> {
 /// Any supported upload: containers are told by their first bytes, raw
 /// PCM and what the bytes do not tell by `content_type`.
 pub fn decode(bytes: &[u8], content_type: Option<&str>) -> Result<Vec<f32>> {
+    decode_with_limit(bytes, content_type, MAX_SAMPLES)
+}
+
+/// Decode at most `max` output samples, stopping as soon as the budget is
+/// exceeded. The caller can tighten but not lift the six-hour limit.
+pub fn decode_with_limit(bytes: &[u8], content_type: Option<&str>, max: usize) -> Result<Vec<f32>> {
     let named = match content_type {
         Some(ct) => Format::of_content_type(ct)?,
         None => None,
     };
     match Format::sniff(bytes).or(named) {
-        Some(f) => decode_as(bytes, f),
-        None => Err(Unsupported(format!(
-            "unsupported audio ({}); send WAV, Ogg Opus, M4A/AAC, MP3 or audio/L16",
+        Some(f) => decode_within(bytes, f, max.min(MAX_SAMPLES)),
+        None => Err(anyhow!(OtherFormat::default()).context(Unsupported(format!(
+            "unsupported audio ({}); send WAV, Ogg Opus, M4A/AAC, MP3 or FLAC",
             content_type.unwrap_or("no content type")
-        ))
-        .into()),
+        )))),
     }
 }
 
@@ -138,7 +183,7 @@ pub fn decode_declared(bytes: &[u8], content_type: Option<&str>) -> Result<Vec<f
     let ct = content_type.unwrap_or_default();
     let Some(f) = Format::of_content_type(ct)? else {
         return Err(Unsupported(format!(
-            "unsupported media type {:?}; send audio/wav, audio/ogg, audio/mp4, audio/mpeg, audio/aac or audio/L16",
+            "unsupported media type {:?}; send audio/wav, audio/ogg, audio/mp4, audio/mpeg, audio/aac, audio/flac or audio/L16",
             ct
         ))
         .into());
@@ -154,22 +199,26 @@ pub fn decode_declared(bytes: &[u8], content_type: Option<&str>) -> Result<Vec<f
 
 /// Bytes of a known format.
 pub fn decode_as(bytes: &[u8], f: Format) -> Result<Vec<f32>> {
-    decode_within(bytes, f, MAX_SECONDS)
+    decode_within(bytes, f, MAX_SAMPLES)
 }
 
-fn decode_within(bytes: &[u8], f: Format, seconds: u64) -> Result<Vec<f32>> {
-    let max_out = seconds * u64::from(RATE);
+fn decode_within(bytes: &[u8], f: Format, max: usize) -> Result<Vec<f32>> {
     match f {
-        Format::Wav => wav(bytes, seconds),
-        Format::OggOpus => ogg_opus(Cursor::new(bytes), seconds),
+        Format::Wav => wav(bytes, max),
+        Format::OggOpus => ogg_opus(Cursor::new(bytes), max),
         Format::Pcm16 { rate } => {
             check_rate(rate)?;
-            check_limit(bytes.len() as u64 / 2, rate, seconds)?;
-            Ok(resample(&pcm16(bytes), rate, RATE))
+            check_limit(bytes.len() as u64 / 2, rate, max)?;
+            let mut out = Resampler::new(rate)?;
+            for block in bytes.chunks(8192) {
+                out.push(&pcm16(block));
+            }
+            Ok(out.finish())
         }
-        Format::Mp4 => compressed_within(bytes, "m4a", max_out),
-        Format::Aac => compressed_within(bytes, "aac", max_out),
-        Format::Mp3 => compressed_within(bytes, "mp3", max_out),
+        Format::Mp4 => compressed_within(bytes, "m4a", max),
+        Format::Aac => compressed_within(bytes, "aac", max),
+        Format::Mp3 => compressed_within(bytes, "mp3", max),
+        Format::Flac => compressed_within(bytes, "flac", max),
     }
 }
 
@@ -183,16 +232,16 @@ pub fn decode_file(path: &Path) -> Result<Vec<f32>> {
     if file.get_ref().metadata()?.len() > FILE_BYTES {
         bail!("audio file exceeds 64 MiB");
     }
-    let format = Format::sniff(file.fill_buf()?).ok_or_else(|| Unsupported("unsupported audio; expected WAV, Ogg Opus, M4A/AAC or MP3".into()))?;
+    let format = Format::sniff(file.fill_buf()?).ok_or_else(|| Unsupported("unsupported audio; expected WAV, Ogg Opus, M4A/AAC, MP3 or FLAC".into()))?;
     let samples = if format == Format::OggOpus {
-        ogg_opus(file, FILE_SECONDS)?
+        ogg_opus(file, FILE_SAMPLES)?
     } else {
         let mut bytes = Vec::new();
         file.take(FILE_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > FILE_BYTES {
             bail!("audio file exceeds 64 MiB");
         }
-        decode_within(&bytes, format, FILE_SECONDS)?
+        decode_within(&bytes, format, FILE_SAMPLES)?
     };
     if samples.is_empty() {
         bail!("empty audio");
@@ -208,7 +257,7 @@ pub fn read_file(path: &Path) -> Result<Vec<f32>> {
         .and_then(|mut f| f.read(&mut head))
         .with_context(|| format!("{}", path.display()))?;
     if head[..n] == *b"OggS" {
-        return crate::opusfile::read(path);
+        return opusfile::read(path);
     }
     let bytes = std::fs::read(path).with_context(|| format!("{}", path.display()))?;
     decode(&bytes, None).with_context(|| format!("{}", path.display()))
@@ -219,34 +268,50 @@ pub fn pcm16(bytes: &[u8]) -> Vec<f32> {
     bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f32 / 32768.0).collect()
 }
 
-fn wav(bytes: &[u8], seconds: u64) -> Result<Vec<f32>> {
+fn wav(bytes: &[u8], max: usize) -> Result<Vec<f32>> {
     let mut r = hound::WavReader::new(Cursor::new(bytes))?;
     let spec = r.spec();
     check_rate(spec.sample_rate)?;
-    let ch = spec.channels.max(1) as u64;
     if !(1..=32).contains(&spec.bits_per_sample) {
         bail!("WAV with {} bits per sample", spec.bits_per_sample);
     }
-    // the header's length decides the allocation: it must fit in the body
-    let total = r.len() as u64;
-    if total * spec.bits_per_sample.div_ceil(8) as u64 > bytes.len() as u64 {
+    let frames = u64::from(r.duration());
+    check_limit(frames, spec.sample_rate, max)?;
+    if u64::from(r.len()) * u64::from(spec.bits_per_sample.div_ceil(8)) > bytes.len() as u64 {
         bail!("WAV header claims more samples than the body holds");
     }
-    check_limit(total / ch, spec.sample_rate, seconds)?;
-    let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => r.samples::<f32>().collect::<Result<_, _>>()?,
+    match spec.sample_format {
+        hound::SampleFormat::Float => wav_mono(r.samples::<f32>(), spec, frames),
         hound::SampleFormat::Int => {
             let scale = (1u64 << (spec.bits_per_sample - 1)) as f32;
-            r.samples::<i32>().map(|s| s.map(|v| v as f32 / scale)).collect::<Result<_, _>>()?
+            wav_mono(r.samples::<i32>().map(|s| s.map(|v| v as f32 / scale)), spec, frames)
         }
-    };
-    let ch = ch as usize;
-    let mono: Vec<f32> = raw.chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32).collect();
-    Ok(resample(&mono, spec.sample_rate, RATE))
+    }
 }
 
-fn ogg_opus(reader: impl Read + Seek, seconds: u64) -> Result<Vec<f32>> {
-    let mut stream = crate::opusfile::Stream::from_reader(reader).map_err(|e| anyhow!("Ogg Opus: {e:#}"))?;
+/// Downmix in blocks so high-rate multichannel uploads never need a second
+/// full-length buffer at the input rate.
+fn wav_mono(mut samples: impl Iterator<Item = hound::Result<f32>>, spec: hound::WavSpec, frames: u64) -> Result<Vec<f32>> {
+    let mut out = Resampler::new(spec.sample_rate)?;
+    let mut mono = Vec::with_capacity(4096);
+    for _ in 0..frames {
+        let mut sum = 0.0;
+        for _ in 0..spec.channels {
+            sum += samples.next().context("missing WAV sample")??;
+        }
+        mono.push(sum / f32::from(spec.channels));
+        if mono.len() == mono.capacity() {
+            out.push(&mono);
+            mono.clear();
+        }
+    }
+    out.push(&mono);
+    Ok(out.finish())
+}
+
+fn ogg_opus(reader: impl Read + Seek, max: usize) -> Result<Vec<f32>> {
+    let mut stream = opusfile::Stream::from_reader(reader)
+        .map_err(|e| anyhow!(OtherFormat::default()).context(format!("Ogg Opus: {e:#}")))?;
     let mut out = Vec::new();
     let mut buf = vec![0f32; 5760];
     loop {
@@ -254,7 +319,7 @@ fn ogg_opus(reader: impl Read + Seek, seconds: u64) -> Result<Vec<f32>> {
         if n == 0 {
             return Ok(out);
         }
-        check_limit((out.len() + n) as u64, RATE, seconds)?;
+        check_limit((out.len() + n) as u64, RATE, max)?;
         out.extend_from_slice(&buf[..n]);
     }
 }
@@ -274,42 +339,87 @@ fn packet_rate(stream: &mut Option<u32>, packet: u32) -> Result<u32> {
     }
 }
 
-/// AAC and MP3 through symphonia, with at most `max_out` samples at [`RATE`]. Each packet
+/// AAC, MP3 and FLAC through symphonia, with at most `max` samples at [`RATE`]. Each packet
 /// is resampled as it comes, so what is held is bounded by the output, not
 /// by a rate the stream declares.
-fn compressed_within(bytes: &[u8], ext: &str, max_out: u64) -> Result<Vec<f32>> {
+fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
     use symphonia::core::errors::Error;
-    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::formats::{FormatOptions, FormatReader};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
+    use symphonia::core::probe::{Hint, Probe};
+    use symphonia::default::formats::{AdtsReader, FlacReader, IsoMp4Reader, MpaReader};
 
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension(ext);
-    let mut format = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| anyhow!("{ext}: {e}"))?
-        .format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow!("{ext}: no audio track"))?;
+    let open = || MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let unrecognized = |e: Error| anyhow!(OtherFormat::default()).context(format!("{ext}: {e}"));
+    let index = (ext == "m4a").then(|| mp4::check_index(bytes)).transpose()?;
+    let mut format: Box<dyn FormatReader> = if let Some(index) = &index {
+        // Opening a seekable reader reads the headers, not the packets.
+        // Do not call next_packet until both the rate and packet limits pass.
+        let reader = IsoMp4Reader::try_new(open(), &FormatOptions::default()).map_err(|e| {
+            if index.needs_fallback {
+                anyhow!(Unsupported(format!("cannot verify MP4 audio rate: {e}")))
+            } else {
+                unrecognized(e)
+            }
+        })?;
+        Box::new(reader)
+    } else {
+        // Never let probing select the MP4 reader after skipping a prefix:
+        // only the checked container above may reach it.
+        let mut probe = Probe::default();
+        probe.register_all::<AdtsReader>();
+        probe.register_all::<FlacReader>();
+        probe.register_all::<MpaReader>();
+        probe.register_all::<symphonia_metadata::id3v2::Id3v2Reader>();
+        let mut hint = Hint::new();
+        hint.with_extension(ext);
+        probe.format(&hint, open(), &FormatOptions::default(), &MetadataOptions::default())
+            .map_err(unrecognized)?.format
+    };
+    let (track, mp4_track_id) = if let Some(index) = &index {
+        let (track, id) = index.audio_track(format.tracks())
+            .ok_or_else(|| Unsupported("MP4: no audio track".into()))?;
+        (track, Some(id))
+    } else {
+        let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or_else(|| anyhow!(OtherFormat::default()).context(format!("{ext}: no audio track")))?;
+        (track, None)
+    };
     let id = track.id;
     let mut rate = track.codec_params.sample_rate;
     if let Some(r) = rate {
         check_rate(r)?;
     }
+    let fallback = OtherFormat { mp4_track_id };
+    if index.is_some_and(|i| i.needs_fallback) {
+        // Unsupported codecs may have no rate until the fallback opens them.
+        if rate.is_none() && symphonia::default::get_codecs().get_codec(track.codec_params.codec).is_some() {
+            return Err(Unsupported("cannot verify MP4 audio rate".into()).into());
+        }
+        return Err(anyhow!(fallback).context("MP4 layout requires a fallback decoder"));
+    }
+    // With gapless mode off, Xing reports the untrimmed frame count. Only
+    // use it with a LAME delay, never with a bitrate-based duration estimate.
+    let params = &track.codec_params;
+    let (mut skip, mut remaining) = if ext == "m4a" {
+        rate.and_then(|hz| mp4::playback(bytes, id, hz)).unwrap_or((0, u64::MAX))
+    } else if let Some(delay) = params.delay {
+        let delay = u64::from(delay);
+        let padding = u64::from(params.padding.unwrap_or(0));
+        (delay, params.n_frames.and_then(|n| n.checked_sub(delay + padding)).unwrap_or(u64::MAX))
+    } else {
+        (0, u64::MAX)
+    };
     let mut dec = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| Unsupported(format!("{ext}: {e}")))?;
+        .map_err(|e| anyhow!(fallback).context(Unsupported(format!("{ext}: {e}"))))?;
     let mut out: Option<Resampler> = None;
     let mut mono: Vec<f32> = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
-    loop {
+    while remaining > 0 {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -336,88 +446,57 @@ fn compressed_within(bytes: &[u8], ext: &str, max_out: u64) -> Result<Vec<f32>> 
             *b = SampleBuffer::new(decoded.capacity() as u64, spec);
         }
         b.copy_interleaved_ref(decoded);
+        // Decode the priming packets to warm up the codec, but count and
+        // resample only the frames that will actually reach transcription.
+        let frames = b.samples().len() / ch;
+        let start = skip.min(frames as u64) as usize;
+        skip -= start as u64;
+        let take = remaining.min((frames - start) as u64) as usize;
+        remaining -= take as u64;
         mono.clear();
-        mono.extend(b.samples().chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32));
-        let r = out.get_or_insert_with(|| Resampler::new(packet_rate, RATE));
-        if (r.taken + mono.len() as u64) * u64::from(RATE) > max_out * u64::from(packet_rate) {
-            bail!("audio longer than {} minutes", max_out / u64::from(RATE) / 60);
-        }
+        mono.extend(b.samples()[start * ch..(start + take) * ch].chunks_exact(ch).map(|c| c.iter().sum::<f32>() / ch as f32));
+        let r = match &mut out {
+            Some(r) => r,
+            None => out.insert(Resampler::new(packet_rate)?),
+        };
+        check_limit(r.taken + mono.len() as u64, packet_rate, max)?;
         r.push(&mono);
     }
     out.map(Resampler::finish).ok_or_else(|| anyhow!("{ext}: no audio"))
 }
 
-/// [`resample`] over a stream that comes in pieces: the same samples as
-/// resampling the whole at once.
+/// Keep the FFT filter state across packets. Budget against real input
+/// frames, including those still buffered by the filter.
 struct Resampler {
-    step: f64,
+    front: FrontEnd,
     from: u32,
-    to: u32,
-    /// Input samples taken so far.
     taken: u64,
-    /// The last of them; the next output may fall between it and the
-    /// first of the next piece.
-    last: f32,
     out: Vec<f32>,
 }
 
 impl Resampler {
-    fn new(from: u32, to: u32) -> Self {
-        Resampler { step: from as f64 / to as f64, from, to, taken: 0, last: 0.0, out: Vec::new() }
+    fn new(from: u32) -> Result<Self> {
+        Ok(Self { front: FrontEnd::new(from, 1, RATE)?, from, taken: 0, out: Vec::new() })
     }
 
-    fn push(&mut self, piece: &[f32]) {
-        let Some(&end) = piece.last() else { return };
-        let start = self.taken;
-        let at = |j: u64| if j < start { self.last } else { piece[(j - start) as usize] };
-        let mut k = self.out.len();
-        let mut next = Vec::new();
-        loop {
-            let x = k as f64 * self.step;
-            let j = x as u64;
-            // the sample after j must be here; at the very end `finish` fills in
-            if j + 1 >= start + piece.len() as u64 {
-                break;
-            }
-            let f = (x - j as f64) as f32;
-            let (a, b) = (at(j), at(j + 1));
-            next.push(a + (b - a) * f);
-            k += 1;
-        }
-        self.out.extend(next);
-        self.taken += piece.len() as u64;
-        self.last = end;
+    fn push(&mut self, mono: &[f32]) {
+        self.taken += mono.len() as u64;
+        self.front.push(mono, &mut self.out);
     }
 
-    /// The outputs at the end, which fall on the last sample.
     fn finish(mut self) -> Vec<f32> {
-        let n = (self.taken * self.to as u64 / self.from as u64) as usize;
-        if self.out.len() < n {
-            self.out.resize(n, self.last);
+        let want = (self.taken * u64::from(RATE) / u64::from(self.from)) as usize;
+        // Flush the partial block and filter delay. The FFT block size
+        // depends on the rate ratio, not just the requested 10 ms.
+        let mut tail = Vec::new();
+        while self.out.len() < want {
+            self.front.push(&[0.0f32; 2048], &mut tail);
+            let take = tail.len().min(want - self.out.len());
+            self.out.extend_from_slice(&tail[..take]);
+            tail.clear();
         }
-        self.out.truncate(n);
         self.out
     }
-}
-
-/// Linear interpolation; good enough for speech going into Whisper, which
-/// works at 16 kHz and cuts everything above 8 kHz anyway.
-pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || input.is_empty() || from == 0 {
-        return input.to_vec();
-    }
-    let n = (input.len() as u64 * to as u64 / from as u64) as usize;
-    let step = from as f64 / to as f64;
-    (0..n)
-        .map(|i| {
-            let x = i as f64 * step;
-            let j = x as usize;
-            let f = (x - j as f64) as f32;
-            let a = input[j.min(input.len() - 1)];
-            let b = input[(j + 1).min(input.len() - 1)];
-            a + (b - a) * f
-        })
-        .collect()
 }
 
 /// 16-bit PCM WAV at 16 kHz mono (tests and tools).
@@ -445,9 +524,8 @@ mod tests {
     const M4A: &[u8] = include_bytes!("../tests/data/tone-1s.m4a");
     const MP3: &[u8] = include_bytes!("../tests/data/tone-1s.mp3");
 
-    /// About one second at 16 kHz, give or take the codec's padding.
-    fn about_one_second(s: &[f32]) {
-        assert!((15_000..=17_500).contains(&s.len()), "{} samples", s.len());
+    fn one_second(s: &[f32]) {
+        assert_eq!(s.len(), 16_000);
         let peak = s.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(peak > 0.05, "a tone, not silence (peak {peak})");
     }
@@ -468,11 +546,49 @@ mod tests {
 
     #[test]
     fn m4a_and_mp3_from_the_phone() {
-        about_one_second(&decode(M4A, Some("audio/mp4")).unwrap());
-        about_one_second(&decode(M4A, None).unwrap());
-        about_one_second(&decode(MP3, Some("audio/mpeg")).unwrap());
-        about_one_second(&decode(MP3, None).unwrap());
-        about_one_second(&decode_declared(M4A, Some("audio/x-m4a")).unwrap());
+        one_second(&decode(M4A, Some("audio/mp4")).unwrap());
+        one_second(&decode(M4A, None).unwrap());
+        one_second(&decode(MP3, Some("audio/mpeg")).unwrap());
+        one_second(&decode(MP3, None).unwrap());
+        one_second(&decode_declared(M4A, Some("audio/x-m4a")).unwrap());
+    }
+
+    #[test]
+    fn seek_back_from_a_trailing_iphone_index_without_a_pipe() {
+        let bytes = include_bytes!("../tests/data/tone-tail.m4a");
+        let mdat = bytes.windows(4).position(|b| b == b"mdat").unwrap();
+        let moov = bytes.windows(4).position(|b| b == b"moov").unwrap();
+        assert!(mdat < moov);
+        // Put the index beyond a probe buffer without adding a large fixture
+        // or changing any chunk offsets in the preceding media data.
+        let mut padded = bytes[..moov - 4].to_vec();
+        let size = 256 * 1024u32;
+        padded.extend(size.to_be_bytes());
+        padded.extend(b"free");
+        padded.resize(moov - 4 + size as usize, 0);
+        padded.extend(&bytes[moov - 4..]);
+        one_second(&decode(&padded, None).unwrap());
+    }
+
+    #[test]
+    fn flac_and_adts_by_signature_and_media_type() {
+        let flac = include_bytes!("../tests/data/tone-1s.flac");
+        one_second(&decode(flac, None).unwrap());
+        one_second(&decode_declared(flac, Some("audio/flac")).unwrap());
+        // ADTS contains all 48 AAC frames but no gapless metadata.
+        let adts = include_bytes!("../tests/data/tone-1s.aac");
+        assert_eq!(decode(adts, None).unwrap().len(), 16_384);
+        assert_eq!(decode_declared(adts, Some("audio/aac")).unwrap().len(), 16_384);
+    }
+
+    #[test]
+    fn only_audible_frames_count_toward_the_budget() {
+        let short = include_bytes!("../tests/data/tone-5ms.m4a");
+        for (bytes, expected) in [(M4A, 16_000), (MP3, 16_000), (&short[..], 80)] {
+            assert_eq!(decode_with_limit(bytes, None, expected).unwrap().len(), expected);
+            let err = decode_with_limit(bytes, None, expected - 1).unwrap_err();
+            assert!(err.is::<TooLong>());
+        }
     }
 
     #[test]
@@ -514,8 +630,8 @@ mod tests {
 
     #[test]
     fn longer_than_the_limit_is_refused() {
-        assert!(check_limit(MAX_SECONDS * 8_000, 8_000, MAX_SECONDS).is_ok());
-        assert!(check_limit(FILE_SECONDS * 8_000 + 1, 8_000, FILE_SECONDS).is_err());
+        assert!(check_limit(MAX_SECONDS * 8_000, 8_000, MAX_SAMPLES).is_ok());
+        assert!(check_limit(FILE_SAMPLES as u64 / 2 + 1, 8_000, FILE_SAMPLES).is_err());
     }
 
     #[test]
@@ -524,7 +640,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.opus");
         let tone: Vec<f32> = (0..16_000).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
-        crate::opusfile::write(&path, &tone).unwrap();
+        opusfile::write(&path, &tone).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let back = decode(&bytes, Some("audio/ogg")).unwrap();
         assert_eq!(back.len(), tone.len());
@@ -533,9 +649,24 @@ mod tests {
         // a synced track file, whatever its format
         let m4a = dir.join("blob");
         std::fs::write(&m4a, M4A).unwrap();
-        about_one_second(&read_file(&m4a).unwrap());
+        one_second(&read_file(&m4a).unwrap());
         assert_eq!(read_file(&path).unwrap().len(), tone.len());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ogg_keeps_one_serial_and_stops_at_the_first_link() {
+        let a = include_bytes!("../tests/data/two-opus.ogg");
+        let b = include_bytes!("../tests/data/opus-vorbis.ogg");
+        // The selected track carries a tone; the other track is silent.
+        for bytes in [&a[..], &b[..]] {
+            let tone = decode_with_limit(bytes, None, 16_000).unwrap();
+            assert_eq!(tone.len(), 16_000);
+            assert!(tone.iter().any(|s| s.abs() > 0.05));
+            assert!(decode_with_limit(bytes, None, 15_999).unwrap_err().is::<TooLong>());
+        }
+        let chained = [&a[..], &b[..]].concat();
+        assert_eq!(decode(&chained, None).unwrap(), decode(a, None).unwrap());
     }
 
     #[test]
@@ -552,8 +683,8 @@ mod tests {
         // the 1 s fixtures give 16000 samples: a smaller budget stops them
         assert!(compressed_within(M4A, "m4a", 8_000).is_err());
         assert!(compressed_within(MP3, "mp3", 8_000).is_err());
-        about_one_second(&compressed_within(M4A, "m4a", 17_000).unwrap());
-        about_one_second(&compressed_within(MP3, "mp3", 17_000).unwrap());
+        one_second(&compressed_within(M4A, "m4a", 17_000).unwrap());
+        one_second(&compressed_within(MP3, "mp3", 17_000).unwrap());
     }
 
     #[test]
@@ -574,11 +705,13 @@ mod tests {
     fn resampling_in_pieces_gives_what_resampling_the_whole_gives() {
         let x: Vec<f32> = (0..10_000).map(|i| ((i as f32) * 0.013).sin()).collect();
         for (from, piece) in [(44_100, 1024), (48_000, 1152), (8_000, 333), (16_000, 1000), (22_050, 1)] {
-            let mut r = Resampler::new(from, RATE);
+            let mut r = Resampler::new(from).unwrap();
             for p in x.chunks(piece) {
                 r.push(p);
             }
-            let whole = resample(&x, from, RATE);
+            let mut whole = Resampler::new(from).unwrap();
+            whole.push(&x);
+            let whole = whole.finish();
             let pieces = r.finish();
             assert_eq!(pieces.len(), whole.len(), "{from}");
             assert!(pieces.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 1e-5), "{from}");
@@ -587,8 +720,22 @@ mod tests {
 
     #[test]
     fn resampling_keeps_the_length_in_time() {
-        let x = vec![0.5f32; 48_000];
-        assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
-        assert_eq!(resample(&x[..8000], 8_000, 16_000).len(), 16_000);
+        for rate in [8_000, 16_000, 44_100, 48_000, 48_001, 192_000] {
+            let mut r = Resampler::new(rate).unwrap();
+            r.push(&vec![0.5; rate as usize]);
+            assert_eq!(r.finish().len(), RATE as usize, "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn downsampling_filters_out_the_twelve_khz_alias() {
+        // A 12 kHz tone sampled at 48 kHz is a repeating four-sample wave.
+        let pcm: Vec<u8> = [0i16, 4096, 0, -4096].into_iter().cycle().take(48_000)
+            .flat_map(i16::to_le_bytes).collect();
+        let out = decode(&pcm, Some("audio/L16;rate=48000")).unwrap();
+        assert_eq!(out.len(), 16_000);
+        // Ignore the filter transients at the two ends of the recording.
+        let peak = out[320..15_680].iter().fold(0.0f32, |p, x| p.max(x.abs()));
+        assert!(peak < 1e-4, "4 kHz alias: {peak}");
     }
 }

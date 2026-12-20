@@ -204,9 +204,11 @@ pub fn read(path: &Path) -> Result<Vec<f32>> {
 
 /// A file written by `write`, decoded packet by packet as the samples are
 /// asked for: playback of a long recording holds a few milliseconds of it,
-/// not the whole hour.
+/// not the whole hour. Read one logical stream only: its EOS ends playback,
+/// even if another link follows in a chained Ogg file.
 pub struct Stream<R: Read + Seek = BufReader<File>> {
     packets: PacketReader<R>,
+    serial: u32,
     dec: Decoder,
     /// the last decoded packet and how much of it is handed out
     buf: Vec<f32>,
@@ -232,19 +234,32 @@ impl<R: Read + Seek> Stream<R> {
     /// Accept an already open file or an in-memory upload without staging it on disk.
     pub fn from_reader(reader: R) -> Result<Self> {
         let mut packets = PacketReader::new(reader);
-        let head = packets.read_packet()?.context("missing OpusHead")?;
-        if !head.data.starts_with(b"OpusHead") || head.data.len() < 19 {
-            bail!("not an Opus stream");
-        }
-        // Imported voice messages can be stereo. For mapping family 0 a
-        // single Opus decoder handles both and mixes down to mono for us.
-        if !matches!(head.data[9], 1 | 2) || head.data[18] != 0 {
-            bail!("expected mono or stereo Opus (mapping family 0)");
-        }
+        // A multiplexed file starts with one BOS packet per logical stream.
+        // Select the first supported Opus track, not just the first packet.
+        let head = loop {
+            let p = packets.read_packet()?.context("missing OpusHead")?;
+            if !p.first_in_stream() {
+                bail!("no mono or stereo Opus track (mapping family 0)");
+            }
+            if p.data.starts_with(b"OpusHead") && p.data.len() >= 19
+                && matches!(p.data[9], 1 | 2) && p.data[18] == 0
+            {
+                break p;
+            }
+        };
+        let serial = head.stream_serial();
         let skip = u16::from_le_bytes([head.data[10], head.data[11]]) as usize / 3;
-        packets.read_packet()?.context("missing OpusTags")?;
+        loop {
+            let tags = packets.read_packet()?.context("missing OpusTags")?;
+            if tags.stream_serial() == serial {
+                if !tags.data.starts_with(b"OpusTags") {
+                    bail!("missing OpusTags");
+                }
+                break;
+            }
+        }
         let dec = Decoder::new(RATE, Channels::Mono)?;
-        Ok(Self { packets, dec, buf: vec![0f32; 5760], have: 0..0, skip, decoded: 0, end: false, tolerant: false })
+        Ok(Self { packets, serial, dec, buf: vec![0f32; 5760], have: 0..0, skip, decoded: 0, end: false, tolerant: false })
     }
 
     /// Writes the next samples (16 kHz mono) into `out` and returns how many;
@@ -279,6 +294,9 @@ impl<R: Read + Seek> Stream<R> {
                 }
                 Err(e) => return Err(e.into()),
             };
+            if p.stream_serial() != self.serial {
+                continue;
+            }
             let got = match self.dec.decode_float(&p.data, &mut self.buf, false) {
                 Ok(n) => n,
                 Err(_) if self.tolerant => {

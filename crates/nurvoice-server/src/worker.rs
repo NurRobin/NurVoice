@@ -36,7 +36,7 @@ pub struct WorkerConfig {
     /// Shown in `/health` and in results.
     pub model_name: String,
     pub unload_after: Duration,
-    /// For formats other than WAV and Ogg/Opus.
+    /// Optional fallback for containers or codecs the shared decoder does not recognize.
     pub ffmpeg: Option<PathBuf>,
     pub beam_size: u32,
     /// 0: the engine picks.

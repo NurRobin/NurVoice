@@ -32,7 +32,7 @@ use nurvoiced::config::NodeSettings;
 use nurvoiced::node::{Daemon, DaemonEngine, HostOptions, NodeHost, NodeWork, PAIRING_VALID_DEFAULT};
 use nurvoiced::sync::RemoteChange;
 
-const M4A: &[u8] = include_bytes!("data/tone-1s.m4a");
+const M4A: &[u8] = include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a");
 const HEARD: &str = "Brot über die Brücke";
 
 #[derive(Default)]
