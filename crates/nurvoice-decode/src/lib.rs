@@ -395,10 +395,11 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
     }
     let fallback = OtherFormat { mp4_track_id };
     if index.is_some_and(|i| i.needs_fallback) {
-        if rate.is_none() {
+        // Unsupported codecs may have no rate until the fallback opens them.
+        if rate.is_none() && symphonia::default::get_codecs().get_codec(track.codec_params.codec).is_some() {
             return Err(Unsupported("cannot verify MP4 audio rate".into()).into());
         }
-        return Err(anyhow!(fallback).context("MP4 packet exceeds built-in decoder limit"));
+        return Err(anyhow!(fallback).context("MP4 layout requires a fallback decoder"));
     }
     // With gapless mode off, Xing reports the untrimmed frame count. Only
     // use it with a LAME delay, never with a bitrate-based duration estimate.

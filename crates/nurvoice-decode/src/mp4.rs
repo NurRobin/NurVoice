@@ -139,8 +139,9 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<Index> {
             return Err(super::Unsupported("invalid MP4 sample table".into()).into());
         }
     }
-    // Packet limits apply to all tracks, but the selected audio rate
-    // must be checked before a large packet can trigger the fallback.
+    if limits.trex_count != 0 && limits.trex_count != limits.index.tracks.len() {
+        limits.index.needs_fallback = true;
+    }
     Ok(limits.index)
 }
 
@@ -150,6 +151,7 @@ fn word(bytes: &[u8], at: usize) -> Option<usize> {
 
 #[derive(Clone, Copy, Default)]
 struct Track {
+    position: Option<usize>,
     video: bool,
     default_size: Option<usize>,
 }
@@ -158,6 +160,7 @@ struct Track {
 struct PacketLimits {
     tracks: std::collections::HashMap<usize, Track>,
     bytes_left: usize,
+    trex_count: usize,
     index: Index,
     has_samples: bool,
 }
@@ -183,6 +186,7 @@ impl PacketLimits {
 
     fn register(&mut self, body: &[u8]) -> Option<Track> {
         let track = Track {
+            position: Some(self.index.tracks.len()),
             video: is_video(body),
             default_size: None,
         };
@@ -320,6 +324,10 @@ fn check_tables(
                 let id = word(body, 4)?;
                 let size = PacketLimits::default_size(word(body, 16)?, data.len())?;
                 let track = limits.tracks.entry(id).or_default();
+                // Symphonia 0.5 indexes metadata by trak order but reads
+                // fragments by trex order. Never mix the two tracks.
+                limits.index.needs_fallback |= track.position != Some(limits.trex_count);
+                limits.trex_count += 1;
                 if track.default_size.replace(size).is_some() {
                     return None;
                 }
@@ -746,11 +754,22 @@ mod tests {
     fn two_movie_headers_cannot_disagree_on_the_default_audio() {
         let mut bytes = include_bytes!("../tests/data/default-second.mp4").to_vec();
         let mut movie = child(&bytes, b"moov", 0).unwrap().to_vec();
-        let tkhd = movie.windows(4).rposition(|w| w == b"tkhd").unwrap();
-        movie[tkhd + 7] = 2;
+        // Keep all IDs distinct so duplicate-track checks cannot mask this error.
+        let headers: Vec<_> = movie
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b"tkhd").then_some(i))
+            .collect();
+        assert_eq!(headers.len(), 3);
+        for (i, header) in headers.into_iter().enumerate() {
+            movie[header + 16..header + 20].copy_from_slice(&(10 + i as u32).to_be_bytes());
+        }
         bytes.extend(mp4_box(b"moov", &movie));
         let err = crate::decode(&bytes, None).unwrap_err();
-        assert!(err.is::<crate::Unsupported>() && !err.is::<crate::OtherFormat>());
+        assert_eq!(
+            err.downcast_ref::<crate::Unsupported>().unwrap().0,
+            "multiple MP4 movie boxes"
+        );
     }
 
     #[test]

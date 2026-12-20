@@ -358,19 +358,59 @@ mod tests {
         bytes
     }
 
+    fn assert_tone(samples: &[f32]) {
+        // Measure the magnitude at 440 Hz, independent of phase.
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (i, &s) in samples.iter().enumerate() {
+            let phase = std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE);
+            re += f64::from(s) * phase.cos();
+            im += f64::from(s) * phase.sin();
+        }
+        assert!(re.hypot(im) * 2.0 / samples.len() as f64 > 0.08);
+    }
+
+    #[test]
+    fn reordered_fragments_use_the_checked_audio_track_or_fail() {
+        let ordered = include_bytes!("../../nurvoice-decode/tests/data/ordered.mp4");
+        let reordered = include_bytes!("../../nurvoice-decode/tests/data/reordered.mp4");
+        assert_tone(&to_16k_mono(ordered, None).unwrap());
+        assert!(
+            matches!(to_16k_mono(reordered, None), Err(e) if e.code == ErrorCode::UnsupportedMedia)
+        );
+        let err = nurvoice_decode::decode(reordered, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<nurvoice_decode::OtherFormat>()
+                .unwrap()
+                .mp4_track_id,
+            Some(2)
+        );
+        if let Some(ff) = ffmpeg() {
+            assert_tone(&to_16k_mono(reordered, Some(&ff)).unwrap());
+        }
+    }
+
+    #[test]
+    fn unsupported_ac3_uses_the_same_fallback_for_both_keyframe_sizes() {
+        let seed = include_bytes!("../../nurvoice-decode/tests/data/default-ac3.mp4");
+        let ff = ffmpeg();
+        for size in [3_200_000, 9 << 20] {
+            let bytes = large_keyframe(seed, size);
+            let err = nurvoice_decode::decode(&bytes, None).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<nurvoice_decode::OtherFormat>()
+                    .and_then(|f| f.mp4_track_id),
+                Some(2),
+                "{err}"
+            );
+            if let Some(ff) = &ff {
+                assert_tone(&to_16k_mono(&bytes, Some(ff)).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn default_audio_is_the_tone_not_the_first_silent_track() {
-        fn assert_tone(samples: &[f32]) {
-            // Measure the magnitude at 440 Hz, independent of phase.
-            let mut re = 0.0;
-            let mut im = 0.0;
-            for (i, &s) in samples.iter().enumerate() {
-                let phase = std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE);
-                re += f64::from(s) * phase.cos();
-                im += f64::from(s) * phase.sin();
-            }
-            assert!(re.hypot(im) * 2.0 / samples.len() as f64 > 0.08);
-        }
         let samples = to_16k_mono_within(TWO_TRACKS, None, 16_000).unwrap();
         assert_eq!(samples.len(), 16_000);
         assert_tone(&samples);
