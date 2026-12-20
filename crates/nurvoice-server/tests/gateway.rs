@@ -220,6 +220,10 @@ async fn a_client_ticket_needs_a_usable_client_route() {
         vec![],
         vec!["https://192.0.2.1:7473".into()],
         vec!["bad".into()],
+        vec!["http://127.0.0.1:0".into()],
+        vec!["http://127.0.0.1:99999".into()],
+        vec!["http://127.0.0.1:hello".into()],
+        vec!["http://[::1]:0".into()],
     ] {
         cfg.listen.public_urls = urls;
         let error = post(
