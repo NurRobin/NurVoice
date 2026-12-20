@@ -3,6 +3,7 @@
 //! raw 16-bit PCM (`audio/L16`, the phone's live microphone stream), AAC in
 //! MP4/M4A (what the iPhone records, voice memos), raw AAC (ADTS), MP3 and FLAC.
 //! AAC, MP3 and FLAC are decoded in Rust (symphonia), no ffmpeg.
+//! Ogg selects the first supported Opus track in the first link only.
 //!
 //! Every input is bounded before memory is taken for it: sample rates
 //! between [`MIN_RATE`] and [`MAX_RATE`], at most [`MAX_SECONDS`] of audio.
@@ -626,6 +627,21 @@ mod tests {
         about_one_second(&read_file(&m4a).unwrap());
         assert_eq!(read_file(&path).unwrap().len(), tone.len());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ogg_keeps_one_serial_and_stops_at_the_first_link() {
+        let a = include_bytes!("../tests/data/two-opus.ogg");
+        let b = include_bytes!("../tests/data/opus-vorbis.ogg");
+        // The selected track carries a tone; the other track is silent.
+        for bytes in [&a[..], &b[..]] {
+            let tone = decode_with_limit(bytes, None, 16_000).unwrap();
+            assert_eq!(tone.len(), 16_000);
+            assert!(tone.iter().any(|s| s.abs() > 0.05));
+            assert!(decode_with_limit(bytes, None, 15_999).unwrap_err().is::<TooLong>());
+        }
+        let chained = [&a[..], &b[..]].concat();
+        assert_eq!(decode(&chained, None).unwrap(), decode(a, None).unwrap());
     }
 
     #[test]

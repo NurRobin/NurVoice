@@ -34,7 +34,7 @@ use crate::worker::sample_budget;
 #[derive(Clone, Debug)]
 pub struct ProcessorConfig {
     pub settings: Settings,
-    /// For formats other than WAV and Ogg/Opus.
+    /// Optional fallback for formats the built-in decoder cannot read.
     pub ffmpeg: Option<PathBuf>,
     /// Language when the request names none; `None`: the processor detects.
     pub language: Option<String>,

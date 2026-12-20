@@ -473,7 +473,7 @@ pub struct WorkerSection {
     pub gpu_min_free_vram_mb: u64,
     #[serde(default = "default_unload")]
     pub unload_after_secs: u64,
-    /// For uploads that are neither WAV nor Ogg/Opus; `""` turns it off.
+    /// Optional fallback for WebM and other formats the built-in decoder cannot read; `""` turns it off.
     #[serde(default = "default_ffmpeg")]
     pub ffmpeg: String,
     #[serde(default = "one")]
@@ -534,7 +534,7 @@ pub struct ProcessorSection {
     pub name: Option<String>,
     /// Language when the request names none; unset: the processor detects.
     pub language: Option<String>,
-    /// For uploads that are neither WAV nor Ogg/Opus; `""` turns it off.
+    /// Optional fallback for WebM and other formats the built-in decoder cannot read; `""` turns it off.
     #[serde(default = "default_ffmpeg")]
     pub ffmpeg: String,
     /// Calls to the processor at once.
