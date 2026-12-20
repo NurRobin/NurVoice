@@ -160,6 +160,15 @@ play "$DESK"
 sleep 6
 kill -9 "$D"; wait "$D" 2>/dev/null || true
 stop_play "$DESK"
+# A second restricted start must leave every earlier spool byte alone.
+spool_files=("$WORK"/data/spool/*/{meta.json,0.opus,1.opus})
+sha256sum "${spool_files[@]}" >"$WORK/spool.sha256"
+start
+sleep 1
+kill "$D"; wait "$D" 2>/dev/null || true
+sha256sum --check --quiet "$WORK/spool.sha256" || fail "restricted startup touched a pending recording"
+[ "$(sqlite3 "$WORK/data/nurvoice.db" 'SELECT max(id) FROM recordings')" = "$prev" ] || fail "restricted startup filed the spool"
+pass "restricted restart leaves pending recordings untouched"
 mv "$WORK/valid.toml" "$WORK/config.toml"
 start
 wait_newest meeting "$prev" || fail "restricted meeting not recovered"

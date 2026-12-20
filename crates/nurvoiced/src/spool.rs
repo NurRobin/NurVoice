@@ -53,8 +53,6 @@ pub struct Spooled {
     pub stopped_ms: u64,
     pub recovered: bool,
     pub share_allowed: bool,
-    /// Keeps repaired tracks alive until filing succeeds or fails.
-    pub(crate) _repairs: Option<tempfile::TempDir>,
     pub kind: Kind,
     pub dir: PathBuf,
     pub tracks: Vec<(Source, PathBuf)>,
@@ -262,7 +260,7 @@ impl Running {
         }
         Ok(Spooled {
             started_ms: self.started_ms, stopped_ms, recovered: false, share_allowed: self.share_allowed,
-            _repairs: None, kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting,
+            kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting,
         })
     }
 }
@@ -380,42 +378,53 @@ pub fn leftover_dirs(root: &Path) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Never modify a source track, even on a normal start. Only remove the
-/// original folder once every track has been recovered and archived.
-pub fn recover(dir: &Path, cleanup: bool) -> Option<Spooled> {
-    match recover_tracks(dir) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            log::warn!("spool {}: {e:#}", dir.display());
-            if cleanup {
-                // Only an empty directory can be discarded safely.
-                let _ = std::fs::remove_dir(dir);
+/// Makes a folder from [`leftover_dirs`] whole: the track files are closed
+/// where the recording stopped. None when there is nothing to keep (no
+/// meta, no audio); the folder is then removed.
+pub fn recover(dir: &Path) -> Option<Spooled> {
+    let meta: Option<Meta> = std::fs::read(dir.join(META)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let Some(meta) = meta else {
+        log::warn!("spool {}: no meta.json, removed", dir.display());
+        let _ = std::fs::remove_dir_all(dir);
+        return None;
+    };
+    // Preflight every track before rewriting the first. A missing track
+    // still permits partial recovery; a false end must not truncate audio.
+    for i in 0..meta.sources.len() {
+        let path = track_path(dir, i);
+        match opusfile::has_hidden_page(&path) {
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(true) => {
+                log::warn!("spool {}: valid Ogg page after apparent EOF, keeping original", path.display());
+                return None;
             }
-            None
+            Err(e) => {
+                log::warn!("spool {}: {e}, keeping original", path.display());
+                return None;
+            }
         }
     }
-}
-
-fn recover_tracks(dir: &Path) -> Result<Spooled> {
-    let meta: Meta = serde_json::from_slice(&std::fs::read(dir.join(META))?)?;
-    let repairs = tempfile::tempdir_in(dir)?;
     let mut tracks = Vec::new();
     let mut samples = 0;
-    for (i, source) in meta.sources.into_iter().enumerate() {
-        let output = track_path(repairs.path(), i);
-        let n = opusfile::repair_to(&track_path(dir, i), &output).with_context(|| format!("track {i}"))?;
-        anyhow::ensure!(n > 0, "empty track {i}");
-        samples = samples.max(n);
-        tracks.push((source, output));
+    for (i, source) in meta.sources.iter().enumerate() {
+        let path = track_path(dir, i);
+        match opusfile::repair(&path) {
+            Ok(n) => {
+                samples = samples.max(n);
+                tracks.push((source.clone(), path));
+            }
+            Err(e) => log::warn!("spool {}: {e:#}", path.display()),
+        }
     }
-    anyhow::ensure!(!tracks.is_empty(), "no tracks");
+    if tracks.is_empty() || samples == 0 {
+        log::warn!("spool {}: no audio, removed", dir.display());
+        let _ = std::fs::remove_dir_all(dir);
+        return None;
+    }
     let duration = samples as u64 * 1000 / RATE as u64;
     let started_ms = meta.started_ms.unwrap_or_else(|| nurvoice_sync::now_ms().saturating_sub(duration));
-    Ok(Spooled {
-        started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true,
-        share_allowed: meta.share_allowed, _repairs: Some(repairs), kind: meta.kind,
-        dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting,
-    })
+    Some(Spooled { started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true, share_allowed: meta.share_allowed, kind: meta.kind, dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting })
 }
 
 #[cfg(test)]
@@ -504,37 +513,41 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_recovery_never_rewrites_the_only_audio() {
+    fn bogus_page_length_with_valid_following_pages_preserves_the_whole_spool() {
         let d = tempfile::tempdir().unwrap();
-        let path = track_path(d.path(), 0);
-        let tone: Vec<_> = (0..5 * RATE).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
-        opusfile::write(&path, &tone).unwrap();
-        let original = std::fs::read(&path).unwrap();
+        let first = track_path(d.path(), 0);
+        let second = track_path(d.path(), 1);
+        let tone: Vec<_> = (0..7 * RATE).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
+        opusfile::write(&first, &tone).unwrap();
+        let original = std::fs::read(&first).unwrap();
         let mut damaged = original.clone();
         let middle = damaged.windows(4).enumerate().filter(|(_, b)| *b == b"OggS").nth(3).unwrap().0;
-        damaged[middle + 100] ^= 1;
-        for bytes in [&original, &damaged] {
-            std::fs::write(&path, bytes).unwrap();
-            std::fs::write(d.path().join(META), r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}]}"#).unwrap();
-            for cleanup in [false, false, true] {
-                assert!(recover(d.path(), cleanup).is_none());
-                assert!(std::fs::read(&path).unwrap() == *bytes, "recovery modified the source");
-            }
+        // The second audio page now claims more bytes than remain in the file.
+        damaged[middle + 26..middle + 27 + 255].fill(255);
+        std::fs::write(&second, &damaged).unwrap();
+        let meta = r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}]}"#;
+        std::fs::write(d.path().join(META), meta).unwrap();
+        assert!(recover(d.path()).is_none(), "do not file just the first second");
+        assert!(std::fs::read(&first).unwrap() == original);
+        assert!(std::fs::read(&second).unwrap() == damaged);
+        assert_eq!(std::fs::read_to_string(d.path().join(META)).unwrap(), meta);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
+        // A later marker with an invalid CRC is not a recoverable page.
+        for i in middle + 282..damaged.len() - 27 {
+            if &damaged[i..i + 4] == b"OggS" { damaged[i + 22] ^= 1; }
         }
-        std::fs::write(track_path(d.path(), 1), &original).unwrap();
-        assert!(recover(d.path(), true).is_none(), "a broken middle page is not EOF");
-        assert!(std::fs::read(&path).unwrap() == damaged);
-        let mut skipped = original.clone();
-        skipped[middle] = 0;
-        std::fs::write(&path, &skipped).unwrap();
-        assert!(recover(d.path(), false).is_none(), "a skipped page is not a complete recovery");
-        assert!(std::fs::read(&path).unwrap() == skipped);
-        std::fs::write(&path, &original).unwrap();
-        let ready = recover(d.path(), true).unwrap();
-        assert!(!ready.share_allowed, "legacy metadata never grants permission to share");
-        drop(ready); // simulate failure to file the recovered recording
-        assert!(std::fs::read(&path).unwrap() == original);
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3, "no scratch files left");
+        std::fs::write(&second, &damaged).unwrap();
+        assert!(!opusfile::has_hidden_page(&second).unwrap());
+    }
+
+    #[test]
+    fn a_missing_track_still_allows_partial_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        opusfile::write(&track_path(d.path(), 0), &vec![0.1; RATE as usize]).unwrap();
+        std::fs::write(d.path().join(META), r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}]}"#).unwrap();
+        let saved = recover(d.path()).unwrap();
+        assert_eq!(saved.tracks.len(), 1);
+        assert!(!saved.share_allowed, "legacy metadata never grants permission to share");
     }
 
     #[test]
@@ -552,17 +565,14 @@ mod tests {
         s.close();
         let dirs = leftover_dirs(&root);
         assert_eq!(dirs.len(), 1);
-        let r = recover(&dirs[0], false).unwrap();
+        let r = recover(&dirs[0]).unwrap();
         assert_eq!(r.kind, Kind::Memo);
         assert!(!r.share_allowed);
-        assert_ne!(r.tracks[0].1, track_path(&dirs[0], 0));
         assert!((4 * RATE as usize..=5 * RATE as usize).contains(&r.samples), "{}", r.samples);
         assert_eq!(opusfile::read(&r.tracks[0].1).unwrap().len(), r.samples);
         // a folder without meta.json is not a recording
         std::fs::create_dir_all(root.join(DIR).join("7")).unwrap();
-        assert!(recover(&root.join(DIR).join("7"), false).is_none());
-        assert!(root.join(DIR).join("7").exists());
-        assert!(recover(&root.join(DIR).join("7"), true).is_none());
+        assert!(recover(&root.join(DIR).join("7")).is_none());
         assert!(!root.join(DIR).join("7").exists());
         let _ = std::fs::remove_dir_all(root);
     }

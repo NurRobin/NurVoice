@@ -218,7 +218,7 @@ enum Save {
     Spooled(Spooled),
     Station(i64, Station),
     /// Spool folders an earlier run left behind (it ended while recording).
-    Recover { dirs: Vec<PathBuf>, cleanup: bool },
+    Recover(Vec<PathBuf>),
     /// The remembered names changed.
     Names(NameMemory),
     /// The retention rule: schnipsel audio older than this many days goes.
@@ -315,9 +315,9 @@ impl Store {
                         }
                     }
                     Save::Spooled(s) => file_spooled(&archive, &events, s),
-                    Save::Recover { dirs, cleanup } => {
+                    Save::Recover(dirs) => {
                         for d in dirs {
-                            if let Some(s) = spool::recover(&d, cleanup) {
+                            if let Some(s) = spool::recover(&d) {
                                 log::info!("{:?} of {:.1} s recovered from {} (the daemon ended while it ran)", s.kind, s.secs(), d.display());
                                 file_spooled(&archive, &events, s);
                             }
@@ -1383,7 +1383,7 @@ impl Service {
         let events_for_notes = events.clone();
         let events_for_paste = events.clone();
         // before anything records: what an earlier run left in the spool
-        let leftovers = spool::leftover_dirs(&root);
+        let leftovers = if access.maintenance { spool::leftover_dirs(&root) } else { Vec::new() };
         let store = Store::spawn(open()?, jobs_tx.clone(), events.clone())?;
         let spool = {
             let tx = store.sender();
@@ -1394,7 +1394,7 @@ impl Service {
             })?
         };
         if !leftovers.is_empty() {
-            store.save(Save::Recover { dirs: leftovers, cleanup: access.maintenance });
+            store.save(Save::Recover(leftovers));
         }
         let worker = Worker {
             active: None,
@@ -2861,7 +2861,7 @@ mod tests {
                 (mic.clone(), p)
             })
             .collect();
-        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, share_allowed: true, _repairs: None, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
+        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, share_allowed: true, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
         store.save(Save::Spooled(s));
         store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
         let mut names = NameMemory::default();

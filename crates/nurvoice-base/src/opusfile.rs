@@ -33,7 +33,7 @@ pub fn write(path: &Path, samples: &[f32]) -> Result<()> {
 
 /// An Ogg/Opus file written while the recording runs. Each second of audio
 /// handed over ends an Ogg page and reaches the file at once, so a crash
-/// loses only what was not pushed yet ([`repair_to`] closes such a file). [`Writer::finish`]
+/// loses only what was not pushed yet ([`repair`] closes such a file). [`Writer::finish`]
 /// writes the end of the stream; the result is the same file `write` makes.
 pub struct Writer {
     enc: Encoder,
@@ -155,7 +155,7 @@ impl Writer {
 /// instead of failing.
 pub fn read_salvage(path: &Path) -> Result<Vec<f32>> {
     let mut stream = Stream::open(path)?;
-    stream.mode = ReadMode::Salvage;
+    stream.tolerant = true;
     let mut out = Vec::new();
     let mut buf = vec![0f32; 5760];
     loop {
@@ -167,13 +167,52 @@ pub fn read_salvage(path: &Path) -> Result<Vec<f32>> {
     }
 }
 
-/// Close a crashed recording into a new working file. Only a torn final
-/// page is recoverable: a checksum or decoder error could hide later audio.
-/// The caller commits all tracks together and owns cleanup on failure.
-pub fn repair_to(path: &Path, output: &Path) -> Result<usize> {
+/// Check before repairing any track. A corrupt lacing table can make a
+/// reader hit UnexpectedEof while valid pages still follow. Only that last
+/// suspect page needs scanning (an Ogg page is at most 65,307 bytes).
+pub fn has_hidden_page(path: &Path) -> std::io::Result<bool> {
+    use std::io::SeekFrom;
+    let mut f = BufReader::new(File::open(path)?);
+    let end = f.get_ref().metadata()?.len();
+    let mut header = [0; 27];
+    let mut lacing = [0; 255];
+    while f.stream_position()? + 27 <= end {
+        f.read_exact(&mut header)?;
+        let count = header[26] as usize;
+        let start = f.stream_position()?;
+        if start + count as u64 <= end {
+            f.read_exact(&mut lacing[..count])?;
+            let size: u64 = lacing[..count].iter().map(|&n| u64::from(n)).sum();
+            if start + count as u64 + size <= end {
+                f.seek_relative(size as i64)?;
+                continue;
+            }
+        }
+        f.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail)?;
+        return Ok(tail.windows(27).enumerate().any(|(i, h)| {
+            if !h.starts_with(b"OggS") { return false; }
+            let Ok((mut page, n)) = ogg::reading::PageParser::new(h.try_into().unwrap()) else { return false };
+            let body = &tail[i + 27..];
+            let Some(segments) = body.get(..n) else { return false };
+            let size = page.parse_segments(segments.to_vec());
+            // PageParser verifies the CRC: a capture pattern in audio alone
+            // is not a reason to refuse a genuine torn tail.
+            body.get(n..n + size).is_some_and(|data| page.parse_packet_data(data.to_vec()).is_ok())
+        }));
+    }
+    Ok(false)
+}
+
+/// Makes a file a [`Writer`] left behind (a crash, a power cut) whole again:
+/// decodes what is readable, up to a torn last page, and writes it as a
+/// finished file in its place. Returns the number of samples.
+pub fn repair(path: &Path) -> Result<usize> {
     let mut stream = Stream::open(path)?;
-    stream.mode = ReadMode::Repair;
-    let mut w = Writer::new(File::create_new(output)?)?;
+    stream.tolerant = true;
+    let tmp = path.with_extension("opus.repair");
+    let mut w = Writer::create(&tmp)?;
     let mut buf = vec![0f32; 16_000];
     loop {
         let n = stream.fill(&mut buf)?;
@@ -182,7 +221,9 @@ pub fn repair_to(path: &Path, output: &Path) -> Result<usize> {
         }
         w.push(&buf[..n])?;
     }
-    w.finish()
+    let n = w.finish()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(n)
 }
 
 /// Decode an Ogg/Opus file written by `write` back to 16 kHz mono samples.
@@ -216,16 +257,8 @@ pub struct Stream<R: Read + Seek = BufReader<File>> {
     decoded: usize,
     /// the stream ended (the last packet decoded)
     end: bool,
-    mode: ReadMode,
-}
-
-#[derive(PartialEq)]
-enum ReadMode {
-    Strict,
-    /// Only the last incomplete page may be missing after a crash.
-    Repair,
-    /// Best-effort playback may also stop at other errors.
-    Salvage,
+    /// a page that cannot be read ends the stream instead of failing ([`repair`])
+    tolerant: bool,
 }
 
 impl Stream {
@@ -264,7 +297,7 @@ impl<R: Read + Seek> Stream<R> {
             }
         }
         let dec = Decoder::new(RATE, Channels::Mono)?;
-        Ok(Self { packets, serial, dec, buf: vec![0f32; 5760], have: 0..0, skip, decoded: 0, end: false, mode: ReadMode::Strict })
+        Ok(Self { packets, serial, dec, buf: vec![0f32; 5760], have: 0..0, skip, decoded: 0, end: false, tolerant: false })
     }
 
     /// Writes the next samples (16 kHz mono) into `out` and returns how many;
@@ -292,11 +325,8 @@ impl<R: Read + Seek> Stream<R> {
                     self.end = true;
                     break;
                 }
-                Err(ogg::reading::OggReadError::ReadError(e)) if self.mode == ReadMode::Repair && e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.end = true;
-                    break;
-                }
-                Err(_) if self.mode == ReadMode::Salvage => {
+                // a torn last page: what came before stays
+                Err(_) if self.tolerant => {
                     self.end = true;
                     break;
                 }
@@ -307,7 +337,7 @@ impl<R: Read + Seek> Stream<R> {
             }
             let got = match self.dec.decode_float(&p.data, &mut self.buf, false) {
                 Ok(n) => n,
-                Err(_) if self.mode == ReadMode::Salvage => {
+                Err(_) if self.tolerant => {
                     self.end = true;
                     break;
                 }
@@ -315,11 +345,6 @@ impl<R: Read + Seek> Stream<R> {
             };
             let first = self.decoded;
             self.decoded += got;
-            // PacketReader can resynchronize after a missing capture pattern.
-            // For our own spool streams a gap means lost audio, not success.
-            if self.mode == ReadMode::Repair && p.last_in_page() && p.absgp_page() > self.decoded as u64 * 3 {
-                bail!("missing audio before Ogg granule {}", p.absgp_page());
-            }
             // the last page's granule position marks the end; the rest is padding
             let mut stop = self.decoded;
             if p.last_in_stream() {
@@ -405,11 +430,10 @@ mod tests {
         let whole = std::fs::read(&p).unwrap();
         // ... and a power cut tore the last page
         std::fs::write(&p, &whole[..whole.len() - 40]).unwrap();
-        let repaired = dir.join("repaired.opus");
-        let n = repair_to(&p, &repaired).unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), &whole[..whole.len() - 40]);
+        assert!(!has_hidden_page(&p).unwrap());
+        let n = repair(&p).unwrap();
         assert!((rate * 3..=rate * 5).contains(&n), "{n} samples kept of {}", samples.len());
-        let back = read(&repaired).unwrap();
+        let back = read(&p).unwrap();
         assert_eq!(back.len(), n);
         assert!(back.iter().any(|v| v.abs() > 0.1));
         std::fs::remove_dir_all(dir).ok();
