@@ -541,6 +541,8 @@ export component AppWindow inherits Window {
     // the gesture of a shortcut row ("snippet", "memo", "meeting")
     callback e-geste(string, int);
     callback e-neustart();
+    callback e-konfig-reset();
+    callback e-konfig-bestaetigt();
 
     callback oeffnen(int);
     callback schliessen();
@@ -2635,6 +2637,11 @@ export component AppWindow inherits Window {
                                                 titel: "config.toml";
                                                 hinweis: root.e-konfig-fehler;
                                                 trenner: false;
+                                                Leise {
+                                                    text: @tr("RESET");
+                                                    warnend: true;
+                                                    clicked => { root.e-konfig-reset(); }
+                                                }
                                             }
                                         }
 

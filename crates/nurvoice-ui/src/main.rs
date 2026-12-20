@@ -2262,6 +2262,18 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
         });
     }
     {
+        let (w, es, st) = (ui.as_weak(), es.clone(), st.clone());
+        ui.on_e_konfig_bestaetigt(move || {
+            let ui = w.unwrap();
+            if let Err(err) = settings::reset_invalid(&settings::config_path()) {
+                return fehler(&ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
+            }
+            // Reload all controls, then wait for any active recording to finish.
+            ui.invoke_e_oeffnen();
+            neustart_planen(&ui, &es, &st, 0);
+        });
+    }
+    {
         let (w, st) = (ui.as_weak(), st.clone());
         ui.on_e_neustart(move || {
             let ui = w.unwrap();
@@ -3197,6 +3209,26 @@ mod tests {
         assert!(ui.get_e_dienst_an() && ui.get_e_dienst_ok());
         assert_eq!(ui.get_e_dienst(), "HOLDS 1 KEYBOARD");
         assert!(ui.get_e_dienst_hinweis().is_empty());
+
+        // The confirmation belongs to the current error, not a later file.
+        daten::verbinden(&ui);
+        let count = Rc::new(std::cell::Cell::new(0));
+        let calls = count.clone();
+        ui.on_e_konfig_bestaetigt(move || calls.set(calls.get() + 1));
+        ui.invoke_e_konfig_reset();
+        assert!(ui.get_frage().is_empty());
+        ui.set_e_konfig_fehler("broken".into());
+        ui.invoke_e_konfig_reset();
+        assert!(!ui.get_frage().is_empty());
+        ui.invoke_frage_antwort("nein".into());
+        ui.invoke_e_konfig_reset();
+        kopf_zeigen(&ui, Some(&status));
+        ui.invoke_frage_antwort("ja".into());
+        assert_eq!(count.get(), 0);
+        ui.set_e_konfig_fehler("missing".into());
+        ui.invoke_e_konfig_reset();
+        ui.invoke_frage_antwort("ja".into());
+        assert_eq!(count.get(), 1);
     }
 
     #[test]

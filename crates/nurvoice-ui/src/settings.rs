@@ -68,6 +68,17 @@ pub struct Settings {
     invalid_key: Option<String>,
 }
 
+/// Recheck after confirmation: the watcher may not have reported an
+/// external repair yet. Never reset a valid file from the error page.
+pub fn reset_invalid(path: &Path) -> io::Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if nurvoice_config::Config::parse(&text).is_ok() => return Err(conflict("config.toml")),
+        Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => return Err(e),
+        _ => {}
+    }
+    nurvoice_ipc::reset_config(path)
+}
+
 fn conflict(key: &str) -> io::Error {
     io::Error::other(format!("{}: {key}", tr("config.toml changed elsewhere")))
 }
@@ -724,6 +735,23 @@ mod tests {
         assert_eq!(s.text(), "sounds = false\n", "whatever the build profile");
         s.set_bool("sounds", true);
         assert_eq!(s.text(), "sounds = true\n");
+    }
+
+    #[test]
+    fn confirmed_reset_handles_loss_and_damage_but_never_a_repair() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        reset_invalid(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        for bad in [b"[node".as_slice(), b"souunds = true", &[0xff]] {
+            std::fs::write(&path, bad).unwrap();
+            reset_invalid(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"");
+        }
+        let fixed = "snippet_audio_days = 0";
+        std::fs::write(&path, fixed).unwrap();
+        assert!(reset_invalid(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixed);
     }
 
     #[test]

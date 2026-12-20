@@ -394,11 +394,7 @@ fn reset_config(yes: bool) -> std::io::Result<()> {
             return Err(Error::new(ErrorKind::Interrupted, "reset cancelled"));
         }
     }
-    let dir = path.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid config path"))?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path)?;
+    nurvoice_ipc::reset_config(&path)?;
     println!("Reset {}. Restart nurvoiced to apply the defaults.", path.display());
     Ok(())
 }

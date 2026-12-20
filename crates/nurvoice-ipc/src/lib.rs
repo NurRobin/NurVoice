@@ -33,6 +33,17 @@ use serde_json::Value;
 #[cfg(windows)]
 pub mod win;
 
+/// Explicit local recovery shared by the desktop clients. The caller must
+/// obtain confirmation first; ordinary settings saves must never use this.
+pub fn reset_config(path: &std::path::Path) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 /// Address of the daemon for this user: `NURVOICE_SOCKET`, else the socket
 /// file (Unix) or the named pipe with the user's SID (Windows).
 pub fn default_addr() -> String {
