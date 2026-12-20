@@ -16,6 +16,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use nurvoice_base::audio::RATE;
+use nurvoice_base::dsp::FrontEnd;
 use nurvoice_base::opusfile;
 
 /// Lowest sample rate taken (telephone quality).
@@ -143,7 +144,7 @@ fn check_rate(rate: u32) -> Result<()> {
 }
 
 fn check_limit(frames: u64, rate: u32, max: usize) -> Result<()> {
-    // Match the whole samples returned by resample() and Resampler::finish().
+    // Match the whole samples returned by Resampler::finish().
     if frames * u64::from(RATE) / u64::from(rate) > max as u64 {
         return Err(TooLong(max).into());
     }
@@ -205,7 +206,11 @@ fn decode_within(bytes: &[u8], f: Format, max: usize) -> Result<Vec<f32>> {
         Format::Pcm16 { rate } => {
             check_rate(rate)?;
             check_limit(bytes.len() as u64 / 2, rate, max)?;
-            Ok(resample(&pcm16(bytes), rate, RATE))
+            let mut out = Resampler::new(rate)?;
+            for block in bytes.chunks(8192) {
+                out.push(&pcm16(block));
+            }
+            Ok(out.finish())
         }
         Format::Mp4 => compressed_within(bytes, "m4a", max),
         Format::Aac => compressed_within(bytes, "aac", max),
@@ -284,7 +289,7 @@ fn wav(bytes: &[u8], max: usize) -> Result<Vec<f32>> {
 /// Downmix in blocks so high-rate multichannel uploads never need a second
 /// full-length buffer at the input rate.
 fn wav_mono(mut samples: impl Iterator<Item = hound::Result<f32>>, spec: hound::WavSpec, frames: u64) -> Result<Vec<f32>> {
-    let mut out = Resampler::new(spec.sample_rate, RATE);
+    let mut out = Resampler::new(spec.sample_rate)?;
     let mut mono = Vec::with_capacity(4096);
     for _ in 0..frames {
         let mut sum = 0.0;
@@ -426,80 +431,48 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
         remaining -= take as u64;
         mono.clear();
         mono.extend(b.samples()[start * ch..(start + take) * ch].chunks_exact(ch).map(|c| c.iter().sum::<f32>() / ch as f32));
-        let r = out.get_or_insert_with(|| Resampler::new(packet_rate, RATE));
+        let r = match &mut out {
+            Some(r) => r,
+            None => out.insert(Resampler::new(packet_rate)?),
+        };
         check_limit(r.taken + mono.len() as u64, packet_rate, max)?;
         r.push(&mono);
     }
     out.map(Resampler::finish).ok_or_else(|| anyhow!("{ext}: no audio"))
 }
 
-/// [`resample`] over a stream that comes in pieces: the same samples as
-/// resampling the whole at once.
+/// Keep the FFT filter state across packets. Budget against real input
+/// frames, including those still buffered by the filter.
 struct Resampler {
-    step: f64,
+    front: FrontEnd,
     from: u32,
-    to: u32,
-    /// Input samples taken so far.
     taken: u64,
-    /// The last of them; the next output may fall between it and the
-    /// first of the next piece.
-    last: f32,
     out: Vec<f32>,
 }
 
 impl Resampler {
-    fn new(from: u32, to: u32) -> Self {
-        Resampler { step: from as f64 / to as f64, from, to, taken: 0, last: 0.0, out: Vec::new() }
+    fn new(from: u32) -> Result<Self> {
+        Ok(Self { front: FrontEnd::new(from, 1, RATE)?, from, taken: 0, out: Vec::new() })
     }
 
-    fn push(&mut self, piece: &[f32]) {
-        let Some(&end) = piece.last() else { return };
-        let start = self.taken;
-        let at = |j: u64| if j < start { self.last } else { piece[(j - start) as usize] };
-        loop {
-            let x = self.out.len() as f64 * self.step;
-            let j = x as u64;
-            // the sample after j must be here; at the very end `finish` fills in
-            if j + 1 >= start + piece.len() as u64 {
-                break;
-            }
-            let f = (x - j as f64) as f32;
-            let (a, b) = (at(j), at(j + 1));
-            self.out.push(a + (b - a) * f);
-        }
-        self.taken += piece.len() as u64;
-        self.last = end;
+    fn push(&mut self, mono: &[f32]) {
+        self.taken += mono.len() as u64;
+        self.front.push(mono, &mut self.out);
     }
 
-    /// The outputs at the end, which fall on the last sample.
     fn finish(mut self) -> Vec<f32> {
-        let n = (self.taken * self.to as u64 / self.from as u64) as usize;
-        if self.out.len() < n {
-            self.out.resize(n, self.last);
+        let want = (self.taken * u64::from(RATE) / u64::from(self.from)) as usize;
+        // Flush the partial block and filter delay. The FFT block size
+        // depends on the rate ratio, not just the requested 10 ms.
+        let mut tail = Vec::new();
+        while self.out.len() < want {
+            self.front.push(&[0.0f32; 2048], &mut tail);
+            let take = tail.len().min(want - self.out.len());
+            self.out.extend_from_slice(&tail[..take]);
+            tail.clear();
         }
-        self.out.truncate(n);
         self.out
     }
-}
-
-/// Linear interpolation; good enough for speech going into Whisper, which
-/// works at 16 kHz and cuts everything above 8 kHz anyway.
-pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || input.is_empty() || from == 0 {
-        return input.to_vec();
-    }
-    let n = (input.len() as u64 * to as u64 / from as u64) as usize;
-    let step = from as f64 / to as f64;
-    (0..n)
-        .map(|i| {
-            let x = i as f64 * step;
-            let j = x as usize;
-            let f = (x - j as f64) as f32;
-            let a = input[j.min(input.len() - 1)];
-            let b = input[(j + 1).min(input.len() - 1)];
-            a + (b - a) * f
-        })
-        .collect()
 }
 
 /// 16-bit PCM WAV at 16 kHz mono (tests and tools).
@@ -708,11 +681,13 @@ mod tests {
     fn resampling_in_pieces_gives_what_resampling_the_whole_gives() {
         let x: Vec<f32> = (0..10_000).map(|i| ((i as f32) * 0.013).sin()).collect();
         for (from, piece) in [(44_100, 1024), (48_000, 1152), (8_000, 333), (16_000, 1000), (22_050, 1)] {
-            let mut r = Resampler::new(from, RATE);
+            let mut r = Resampler::new(from).unwrap();
             for p in x.chunks(piece) {
                 r.push(p);
             }
-            let whole = resample(&x, from, RATE);
+            let mut whole = Resampler::new(from).unwrap();
+            whole.push(&x);
+            let whole = whole.finish();
             let pieces = r.finish();
             assert_eq!(pieces.len(), whole.len(), "{from}");
             assert!(pieces.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 1e-5), "{from}");
@@ -721,8 +696,22 @@ mod tests {
 
     #[test]
     fn resampling_keeps_the_length_in_time() {
-        let x = vec![0.5f32; 48_000];
-        assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
-        assert_eq!(resample(&x[..8000], 8_000, 16_000).len(), 16_000);
+        for rate in [8_000, 16_000, 44_100, 48_000, 48_001, 192_000] {
+            let mut r = Resampler::new(rate).unwrap();
+            r.push(&vec![0.5; rate as usize]);
+            assert_eq!(r.finish().len(), RATE as usize, "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn downsampling_filters_out_the_twelve_khz_alias() {
+        // A 12 kHz tone sampled at 48 kHz is a repeating four-sample wave.
+        let pcm: Vec<u8> = [0i16, 4096, 0, -4096].into_iter().cycle().take(48_000)
+            .flat_map(i16::to_le_bytes).collect();
+        let out = decode(&pcm, Some("audio/L16;rate=48000")).unwrap();
+        assert_eq!(out.len(), 16_000);
+        // Ignore the filter transients at the two ends of the recording.
+        let peak = out[320..15_680].iter().fold(0.0f32, |p, x| p.max(x.abs()));
+        assert!(peak < 1e-4, "4 kHz alias: {peak}");
     }
 }

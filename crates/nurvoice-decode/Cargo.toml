@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-nurvoice-base = { path = "../nurvoice-base", default-features = false, features = ["opus"] }
+nurvoice-base = { path = "../nurvoice-base", default-features = false, features = ["dsp", "opus"] }
 anyhow = "1"
 hound = "3"
 log = "0.4"

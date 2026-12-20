@@ -176,8 +176,8 @@ mod tests {
         for i in 0..frames {
             let v =
                 ((i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 8000.0) as i16;
-            for _ in 0..channels {
-                w.write_sample(v).unwrap();
+            for ch in 0..channels {
+                w.write_sample(if ch == 0 { v } else { 0 }).unwrap();
             }
         }
         w.finalize().unwrap();
@@ -189,7 +189,8 @@ mod tests {
         let s = to_16k_mono(&wav_bytes(48_000, 2, 48_000), None).unwrap();
         assert_eq!(s.len(), 16_000);
         let peak = s.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!((0.2..0.3).contains(&peak), "peak {peak}");
+        // The second channel is silent, so the mix is half the first channel.
+        assert!((0.120..0.125).contains(&peak), "peak {peak}");
         let s = to_16k_mono(&wav_bytes(16_000, 1, 8_000), None).unwrap();
         assert_eq!(s.len(), 8_000);
     }
