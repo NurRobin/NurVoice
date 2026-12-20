@@ -19,7 +19,7 @@ use anyhow::Result;
 use crate::archive::{Archive, Kind, Status};
 use crate::asr::{Aborted, AsrParams, Transcript};
 use crate::asr_process::{AbortSignal, AsrProcess, ChildSpec};
-use crate::config::Config;
+use crate::config::{Access, Config, ConfigExt};
 use crate::events::Hub;
 use crate::node::{NodeFailure, NodeWork};
 use crate::notes::NotesHandle;
@@ -218,7 +218,7 @@ enum Save {
     Spooled(Spooled),
     Station(i64, Station),
     /// Spool folders an earlier run left behind (it ended while recording).
-    Recover(Vec<PathBuf>),
+    Recover { dirs: Vec<PathBuf>, cleanup: bool },
     /// The remembered names changed.
     Names(NameMemory),
     /// The retention rule: schnipsel audio older than this many days goes.
@@ -315,9 +315,9 @@ impl Store {
                         }
                     }
                     Save::Spooled(s) => file_spooled(&archive, &events, s),
-                    Save::Recover(dirs) => {
+                    Save::Recover { dirs, cleanup } => {
                         for d in dirs {
-                            if let Some(s) = spool::recover(&d) {
+                            if let Some(s) = spool::recover(&d, cleanup) {
                                 log::info!("{:?} of {:.1} s recovered from {} (the daemon ended while it ran)", s.kind, s.secs(), d.display());
                                 file_spooled(&archive, &events, s);
                             }
@@ -1253,6 +1253,7 @@ fn copy_memo(kind: Kind, enabled: bool, waited_for: bool, retranscribed: bool, r
 // ---------------------------------------------------------------- control
 
 pub struct Service {
+    access: Access,
     cfg: Config,
     archive: Archive,
     /// writes memos and gespräche to disk while they run; declared before
@@ -1365,14 +1366,16 @@ impl Service {
     /// Starts the worker, then the platform's hotkeys, whose events go to `hotkeys`.
     /// `hub` gets every change of status, archive and levels; its status is
     /// the one the control loop and the worker keep.
-    pub fn new(cfg: Config, events: Sender<Ev>, hub: Arc<Hub>, mut platform: Platform, hotkeys: Sender<HotkeyEvent>) -> Result<Self> {
+    pub fn new(cfg: Config, access: Access, events: Sender<Ev>, hub: Arc<Hub>, mut platform: Platform, hotkeys: Sender<HotkeyEvent>) -> Result<Self> {
         let root = Archive::default_root();
         let watch = Some(hub.archive_watch());
         let open = || Archive::open(&root).map(|a| a.watched(watch.clone()));
         let archive = open()?;
         // before anything records: what a new recording does about leaving this device
-        archive.set_share_mode(cfg.node.share.unwrap_or_default());
-        archive.remove_partial_tracks();
+        archive.configure_sharing(access.share);
+        if access.maintenance {
+            archive.remove_partial_tracks();
+        }
         let status = hub.status_handle();
         let (jobs_tx, jobs_rx) = channel();
         let long_job = AbortSignal::default();
@@ -1391,7 +1394,7 @@ impl Service {
             })?
         };
         if !leftovers.is_empty() {
-            store.save(Save::Recover(leftovers));
+            store.save(Save::Recover { dirs: leftovers, cleanup: access.maintenance });
         }
         let worker = Worker {
             active: None,
@@ -1414,16 +1417,10 @@ impl Service {
             let _ = notes_events.send(Ev::NotesDone { id, result });
         })?;
         // a folder that cannot be created must not cost the dictation
-        let vault = if cfg.safe_mode {
-            // the folder the defaults name is not the user's; syncing it moves and deletes notes
-            log::warn!("note folder off: the config could not be read and the defaults run");
+        let vault = open().and_then(|a| crate::vault::start_with(&cfg, a)).unwrap_or_else(|e| {
+            log::error!("note folder: {e:#}");
             None
-        } else {
-            open().and_then(|a| crate::vault::start_with(&cfg, a)).unwrap_or_else(|e| {
-                log::error!("note folder: {e:#}");
-                None
-            })
-        };
+        });
         let bindings = cfg.bindings()?;
         let dispatch = Dispatch::new(bindings);
         let names = archive.name_memory().unwrap_or_else(|e| {
@@ -1435,9 +1432,12 @@ impl Service {
         if cfg.gpu_wait == nurvoice_gpu::GpuWait::Idle && asr_uses_gpu {
             platform.gpu.start_history(cfg.gpu_policy().window);
         }
-        platform.hotkeys.start(hotkeys)?;
+        if access.hotkeys {
+            platform.hotkeys.start(hotkeys)?;
+        }
         let sounds = Sounds::new(cfg.sounds, cfg.sound_volume, platform.sound);
         Ok(Self {
+            access,
             cfg,
             archive,
             spool,
@@ -1886,6 +1886,11 @@ impl Service {
                         Ok(text) if text.trim().is_empty() => {
                             self.notify(tr("Nothing recognized"), "");
                         }
+                        Ok(_) if !self.access.clipboard => {
+                            if self.short_pending == 0 && self.short.is_none() {
+                                self.overlay.set(overlay::State::Done { pasted: false });
+                            }
+                        }
                         Ok(text) => {
                             let text = typed(&text);
                             self.clipboard.set_text(&text)?;
@@ -2104,11 +2109,11 @@ impl Service {
         }
         let first = self.pruned.is_none();
         self.pruned = Some(Instant::now());
-        let days = match self.cfg.snippet_audio_days_in(&self.archive) {
+        let days = match self.access.retention(&self.cfg, &self.archive) {
             Ok(Some(d)) => d,
             Ok(None) => {
                 if first {
-                    log::warn!("retention: skipped, the config could not be read and the defaults run");
+                    log::warn!("retention: skipped in restricted mode");
                 }
                 return;
             }

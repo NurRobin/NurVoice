@@ -574,8 +574,7 @@ pub struct StatusInfo {
     /// while the file is fine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
-    /// The file is fine again, but the service started on a fallback for it
-    /// and runs on that until it is restarted.
+    /// The valid file differs from the settings selected at startup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_restart: bool,
     /// The configured speech model is not on disk (not downloaded yet, or

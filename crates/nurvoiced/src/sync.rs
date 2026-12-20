@@ -938,7 +938,11 @@ impl Archive {
     /// all but those marked local, `Whitelist` only those marked shared. It
     /// never changes a recording that exists; the marks do.
     pub fn set_share_mode(&self, mode: ShareMode) {
-        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner()) = Some(mode);
+        self.configure_sharing(Some(mode));
+    }
+
+    pub(crate) fn configure_sharing(&self, mode: Option<ShareMode>) {
+        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner()) = mode;
     }
 
     pub(crate) fn share_mode(&self) -> Option<ShareMode> {
@@ -969,22 +973,27 @@ impl Archive {
     }
 
     /// Whether the audio of recording `id` may go to another device (to be
-    /// transcribed there): only what the share mode lets leave this PC. A
-    /// recording without a row takes the mode's default; an unknown mode
-    /// lets nothing go.
+    /// transcribed there). A later, more permissive default cannot release
+    /// a recording kept local at creation. Only a live job without a row
+    /// takes the current default.
     pub(crate) fn may_place(&self, id: i64) -> bool {
-        let mark = self.share_of(id).ok().and_then(|(m, _)| m);
-        self.exposed_by_mode(mark)
+        match self.share_row(id) {
+            Ok(Some((mark, exposed))) => exposed && self.exposed_by_mode(mark),
+            Ok(None) => self.exposed_by_mode(None),
+            Err(_) => false,
+        }
+    }
+
+    fn share_row(&self, id: i64) -> rusqlite::Result<Option<(Option<ShareMark>, bool)>> {
+        self.db.query_row("SELECT share, exposed FROM recordings WHERE id = ?1", [id], |r| {
+            let mark = r.get::<_, Option<String>>(0)?;
+            Ok((mark_of(mark.as_deref()), r.get(1)?))
+        }).optional()
     }
 
     /// The mark of recording `id` and whether it is offered to the others now.
     pub fn share_of(&self, id: i64) -> Result<(Option<ShareMark>, bool)> {
-        let (m, e): (Option<String>, bool) = self
-            .db
-            .query_row("SELECT share, exposed FROM recordings WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?
-            .ok_or_else(|| anyhow::anyhow!("no recording {id}"))?;
-        Ok((mark_of(m.as_deref()), e))
+        self.share_row(id)?.ok_or_else(|| anyhow::anyhow!("no recording {id}"))
     }
 
     /// Marks a recording local (kept on this device) or shared (offered),

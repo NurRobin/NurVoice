@@ -2047,6 +2047,35 @@ mod tests {
         (dir, a)
     }
 
+    #[test]
+    fn recordings_from_either_fallback_stay_private_after_a_restart() {
+        use crate::config::{Access, Config, Fallback, ShareMode};
+        for fallback in [Fallback::Defaults, Fallback::LastGood] {
+            let root = tempfile::tempdir().unwrap();
+            let a = Archive::open(root.path()).unwrap();
+            let mut cfg = Config::parse("[node]\nenabled = true\nshare = 'blacklist'").unwrap();
+            let access = Access::apply(fallback, &mut cfg);
+            a.configure_sharing(access.share);
+            let writer = a.another().unwrap();
+            let fresh = writer.reserve_dictation(16000, 1000).unwrap().0.id;
+            let recovered = writer.add_recording_files(Kind::Memo, 1, &[], 16000).unwrap();
+            drop(writer);
+            drop(a);
+            let a = Archive::open(root.path()).unwrap();
+            a.set_share_mode(ShareMode::Blacklist);
+            for id in [fresh, recovered] {
+                assert!(!a.share_of(id).unwrap().1);
+                assert!(!a.may_place(id));
+            }
+            let other = tempfile::tempdir().unwrap();
+            let peer = Archive::open(other.path()).unwrap();
+            let request = || lock(&peer.replica).sync_request(Some(&Default::default()), None, None).unwrap();
+            assert!(crate::sync::serve_round(&a, request()).unwrap().0.ops.is_empty());
+            a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
+            assert!(!crate::sync::serve_round(&a, request()).unwrap().0.ops.is_empty());
+        }
+    }
+
     /// The mode used to be a default that applied from the first line: a
     /// dictation reserved before the node read its setting left the device.
     #[test]
@@ -2260,7 +2289,7 @@ mod tests {
     /// "keep for good".
     #[test]
     fn a_typo_in_the_config_never_shortens_the_retention() {
-        use crate::config::{Config, Fallback};
+        use crate::config::{Fallback, Loaded};
         let dir = std::env::temp_dir().join(format!("nurvoice-archive-typo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let a = Archive::open(&dir.join("archive")).unwrap();
@@ -2269,29 +2298,32 @@ mod tests {
         let file = a.tracks(old).unwrap()[0].path.clone();
         assert_eq!(a.snippet_audio_days_default().unwrap(), 30, "the archive's own rule for a new installation");
         // what the service does with the config at start (`prune_if_due`)
-        let prune = |cfg: &Config| match cfg.snippet_audio_days_in(&a).unwrap() {
-            Some(days) => a.prune_snippet_audio(days, now).unwrap(),
-            None => 0,
+        let prune = |l: Loaded| {
+            let (cfg, access) = l.runtime();
+            match access.retention(&cfg, &a).unwrap() {
+                Some(days) => a.prune_snippet_audio(days, now).unwrap(),
+                None => 0,
+            }
         };
 
         let path = dir.join("config.toml");
-        std::fs::write(&path, "snippet_audio_days = 0\n").unwrap();
-        assert_eq!(prune(&Config::load_or_default_at(&path).config), 0);
-        // the typo and a restart: the last good copy still says "for good"
+        std::fs::write(&path, "snippet_audio_days = 30\n").unwrap();
+        Loaded::at(&path);
+        // The last good copy may be stale: it still says 30 days.
         std::fs::write(&path, "snippet_audio_days = 0\nsouunds = true\n").unwrap();
-        let l = Config::load_or_default_at(&path);
+        let l = Loaded::at(&path);
         assert_eq!(l.fallback, Fallback::LastGood);
-        assert_eq!(prune(&l.config), 0);
+        assert_eq!(prune(l), 0);
         assert!(file.exists(), "the audio stays");
         // no copy to fall back on: nothing is deleted at all
         std::fs::remove_file(crate::config::last_good_path(&path)).unwrap();
-        let l = Config::load_or_default_at(&path);
+        let l = Loaded::at(&path);
         assert_eq!(l.fallback, Fallback::Defaults);
-        assert_eq!(prune(&l.config), 0);
+        assert_eq!(prune(l), 0);
         assert!(file.exists(), "the audio stays");
         // only a rule the user made deletes: with 30 days it goes
         std::fs::write(&path, "snippet_audio_days = 30\n").unwrap();
-        assert_eq!(prune(&Config::load_or_default_at(&path).config), 1);
+        assert_eq!(prune(Loaded::at(&path)), 1);
         assert!(!file.exists());
         std::fs::remove_dir_all(dir).ok();
     }

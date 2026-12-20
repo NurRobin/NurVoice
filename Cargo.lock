@@ -5674,6 +5674,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nurvoice-config"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "nurvoice-base",
+ "nurvoice-gpu",
+ "nurvoice-proto",
+ "regex",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "nurvoice-connect"
 version = "0.2.0"
 dependencies = [
@@ -5958,6 +5971,7 @@ dependencies = [
  "embed-resource",
  "nurvoice-ai",
  "nurvoice-base",
+ "nurvoice-config",
  "nurvoice-ipc",
  "nurvoice-models",
  "nurvoice-platform",
@@ -5993,6 +6007,7 @@ dependencies = [
  "notify",
  "nurvoice-ai",
  "nurvoice-base",
+ "nurvoice-config",
  "nurvoice-connect",
  "nurvoice-decode",
  "nurvoice-gpu",

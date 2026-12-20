@@ -369,13 +369,18 @@ pub fn leftover_dirs(root: &Path) -> Vec<PathBuf> {
 
 /// Makes a folder from [`leftover_dirs`] whole: the track files are closed
 /// where the recording stopped. None when there is nothing to keep (no
-/// meta, no audio); the folder is then removed.
-pub fn recover(dir: &Path) -> Option<Spooled> {
+/// meta, no audio). Only a normal start discards incomplete folders.
+pub fn recover(dir: &Path, cleanup: bool) -> Option<Spooled> {
+    let incomplete = |reason: &str| {
+        log::warn!("spool {}: {reason}", dir.display());
+        if cleanup {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        None
+    };
     let meta: Option<Meta> = std::fs::read(dir.join(META)).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let Some(meta) = meta else {
-        log::warn!("spool {}: no meta.json, removed", dir.display());
-        let _ = std::fs::remove_dir_all(dir);
-        return None;
+        return incomplete("no meta.json");
     };
     let mut tracks = Vec::new();
     let mut samples = 0;
@@ -386,13 +391,16 @@ pub fn recover(dir: &Path) -> Option<Spooled> {
                 samples = samples.max(n);
                 tracks.push((source.clone(), path));
             }
-            Err(e) => log::warn!("spool {}: {e:#}", path.display()),
+            Err(e) => {
+                log::warn!("spool {}: {e:#}", path.display());
+                if !cleanup {
+                    return None;
+                }
+            }
         }
     }
     if tracks.is_empty() || samples == 0 {
-        log::warn!("spool {}: no audio, removed", dir.display());
-        let _ = std::fs::remove_dir_all(dir);
-        return None;
+        return incomplete("no audio");
     }
     let duration = samples as u64 * 1000 / RATE as u64;
     let started_ms = meta.started_ms.unwrap_or_else(|| nurvoice_sync::now_ms().saturating_sub(duration));
@@ -499,13 +507,15 @@ mod tests {
         s.close();
         let dirs = leftover_dirs(&root);
         assert_eq!(dirs.len(), 1);
-        let r = recover(&dirs[0]).unwrap();
+        let r = recover(&dirs[0], false).unwrap();
         assert_eq!(r.kind, Kind::Memo);
         assert!((4 * RATE as usize..=5 * RATE as usize).contains(&r.samples), "{}", r.samples);
         assert_eq!(opusfile::read(&r.tracks[0].1).unwrap().len(), r.samples);
         // a folder without meta.json is not a recording
         std::fs::create_dir_all(root.join(DIR).join("7")).unwrap();
-        assert!(recover(&root.join(DIR).join("7")).is_none());
+        assert!(recover(&root.join(DIR).join("7"), false).is_none());
+        assert!(root.join(DIR).join("7").exists());
+        assert!(recover(&root.join(DIR).join("7"), true).is_none());
         assert!(!root.join(DIR).join("7").exists());
         let _ = std::fs::remove_dir_all(root);
     }

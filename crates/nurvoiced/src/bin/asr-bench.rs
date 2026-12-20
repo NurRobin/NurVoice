@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use nurvoiced::asr::{AsrParams, read_wav_16k_mono};
 use nurvoiced::asr_process::{AsrProcess, ChildSpec};
-use nurvoiced::config::Config;
+use nurvoiced::config::{Config, ConfigExt};
 use nurvoiced::replace::Replacer;
 use nurvoiced::wer::{normalize, wer};
 

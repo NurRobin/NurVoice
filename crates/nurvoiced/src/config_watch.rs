@@ -1,10 +1,6 @@
 //! Watches config.toml while the daemon runs and says whether it is still
-//! fine. The daemon keeps running on what it read at start (a change takes
-//! effect at the next start, which the app triggers after saving); this only
-//! makes a typo visible when it happens instead of at the next start, takes
-//! the message away once the file is fixed, and, when the service runs on a
-//! fallback (the last good copy or the defaults), says that the fixed file is
-//! not what runs yet.
+//! fine. Changes take effect at the next start. Compare parsed settings
+//! with the selected startup file, not its formatting or the last edit.
 //!
 //! Event driven (notify: inotify, ReadDirectoryChangesW, FSEvents); the
 //! thread blocks on a channel and does nothing while the file stays as it is.
@@ -25,13 +21,11 @@ const QUIET: Duration = Duration::from_millis(200);
 /// What the file at the moment says about the daemon's configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigState {
-    /// The file is fine and what runs is what it says (or what the daemon
-    /// started with, which the next start replaces).
+    /// The file describes the same settings.
     Fine,
     /// The file cannot be taken, for this reason.
     Broken(String),
-    /// The file is fine now, but the service started on a fallback and still
-    /// runs on it until it is restarted.
+    /// Valid settings that differ from those selected at startup.
     RestartNeeded,
 }
 
@@ -40,13 +34,10 @@ pub struct ConfigWatch {
     _watcher: notify::RecommendedWatcher,
 }
 
-/// What the file at `path` is: `fallback` says the service runs on a
-/// fallback, so a good file still needs a restart. A missing file is the
-/// defaults, which is fine.
-pub fn state(path: &Path, fallback: bool) -> ConfigState {
+pub fn state(path: &Path, running: &Config) -> ConfigState {
     match Config::read(path) {
-        Ok(_) if fallback => ConfigState::RestartNeeded,
-        Ok(_) => ConfigState::Fine,
+        Ok(cfg) if &cfg == running => ConfigState::Fine,
+        Ok(_) => ConfigState::RestartNeeded,
         Err(e) => ConfigState::Broken(format!("{e:#}")),
     }
 }
@@ -57,7 +48,7 @@ pub fn state(path: &Path, fallback: bool) -> ConfigState {
 /// reading it and the watch being set up. The folder of the file is watched,
 /// since a rename replaces the file itself. None when no watch can be set up;
 /// the daemon then reads the file only at its start.
-pub fn start(path: PathBuf, fallback: bool, known: ConfigState, report: impl Fn(ConfigState) + Send + 'static) -> Option<ConfigWatch> {
+pub fn start(path: PathBuf, running: Config, known: ConfigState, report: impl Fn(ConfigState) + Send + 'static) -> Option<ConfigWatch> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let _ = std::fs::create_dir_all(&dir);
     let name = path.file_name()?.to_owned();
@@ -83,14 +74,14 @@ pub fn start(path: PathBuf, fallback: bool, known: ConfigState, report: impl Fn(
     let spawned = thread::Builder::new().name("config-watch".into()).spawn(move || {
         let mut last = known;
         let check = |last: &mut ConfigState| {
-            let now = state(&path, fallback);
+            let now = state(&path, &running);
             if now == *last {
                 return;
             }
             match &now {
                 ConfigState::Broken(e) => log::error!("{e}; the service keeps what it started with"),
-                ConfigState::RestartNeeded => log::info!("{} is fine again; the service runs on a fallback until it is restarted", path.display()),
-                ConfigState::Fine => log::info!("{} is fine again; it takes effect at the next start", path.display()),
+                ConfigState::RestartNeeded => log::info!("{} has changed; restart to apply", path.display()),
+                ConfigState::Fine => log::info!("{} matches the running configuration", path.display()),
             }
             *last = now.clone();
             report(now);
@@ -141,9 +132,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "notify = false\n").unwrap();
-        assert_eq!(state(&path, false), ConfigState::Fine);
+        let running = Config::read(&path).unwrap();
+        assert_eq!(state(&path, &running), ConfigState::Fine);
         let (tx, rx) = channel();
-        let _w = start(path.clone(), false, ConfigState::Fine, move |p| {
+        let _w = start(path.clone(), running, ConfigState::Fine, move |p| {
             let _ = tx.send(p);
         })
         .expect("a watch");
@@ -153,25 +145,30 @@ mod tests {
         assert!(e.contains("line 2") && e.contains("unknown field `souunds`"), "{e}");
         assert!(!e.contains("expected one of"), "short: {e}");
         save(&path, "notify = false\nsounds = false\n");
-        assert_eq!(next(&rx), ConfigState::Fine, "fixed, and the service runs on what it read");
+        assert_eq!(next(&rx), ConfigState::RestartNeeded);
+        save(&path, "notify=false # only formatting changed\n");
+        assert_eq!(next(&rx), ConfigState::Fine);
         // a wrong value is an error too
         save(&path, "beam_size = \"many\"\n");
         broken(next(&rx));
         // a file that is gone is the defaults
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(next(&rx), ConfigState::Fine);
+        assert_eq!(next(&rx), ConfigState::RestartNeeded);
     }
 
-    /// A service that started on a fallback does not run the fixed file.
     #[test]
-    fn a_fixed_file_is_not_what_runs_while_the_service_is_on_a_fallback() {
+    fn a_repair_is_compared_to_the_selected_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "souunds = true\n").unwrap();
+        use crate::config::Loaded;
+        save(&path, "sounds = false");
+        Loaded::at(&path);
+        save(&path, "souunds = true");
+        let running = Loaded::at(&path).config;
         let (tx, rx) = channel();
-        let known = state(&path, true);
+        let known = state(&path, &running);
         broken(known.clone());
-        let _w = start(path.clone(), true, known, move |p| {
+        let _w = start(path.clone(), running, known, move |p| {
             let _ = tx.send(p);
         })
         .expect("a watch");
@@ -180,8 +177,8 @@ mod tests {
         assert_eq!(next(&rx), ConfigState::RestartNeeded);
         save(&path, "sounds = tru\n");
         broken(next(&rx));
-        save(&path, "sounds = true\n");
-        assert_eq!(next(&rx), ConfigState::RestartNeeded);
+        save(&path, "sounds = false\n");
+        assert_eq!(next(&rx), ConfigState::Fine);
     }
 
     /// The file changed between the daemon's first read and the watch.
@@ -192,7 +189,7 @@ mod tests {
         std::fs::write(&path, "souunds = true\n").unwrap();
         let (tx, rx) = channel();
         // the daemon read a good file, then it broke
-        let _w = start(path.clone(), false, ConfigState::Fine, move |p| {
+        let _w = start(path.clone(), Config::default(), ConfigState::Fine, move |p| {
             let _ = tx.send(p);
         })
         .expect("a watch");
@@ -200,7 +197,7 @@ mod tests {
         // and the other way round: it was broken at the read, fixed before the watch
         let (tx, rx) = channel();
         std::fs::write(&path, "sounds = true\n").unwrap();
-        let _w2 = start(path.clone(), false, ConfigState::Broken("old".into()), move |p| {
+        let _w2 = start(path.clone(), Config::default(), ConfigState::Broken("old".into()), move |p| {
             let _ = tx.send(p);
         })
         .expect("a watch");
@@ -218,8 +215,8 @@ mod tests {
         let hub = Hub::new(Default::default(), Default::default(), Default::default(), None);
         let rx = hub.subscribe(false);
         let hub2 = hub.clone();
-        let _w = start(path.clone(), true, ConfigState::Fine, move |s| hub2.set_config_state(s)).expect("a watch");
-        // on a fallback the good file at the start already says "restart"
+        let _w = start(path.clone(), Config::default(), ConfigState::Fine, move |s| hub2.set_config_state(s)).expect("a watch");
+        // The valid file already differs from the selected settings.
         let wait = |ok: &dyn Fn(&nurvoice_base::ipc::StatusInfo) -> bool| {
             for _ in 0..100 {
                 if ok(&hub.status()) {
@@ -250,7 +247,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "notify = false\n").unwrap();
         let (tx, rx) = channel();
-        let _w = start(path.clone(), false, ConfigState::Fine, move |p| {
+        let _w = start(path.clone(), Config::read(&path).unwrap(), ConfigState::Fine, move |p| {
             let _ = tx.send(p);
         })
         .expect("a watch");

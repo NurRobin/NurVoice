@@ -15,7 +15,7 @@ use nurvoice_base::audio::Source;
 use nurvoice_base::ipc::{ErrorKind, Handler, Request};
 use nurvoiced::archive::{Archive, Kind};
 use nurvoiced::asr::{AsrParams, Transcript};
-use nurvoiced::config::Config;
+use nurvoiced::config::{Config, ConfigExt};
 use nurvoiced::ipc::Daemon;
 
 const TEXT: &str = "Morgen geht der Release raus und vorher teste ich das Feature-Flag für den Login";

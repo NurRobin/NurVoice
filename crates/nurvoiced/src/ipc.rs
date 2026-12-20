@@ -19,6 +19,7 @@ use nurvoice_base::i18n::{tr, trf};
 use crate::archive::{Archive, Kind, Page, Status};
 use crate::asr::AsrParams;
 use crate::asr_process::{Accel, ChildSpec, Variant};
+use crate::config::{Access, ConfigExt, Fallback};
 use crate::events::Hub;
 use crate::node::{NodeFailure, NodeWork};
 use crate::service::{Ev, SharedStatus};
@@ -33,6 +34,7 @@ fn same_provider(a: &AiConfig, saved: &AiConfig) -> bool {
 }
 
 pub struct Daemon {
+    access: Access,
     pub archive: Mutex<Archive>,
     pub events: Mutex<Sender<Ev>>,
     /// Status, gespräch levels and the event subscribers.
@@ -76,8 +78,9 @@ const KEEP_TIMEOUT: Duration = Duration::from_secs(50);
 impl Daemon {
     /// A daemon whose hub knows only `status`; `with_hub` gives it the real one.
     pub fn new(archive: Archive, events: Sender<Ev>, status: SharedStatus, defaults: AsrParams) -> Self {
-        let cfg = crate::config::Config::default();
+        let mut cfg = crate::config::Config::default();
         Self {
+            access: Access::apply(Fallback::None, &mut cfg),
             archive: Mutex::new(archive),
             events: Mutex::new(events),
             hub: Hub::new(status, Default::default(), Default::default(), None),
@@ -131,6 +134,11 @@ impl Daemon {
         };
         let dir = nurvoice_base::paths::data_root().join("diagnose");
         crate::diagnose::write(&dir, &crate::diagnose::files(&inputs)).map_err(|e| Error::failed(format!("{e:#}")))
+    }
+
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
     }
 
     pub fn with_asr_config(mut self, cfg: &crate::config::Config) -> Self {
@@ -637,6 +645,9 @@ impl Handler for Daemon {
     }
 
     fn handle_connected(&self, req: Request, connected: &dyn Fn() -> bool) -> Result<Response, Error> {
+        if !self.access.allows(&req) {
+            return Err(Error::failed("config.toml: restricted mode"));
+        }
         Ok(match req {
             Request::Ping => {
                 Response::Pong(Pong { protocol: VERSION, daemon: nurvoice_base::VERSION.into(), pid: std::process::id() })

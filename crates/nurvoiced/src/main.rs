@@ -18,7 +18,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use nurvoice_base::ports::Options;
 use nurvoiced::archive::Archive;
-use nurvoiced::config::Config;
+use nurvoiced::config::{Config, ConfigExt, Fallback, Loaded, last_good_path};
 use nurvoiced::config_watch::ConfigState;
 use nurvoiced::events::Hub;
 use nurvoiced::ipc::Daemon;
@@ -61,9 +61,9 @@ fn run() -> Result<()> {
     // when a shutdown signal arrives
     let signals = nurvoice_platform::block_shutdown_signals()?;
 
-    // a config that cannot be taken is not a reason to stop: the defaults run
-    // and the status says why (the settings show it, `nurvoicectl status`)
-    let nurvoiced::config::Loaded { config: cfg, error: config_error, fallback } = Config::load_or_default();
+    let loaded = Loaded::load();
+    let (cfg, access) = loaded.runtime();
+    let Loaded { config: running, error: config_error, fallback } = loaded;
     // notifications and messages for the app in the interface language
     nurvoice_base::i18n::set_language(&cfg.ui_language_code());
     nurvoice_base::overlay::set_still(cfg.reduce_motion);
@@ -73,8 +73,9 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    let source = if fallback == Fallback::LastGood { last_good_path(&Config::path()) } else { Config::path() };
     for key in cfg.deprecated_keys() {
-        log::warn!("{}: `{key}` is no longer supported and is ignored", Config::path().display());
+        log::warn!("{}: `{key}` is no longer supported and is ignored", source.display());
     }
     if cfg.ai.active() && cfg.ai.unencrypted() {
         log::warn!("the ai provider is reached over http://: recordings and the key cross the network unencrypted");
@@ -119,13 +120,12 @@ fn run() -> Result<()> {
     // a typo made while it runs shows up at once; what runs stays as it is
     let _config_watch = {
         let hub = hub.clone();
-        let fallback = fallback != nurvoiced::config::Fallback::None;
-        nurvoiced::config_watch::start(Config::path(), fallback, config_state, move |s| hub.set_config_state(s))
+        nurvoiced::config_watch::start(Config::path(), running, config_state, move |s| hub.set_config_state(s))
     };
     if !cfg.model.exists() {
         log::warn!("no speech model at {}: dictations cannot be transcribed until one is downloaded", cfg.model.display());
     }
-    let service = Service::new(cfg.clone(), tx.clone(), hub.clone(), platform, hk_tx)?;
+    let service = Service::new(cfg.clone(), access, tx.clone(), hub.clone(), platform, hk_tx)?;
     // the node API for the phone and other devices; a failure costs only it
     let node = if cfg.node.enabled {
         let link = Arc::new(NodeLink::new(tx.clone()).with_status(status.clone()));
@@ -157,6 +157,7 @@ fn run() -> Result<()> {
 
     let daemon = Arc::new(
         Daemon::new(Archive::open(&Archive::default_root())?, tx.clone(), status, cfg.asr_params())
+            .with_access(access)
             .with_ai(cfg.ai.clone(), cfg.prompt_context())
             .with_asr_config(&cfg)
             .with_node(node.clone())

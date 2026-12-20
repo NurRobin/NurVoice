@@ -14,7 +14,7 @@ pub mod node;
 pub mod notes;
 pub mod place;
 pub use nurvoice_base::opusfile;
-pub mod replace;
+pub use nurvoice_config::replace;
 pub mod service;
 pub mod spool;
 pub mod sync;

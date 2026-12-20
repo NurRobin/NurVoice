@@ -3,13 +3,13 @@
 #  - a typo made while the service runs shows up in `nurvoicectl status`
 #    (config_error) within moments and the service keeps running; fixing the
 #    file takes the message away
-#  - a typo and a restart keep the user's settings (the last good copy), above
-#    all a retention of 0: the audio of an old schnipsel stays; without a good
-#    copy the defaults run in safe mode and delete nothing
+#  - both kinds of fallback suspend retention and keep recordings local
+#  - only a validated copy may start hotkeys; a repair with identical
+#    settings needs no restart indicator, a different file does
 #  - the removed `dbus` key and the app's own keys are no error
 #  - the node API opens no loopback port unless [node] bind names one
-# Headless like the other tests: private D-Bus, own data folder and socket, no
-# keyboard, protocol stub for transcription.
+# Private D-Bus, nested KWin, virtual test keyboard, disposable archive,
+# transcription stub with a WAV file. No capture stream or real keyboard.
 # Needs cargo build --release -p nurvoiced -p nurvoice-ipc --bins.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,7 +28,11 @@ source tests/perf-lib.sh
 trap_signals
 trap 'end_jobs; end_bus_helpers' EXIT
 headless_check
-export XDG_DATA_HOME="$WORK/share" NURVOICE_ASR_BIN="$BIN/asr-stub"
+grep -q 'NurVoice selftest.*LIBINPUT_IGNORE_DEVICE.*1' /etc/udev/rules.d/90-nurvoice-selftest.rules || exit 1
+nested_kwin 800 600
+export HOME="$WORK/home" XDG_DATA_HOME="$WORK/share" NURVOICE_ASR_BIN="$BIN/asr-stub"
+mkdir -p "$HOME" "$XDG_DATA_HOME/nurvoice/models"
+printf x >"$XDG_DATA_HOME/nurvoice/models/ggml-large-v3-turbo-q8_0.bin"
 fail() { echo "FAIL: $*" >&2; tail -30 "$WORK/daemon.log" >&2 || true; exit 1; }
 pass() { echo "PASS: $*"; }
 CFG=$WORK/config.toml
@@ -53,6 +57,20 @@ wait_error() { # want: yes|no
 }
 save() { printf '%s' "$1" >"$CFG.tmp"; mv "$CFG.tmp" "$CFG"; }  # the app's way: write next to it, rename
 
+restart_needed() { ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("config_restart", False))'; }
+wait_restart() {
+  for _ in $(seq 100); do [ "$(restart_needed)" = "$1" ] && return 0; sleep 0.1; done
+  fail "expected config_restart=$1"
+}
+private_recording() {
+  ctl transcribe "$PWD/tests/voice/wav/s04.wav" --keep >/dev/null || fail "manual transcription unavailable"
+  python3 -I - "$WORK/data/nurvoice.db" <<'PY' || fail "recording exposed in restricted mode"
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute('select exposed from recordings order by id desc limit 1').fetchone() == (0,)
+PY
+}
+
 # 1) a good file, then a typo while it runs, then the fix
 save "$base"
 test_daemon "$CFG"
@@ -66,6 +84,12 @@ err=$(wait_error yes) || fail "the typo did not show in the status"
 kill -0 "$D" || fail "the service ended"
 save "$base"
 wait_error no >/dev/null || fail "the error stayed after the fix: $(status_error)"
+wait_restart False
+save "${base}memo_clipboard = false
+"
+wait_restart True
+save "$base"
+wait_restart False
 pass "a typo shows up in nurvoicectl status while the service runs on, the fix takes it away"
 
 # 2) data loss: a typo and a restart used to bring the defaults back, and with
@@ -74,14 +98,16 @@ pass "a typo shows up in nurvoicectl status while the service runs on, the fix t
 #    any good copy nothing may be deleted at all.
 kill "$D"; wait "$D" 2>/dev/null || true
 rm -rf "$WORK/data"
-retain="snippet_audio_days = 0
+retain="dbus = true
+snippet_audio_days = 0
 memo_clipboard = false
 "
 save "${base}${retain}"
 test_daemon "$CFG"     # a fresh archive, whose own rule is 30 days; the file says 0
 [ "$(ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("snippet_audio_days"))')" = 0 ] || fail "the config's retention is not applied"
-[ -f "$WORK/config.last-good.toml" ] || fail "no last good copy was kept"
-[ "$(stat -c %a "$WORK/config.last-good.toml")" = 600 ] || fail "the copy is readable by others"
+good=$(printf '%s' "$WORK"/.nurvoice-*.last-good)
+[ -f "$good" ] || fail "no last good copy was kept"
+[ "$(stat -c %a "$good")" = 600 ] || fail "the copy is readable by others"
 kill "$D"; wait "$D" 2>/dev/null || true
 audio=$WORK/data/audio/2026/01/old-snippet.opus
 mkdir -p "$(dirname "$audio")"
@@ -96,32 +122,42 @@ db.execute("INSERT INTO tracks (recording_id, source, path) VALUES (?, ?, ?)", (
 db.execute("INSERT INTO transcripts (recording_id, created_at, model, params, raw_text, text, segments, elapsed_ms) VALUES (?, ?, 'm', '{}', 'alt', 'alt', '[]', 1)", (rid, old))
 db.commit()
 PY
-saved_good=$(cat "$WORK/config.last-good.toml")
+mkdir -p "$WORK/data/spool/1"
+touch "$WORK/data/spool/1/0.opus" "${audio%/*}/000004-0.opus.part"
+test_kbd
+saved_good=$(cat "$good")
 save "${base}${retain}souunds = true
 "
 test_daemon "$CFG"
 err=$(status_error)
 [[ "$err" == *"unknown field \`souunds\`"* ]] || fail "the typo is not reported: '$err'"
 grep -q "running on the last good copy" "$WORK/daemon.log" || fail "the log does not say it runs on the last good copy"
-[ "$(ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("snippet_audio_days"))')" = 0 ] || fail "the last good retention is not the one that runs"
-sleep 2
+[ "$KBD_STATE" = grabbed ] || fail "the last good hotkeys were not started"
+grep -F "$good:" "$WORK/daemon.log" | grep -q 'dbus.*no longer supported' || fail "wrong deprecated-key source"
+private_recording
+grep -q "retention: skipped" "$WORK/daemon.log" || fail "retention ran on a fallback"
 [ -f "$audio" ] || fail "the typo deleted the audio of an old schnipsel"
-[ "$(cat "$WORK/config.last-good.toml")" = "$saved_good" ] || fail "the broken file replaced the good copy"
-# fixed: the file is fine, but the service still runs on the copy
+[ "$(cat "$good")" = "$saved_good" ] || fail "the broken file replaced the good copy"
 save "${base}${retain}"
-for _ in $(seq 100); do [ "$(ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("config_restart", False))')" = True ] && break; sleep 0.1; done
-[ -z "$(status_error)" ] && [ "$(ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("config_restart", False))')" = True ] || fail "no 'restart needed' after the fix"
-pass "a typo and a restart keep the user's retention (0) and the audio; the fix says restart needed"
+wait_error no >/dev/null || fail "repair not detected"
+wait_restart False
+save "${base}${retain}vault = false
+"
+wait_restart True
+pass "a fallback keeps the user's hotkeys and audio, not sharing; only changed settings say restart needed"
 
 kill "$D"; wait "$D" 2>/dev/null || true
-rm "$WORK/config.last-good.toml"
+rm "$good"
 save "${base}${retain}souunds = true
 "
 test_daemon "$CFG"
 [[ "$(status_error)" == *"line "* ]] || fail "no error at start without a good copy"
-grep -q "running on the defaults without deleting anything" "$WORK/daemon.log" || fail "the log does not say it runs on the defaults"
-grep -q "retention: skipped" "$WORK/daemon.log" || fail "the retention was not skipped"
-sleep 2
+grep -q "running on the defaults in restricted mode" "$WORK/daemon.log" || fail "the log does not say it runs on the defaults"
+[ "$KBD_STATE" = free ] || fail "fallback defaults grabbed a keyboard"
+private_recording
+[ -f "$WORK/data/spool/1/0.opus" ] && [ -f "${audio%/*}/000004-0.opus.part" ] || fail "cleanup ran during fallback"
+if ctl delete-all >/dev/null 2>&1; then fail "delete-all allowed in restricted mode"; fi
+kbd_pid=$KBD_PID; kill "$kbd_pid"; wait "$kbd_pid" 2>/dev/null || true
 [ -f "$audio" ] || fail "defaults nobody chose deleted the audio of an old schnipsel"
 pass "without a good copy the defaults run in safe mode: nothing is deleted, the status says why"
 
