@@ -769,6 +769,20 @@ fn kopf_zeigen(ui: &AppWindow, status: Option<&nurvoice_base::ipc::StatusInfo>) 
     ui.set_dienst_text(text.into());
     ui.set_e_modell_fehlt(status.is_some_and(|s| s.model_missing));
     ui.set_e_konfig_fehler(status.and_then(|s| s.config_error.clone()).unwrap_or_default().into());
+    // The open service page follows the same events, including reconnects.
+    let mut z = eigenes::zeile(status.is_some(), status.map(|s| &s.hotkeys));
+    if status.is_some_and(|s| s.config_restricted) {
+        z.oben = tr("RESTRICTED").into();
+        z.hinweis = z.oben.clone();
+        z.ok = false;
+    } else if status.is_some_and(|s| s.model_missing) && z.ok {
+        z.oben = tr("NO SPEECH MODEL").into();
+        z.ok = false;
+    }
+    ui.set_e_dienst_an(status.is_some());
+    ui.set_e_dienst(z.oben.into());
+    ui.set_e_dienst_hinweis(z.hinweis.into());
+    ui.set_e_dienst_ok(z.ok);
     // top bar, settings and assistant explain a missing permission alike
     let rechte = eigenes::rechte_fehlen(status);
     ui.set_e_rechte_fehlen(rechte);
@@ -1343,23 +1357,6 @@ fn dienst_status(ui: &AppWindow) {
     let an = settings::service_active();
     let status = an.then(|| DIENST.status().ok()).flatten();
     kopf_zeigen(ui, status.as_ref());
-    let modell_fehlt = status.as_ref().is_some_and(|s| s.model_missing);
-    let restricted = status.as_ref().is_some_and(|s| s.config_restricted);
-    let hotkeys = status.map(|s| s.hotkeys);
-    let mut z = eigenes::zeile(an, hotkeys.as_ref());
-    if restricted {
-        z.oben = tr("RESTRICTED").into();
-        z.hinweis = z.oben.clone();
-        z.ok = false;
-    } else if modell_fehlt && z.ok {
-        z.oben = tr("NO SPEECH MODEL").into();
-        z.ok = false;
-    }
-    ui.set_e_dienst_an(an);
-    ui.set_e_dienst(z.oben.into());
-    ui.set_e_dienst_hinweis(z.hinweis.into());
-    ui.set_e_dienst_ok(z.ok);
-    ui.set_e_rechte_fehlen(z.rechte);
     ui.set_e_autostart(settings::service_enabled());
 }
 
@@ -3173,6 +3170,33 @@ mod tests {
         let lang = "the client drops the websocket connection and does not reconnect cleanly after the deploy";
         assert_eq!(anriss(lang), "the client drops the websocket connection and does not…");
         assert!(anriss(&"ä".repeat(200)).chars().count() <= 61);
+    }
+
+    #[test]
+    fn status_events_refresh_an_open_service_page_after_a_restart() {
+        use nurvoice_base::ipc::{HotkeyState, StatusInfo};
+        use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(Default::default()))
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let ui = AppWindow::new().unwrap();
+        ui.set_einstellungen_offen(true);
+        ui.set_e_seite(7);
+        let mut status = StatusInfo { config_restricted: true, hotkeys: HotkeyState::Keyboards { count: 1 }, ..Default::default() };
+        kopf_zeigen(&ui, Some(&status));
+        assert_eq!(ui.get_e_dienst(), "RESTRICTED");
+        assert!(!ui.get_e_dienst_ok());
+        kopf_zeigen(&ui, None);
+        assert!(!ui.get_e_dienst_an());
+        status.config_restricted = false;
+        kopf_zeigen(&ui, Some(&status));
+        assert!(ui.get_e_dienst_an() && ui.get_e_dienst_ok());
+        assert_eq!(ui.get_e_dienst(), "HOLDS 1 KEYBOARD");
+        assert!(ui.get_e_dienst_hinweis().is_empty());
     }
 
     #[test]
