@@ -119,8 +119,8 @@ fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
                     (count, available)
                 } else {
                     let sizes = body.get(12..)?.get(..count.checked_mul(4)?)?;
-                    for entry in sizes.chunks_exact(4) {
-                        packet_size(word(entry, 0)?, data.len())?;
+                    for &entry in sizes.as_chunks::<4>().0 {
+                        packet_size(u32::from_be_bytes(entry) as usize, data.len())?;
                     }
                     continue;
                 }
