@@ -15,7 +15,7 @@ fn unsupported(msg: impl Into<String>) -> ApiError {
 fn too_long() -> ApiError {
     ApiError::new(
         ErrorCode::PayloadTooLarge,
-        format!("audio longer than {} hours", MAX_SECONDS / 3600),
+        "audio exceeds the allowed duration",
     )
     .with_param("file")
 }
@@ -36,9 +36,9 @@ pub fn to_16k_mono_within(
     match nurvoice_decode::decode_with_limit(bytes, None, max) {
         Ok(samples) => Ok(samples),
         Err(e) if e.is::<nurvoice_decode::TooLong>() => Err(too_long()),
-        Err(e) => match ffmpeg {
-            Some(program) if e.is::<nurvoice_decode::OtherFormat>() => {
-                with_ffmpeg(program, bytes, max)
+        Err(e) => match (ffmpeg, e.downcast_ref::<nurvoice_decode::OtherFormat>()) {
+            (Some(program), Some(fallback)) => {
+                with_ffmpeg(program, bytes, max, fallback.mp4_track_id)
             }
             _ => Err(unsupported(e.to_string())),
         },
@@ -75,9 +75,21 @@ pub fn ffmpeg_args() -> [&'static str; 18] {
     ]
 }
 
-fn with_ffmpeg(program: &Path, bytes: &[u8], max: usize) -> Result<Vec<f32>, ApiError> {
-    let mut child = Command::new(program)
-        .args(ffmpeg_args())
+fn with_ffmpeg(
+    program: &Path,
+    bytes: &[u8],
+    max: usize,
+    mp4_track_id: Option<u32>,
+) -> Result<Vec<f32>, ApiError> {
+    let args = ffmpeg_args();
+    let (output, options) = args.split_last().expect("output pipe");
+    let mut command = Command::new(program);
+    command.args(options);
+    if let Some(id) = mp4_track_id {
+        command.arg("-map").arg(format!("0:i:{id}"));
+    }
+    let mut child = command
+        .arg(output)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,11 +310,14 @@ mod tests {
         assert_eq!(e.param.as_deref(), Some("file"));
     }
 
-    // The fixture is a single 1080p H.264 keyframe with one second of AAC.
+    const VIDEO: &[u8] = include_bytes!("../../nurvoice-decode/tests/data/frame-1080p.mp4");
+    const TWO_TRACKS: &[u8] = include_bytes!("../../nurvoice-decode/tests/data/default-second.mp4");
+
+    // Each fixture has one H.264 keyframe and one second of AAC per track.
     // Grow the video sample with a filler-data NAL rather than checking in
     // megabytes of noise. The first audio packet precedes the video.
-    fn large_keyframe(size: u32) -> Vec<u8> {
-        let mut bytes = include_bytes!("../../nurvoice-decode/tests/data/frame-1080p.mp4").to_vec();
+    fn large_keyframe(seed: &[u8], size: u32) -> Vec<u8> {
+        let mut bytes = seed.to_vec();
         let at = |kind: &[u8], n| {
             bytes
                 .windows(4)
@@ -314,15 +329,26 @@ mod tests {
         };
         let stsz = at(b"stsz", 0) + 8;
         let video = at(b"stco", 0) + 12;
-        let audio = at(b"stco", 1) + 16;
         let mdat = at(b"mdat", 0) - 4;
         let word = |pos: usize| u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
         let extra = size - word(stsz);
         let end = word(video) + word(stsz);
-        assert_eq!(word(audio), end);
         let payload = word(mdat) + extra;
         bytes[stsz..stsz + 4].copy_from_slice(&size.to_be_bytes());
-        bytes[audio..audio + 4].copy_from_slice(&(end + extra).to_be_bytes());
+        // Shift every audio chunk that follows the keyframe.
+        for (i, _) in seed[..mdat]
+            .windows(4)
+            .enumerate()
+            .filter(|(_, b)| *b == b"stco")
+        {
+            let count = u32::from_be_bytes(seed[i + 8..i + 12].try_into().unwrap()) as usize;
+            for offset in bytes[i + 12..i + 12 + count * 4].as_chunks_mut::<4>().0 {
+                let old = u32::from_be_bytes(*offset);
+                if old >= end {
+                    *offset = (old + extra).to_be_bytes();
+                }
+            }
+        }
         bytes[mdat..mdat + 4].copy_from_slice(&payload.to_be_bytes());
         let mut nal = vec![0xff; extra as usize];
         nal[..4].copy_from_slice(&(extra - 4).to_be_bytes());
@@ -333,8 +359,84 @@ mod tests {
     }
 
     #[test]
+    fn default_audio_is_the_tone_not_the_first_silent_track() {
+        fn assert_tone(samples: &[f32]) {
+            // Measure the magnitude at 440 Hz, independent of phase.
+            let mut re = 0.0;
+            let mut im = 0.0;
+            for (i, &s) in samples.iter().enumerate() {
+                let phase = std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE);
+                re += f64::from(s) * phase.cos();
+                im += f64::from(s) * phase.sin();
+            }
+            assert!(re.hypot(im) * 2.0 / samples.len() as f64 > 0.08);
+        }
+        let samples = to_16k_mono_within(TWO_TRACKS, None, 16_000).unwrap();
+        assert_eq!(samples.len(), 16_000);
+        assert_tone(&samples);
+        // If neither audio track is enabled, file order breaks the tie.
+        let mut unmarked = TWO_TRACKS.to_vec();
+        let tkhd = unmarked.windows(4).rposition(|w| w == b"tkhd").unwrap();
+        unmarked[tkhd + 7] = 2;
+        let silent = to_16k_mono(&unmarked, None).unwrap();
+        assert_eq!(silent.len(), 16_000);
+        assert!(silent.iter().all(|s| s.abs() < 0.001));
+
+        let large = large_keyframe(TWO_TRACKS, 9 << 20);
+        let err = nurvoice_decode::decode(&large, None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<nurvoice_decode::OtherFormat>()
+                .unwrap()
+                .mp4_track_id,
+            Some(3)
+        );
+        if let Some(ff) = ffmpeg() {
+            assert_tone(&to_16k_mono(&large, Some(&ff)).unwrap());
+        }
+    }
+
+    #[test]
+    fn check_the_selected_audio_rate_not_the_first_rate() {
+        let mut bytes = TWO_TRACKS.to_vec();
+        let silent = bytes.windows(4).position(|w| w == b"mp4a").unwrap();
+        let tone = bytes.windows(4).rposition(|w| w == b"mp4a").unwrap();
+        // SampleEntry v0 stores its rate as a 16.16 fixed-point value.
+        for entry in [silent, tone] {
+            let rate = entry + 28;
+            assert_eq!(&bytes[rate..rate + 2], &48_000u16.to_be_bytes());
+            bytes[rate..rate + 2].copy_from_slice(&7_350u16.to_be_bytes());
+            if entry == silent {
+                assert_eq!(to_16k_mono(&bytes, None).unwrap().len(), 16_000);
+                bytes[rate..rate + 2].copy_from_slice(&48_000u16.to_be_bytes());
+            } else {
+                let err = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+                assert_eq!(err.code, ErrorCode::UnsupportedMedia);
+                assert!(err.message.contains("7350"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_out_of_range_audio_rate_cannot_escape_through_a_large_keyframe() {
+        let video = include_bytes!("../../nurvoice-decode/tests/data/rate-7350.mp4");
+        for size in [3_200_000, 9 << 20] {
+            let bytes = large_keyframe(video, size);
+            let err = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+            assert_eq!(err.code, ErrorCode::UnsupportedMedia);
+            assert!(err.message.contains("7350"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn a_short_budget_does_not_report_the_six_hour_ceiling() {
+        let err = to_16k_mono_within(TWO_TRACKS, None, 8_000).unwrap_err();
+        assert_eq!(err.code, ErrorCode::PayloadTooLarge);
+        assert_eq!(err.message, "audio exceeds the allowed duration");
+    }
+
+    #[test]
     fn a_large_video_keyframe_does_not_count_against_the_audio_budget() {
-        let bytes = large_keyframe(3_200_000);
+        let bytes = large_keyframe(VIDEO, 3_200_000);
         let samples = to_16k_mono_within(&bytes, None, 16_000).unwrap();
         assert_eq!(samples.len(), 16_000);
         assert!(samples.iter().any(|s| s.abs() > 0.05));
@@ -345,7 +447,7 @@ mod tests {
 
     #[test]
     fn fallback_for_large_packets_still_checks_later_tables_and_the_sample_budget() {
-        let mut bytes = large_keyframe(9 << 20);
+        let mut bytes = large_keyframe(VIDEO, 9 << 20);
         let err = nurvoice_decode::decode(&bytes, None).unwrap_err();
         assert!(err.is::<nurvoice_decode::OtherFormat>());
         if let Some(ff) = ffmpeg() {
@@ -504,7 +606,8 @@ mod tests {
         }
         let s = to_16k_mono(&bytes, None).unwrap_or_else(|e| panic!("{}", e.message));
         assert_eq!(s.len(), 48_000);
-        let s = with_ffmpeg(&ff, &bytes, MAX_SAMPLES).unwrap_or_else(|e| panic!("{}", e.message));
+        let s =
+            with_ffmpeg(&ff, &bytes, MAX_SAMPLES, None).unwrap_or_else(|e| panic!("{}", e.message));
         // The pipe decoder can retain the final partial AAC frame.
         assert!(s.len().abs_diff(48_000) < 400, "{} samples", s.len());
     }

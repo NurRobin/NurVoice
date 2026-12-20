@@ -55,9 +55,49 @@ fn parse_boxes(data: &[u8], mut pos: usize, end: usize) -> Option<Vec<BoxRef>> {
 /// Boxes that lead from `moov` to the chunk offset tables.
 const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
 
+#[derive(Debug, Default)]
+pub(super) struct Index {
+    // Symphonia uses the zero-based trak position; ffmpeg can select the
+    // same track by its tkhd ID. Keep non-audio positions in the list.
+    tracks: Vec<Option<AudioTrack>>,
+    pub needs_fallback: bool,
+}
+
+#[derive(Debug)]
+struct AudioTrack {
+    id: u32,
+    flags: u8,
+}
+
+impl Index {
+    pub fn audio_track<'a>(
+        &self,
+        tracks: &'a [symphonia::core::formats::Track],
+    ) -> Option<(&'a symphonia::core::formats::Track, u32)> {
+        self.tracks
+            .iter()
+            .zip(tracks)
+            .filter_map(|(audio, track)| Some((audio.as_ref()?, track)))
+            .min_by_key(|(audio, track)| {
+                let supported = symphonia::default::get_codecs()
+                    .get_codec(track.codec_params.codec)
+                    .is_some();
+                // Prefer enabled tracks participating in the movie. Keep
+                // file order for equal priorities or no enabled track.
+                let priority = match audio.flags & 3 {
+                    3 => 0,
+                    1 => 1,
+                    _ => 2,
+                };
+                (priority, !supported)
+            })
+            .map(|(audio, track)| (track, audio.id))
+    }
+}
+
 /// Do not let a table reserve memory from an unchecked entry count before
 /// any audio packets have gone through the sample budget.
-pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
+pub(super) fn check_index(data: &[u8]) -> anyhow::Result<Index> {
     // Allow two tracks to share media data, but do not let the tables
     // repeatedly charge the same bytes to an unbounded number of packets.
     let mut limits = PacketLimits {
@@ -68,7 +108,9 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
     while pos < data.len() {
         let Some(b) = box_at(data, pos, data.len()) else {
             if pos == 0 {
-                return Err(anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"));
+                return Err(
+                    anyhow::anyhow!(super::OtherFormat::default()).context("invalid MP4 container")
+                );
             }
             return Err(super::Unsupported("invalid MP4 box".into()).into());
         };
@@ -76,6 +118,7 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
         let valid = match &b.kind {
             b"moov" => {
                 limits.tracks.clear();
+                limits.index.tracks.clear();
                 check_tables(data, b, &TABLE_PATH, &mut limits, Track::default())
                     .and_then(|_| check_tables(data, b, &[*b"mvex"], &mut limits, Track::default()))
             }
@@ -92,13 +135,9 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
             return Err(super::Unsupported("invalid MP4 sample table".into()).into());
         }
     }
-    // A native limit is not a malformed table. Only allow the restricted
-    // fallback after checking the rest of the container as well.
-    if limits.needs_fallback {
-        return Err(anyhow::anyhow!(super::OtherFormat)
-            .context("MP4 packet exceeds built-in decoder limit"));
-    }
-    Ok(())
+    // Packet limits apply to all tracks, but the selected audio rate
+    // must be checked before a large packet can trigger the fallback.
+    Ok(limits.index)
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<usize> {
@@ -115,11 +154,17 @@ struct Track {
 struct PacketLimits {
     tracks: std::collections::HashMap<usize, Track>,
     bytes_left: usize,
-    needs_fallback: bool,
+    index: Index,
     has_samples: bool,
 }
 
 impl PacketLimits {
+    // A fragment default may be overridden by every run. Check its
+    // plausibility now, but apply the native cap only when it is used.
+    fn default_size(size: usize, file_len: usize) -> Option<usize> {
+        (size <= file_len).then_some(size)
+    }
+
     // Symphonia allocates even the video packets it later discards. Charge
     // explicit sizes here and inherited defaults only when a run uses them.
     fn check(&mut self, size: usize, count: usize, file_len: usize, track: Track) -> Option<()> {
@@ -128,7 +173,7 @@ impl PacketLimits {
         }
         self.bytes_left = self.bytes_left.checked_sub(size.checked_mul(count)?)?;
         let cap = if track.video { 8 << 20 } else { 1 << 20 };
-        self.needs_fallback |= count > 0 && size > cap;
+        self.index.needs_fallback |= size > cap;
         Some(())
     }
 
@@ -138,12 +183,24 @@ impl PacketLimits {
             default_size: None,
         };
         // Fragments reference a track by tkhd ID, not by its position.
+        let mut audio = None;
         if let Some(header) = child(body, b"tkhd", 0) {
             let id = word(header, if header.first() == Some(&1) { 20 } else { 12 })?;
             if self.tracks.insert(id, track).is_some() {
                 return None;
             }
+            if child(body, b"mdia", 0)
+                .and_then(|mdia| child(mdia, b"hdlr", 0))
+                .and_then(|handler| handler.get(8..12))
+                == Some(b"soun")
+            {
+                audio = Some(AudioTrack {
+                    id: id as u32,
+                    flags: header[3],
+                });
+            }
         }
+        self.index.tracks.push(audio);
         Some(track)
     }
 
@@ -163,9 +220,7 @@ impl PacketLimits {
         if flags & 0x10 != 0 {
             // Skip base_data_offset (64 bits), description and duration.
             let at = 8 + 8 * (flags & 1) + 4 * (flags & 0x0a).count_ones() as usize;
-            let size = word(header, at)?;
-            self.check(size, 0, file_len, track)?;
-            track.default_size = Some(size);
+            track.default_size = Some(Self::default_size(word(header, at)?, file_len)?);
         }
         Some(track)
     }
@@ -259,13 +314,11 @@ fn check_tables(
             }
             b"trex" => {
                 let id = word(body, 4)?;
-                let size = word(body, 16)?;
+                let size = PacketLimits::default_size(word(body, 16)?, data.len())?;
                 let track = limits.tracks.entry(id).or_default();
                 if track.default_size.replace(size).is_some() {
                     return None;
                 }
-                let track = *track;
-                limits.check(size, 0, data.len(), track)?;
                 continue;
             }
             b"stco" => (word(body, 4)?, (body.len() - 8) / 4),
@@ -664,15 +717,25 @@ mod tests {
             let mut file = [bytes.as_slice(), &fragment].concat();
             let result = check_index(&file);
             if id == 1 {
-                result.unwrap();
+                assert!(!result.unwrap().needs_fallback);
                 let stsd = file.windows(4).position(|w| w == b"stsd").unwrap();
                 assert_eq!(&file[stsd + 16..stsd + 20], b"avc1");
                 file[stsd + 16..stsd + 20].copy_from_slice(b"mp4a");
-                assert!(check_index(&file).unwrap_err().is::<crate::OtherFormat>());
+                assert!(check_index(&file).unwrap().needs_fallback);
             } else {
-                assert!(result.unwrap_err().is::<crate::OtherFormat>());
+                assert!(result.unwrap().needs_fallback);
             }
         }
+    }
+
+    #[test]
+    fn a_zero_count_does_not_exempt_constant_stsz_from_the_packet_cap() {
+        let mut bytes = include_bytes!("../tests/data/fragmented.mp4").to_vec();
+        let stsz = bytes.windows(4).position(|w| w == b"stsz").unwrap();
+        assert_eq!(word(&bytes, stsz + 12), Some(0));
+        bytes.extend(mp4_box(b"free", &vec![0; 1 << 20]));
+        bytes[stsz + 8..stsz + 12].copy_from_slice(&((1u32 << 20) + 1).to_be_bytes());
+        assert!(check_index(&bytes).unwrap().needs_fallback);
     }
 
     #[test]
@@ -698,6 +761,7 @@ mod tests {
         bytes.extend(mp4_box(b"free", &vec![0; large as usize]));
         for pos in [at(b"trex") + 20, tfhd] {
             bytes[pos..pos + 4].copy_from_slice(&large.to_be_bytes());
+            assert!(!check_index(&bytes).unwrap().needs_fallback);
             assert_eq!(crate::decode(&bytes, None).unwrap(), expected);
             bytes[pos..pos + 4].copy_from_slice(&u32::MAX.to_be_bytes());
             assert!(check_index(&bytes).unwrap_err().is::<crate::Unsupported>());

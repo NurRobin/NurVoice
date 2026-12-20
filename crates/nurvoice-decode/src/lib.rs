@@ -57,8 +57,11 @@ impl std::error::Error for TooLong {}
 
 /// The built-in reader cannot handle this container, codec or packet size.
 /// Rate and sample budget violations must never reach another decoder.
-#[derive(Debug)]
-pub struct OtherFormat;
+#[derive(Debug, Default)]
+pub struct OtherFormat {
+    /// Keep a fallback reader on the same MP4 track whose rate we checked.
+    pub mp4_track_id: Option<u32>,
+}
 
 impl std::fmt::Display for OtherFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -166,7 +169,7 @@ pub fn decode_with_limit(bytes: &[u8], content_type: Option<&str>, max: usize) -
     };
     match Format::sniff(bytes).or(named) {
         Some(f) => decode_within(bytes, f, max.min(MAX_SAMPLES)),
-        None => Err(anyhow!(OtherFormat).context(Unsupported(format!(
+        None => Err(anyhow!(OtherFormat::default()).context(Unsupported(format!(
             "unsupported audio ({}); send WAV, Ogg Opus, M4A/AAC, MP3 or FLAC",
             content_type.unwrap_or("no content type")
         )))),
@@ -308,7 +311,7 @@ fn wav_mono(mut samples: impl Iterator<Item = hound::Result<f32>>, spec: hound::
 
 fn ogg_opus(reader: impl Read + Seek, max: usize) -> Result<Vec<f32>> {
     let mut stream = opusfile::Stream::from_reader(reader)
-        .map_err(|e| anyhow!(OtherFormat).context(format!("Ogg Opus: {e:#}")))?;
+        .map_err(|e| anyhow!(OtherFormat::default()).context(format!("Ogg Opus: {e:#}")))?;
     let mut out = Vec::new();
     let mut buf = vec![0f32; 5760];
     loop {
@@ -350,10 +353,19 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
     use symphonia::default::formats::{AdtsReader, FlacReader, IsoMp4Reader, MpaReader};
 
     let open = || MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
-    let unrecognized = |e: Error| anyhow!(OtherFormat).context(format!("{ext}: {e}"));
-    let mut format: Box<dyn FormatReader> = if ext == "m4a" {
-        mp4::check_index(bytes)?;
-        Box::new(IsoMp4Reader::try_new(open(), &FormatOptions::default()).map_err(unrecognized)?)
+    let unrecognized = |e: Error| anyhow!(OtherFormat::default()).context(format!("{ext}: {e}"));
+    let index = (ext == "m4a").then(|| mp4::check_index(bytes)).transpose()?;
+    let mut format: Box<dyn FormatReader> = if let Some(index) = &index {
+        // Opening a seekable reader reads the headers, not the packets.
+        // Do not call next_packet until both the rate and packet limits pass.
+        let reader = IsoMp4Reader::try_new(open(), &FormatOptions::default()).map_err(|e| {
+            if index.needs_fallback {
+                anyhow!(Unsupported(format!("cannot verify MP4 audio rate: {e}")))
+            } else {
+                unrecognized(e)
+            }
+        })?;
+        Box::new(reader)
     } else {
         // Never let probing select the MP4 reader after skipping a prefix:
         // only the checked container above may reach it.
@@ -367,15 +379,26 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
         probe.format(&hint, open(), &FormatOptions::default(), &MetadataOptions::default())
             .map_err(unrecognized)?.format
     };
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow!(OtherFormat).context(format!("{ext}: no audio track")))?;
+    let (track, mp4_track_id) = if let Some(index) = &index {
+        let (track, id) = index.audio_track(format.tracks())
+            .ok_or_else(|| Unsupported("MP4: no audio track".into()))?;
+        (track, Some(id))
+    } else {
+        let track = format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or_else(|| anyhow!(OtherFormat::default()).context(format!("{ext}: no audio track")))?;
+        (track, None)
+    };
     let id = track.id;
     let mut rate = track.codec_params.sample_rate;
     if let Some(r) = rate {
         check_rate(r)?;
+    }
+    let fallback = OtherFormat { mp4_track_id };
+    if index.is_some_and(|i| i.needs_fallback) {
+        if rate.is_none() {
+            return Err(Unsupported("cannot verify MP4 audio rate".into()).into());
+        }
+        return Err(anyhow!(fallback).context("MP4 packet exceeds built-in decoder limit"));
     }
     // With gapless mode off, Xing reports the untrimmed frame count. Only
     // use it with a LAME delay, never with a bitrate-based duration estimate.
@@ -391,7 +414,7 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
     };
     let mut dec = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| anyhow!(OtherFormat).context(Unsupported(format!("{ext}: {e}"))))?;
+        .map_err(|e| anyhow!(fallback).context(Unsupported(format!("{ext}: {e}"))))?;
     let mut out: Option<Resampler> = None;
     let mut mono: Vec<f32> = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
