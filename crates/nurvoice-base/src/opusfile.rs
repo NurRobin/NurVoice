@@ -167,40 +167,47 @@ pub fn read_salvage(path: &Path) -> Result<Vec<f32>> {
     }
 }
 
-/// Check before repairing any track. A corrupt lacing table can make a
-/// reader hit UnexpectedEof while valid pages still follow. Only that last
-/// suspect page needs scanning (an Ogg page is at most 65,307 bytes).
-pub fn has_hidden_page(path: &Path) -> std::io::Result<bool> {
-    use std::io::SeekFrom;
-    let mut f = BufReader::new(File::open(path)?);
-    let end = f.get_ref().metadata()?.len();
+/// Consume exactly one physical page. Its length is trustworthy only after
+/// PageParser has verified the CRC over the header, lacing table and payload.
+fn valid_page(f: &mut impl Read) -> std::io::Result<bool> {
     let mut header = [0; 27];
-    let mut lacing = [0; 255];
-    while f.stream_position()? + 27 <= end {
-        f.read_exact(&mut header)?;
-        let count = header[26] as usize;
+    f.read_exact(&mut header)?;
+    if !header.starts_with(b"OggS") {
+        return Ok(false);
+    }
+    let Ok((mut page, count)) = ogg::reading::PageParser::new(header) else { return Ok(false) };
+    let mut segments = vec![0; count];
+    f.read_exact(&mut segments)?;
+    let mut payload = vec![0; page.parse_segments(segments)];
+    f.read_exact(&mut payload)?;
+    Ok(page.parse_packet_data(payload).is_ok())
+}
+
+/// A torn last page permits partial recovery. A CRC-valid page beyond a
+/// gap means repair would silently discard later audio. Check all tracks
+/// before changing any of them, with at most one Ogg page in memory.
+pub fn has_hidden_page(path: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, ErrorKind, SeekFrom};
+    let mut f = BufReader::new(File::open(path)?);
+    let mut gap = false;
+    while !f.fill_buf()?.is_empty() {
         let start = f.stream_position()?;
-        if start + count as u64 <= end {
-            f.read_exact(&mut lacing[..count])?;
-            let size: u64 = lacing[..count].iter().map(|&n| u64::from(n)).sum();
-            if start + count as u64 + size <= end {
-                f.seek_relative(size as i64)?;
-                continue;
-            }
+        match valid_page(&mut f) {
+            Ok(true) if gap => return Ok(true),
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(e),
         }
-        f.seek(SeekFrom::Start(start))?;
-        let mut tail = Vec::new();
-        f.read_to_end(&mut tail)?;
-        return Ok(tail.windows(27).enumerate().any(|(i, h)| {
-            if !h.starts_with(b"OggS") { return false; }
-            let Ok((mut page, n)) = ogg::reading::PageParser::new(h.try_into().unwrap()) else { return false };
-            let body = &tail[i + 27..];
-            let Some(segments) = body.get(..n) else { return false };
-            let size = page.parse_segments(segments.to_vec());
-            // PageParser verifies the CRC: a capture pattern in audio alone
-            // is not a reason to refuse a genuine torn tail.
-            body.get(n..n + size).is_some_and(|data| page.parse_packet_data(data.to_vec()).is_ok())
-        }));
+        // Retry one byte past the candidate, never past its claimed end:
+        // even a length that fits can skip the next real capture pattern.
+        gap = true;
+        f.seek(SeekFrom::Start(start + 1))?;
+        f.skip_until(b'O')?;
+        if f.fill_buf()?.is_empty() {
+            break;
+        }
+        f.seek_relative(-1)?;
     }
     Ok(false)
 }

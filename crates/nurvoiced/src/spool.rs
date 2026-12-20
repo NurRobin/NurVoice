@@ -396,7 +396,7 @@ pub fn recover(dir: &Path) -> Option<Spooled> {
             Ok(false) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Ok(true) => {
-                log::warn!("spool {}: valid Ogg page after apparent EOF, keeping original", path.display());
+                log::warn!("spool {}: valid Ogg page after damaged data, keeping original", path.display());
                 return None;
             }
             Err(e) => {
@@ -510,6 +510,39 @@ mod tests {
         assert!(amp(&other, 2 * rate + rate * 5 / 8, 3 * rate) < 0.05, "silence after the new source ended");
         s.close();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_bad_segment_count_cannot_hide_later_audio() {
+        // Two headers, then seven one-second pages of a 300 Hz tone, no EOS.
+        let original = include_bytes!("../tests/fixtures/spool-no-eos.opus");
+        let fourth = original.windows(4).enumerate().filter(|(_, b)| *b == b"OggS").nth(3).unwrap().0;
+        assert_eq!(original[fourth + 26], 50);
+        for count in [51, 54, 114, 178] {
+            let d = tempfile::tempdir().unwrap();
+            let first = track_path(d.path(), 0);
+            let second = track_path(d.path(), 1);
+            let mut damaged = original.to_vec();
+            damaged[fourth + 26] = count;
+            let meta = r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}],"share_allowed":true}"#;
+            std::fs::write(&first, original).unwrap();
+            std::fs::write(&second, &damaged).unwrap();
+            std::fs::write(d.path().join(META), meta).unwrap();
+            assert!(!opusfile::has_hidden_page(&first).unwrap());
+            assert!(recover(d.path()).is_none(), "truncated recording filed for {count}");
+            assert!(std::fs::read(&first).unwrap() == original[..], "first track changed for {count}");
+            assert!(std::fs::read(&second).unwrap() == damaged, "second track changed for {count}");
+            assert_eq!(std::fs::read_to_string(d.path().join(META)).unwrap(), meta);
+            assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let track = track_path(dir.path(), 0);
+        for offset in [0, 22] { // lost capture pattern or bad CRC with a correct length
+            let mut damaged = original.to_vec();
+            damaged[fourth + offset] ^= 1;
+            std::fs::write(&track, damaged).unwrap();
+            assert!(opusfile::has_hidden_page(&track).unwrap());
+        }
     }
 
     #[test]
