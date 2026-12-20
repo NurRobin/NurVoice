@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test of nurvoiced that leaves the real desktop alone:
-#  - private D-Bus session (no notifications, own bus name)
+#  - private D-Bus session (no notifications)
 #  - invisible nested KWin for the clipboard (wl-copy/wl-paste)
 #  - virtual test keyboard only (udev rule hides it from the real KWin)
 #  - virtual microphone fed from a null sink via pw-play (real mic untouched)
@@ -51,7 +51,6 @@ sleep 0.5
 cat > "$WORK/config.toml" <<EOF
 mic = "$MIC"
 notify = false
-dbus = true
 unload_after_secs = 8
 gpu_idle_threshold_pct = 0   # GPU never counts as idle: long memos must wait
 gpu_poll_secs = 1
@@ -109,7 +108,9 @@ teardown() {
 trap teardown EXIT
 fail() { echo "FAIL: $*"; echo "--- daemon log ---"; cat "$WORK/daemon.log" "$WORK/daemon2.log" 2>/dev/null; exit 1; }
 pass() { echo "PASS: $*"; }
-BUS=(busctl --user --json=short call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1)
+# nurvoicectl against the daemon whose archive folder is $CTLDIR (the socket follows from it)
+CTLDIR=$WORK/data
+ctl() { NURVOICE_DATA_DIR="$CTLDIR" "$BIN/nurvoicectl" "$@"; }
 # The feedback sounds play into $DESK, the sink a gespräch records as its
 # desktop track (a sink that feeds the test microphone through a remap source
 # drops capture data when a stream starts on it at the same moment, which no
@@ -164,7 +165,7 @@ grep -q "nurvoiced ready" "$WORK/daemon.log" || { cat "$WORK/daemon.log"; fail "
 sleep 0.3
 kbd "grabbed?"; read -r g <&"${KBD[0]}"; [ "$g" = grabbed ] || fail "test keyboard not grabbed"
 pass "daemon up, test keyboard grabbed"
-hotkeys() { "${BUS[@]}" Status | python3 -c 'import json,sys; h=json.loads(json.load(sys.stdin)["data"][0]).get("hotkeys", {}); print(h.get("state"), h.get("count", h.get("device", "")))'; }
+hotkeys() { ctl status | python3 -c 'import json,sys; h=json.load(sys.stdin).get("hotkeys", {}); print(h.get("state"), h.get("count", h.get("device", "")))'; }
 [ "$(hotkeys)" = "keyboards 1" ] || fail "status hotkeys: $(hotkeys)"
 # what nurvoicectl status says about the desktop: grabbed keyboards, /dev/uinput, indicator
 desk() { NURVOICE_DATA_DIR="$1" "$BIN/nurvoicectl" status | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s.get("keyboards"), str(s.get("uinput")).lower(), s.get("overlay"))'; }
@@ -236,11 +237,11 @@ pw-play --target "$SINK" "$ST/wav/s07.wav"
 sleep 0.3
 kbd down ctrl; kbd down alt; kbd down shift; kbd down space; kbd up space; kbd up shift; kbd up alt; kbd up ctrl
 sleep 4
-list=$("${BUS[@]}" List u 10)
+list=$(ctl list 10)
 echo "list: $list"
 echo "$list" | python3 -c '
 import json,sys
-rows=json.loads(json.load(sys.stdin)["data"][0])
+rows=json.load(sys.stdin)
 kinds={r["kind"]:r for r in rows}
 assert kinds["snippet"]["status"]=="done", "short not done"
 assert kinds["memo"]["status"]=="queued", "memo not queued: "+kinds["memo"]["status"]
@@ -250,16 +251,16 @@ wait_states "$WORK/daemon.log" "$OV" '^memo hidden$' || fail "pill states of the
 pass "pill: shown the whole memo, hidden after it"
 
 # 3) "transcribe now" bypasses the GPU wait
-"${BUS[@]}" TranscribeNow x 0 >/dev/null
+ctl now >/dev/null
 for _ in $(seq $((100 * W))); do
-  st=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print([x for x in r if x["kind"]=="memo"][0]["status"])')
+  st=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print([x for x in r if x["kind"]=="memo"][0]["status"])')
   [ "$st" = done ] && break; sleep 0.2
 done
 [ "$st" = done ] || fail "TranscribeNow did not transcribe the memo"
 pass "TranscribeNow transcribed the queued memo"
 
 # 3b) a memo below memo_now_max_secs skips the GPU wait
-newest_memo() { "${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); m=max((x for x in r if x["kind"]=="memo"), key=lambda x: x["id"]); print(m["id"], m["status"])'; }
+newest_memo() { ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); m=max((x for x in r if x["kind"]=="memo"), key=lambda x: x["id"]); print(m["id"], m["status"])'; }
 read -r prev_memo _ < <(newest_memo)
 kbd down ctrl; kbd down alt; kbd down shift; kbd down space; kbd up space; kbd up shift; kbd up alt; kbd up ctrl
 sleep 1.5
@@ -273,9 +274,9 @@ done
 [ "$st" = done ] || fail "short memo was not transcribed right away (status $st)"
 pass "short memo transcribed without waiting for the GPU"
 # nothing was played into the microphone: whatever Whisper makes of the silence is dropped
-"${BUS[@]}" List u 10 | python3 -c '
+ctl list 10 | python3 -c '
 import json,sys
-r=json.loads(json.load(sys.stdin)["data"][0]); m=max((x for x in r if x["kind"]=="memo"), key=lambda x: x["id"])
+r=json.load(sys.stdin); m=max((x for x in r if x["kind"]=="memo"), key=lambda x: x["id"])
 assert m["text"]=="", m
 ' || fail "the silent memo got made-up text"
 pass "a silent memo gets no made-up text"
@@ -293,9 +294,9 @@ pass "a memo under 300 ms is discarded, not saved"
 
 # 3a) AI notes are off: first words as title, status "off", the stub never ran
 #     (the control loop marks "off" right after "done"; a busy disk delays that)
-titles_off() { "${BUS[@]}" List u 10 | python3 -c '
+titles_off() { ctl list 10 | python3 -c '
 import json,sys
-rows=json.loads(json.load(sys.stdin)["data"][0])
+rows=json.load(sys.stdin)
 memos=[r for r in rows if r["kind"]=="memo" and r["status"]=="done"]
 assert memos, rows
 for m in memos:
@@ -310,24 +311,18 @@ for _ in $(seq 100); do titles_off 2>/dev/null && break; sleep 0.1; done
 titles_off || fail "titles without AI"
 [ ! -e "$WORK/ai-off.log" ] || fail "the AI program ran although AI is off: $(cat "$WORK/ai-off.log")"
 if grep -q "AI notes on" "$WORK/daemon.log"; then fail "AI worker started although AI is off"; fi
-if err=$("${BUS[@]}" Resummarize x "$mid" 2>&1); then fail "Resummarize worked with AI off"; fi
+if err=$(ctl resummarize "$mid" 2>&1); then fail "Resummarize worked with AI off"; fi
 [[ "$err" == *"aus"* || "$err" == *"off"* ]] || fail "Resummarize error: $err"
 pass "AI off: first words as title, no AI program started, Resummarize refused"
 
-# 3c) the IPC socket is served by the same handler as D-Bus
-pong=$(NURVOICE_DATA_DIR="$WORK/data" "$BIN/nurvoicectl" ping) || fail "nurvoicectl ping"
+# 3c) the IPC socket answers: ping names the daemon's pid and the protocol
+pong=$(ctl ping) || fail "nurvoicectl ping"
 python3 -c 'import json,sys; p=json.loads(sys.argv[1]); assert p["pid"]==int(sys.argv[2]) and p["protocol"]==1, p' "$pong" "$D" \
   || fail "ping over the socket: $pong"
-norm='import json,sys; print(json.dumps(json.loads(sys.stdin.read()), sort_keys=True))'
-ctl() { NURVOICE_DATA_DIR="$WORK/data" "$BIN/nurvoicectl" "$@"; }
-bus_json() { "${BUS[@]}" "$@" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0])' | python3 -c "$norm"; }
-MID=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print([x for x in r if x["kind"]=="memo" and x["text"]][0]["id"])')   # the newest memo with words, not the silent one
-for m in "Ping|ping" "List u 10|list 10" "Status|status" "Transcripts x $MID|transcripts $MID"; do
-  via_bus=$(bus_json ${m%%|*}) || fail "D-Bus ${m%%|*}"
-  via_sock=$(ctl ${m##*|} | python3 -c "$norm") || fail "nurvoicectl ${m##*|}"
-  [ "$via_bus" = "$via_sock" ] || fail "${m%%|*} over the socket differs from D-Bus: $via_sock / $via_bus"
-done
-pass "IPC socket answers Ping, List, Status and Transcripts like D-Bus"
+MID=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print([x for x in r if x["kind"]=="memo" and x["text"]][0]["id"])')   # the newest memo with words, not the silent one
+ctl status | python3 -c 'import json,sys; s=json.load(sys.stdin); assert "hotkeys" in s, s' || fail "nurvoicectl status"
+ctl transcripts "$MID" | python3 -c 'import json,sys; assert json.load(sys.stdin), "no transcripts"' || fail "nurvoicectl transcripts"
+pass "IPC socket answers ping, list, status and transcripts"
 
 # 3d) note folder (a new archive has it on): the memo is a Markdown note with
 #     its audio as Ogg Opus; an edit in the file comes back; the schnipsel is
@@ -350,9 +345,9 @@ check_note() { # folder id kind; prints the note's path
   echo "$n"
 }
 NOTE=$(check_note "$WORK/vault" "$MID" memo) || fail "memo note: $NOTE"
-"${BUS[@]}" List u 10 | python3 -c '
+ctl list 10 | python3 -c '
 import json,sys
-r=[x for x in json.loads(json.load(sys.stdin)["data"][0]) if x["id"]==int(sys.argv[1])][0]
+r=[x for x in json.load(sys.stdin) if x["id"]==int(sys.argv[1])][0]
 note=open(sys.argv[2]).read()
 assert "\n## Transcript\n\n"+r["text"]+"\n" in note, (r["text"], note)
 ' "$MID" "$NOTE" || fail "memo transcript in the note"
@@ -377,7 +372,7 @@ ctl transcripts "$MID" | python3 -c 'import json,sys; t=json.load(sys.stdin); as
 for _ in $(seq 50); do grep -qx "versions: 2" "$NOTE" && break; sleep 0.1; done
 grep -qx "versions: 2" "$NOTE" && grep -qx "model: manual" "$NOTE" || fail "note after the edit: $(cat "$NOTE")"
 pass "note folder: tag, notes and transcript edited in the file come back (transcript as version 2, model manual)"
-SNIP=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print([x for x in r if x["kind"]=="snippet"][0]["id"])')
+SNIP=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print([x for x in r if x["kind"]=="snippet"][0]["id"])')
 [ -z "$(note_for "$WORK/vault" "$SNIP")" ] || fail "a schnipsel is in the note folder without asking"
 kept=$(ctl keep "$SNIP") || fail "KeepAsNote"
 kept=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]))' "$kept")
@@ -449,16 +444,16 @@ ctl vault on "-" no-audio || fail "SetVault on without audio"
 pass "note folder moved, off and on again while the daemon runs (one start): the new place is filled with notes, audio and NurVoice.base; changes go there"
 
 # 4) re-transcribe the short dictation with other parameters -> second version
-SID=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print([x for x in r if x["kind"]=="snippet"][0]["id"])')
-"${BUS[@]}" Retranscribe xs "$SID" '{"beam_size":1,"vad_model":null}' >/dev/null
+SID=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print([x for x in r if x["kind"]=="snippet"][0]["id"])')
+ctl retranscribe "$SID" '{"beam_size":1,"vad_model":null}' >/dev/null
 for _ in $(seq $((100 * W))); do
-  n=$("${BUS[@]}" Transcripts x "$SID" | python3 -c 'import json,sys; print(len(json.loads(json.load(sys.stdin)["data"][0])))')
+  n=$(ctl transcripts "$SID" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
   [ "$n" -ge 2 ] && break; sleep 0.2
 done
 [ "$n" -ge 2 ] || fail "retranscription missing"
-"${BUS[@]}" Transcripts x "$SID" | python3 -c '
+ctl transcripts "$SID" | python3 -c '
 import json,sys
-for t in json.loads(json.load(sys.stdin)["data"][0]): print("  v%d beam=%s: %s" % (t["id"], t["params"]["beam_size"], t["text"]))'
+for t in json.load(sys.stdin): print("  v%d beam=%s: %s" % (t["id"], t["params"]["beam_size"], t["text"]))'
 pass "short dictation re-transcribed with other parameters (versions kept)"
 
 # 4a) the same recording with Parakeet (ONNX through the catalog): a new
@@ -467,26 +462,26 @@ pass "short dictation re-transcribed with other parameters (versions kept)"
 # once it is there).
 [ -x "$BIN/examples/fetch" ] || (cd "$ROOT" && cargo build --release -q -p nurvoice-models --example fetch)
 "$BIN/examples/fetch" parakeet-v3-int8 silero-vad-onnx >"$WORK/fetch.log" 2>&1 || { cat "$WORK/fetch.log"; fail "parakeet download"; }
-"${BUS[@]}" Retranscribe xs "$SID" '{"model":"parakeet-v3-int8"}' >/dev/null || fail "Retranscribe with a model"
+ctl retranscribe "$SID" '{"model":"parakeet-v3-int8"}' >/dev/null || fail "Retranscribe with a model"
 for _ in $(seq $((150 * W))); do
-  n=$("${BUS[@]}" Transcripts x "$SID" | python3 -c 'import json,sys; print(len(json.loads(json.load(sys.stdin)["data"][0])))')
+  n=$(ctl transcripts "$SID" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
   [ "$n" -ge 3 ] && break; sleep 0.2
 done
 [ "$n" -ge 3 ] || fail "parakeet version missing"
-"${BUS[@]}" Transcripts x "$SID" | python3 -c '
+ctl transcripts "$SID" | python3 -c '
 import json,os,sys
-t=json.loads(json.load(sys.stdin)["data"][0])[-1]
+t=json.load(sys.stdin)[-1]
 print("  v%d %s: %s" % (t["id"], t["model"], t["text"]))
 assert t["model"]=="parakeet-v3-int8", t["model"]
 assert all(w.lower() in t["text"].lower() for w in os.environ["WORDS_SHORT_PARAKEET"].split()), t["text"]
 ' || fail "parakeet did not recognise s04"
-"${BUS[@]}" Status | python3 -c '
+ctl status | python3 -c '
 import json,sys
-s=json.loads(json.load(sys.stdin)["data"][0])
+s=json.load(sys.stdin)
 assert s["asr_model"]=="parakeet-v3-int8", s
 c=s["asr_caps"]
 assert c["timestamps"] and not c["language_select"] and not c["beam"], c
-' || fail "status after parakeet: $("${BUS[@]}" Status)"
+' || fail "status after parakeet: $(ctl status)"
 grep -E "onnx: parakeet .* on (cuda|cpu)" "$WORK/daemon.log" | tail -1 | sed 's/^/  /'
 pass "re-transcribed with Parakeet (catalog model, ONNX): s04 recognised, version and status name the model"
 
@@ -537,37 +532,37 @@ for w in s07 s00 s06; do pw-play --target "$SINK" "$ST/wav/$w.wav"; done
 sleep 0.3
 kbd down ctrl; kbd down alt; kbd down shift; kbd down space; kbd up space; kbd up shift; kbd up alt; kbd up ctrl
 sleep 1
-MID=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print(([x["id"] for x in r if x["kind"]=="memo" and x["status"]=="queued"] or [""])[0])')
+MID=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print(([x["id"] for x in r if x["kind"]=="memo" and x["status"]=="queued"] or [""])[0])')
 [ -n "$MID" ] || fail "long memo not queued"
 if pgrep -P "$D" >/dev/null; then fail "asr worker running before the interrupt"; fi
-"${BUS[@]}" TranscribeNow x "$MID" >/dev/null
+ctl now "$MID" >/dev/null
 kbd down ctrl; kbd down alt; kbd down space; kbd up ctrl; kbd up alt
 sleep 0.45
 kbd up space
 for _ in $(seq $((150 * W))); do
-  st=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print([x for x in r if x["id"]=='"$MID"'][0]["status"])')
+  st=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print([x for x in r if x["id"]=='"$MID"'][0]["status"])')
   [ "$st" = done ] && break; sleep 0.2
 done
 [ "$st" = done ] || fail "interrupted memo not transcribed afterwards (status $st)"
-SID2=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print(max(x["id"] for x in r if x["kind"]=="snippet"))')
+SID2=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print(max(x["id"] for x in r if x["kind"]=="snippet"))')
 grep -q "long transcription yields to a dictation" "$WORK/daemon.log" || fail "schnipsel did not abort the memo"
 grep -q "transcription $MID aborted, back in the queue" "$WORK/daemon.log" || fail "memo not requeued"
 ls_=$(grep -n "transcribed $SID2 " "$WORK/daemon.log" | head -1 | cut -d: -f1)
 lm=$(grep -n "transcribed $MID " "$WORK/daemon.log" | head -1 | cut -d: -f1)
 [ -n "$ls_" ] && [ -n "$lm" ] && [ "$ls_" -lt "$lm" ] || fail "schnipsel not transcribed before the memo"
-n=$("${BUS[@]}" Transcripts x "$MID" | python3 -c 'import json,sys; print(len(json.loads(json.load(sys.stdin)["data"][0])))')
+n=$(ctl transcripts "$MID" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 [ "$n" = 1 ] || fail "aborted run left a transcript ($n versions)"
 pass "schnipsel interrupts a memo transcription; the memo is requeued and finished afterwards"
 
 # 5b) the settings capture a new chord through the daemon instead of acting on
 # it, with the gesture: held, tapped once, tapped twice
 capture() {
-  "${BUS[@]}" CaptureHotkey u 5 >"$WORK/capture.json" &
+  ctl capture 5 >"$WORK/capture.json" &
   CAP=$!
   sleep 0.5
   eval "$1"
   wait "$CAP" || fail "CaptureHotkey failed"
-  python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["data"][0]; assert v==sys.argv[2], v' "$WORK/capture.json" "$2" \
+  python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v==sys.argv[2], v' "$WORK/capture.json" "$2" \
     || fail "captured: $(cat "$WORK/capture.json"), want $2"
 }
 capture 'kbd down ctrl; kbd down a; kbd up a; kbd up ctrl' "tap ctrl+a"
@@ -576,29 +571,29 @@ capture 'kbd down ctrl; kbd down a; kbd up a; sleep 0.1; kbd down a; kbd up a; k
 pass "hotkey capture returns the pressed chord and its gesture (hold, tap, double tap)"
 
 # 5c) microphone test: 48 kHz capture, noise suppression and +6 dB, nothing archived
-before=$("${BUS[@]}" List u 50 | python3 -c 'import json,sys; print(len(json.loads(json.load(sys.stdin)["data"][0])))')
+before=$(ctl list 50 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 OV=$(wc -l <"$WORK/daemon.log")
-"${BUS[@]}" MicTestStart sdb "" 6 true >/dev/null || fail "MicTestStart"
+ctl mictest "" 6 true >/dev/null || fail "MicTestStart"
 pw-play --target "$SINK" "$ST/wav/s04.wav" &
 PLAY=$!
 peak=0
 for _ in $(seq 20); do
-  l=$("${BUS[@]}" MicTestLevel | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0])')
+  l=$(ctl level | python3 -c 'import json,sys; print(json.load(sys.stdin))')
   peak=$(python3 -c "print(max($peak, $l))"); sleep 0.1
 done
 wait "$PLAY"
-busctl --user --json=short --timeout=60 call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1 MicTestStop >"$WORK/mictest.json" \
+ctl stop >"$WORK/mictest.json" \
   || fail "MicTestStop"
 echo "live peak $peak; $(cat "$WORK/mictest.json")"
 python3 -c "assert $peak > 0.01, 'no live level'" || fail "MicTestLevel stayed at zero"
 python3 -c '
 import json,os,sys
-v=json.loads(json.load(open(sys.argv[1]))["data"][0])
+v=json.load(open(sys.argv[1]))
 assert os.environ["WORD_SHORT"].lower() in v.get("text","").lower(), v
 assert -40 < v["speech_db"] < 0 and v["noise_db"] < v["speech_db"] - 10, v
 import wave; w=wave.open(v["wav"]); assert w.getframerate()==16000 and w.getnframes() > 16000*2, w.getnframes()
 ' "$WORK/mictest.json" || fail "mic test result"
-after=$("${BUS[@]}" List u 50 | python3 -c 'import json,sys; print(len(json.loads(json.load(sys.stdin)["data"][0])))')
+after=$(ctl list 50 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 [ "$before" = "$after" ] || fail "mic test was archived"
 wait_states "$WORK/daemon.log" "$OV" '^memo hidden$' || fail "pill states of the mic test"
 pass "mic test with noise suppression: live level, figures, transcript, not archived, pill shown while it ran"
@@ -652,7 +647,7 @@ while read -r n want <&3; do
   [ "$got" = ok ] && got=okay; [ "$want" = ok ] && want=okay
   echo "  $n: $clip"
   [ "$got" = "$want" ] || onset_lost+=("$n: '$clip' does not begin with '$want'")
-  sid=$("${BUS[@]}" List u 10 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print(max(x["id"] for x in r if x["kind"]=="snippet"))')
+  sid=$(ctl list 10 | python3 -c 'import json,sys; r=json.load(sys.stdin); print(max(x["id"] for x in r if x["kind"]=="snippet"))')
   audio=$(find "$WORK/data/audio" -name "$(printf '%06d' "$sid")-0.opus")
   # where the speech sits in the capture, and whether its first 100 ms are there
   ffmpeg -nostdin -v quiet -i "$audio" -f s16le -ac 1 -ar 16000 - | python3 -I -c '
@@ -704,6 +699,7 @@ for case in "nomatch|keyboards 0|fr|0 true" "noinput|no_access /dev/input|auto|0
     NURVOICE_PASTE_NAME="NurVoice selftest paste $TAG" NURVOICE_AI_STUB_LOG="$WORK/ai-$name.log" \
     "${wrap[@]}" "$BIN/nurvoiced" >"$WORK/daemon-$name.log" 2>&1 &
   P=$!
+  CTLDIR=$WORK/data-$name
   for _ in $(seq 50); do grep -q "nurvoiced ready" "$WORK/daemon-$name.log" && break; sleep 0.1; done
   grep -q "nurvoiced ready" "$WORK/daemon-$name.log" || { cat "$WORK/daemon-$name.log"; fail "$name: daemon did not start"; }
   got=""
@@ -730,12 +726,13 @@ NURVOICE_DATA_DIR="$WORK/data2" NURVOICE_CONFIG="$WORK/config-std.toml" NURVOICE
   "$BIN/nurvoiced" >"$WORK/daemon2.log" 2>&1 &
 D=$!
 PIDS+=("$D")
+CTLDIR=$WORK/data2
 for _ in $(seq 300); do grep -q "nurvoiced ready" "$WORK/daemon2.log" && break; sleep 0.1; done
 grep -q "nurvoiced ready" "$WORK/daemon2.log" || { cat "$WORK/daemon2.log"; fail "standard daemon did not start"; }
 sleep 0.3
 kbd "grabbed?"; read -r g <&"${KBD[0]}"; [ "$g" = grabbed ] || fail "test keyboard not grabbed by the standard daemon"
-rows() { "${BUS[@]}" List u 20 | python3 -c 'import json,sys; print(json.dumps(json.loads(json.load(sys.stdin)["data"][0])))'; }
-status() { "${BUS[@]}" Status | python3 -c 'import json,sys; print(str(json.loads(json.load(sys.stdin)["data"][0])[sys.argv[1]]).lower())' "$1"; }
+rows() { ctl list 20 | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)))'; }
+status() { ctl status | python3 -c 'import json,sys; print(str(json.load(sys.stdin)[sys.argv[1]]).lower())' "$1"; }
 # newest id of this kind, 0 if none
 max_id() { rows | python3 -c 'import json,sys; print(max([x["id"] for x in json.load(sys.stdin) if x["kind"]==sys.argv[1]] or [0]))' "$1"; }
 # waits until a row of this kind newer than id $2 exists and is done; prints its id and text
@@ -790,7 +787,7 @@ sleep 0.5
 wait_states "$WORK/daemon2.log" "$OV" "memo hidden$" || fail "the pill stayed after the memo ended"
 for _ in $(seq 300); do [ "$(max_id memo)" -gt "$prev" ] && break; sleep 0.1; done
 # s02 is longer than memo_now_max_secs, so the memo waits for the GPU like any long one
-"${BUS[@]}" TranscribeNow x 0 >/dev/null
+ctl now >/dev/null
 grep -q "tap: the capture of Snippet goes on as Memo" "$WORK/daemon2.log" || fail "the memo did not continue the first tap's recording"
 grep -q "hotkey Ignored: Nothing" "$WORK/daemon2.log" || fail "the third press was not swallowed"
 r=$(wait_done memo "$prev") || fail "double-tap memo not transcribed: $r"
@@ -827,25 +824,25 @@ assert os.environ["WORD_MEMO"].lower() in r["text"].lower(), "transcript untouch
 [ "$(cat "$WORK/ai.log")" = "$(printf 'haiku title\nsonnet summary')" ] || fail "AI program runs: $(cat "$WORK/ai.log")"
 grep -q "AI notes on: Program .*ai-stub (through the GPU queue)" "$WORK/daemon2.log" || fail "AI worker not on the GPU queue"
 grep -q "GPU free for a local AI model: speech model" "$WORK/daemon2.log" || fail "Whisper not unloaded before the queued AI job"
-"${BUS[@]}" Transcripts x "$MEMO" | python3 -c '
+ctl transcripts "$MEMO" | python3 -c '
 import json,sys
-t=json.loads(json.load(sys.stdin)["data"][0])
+t=json.load(sys.stdin)
 assert t[-1]["ai_status"]=="done" and t[-1]["title"].startswith("Stub: ") and t[-1]["summary"], t[-1]
 ' || fail "Transcripts without the notes"
 pass "AI on: memo -> title and summary (overview, action items, questions) through the GPU queue"
 
 # 7b3) Resummarize runs the stub again; the connection test uses a config without saving it
-"${BUS[@]}" Resummarize x "$MEMO" >/dev/null || fail "Resummarize"
+ctl resummarize "$MEMO" >/dev/null || fail "Resummarize"
 for _ in $(seq 100); do [ "$(wc -l <"$WORK/ai.log")" -ge 4 ] && break; sleep 0.1; done
 [ "$(wc -l <"$WORK/ai.log")" -ge 4 ] || fail "Resummarize did not run the AI program"
 cfg_json=$(python3 -c 'import json,sys; print(json.dumps({"provider":"program","command":sys.argv[1],"args":["--model","{model}"],"title_model":"test-model"}))' "$BIN/ai-stub")
-busctl --user --json=short --timeout=60 call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1 AiTest ss "$cfg_json" "" >"$WORK/aitest.json" \
+ctl ai-test "$cfg_json" >"$WORK/aitest.json" \
   || fail "AiTest"
-python3 -c 'import json,sys; v=json.loads(json.load(open(sys.argv[1]))["data"][0]); assert v["title"].startswith("Stub: A short test"), v' "$WORK/aitest.json" \
+python3 -c 'import json,sys; v=json.load(open(sys.argv[1])); assert v["title"].startswith("Stub: A short test"), v' "$WORK/aitest.json" \
   || fail "AiTest: $(cat "$WORK/aitest.json")"
 grep -q "^test-model title$" "$WORK/ai.log" || fail "AiTest did not use the given config"
 if grep -q "test-model" "$WORK/config-std.toml"; then fail "AiTest saved the config"; fi
-pass "Resummarize and AiTest (unsaved config) over D-Bus"
+pass "Resummarize and AiTest (unsaved config) over the socket"
 
 # 7c) gespräch: ctrl+meta+alt+space tapped starts it, again stops it;
 #     microphone and desktop become two tracks
@@ -876,7 +873,7 @@ print("tracks:", src)
 assert len(src) == 2, src
 assert "Mic" in src[0] and src[1] == {"Desktop": {"sink": sys.argv[3]}}, src
 PY
-"${BUS[@]}" TranscribeNow x "$MID" >/dev/null
+ctl now "$MID" >/dev/null
 r=$(wait_done meeting "$prev") || fail "gespräch not transcribed: $r"
 text=${r#* }
 echo "gespräch: $text"

@@ -4,9 +4,9 @@
 //!
 //! Hand-written over the zbus the daemon already uses, not with ksni: the
 //! UI's Slint pulls ksni with the async-io backend, and ksni refuses to
-//! compile with both backends in one workspace build. Like `dbus::serve` it
-//! runs on a current-thread tokio runtime in a thread of its own ("tray"),
-//! which does not wake while nothing changes.
+//! compile with both backends in one workspace build. It runs on a
+//! current-thread tokio runtime in a thread of its own ("tray"), which does not
+//! wake while nothing changes.
 //!
 //! No StatusNotifierWatcher (no tray host, or the panel restarts): the item
 //! stays on the bus and registers as soon as a watcher takes the name, told

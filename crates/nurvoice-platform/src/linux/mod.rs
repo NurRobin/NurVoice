@@ -1,12 +1,11 @@
 //! Linux backends, the reference: evdev grab with a uinput mirror, a uinput
 //! paste keyboard, PipeWire capture, a layer-shell overlay (an X11 window
-//! without layer shell), notify-send and NVML, and the D-Bus adapter of the
-//! IPC handler. The clipboard is `crate::clipboard`.
+//! without layer shell), notify-send and NVML. The clipboard is
+//! `crate::clipboard`.
 
 pub mod aec;
 pub mod apps;
 pub mod audio;
-pub mod dbus;
 pub mod desktop;
 pub use nurvoice_gpu::linux as gpu;
 pub mod hotkeys;

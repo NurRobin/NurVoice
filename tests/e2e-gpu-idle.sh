@@ -31,7 +31,6 @@ mic = "$MIC"
 notify = false
 sounds = false
 tray = false
-dbus = true
 memo_now_max_secs = 0
 snippet_paste = false
 gpu_idle_threshold_pct = 101
@@ -51,8 +50,10 @@ trap_signals
 PIDS=()
 trap 'for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; end_jobs; end_bus_helpers' EXIT
 fail() { echo "FAIL: $*"; cat "$WORK/daemon.log"; exit 1; }
-BUS=(busctl --user --json=short call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1)
-note_status() { "${BUS[@]}" List u 5 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print(r[0]["status"] if r else "none")'; }
+# nurvoicectl against the daemon whose archive folder is $CTLDIR (the socket follows from it)
+CTLDIR=$WORK/data
+ctl() { NURVOICE_DATA_DIR="$CTLDIR" "$BIN/nurvoicectl" "$@"; }
+note_status() { ctl list 5 | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r[0]["status"] if r else "none")'; }
 coproc KBD { "$BIN/fake-kbd" "$TAG"; }
 PIDS+=("$KBD_PID")
 read -r _ <&"${KBD[0]}"
@@ -83,13 +84,13 @@ for _ in $(seq 900); do queued && break; sleep 0.1; done
 queued || fail "memo did not reach the queue"
 # Check admission, not model load time. A fast child may already be done.
 started() {
-  "${BUS[@]}" Status | python3 -c 'import json,sys; s=json.loads(json.load(sys.stdin)["data"][0]); sys.exit(s.get("queued_job_running") is None)' ||
+  ctl status | python3 -c 'import json,sys; s=json.load(sys.stdin); sys.exit(s.get("queued_job_running") is None)' ||
     [ "$(note_status)" = done ]
 }
 for _ in $(seq 50); do started && break; sleep 0.1; done
-started || fail "no immediate start on idle GPU: $("${BUS[@]}" Status)"
+started || fail "no immediate start on idle GPU: $(ctl status)"
 if [ -e /proc/driver/nvidia/version ]; then
-  "${BUS[@]}" Status | python3 -c 'import json,sys; s=json.loads(json.load(sys.stdin)["data"][0]); assert s.get("last_gpu_util") is not None and not s.get("gpu_wait_reason"), s'
+  ctl status | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s.get("last_gpu_util") is not None and not s.get("gpu_wait_reason"), s'
   grep -qx gpu-history /proc/"$D"/task/*/comm || fail "history sampler not active"
 fi
 echo "PASS: long memo started without waiting 60 s"
@@ -97,5 +98,5 @@ for _ in $(seq 60); do [ "$(note_status)" = done ] && break; sleep 1; done
 t1=$(date +%s)
 [ "$(note_status)" = done ] || fail "note not transcribed after GPU idle period"
 echo "PASS: transcribed automatically $((t1 - t0)) s after stop (idle window 60 s)"
-"${BUS[@]}" List u 5 | python3 -c 'import json,sys; print("  text:", json.loads(json.load(sys.stdin)["data"][0])[0]["text"])'
+ctl list 5 | python3 -c 'import json,sys; print("  text:", json.load(sys.stdin)[0]["text"])'
 INNER

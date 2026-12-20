@@ -89,12 +89,11 @@ pub struct Config {
     /// (Linux StatusNotifierItem) while the service runs. Read when the
     /// service starts.
     pub tray: bool,
-    /// The requests of the socket on the session bus as well, as
-    /// org.nurrobin.NurVoice1 (Linux), for scripts with busctl. Off by
-    /// default: the bus reaches further than the socket (a sandboxed app
-    /// with access to the name could read transcripts and start a
-    /// recording). Read when the service starts.
-    pub dbus: bool,
+    /// Removed: the session-bus interface (`dbus = true`) is gone, scripts
+    /// use `nurvoicectl`. An old config that still carries the key is read,
+    /// not acted on (`Config::deprecated_keys`).
+    #[serde(skip_serializing)]
+    pub dbus: Option<toml::Value>,
     /// "weniger bewegung", the app's switch: the pill's LEDs stand still too.
     /// Read when the service starts.
     pub reduce_motion: bool,
@@ -375,7 +374,7 @@ impl Default for Config {
             sound_volume: Volume::Low,
             overlay: true,
             tray: true,
-            dbus: false,
+            dbus: None,
             reduce_motion: false,
             mic: None,
             mic_gain_db: 0.0,
@@ -414,6 +413,12 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
         }
+    }
+
+    /// Keys of a removed setting that this config still carries; the daemon
+    /// ignores them and says so in its log.
+    pub fn deprecated_keys(&self) -> Vec<&'static str> {
+        [("dbus", self.dbus.is_some())].into_iter().filter_map(|(k, set)| set.then_some(k)).collect()
     }
 
     /// The interface language as a code ("de", "fr" …).
@@ -551,6 +556,15 @@ mod tests {
         assert_eq!(parse("").gpu_wait, GpuWait::Idle);
         assert_eq!(parse("gpu_wait = \"never\"").gpu_wait, GpuWait::Never);
         assert!(toml::from_str::<Config>("gpu_wait = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn a_config_with_the_removed_dbus_key_still_loads() {
+        let c = parse("dbus = true\nnotify = false\n");
+        assert_eq!(c.deprecated_keys(), ["dbus"]);
+        assert!(!c.notify, "the rest is read as usual");
+        assert!(parse("").deprecated_keys().is_empty());
+        assert!(!toml::to_string(&c).unwrap().contains("dbus"), "never written back");
     }
 
     #[test]

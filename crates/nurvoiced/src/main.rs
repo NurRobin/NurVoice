@@ -70,6 +70,9 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    for key in cfg.deprecated_keys() {
+        log::warn!("{}: `{key}` is no longer supported and is ignored", Config::path().display());
+    }
     if cfg.ai.active() && cfg.ai.unencrypted() {
         log::warn!("the ai provider is reached over http://: recordings and the key cross the network unencrypted");
     }
@@ -148,14 +151,6 @@ fn run() -> Result<()> {
             .with_node(node.clone())
             .with_hub(hub.clone()),
     );
-    // the socket is what the app and nurvoicectl use; the bus is an extra the
-    // config turns on, and a name someone else holds must not stop the service
-    #[cfg(target_os = "linux")]
-    if cfg.dbus
-        && let Err(e) = nurvoice_platform::linux::dbus::serve(daemon.clone())
-    {
-        log::warn!("no session bus interface: {e:#}");
-    }
     server.spawn(daemon)?;
 
     let sig_tx = tx.clone();

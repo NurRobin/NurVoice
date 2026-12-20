@@ -11,8 +11,7 @@
 //!
 //! `v` is the protocol version. A daemon answers a request of another version
 //! with an error of kind `Version` instead of guessing. Transport (socket,
-//! named pipe) lives in the `nurvoice-ipc` crate; on Linux the D-Bus interface
-//! is an adapter over the same `Handler`.
+//! named pipe) lives in the `nurvoice-ipc` crate.
 //!
 //! Events: a connection that sends `Subscribe` gets `Done` and from then on
 //! only event lines, pushed whenever the daemon's state changes. It sends no
@@ -895,7 +894,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Answers requests; the daemon implements it once, and every transport
-/// (socket, D-Bus) calls it. May block, see `Request::is_slow`.
+/// (the local socket) calls it. May block, see `Request::is_slow`.
 pub trait Handler: Send + Sync + 'static {
     fn handle(&self, req: Request) -> Result<Response, Error>;
 
@@ -1295,7 +1294,6 @@ mod tests {
         }
     }
 
-    /// The D-Bus method MicTestStop returns this JSON; its keys must not change.
     #[test]
     fn hotkey_state_from_the_grab_and_on_the_wire() {
         assert_eq!(HotkeyState::of_grab(2, true, true), HotkeyState::Keyboards { count: 2 });

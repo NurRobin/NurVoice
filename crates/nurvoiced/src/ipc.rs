@@ -1,5 +1,5 @@
 //! The daemon's answer to every IPC request, shared by the local socket
-//! (`nurvoice-ipc`) and, on Linux, the D-Bus adapter. Reads go straight to
+//! (`nurvoice-ipc`). Reads go straight to
 //! SQLite; commands are forwarded to the control loop.
 
 use std::path::Path;
