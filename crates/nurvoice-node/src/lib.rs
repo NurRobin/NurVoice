@@ -42,6 +42,8 @@ pub mod usage;
 pub mod apns;
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "net")]
+pub mod redeem;
 #[cfg(feature = "replica")]
 pub mod replica_sync;
 #[cfg(feature = "tls")]
