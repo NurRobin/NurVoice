@@ -12,7 +12,9 @@
 #   public_urls = ["https://192.0.2.30:7473"]  # use your gateway's address
 # The service creates the socket directory. Run the CLI as the socket owner.
 # On each PC with the node API enabled: nurvoicectl pair gateway foreign
-# On the gateway: nurvoicectl join NV1...  (paste the one-time code)
+# On the gateway: nurvoicectl join - < ticket.txt  (one NV1 code on stdin)
+# Or run nurvoicectl join for hidden input. join NV1... exposes the code in argv.
+# Only pinned HTTPS routes are used for PCs added with join.
 # For a LAN client: nurvoicectl pair automation --client
 # Locally: nurvoicectl transcribe message.m4a
 # Keep data_dir private: joined.toml contains the credentials for the PCs.

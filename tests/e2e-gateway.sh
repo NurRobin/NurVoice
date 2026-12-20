@@ -82,7 +82,28 @@ CFG
   test_daemon "$WORK/config.toml"
   ticket=$(ctl pair gateway foreign | awk '/^code: / {print $2}')
   [[ $ticket == NV1* ]]
-  "$cli" join "$ticket"
+  if [ "$1" = first ]; then
+    printf '%s\n' "$ticket" | "$cli" join -
+  else
+    # No argument: the ticket must never echo, including on cancellation.
+    python3 -I - "$cli" 3<<<"$ticket" <<'PY'
+import os, pty, select, subprocess, sys, termios
+master, slave = pty.openpty()
+before = termios.tcgetattr(slave)
+for data in [b'\x03', os.read(3, 65536)]:
+    p = subprocess.Popen([sys.argv[1], 'join'], stdin=slave, stderr=slave)
+    try:
+        assert select.select([master], [], [], 5)[0]
+        assert b'ticket:' in os.read(master, 1024)
+        assert not termios.tcgetattr(slave)[3] & termios.ECHO
+        os.write(master, data)
+        assert p.wait(timeout=30) == (1 if data == b'\x03' else 0)
+        assert termios.tcgetattr(slave) == before
+        assert b'NV1' not in os.read(master, 65536)
+    finally:
+        if p.poll() is None: p.kill(); p.wait()
+PY
+  fi
   if "$cli" join "$ticket" 2>"$ROOT/reject"; then exit 1; fi
   grep -q 'invalid or expired' "$ROOT/reject"
 }
@@ -95,7 +116,8 @@ node second "$second"
 B=$D
 local_api health | jq -e '.hosts | length == 2 and all(.[]; .health.own == false)' >/dev/null
 # A program pairs via the same redeem endpoint as the daemon's peer client.
-ticket=$("$cli" pair automation --client | awk '/^code: / {print $2}')
+# Even with a desktop daemon listening, --client selects the gateway.
+ticket=$(ctl pair automation --client | awk '/^code: / {print $2}')
 token=$(ctl pair-peer "$ticket" | awk -F'"' '/^token = / {print $2}')
 [ -n "$token" ]
 if ctl pair-peer "$ticket" >/dev/null 2>&1; then exit 1; fi
