@@ -24,10 +24,12 @@ use nurvoice_proto::sync::DeviceId;
 use nurvoice_server::processor::{ProcessorConfig, ProcessorWorker};
 use tower::ServiceExt;
 
+type CapturedRequest = (String, Vec<u8>);
+
 /// What the fake answers, in order; the last one repeats.
 struct Fake {
     url: String,
-    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    seen: Arc<Mutex<Vec<CapturedRequest>>>,
 }
 
 fn fake(replies: Vec<(u16, Option<&'static str>, &'static str, u64)>) -> Fake {
