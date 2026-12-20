@@ -18,7 +18,7 @@
 # transcribing state can be photographed; no model, no GPU.
 # Usage: tests/pill-check.sh [shot-dir]   (default /tmp/nv-pille-shots)
 #   PILL_LANG=de: the pill's words in German (the checks are the same)
-# Needs: cargo build --release -p nurvoiced --bins && cargo build --release -p nurvoice-platform --example pill-probe
+# Needs: cargo build --release -p nurvoiced -p nurvoice-ipc --bins && cargo build --release -p nurvoice-platform --example pill-probe
 #        weston, Xvfb, xclip, xwininfo, ImageMagick (import)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,6 +28,7 @@ trap_signals
 export GUARD=$PWD/tests/guard.sh
 ROOT=$PWD
 BIN=$ROOT/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 SHOTS=${1:-/tmp/nv-pille-shots}
 WORK=$(mktemp -d /tmp/nurvoice-pill.XXXXXX)
 # keyboard tag unique per run (the device filter matches substrings; the suffix has a fixed length)

@@ -39,6 +39,10 @@ pub enum ProviderKind {
     Program,
 }
 
+/// The longest a request to the provider may take, whatever `timeout_secs`
+/// says; callers waiting for the daemon's answer wait this long at most.
+pub const MAX_TIMEOUT_SECS: u64 = 1800;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AiConfig {

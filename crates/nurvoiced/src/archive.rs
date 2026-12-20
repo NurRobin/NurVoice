@@ -2255,6 +2255,47 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A typo in config.toml, then a restart, once deleted the audio of
+    /// schnipsel older than 30 days: the defaults ran instead of the user's
+    /// "keep for good".
+    #[test]
+    fn a_typo_in_the_config_never_shortens_the_retention() {
+        use crate::config::{Config, Fallback};
+        let dir = std::env::temp_dir().join(format!("nurvoice-archive-typo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Archive::open(&dir.join("archive")).unwrap();
+        let now = 1_800_000_000;
+        let old = recording(&a, Kind::Snippet, now - 90 * 86_400, Some("alt"));
+        let file = a.tracks(old).unwrap()[0].path.clone();
+        assert_eq!(a.snippet_audio_days_default().unwrap(), 30, "the archive's own rule for a new installation");
+        // what the service does with the config at start (`prune_if_due`)
+        let prune = |cfg: &Config| match cfg.snippet_audio_days_in(&a).unwrap() {
+            Some(days) => a.prune_snippet_audio(days, now).unwrap(),
+            None => 0,
+        };
+
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "snippet_audio_days = 0\n").unwrap();
+        assert_eq!(prune(&Config::load_or_default_at(&path).config), 0);
+        // the typo and a restart: the last good copy still says "for good"
+        std::fs::write(&path, "snippet_audio_days = 0\nsouunds = true\n").unwrap();
+        let l = Config::load_or_default_at(&path);
+        assert_eq!(l.fallback, Fallback::LastGood);
+        assert_eq!(prune(&l.config), 0);
+        assert!(file.exists(), "the audio stays");
+        // no copy to fall back on: nothing is deleted at all
+        std::fs::remove_file(crate::config::last_good_path(&path)).unwrap();
+        let l = Config::load_or_default_at(&path);
+        assert_eq!(l.fallback, Fallback::Defaults);
+        assert_eq!(prune(&l.config), 0);
+        assert!(file.exists(), "the audio stays");
+        // only a rule the user made deletes: with 30 days it goes
+        std::fs::write(&path, "snippet_audio_days = 30\n").unwrap();
+        assert_eq!(prune(&Config::load_or_default_at(&path).config), 1);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn a_chosen_version_is_shown_and_the_newest_unpins() {
         let dir = std::env::temp_dir().join(format!("nurvoice-archive-show-{}", std::process::id()));

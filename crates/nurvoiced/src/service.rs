@@ -1414,10 +1414,16 @@ impl Service {
             let _ = notes_events.send(Ev::NotesDone { id, result });
         })?;
         // a folder that cannot be created must not cost the dictation
-        let vault = open().and_then(|a| crate::vault::start_with(&cfg, a)).unwrap_or_else(|e| {
-            log::error!("note folder: {e:#}");
+        let vault = if cfg.safe_mode {
+            // the folder the defaults name is not the user's; syncing it moves and deletes notes
+            log::warn!("note folder off: the config could not be read and the defaults run");
             None
-        });
+        } else {
+            open().and_then(|a| crate::vault::start_with(&cfg, a)).unwrap_or_else(|e| {
+                log::error!("note folder: {e:#}");
+                None
+            })
+        };
         let bindings = cfg.bindings()?;
         let dispatch = Dispatch::new(bindings);
         let names = archive.name_memory().unwrap_or_else(|e| {
@@ -2098,12 +2104,18 @@ impl Service {
         }
         let first = self.pruned.is_none();
         self.pruned = Some(Instant::now());
-        let days = match self.cfg.snippet_audio_days {
-            Some(d) => d,
-            None => self.archive.snippet_audio_days_default().unwrap_or_else(|e| {
+        let days = match self.cfg.snippet_audio_days_in(&self.archive) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                if first {
+                    log::warn!("retention: skipped, the config could not be read and the defaults run");
+                }
+                return;
+            }
+            Err(e) => {
                 log::error!("retention: {e:#}");
                 0
-            }),
+            }
         };
         if first {
             self.status.lock().unwrap().snippet_audio_days = Some(days);

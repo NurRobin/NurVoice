@@ -1418,10 +1418,6 @@ fn host_name() -> String {
         .unwrap_or_else(|| "NurVoice".into())
 }
 
-fn parse_addrs(list: &[String]) -> Result<Vec<SocketAddr>> {
-    list.iter().map(|a| a.trim().parse::<SocketAddr>().with_context(|| format!("node address {a:?}"))).collect()
-}
-
 impl NodeHost {
     pub fn start(opts: HostOptions) -> Result<Self> {
         let s = opts.settings.clone();
@@ -1460,8 +1456,9 @@ impl NodeHost {
             ))
         };
         let link = book.as_ref().map(|b| Arc::new(LinkCtx { book: b.clone(), key: signing.clone(), root: root.clone(), p2p: Default::default() }));
-        let local = parse_addrs(&s.bind)?;
-        let tls = parse_addrs(&s.tls_bind)?;
+        // the same checks the strict config reader makes (`NodeSettings::check_addrs`)
+        let local = crate::config::parse_addrs(&s.bind)?;
+        let tls = crate::config::parse_addrs(&s.tls_bind)?;
         for a in &local {
             anyhow::ensure!(a.ip().is_loopback(), "node: plain HTTP only on loopback, not {a}");
         }

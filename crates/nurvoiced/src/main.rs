@@ -19,6 +19,7 @@ use anyhow::{Context, Result};
 use nurvoice_base::ports::Options;
 use nurvoiced::archive::Archive;
 use nurvoiced::config::Config;
+use nurvoiced::config_watch::ConfigState;
 use nurvoiced::events::Hub;
 use nurvoiced::ipc::Daemon;
 use nurvoiced::node::{DaemonEngine, HostOptions, NodeHost};
@@ -62,7 +63,7 @@ fn run() -> Result<()> {
 
     // a config that cannot be taken is not a reason to stop: the defaults run
     // and the status says why (the settings show it, `nurvoicectl status`)
-    let nurvoiced::config::Loaded { config: cfg, error: config_error } = Config::load_or_default();
+    let nurvoiced::config::Loaded { config: cfg, error: config_error, fallback } = Config::load_or_default();
     // notifications and messages for the app in the interface language
     nurvoice_base::i18n::set_language(&cfg.ui_language_code());
     nurvoice_base::overlay::set_still(cfg.reduce_motion);
@@ -113,11 +114,13 @@ fn run() -> Result<()> {
     }
     let hub = Hub::new(status.clone(), platform.hotkeys.watch(), platform.overlay.watch(), last_crash);
     hub.set_model(cfg.model.clone());
-    hub.set_config_error(config_error.clone());
+    let config_state = config_error.map_or(ConfigState::Fine, ConfigState::Broken);
+    hub.set_config_state(config_state.clone());
     // a typo made while it runs shows up at once; what runs stays as it is
     let _config_watch = {
         let hub = hub.clone();
-        nurvoiced::config_watch::start(Config::path(), config_error, move |e| hub.set_config_error(e))
+        let fallback = fallback != nurvoiced::config::Fallback::None;
+        nurvoiced::config_watch::start(Config::path(), fallback, config_state, move |s| hub.set_config_state(s))
     };
     if !cfg.model.exists() {
         log::warn!("no speech model at {}: dictations cannot be transcribed until one is downloaded", cfg.model.display());

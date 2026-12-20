@@ -33,6 +33,9 @@ pub const APP: &[&str] = &[
 /// logs a warning. Nothing writes them any more.
 pub const REMOVED: &[&str] = &["dbus"];
 
+/// The same inside `[node]` (Wake-on-LAN, `[[node.wake_on_lan]]`, was removed).
+pub const REMOVED_NODE: &[&str] = &["wake_on_lan"];
+
 /// Whether `key` is one the daemon's reader accepts at the top level.
 pub fn known(key: &str) -> bool {
     DAEMON.contains(&key) || APP.contains(&key) || REMOVED.contains(&key)

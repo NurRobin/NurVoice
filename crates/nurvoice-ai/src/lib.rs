@@ -180,9 +180,7 @@ pub fn key_for(cfg: &AiConfig) -> Result<Option<String>> {
     }
 }
 
-/// The longest a request to the provider may take, whatever `timeout_secs`
-/// says; callers waiting for the daemon's answer wait this long at most.
-pub const MAX_TIMEOUT_SECS: u64 = 1800;
+pub use nurvoice_base::ai::MAX_TIMEOUT_SECS;
 
 fn timeout(cfg: &AiConfig) -> Duration {
     Duration::from_secs(cfg.timeout_secs.clamp(1, MAX_TIMEOUT_SECS))

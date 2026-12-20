@@ -16,6 +16,7 @@ ST=${1:-${NURVOICE_VOICE_DIR:-$PWD/tests/voice}}   # spoken sentences, see e2e-d
 ASR_LANGUAGE=''
 if [ -f "$ST/e2e.env" ]; then . "$ST/e2e.env"; fi
 BIN=$PWD/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 WORK=$(mktemp -d /tmp/nurvoice-once.XXXXXX)
 TAG=once-${WORK##*.}   # unique per run; the device filter matches substrings
 SINK=nv_once_sink_${WORK##*.}

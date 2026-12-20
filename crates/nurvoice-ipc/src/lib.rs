@@ -136,6 +136,10 @@ pub fn default_timeout(req: &Request) -> Duration {
         Request::TranscribeFile { .. } => 24 * 60 * 60,
         // finds and reaches the other node, over a relay if need be
         Request::PairPeer { .. } => 100,
+        // the provider gets `timeout_secs`, the answer needs a moment more
+        Request::AiTest { config, .. } | Request::AiModels { config, .. } => {
+            config.timeout_secs.clamp(5, nurvoice_base::ai::MAX_TIMEOUT_SECS) + 10
+        }
         r if r.is_slow() => 15,
         _ => 5,
     })
@@ -625,6 +629,16 @@ pub fn remove_socket(addr: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_connection_test_waits_for_the_provider() {
+        use nurvoice_base::ai::AiConfig;
+        let test = |timeout_secs| Request::AiTest { config: AiConfig { timeout_secs, ..AiConfig::default() }, api_key: None };
+        assert_eq!(default_timeout(&test(120)), Duration::from_secs(130));
+        assert_eq!(default_timeout(&test(1)), Duration::from_secs(15));
+        assert_eq!(default_timeout(&test(u64::MAX)), Duration::from_secs(1810));
+        assert_eq!(default_timeout(&Request::Ping), Duration::from_secs(5));
+    }
+
     use super::*;
 
     #[test]

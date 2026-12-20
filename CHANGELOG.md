@@ -10,12 +10,12 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 ### Removed
 
-- **Linux**: the D-Bus interface of the service (`dbus = true`, `org.nurrobin.NurVoice1`) is gone. It reached further than the local socket and was off by default. Scripts use `nurvoicectl`, which offers every call. An old `dbus` line in `config.toml` is ignored and logged.
+- **Breaking, Linux**: the D-Bus interface of the service (`dbus = true`, `org.nurrobin.NurVoice1`) is gone. It reached further than the local socket and was off by default. Scripts use `nurvoicectl`, which offers every call. An old `dbus` line in `config.toml` is ignored and logged.
 
 ### Changed
 
-- **Desktop**: the node API no longer opens the plain-HTTP port on loopback (7472) when it is switched on; this machine's own tools use the local socket. A `config.toml` that names the port in `[node] bind` keeps it.
-- **Desktop**: `config.toml` is read strictly. An unknown key (a typo), a wrong value or a bad shortcut is an error instead of being skipped silently. The service keeps running on what it started with, or on the defaults when the file is wrong at start; the settings (top bar and service page) and `nurvoicectl status` (`config_error`) name the line, and the message goes away once the file is fixed.
+- **Desktop**: the node API no longer opens the plain-HTTP port on loopback (7472) when it is switched on; this machine's own tools use the local socket. A `config.toml` that names the port in `[node] bind` keeps it. (Breaking for anything that talked to `127.0.0.1:7472` without naming it in the config.)
+- **Desktop**: `config.toml` is read strictly. An unknown key (a typo), a wrong value or a bad shortcut or node address is an error instead of being skipped silently. Every good file is kept next to it as `config.last-good.toml` (readable by you only). A service that starts on a wrong file runs on that copy; without one it runs on the defaults and deletes nothing (no retention of old audio, no note folder) until the file is fixed. The settings (top bar and service page) and `nurvoicectl status` (`config_error`) name the line; once the file is fixed they say "restart needed" until the service runs on it. The app never writes into a file that is not valid TOML. Settings of removed features (`dbus`, `[[node.wake_on_lan]]`) are still accepted and ignored.
 - **License**: changed from GPL-3.0-or-later to AGPL-3.0-or-later; contributions now require the [CLA](CLA.md). Version 0.1.1 is the last version under GPL-3.0-or-later and remains available under it.
 
 ## [0.1.1] - 2026-12-12

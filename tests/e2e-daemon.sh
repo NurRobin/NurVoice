@@ -27,6 +27,7 @@ ASR_LOCALE='de_DE.UTF-8' WORD_SHORT='reconnectet der Client' WORDS_SHORT_PARAKEE
 ONSET_CLIPS=''   # step 5d: clips to check, e.g. 's01 s05'; empty: every wav/sNN.wav of the set
 if [ -f "$ST/e2e.env" ]; then . "$ST/e2e.env"; fi
 BIN=$ROOT/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 WORK=$(mktemp -d /tmp/nurvoice-e2e.XXXXXX)
 # device and socket names unique per run (the device filter matches substrings; the suffix has a fixed length)
 TAG=e2e-${WORK##*.}

@@ -72,8 +72,8 @@ pub struct Hub {
     net: Mutex<Option<Arc<crate::netstate::NetBoard>>>,
     /// The configured speech model; every status says whether it is on disk.
     model: Mutex<Option<std::path::PathBuf>>,
-    /// Why config.toml is not taken as it stands (`config_watch`).
-    config_error: Mutex<Option<String>>,
+    /// What config.toml is at the moment (`config_watch`).
+    config: Mutex<crate::config_watch::ConfigState>,
 }
 
 pub type StatusWatch = Box<dyn Fn(&StatusInfo) + Send + Sync>;
@@ -102,7 +102,7 @@ impl Hub {
             on_status: Mutex::new(None),
             net: Mutex::new(None),
             model: Mutex::new(None),
-            config_error: Mutex::new(None),
+            config: Mutex::new(crate::config_watch::ConfigState::Fine),
         });
         let weak: Weak<Hub> = Arc::downgrade(&hub);
         hotkeys.on_change(move || {
@@ -144,19 +144,23 @@ impl Hub {
         s.sync = crate::sync::health();
         s.net = self.net.lock().unwrap().as_ref().map(|n| Box::new(n.snapshot()));
         s.model_missing = self.model.lock().unwrap().as_ref().is_some_and(|m| !m.exists());
-        s.config_error = self.config_error.lock().unwrap().clone();
+        match &*self.config.lock().unwrap() {
+            crate::config_watch::ConfigState::Fine => {}
+            crate::config_watch::ConfigState::Broken(e) => s.config_error = Some(e.clone()),
+            crate::config_watch::ConfigState::RestartNeeded => s.config_restart = true,
+        }
         s
     }
 
-    /// Records why config.toml is not taken (None: it is fine) and tells the
-    /// clients; nothing goes out when it is the same as before.
-    pub fn set_config_error(&self, error: Option<String>) {
+    /// Records what config.toml is (`config_watch`) and tells the clients;
+    /// nothing goes out when it is the same as before.
+    pub fn set_config_state(&self, state: crate::config_watch::ConfigState) {
         {
-            let mut e = self.config_error.lock().unwrap();
-            if *e == error {
+            let mut c = self.config.lock().unwrap();
+            if *c == state {
                 return;
             }
-            *e = error;
+            *c = state;
         }
         self.status_changed();
         self.config_changed();

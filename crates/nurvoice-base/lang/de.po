@@ -502,6 +502,12 @@ msgstr "KEINE TASTATUR"
 msgid "CONFIG ERROR"
 msgstr "KONFIG-FEHLER"
 
+msgid "RESTART NEEDED"
+msgstr "NEUSTART NÖTIG"
+
+msgid "config.toml has an error. fix it first."
+msgstr "config.toml hat einen fehler. erst beheben."
+
 msgid "NO SPEECH MODEL"
 msgstr "KEIN SPRACHMODELL"
 

@@ -569,10 +569,15 @@ pub struct StatusInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_error: Option<String>,
     /// Why config.toml was not taken (an unknown key, a wrong value): the
-    /// service runs on what it last accepted, at its start on the defaults,
-    /// until the file is fixed. None while the file is fine.
+    /// service runs on what it last accepted, at its start on the last good
+    /// copy of the file or else the defaults, until the file is fixed. None
+    /// while the file is fine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
+    /// The file is fine again, but the service started on a fallback for it
+    /// and runs on that until it is restarted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_restart: bool,
     /// The configured speech model is not on disk (not downloaded yet, or
     /// removed): a dictation cannot be transcribed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

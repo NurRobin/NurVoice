@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use nurvoice_base::ai::{AiConfig, DEFAULT_SUMMARY_PROMPT, DEFAULT_TITLE_PROMPT, ProviderKind};
 use nurvoice_base::chord::PRESET_STANDARD;
+use nurvoice_base::i18n::tr;
 use nurvoice_base::ports::{GpuVendor, ServiceControl};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
@@ -58,27 +59,71 @@ pub struct Knoten {
 #[derive(Clone)]
 pub struct Settings {
     doc: DocumentMut,
+    /// The file was there but could not be read as TOML when this was
+    /// loaded; `doc` is then empty, and writing it would replace the user's
+    /// file with a few lines.
+    broken: bool,
+}
+
+/// The config file as it is on disk right now.
+enum OnDisk {
+    Missing,
+    Valid(DocumentMut),
+    /// Not TOML, or not readable.
+    Broken,
+}
+
+fn on_disk(p: &std::path::Path) -> OnDisk {
+    match std::fs::read_to_string(p) {
+        Ok(text) => text.parse().map_or(OnDisk::Broken, OnDisk::Valid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Missing,
+        Err(_) => OnDisk::Broken,
+    }
 }
 
 impl Settings {
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(config_path()).unwrap_or_default();
-        Self { doc: text.parse().unwrap_or_default() }
+        Self::load_from(&config_path())
+    }
+
+    fn load_from(p: &std::path::Path) -> Self {
+        match on_disk(p) {
+            OnDisk::Missing => Self { doc: DocumentMut::new(), broken: false },
+            OnDisk::Valid(doc) => Self { doc, broken: false },
+            OnDisk::Broken => Self { doc: DocumentMut::new(), broken: true },
+        }
     }
 
     #[cfg(test)]
     pub fn from_str(text: &str) -> Self {
-        Self { doc: text.parse().unwrap() }
+        Self { doc: text.parse().unwrap(), broken: false }
     }
 
+    /// Writes the file. A file that is not valid TOML is never replaced, by a
+    /// click or by one of the app's own markers: the service says what is
+    /// wrong, and the user fixes it. Settings loaded while it was broken only
+    /// hold what was set since, which goes into the file once it is valid again.
     pub fn save(&self) -> std::io::Result<()> {
-        let p = config_path();
+        self.save_to(&config_path())
+    }
+
+    fn save_to(&self, p: &std::path::Path) -> std::io::Result<()> {
+        let doc = match on_disk(p) {
+            OnDisk::Broken => return Err(std::io::Error::other(tr("config.toml has an error. fix it first."))),
+            OnDisk::Valid(mut file) if self.broken => {
+                for (k, v) in self.doc.iter() {
+                    file[k] = v.clone();
+                }
+                file
+            }
+            _ => self.doc.clone(),
+        };
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
         // write next to it and rename, so the service never reads half a file
         let tmp = p.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.doc.to_string())?;
+        std::fs::write(&tmp, doc.to_string())?;
         std::fs::rename(tmp, p)
     }
 
@@ -183,25 +228,34 @@ impl Settings {
     }
 
     /// The service reads this file strictly and refuses a key it does not
-    /// know, so the settings never write one (`nurvoice_base::config_keys`).
-    fn writes(key: &str) {
-        debug_assert!(nurvoice_base::config_keys::known(key), "config.toml key {key:?} is unknown to the service's reader");
+    /// know (`nurvoice_base::config_keys`), so the settings never write one,
+    /// in a release build either: the write is left out and reported.
+    fn writes(key: &str) -> bool {
+        let known = nurvoice_base::config_keys::known(key);
+        if !known {
+            eprintln!("config.toml: not writing {key:?}, the service would refuse it");
+        }
+        known
     }
     pub fn set_str(&mut self, key: &str, v: &str) {
-        Self::writes(key);
-        self.doc[key] = value(v);
+        if Self::writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     pub fn set_bool(&mut self, key: &str, v: bool) {
-        Self::writes(key);
-        self.doc[key] = value(v);
+        if Self::writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     pub fn set_int(&mut self, key: &str, v: i64) {
-        Self::writes(key);
-        self.doc[key] = value(v);
+        if Self::writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     pub fn set_float(&mut self, key: &str, v: f64) {
-        Self::writes(key);
-        self.doc[key] = value(v);
+        if Self::writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     /// What `[node]` sends out, as the daemon reads it; `None` while the
     /// node is off (then it opens no port and binds no iroh endpoint).
@@ -307,7 +361,9 @@ impl Settings {
     /// Takes over `key` from `other` as it is there, or removes it here
     /// when `other` does not have it.
     pub fn uebernehmen(&mut self, other: &Settings, key: &str) {
-        Self::writes(key);
+        if !Self::writes(key) {
+            return;
+        }
         match other.get(key) {
             Some(i) => self.doc[key] = i.clone(),
             None => {
@@ -549,9 +605,49 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "unknown to the service")]
     fn a_key_the_service_would_refuse_is_not_written() {
-        Settings::from_str("").set_bool("souunds", true);
+        let mut s = Settings::from_str("sounds = false\n");
+        s.set_bool("souunds", true);
+        s.set_str("souunds", "x");
+        s.set_int("souunds", 1);
+        s.set_float("souunds", 1.0);
+        s.uebernehmen(&Settings::from_str("souunds = 1\n"), "souunds");
+        assert_eq!(s.text(), "sounds = false\n", "whatever the build profile");
+        s.set_bool("sounds", true);
+        assert_eq!(s.text(), "sounds = true\n");
+    }
+
+    #[test]
+    fn a_broken_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let broken = "model = \"x\"\nnotify = [\n";
+        std::fs::write(&p, broken).unwrap();
+        // loaded while broken: an empty document that must not replace the file
+        let mut s = Settings::load_from(&p);
+        s.set_bool("vulkan_auto_tested", true);
+        assert!(s.save_to(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), broken, "an automatic marker neither");
+        // loaded while fine, broken by hand since: the same
+        std::fs::write(&p, "model = \"x\"\n").unwrap();
+        let mut s = Settings::load_from(&p);
+        std::fs::write(&p, broken).unwrap();
+        s.set_bool("gesture_demo_seen", true);
+        assert!(s.save_to(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), broken);
+        // fixed: what was loaded while it was broken adds to the file, nothing else is lost
+        let mut s = Settings::load_from(&p);
+        std::fs::write(&p, "model = \"x\" # mine\nmic = \"m\"\n").unwrap();
+        s.set_bool("setup_done", true);
+        s.save_to(&p).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("model = \"x\" # mine") && now.contains("mic = \"m\"") && now.contains("setup_done = true"), "{now}");
+        // a missing file is simply made
+        let q = dir.path().join("new/config.toml");
+        let mut s = Settings::load_from(&q);
+        s.set_bool("setup_done", true);
+        s.save_to(&q).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "setup_done = true\n");
     }
 
     /// What `set_ai` writes is read back by the strict reader of the service.
@@ -630,7 +726,7 @@ mod tests {
 
     #[test]
     fn edits_keep_comments() {
-        let mut s = Settings { doc: "# mine\nkeyboards = [\"x\"]\n".parse().unwrap() };
+        let mut s = Settings { doc: "# mine\nkeyboards = [\"x\"]\n".parse().unwrap(), broken: false };
         assert_eq!(s.hotkey_snippet(), "ctrl+super+space");
         s.set_bool("snippet_paste", false);
         s.set_str("paste_keys", "ctrl+shift+v");

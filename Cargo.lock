@@ -5968,6 +5968,7 @@ dependencies = [
  "serde_json",
  "slint",
  "slint-build",
+ "tempfile",
  "time",
  "toml",
  "toml_edit",

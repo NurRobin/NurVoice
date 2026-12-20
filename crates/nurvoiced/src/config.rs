@@ -187,6 +187,12 @@ pub struct Config {
     pub gesture_demo_seen: Option<toml::Value>,
     #[serde(skip_serializing)]
     pub vulkan_auto_tested: Option<toml::Value>,
+    /// Set by the daemon, never read from the file: neither the file nor a
+    /// last good copy could be taken, so these are the defaults, not what the
+    /// user chose. Nothing that deletes or moves data may act on them
+    /// (the retention rule, the note folder); see `Config::load_or_default`.
+    #[serde(skip)]
+    pub safe_mode: bool,
 }
 
 /// `[node]`: the same API as the headless server (protocol v1) with the
@@ -271,6 +277,10 @@ pub struct NodeSettings {
     /// still lands in the window of this PC. A peer takes it only when it is
     /// clearly faster, and only for as long as this PC would take itself.
     pub place_dictation: Option<bool>,
+    /// Removed: waking a PC by Wake-on-LAN (`[[node.wake_on_lan]]`). An old
+    /// config that still has it is read, not acted on and not written back.
+    #[serde(skip_serializing)]
+    pub wake_on_lan: Option<toml::Value>,
 }
 
 /// See [`NodeSettings::share`].
@@ -282,7 +292,26 @@ pub enum ShareMode {
     Whitelist,
 }
 
+/// Socket addresses of a `[node]` list.
+pub(crate) fn parse_addrs(list: &[String]) -> Result<Vec<std::net::SocketAddr>> {
+    list.iter().map(|a| a.trim().parse::<std::net::SocketAddr>().with_context(|| format!("node address {a:?}"))).collect()
+}
+
 impl NodeSettings {
+    /// What can be known about `[node]` without starting it: the addresses
+    /// parse and the plain-HTTP ones are loopback. Only a node that is on is
+    /// held to it. The same check stops the node at its start.
+    pub(crate) fn check_addrs(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for a in parse_addrs(&self.bind)? {
+            anyhow::ensure!(a.ip().is_loopback(), "node: plain HTTP only on loopback, not {a}");
+        }
+        parse_addrs(&self.tls_bind)?;
+        Ok(())
+    }
+
     /// The NurVoice Connect server of `notify.connect_url`, if one is set.
     pub fn connect_url(&self) -> Option<&str> {
         self.notify.connect_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
@@ -342,6 +371,7 @@ impl Default for NodeSettings {
             share: None,
             place: None,
             place_dictation: None,
+            wake_on_lan: None,
         }
     }
 }
@@ -428,6 +458,7 @@ impl Default for Config {
             meeting_consent_seen: None,
             gesture_demo_seen: None,
             vulkan_auto_tested: None,
+            safe_mode: false,
         }
     }
 }
@@ -435,8 +466,51 @@ impl Default for Config {
 /// What the daemon found in config.toml when it started.
 pub struct Loaded {
     pub config: Config,
-    /// Why the file was not taken as it is; the daemon then runs on defaults.
+    /// Why the file was not taken as it is.
     pub error: Option<String>,
+    /// What runs when it was not.
+    pub fallback: Fallback,
+}
+
+/// What a start runs on when config.toml cannot be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Nothing: the file is what runs (or there is none).
+    None,
+    /// The last copy of the file that was good.
+    LastGood,
+    /// The defaults, in `Config::safe_mode`.
+    Defaults,
+}
+
+/// Where the last good copy of the config at `path` lives: next to it.
+pub fn last_good_path(path: &std::path::Path) -> PathBuf {
+    path.with_extension("last-good.toml")
+}
+
+/// Keeps `text`, which parsed, as the last good copy: written next to it and
+/// renamed, readable by the user only (it can hold peer tokens). A failure
+/// costs only the safety net.
+fn remember_good(path: &std::path::Path, text: &str) {
+    let good = last_good_path(path);
+    if std::fs::read_to_string(&good).is_ok_and(|old| old == text) {
+        return;
+    }
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let tmp = good.with_extension("toml.tmp");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &good)
+    };
+    if let Err(e) = write() {
+        log::warn!("last good copy {}: {e}", good.display());
+    }
 }
 
 impl Config {
@@ -463,32 +537,79 @@ impl Config {
     /// error names the line and is kept short.
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
         let cfg: Self = toml::from_str(text).map_err(|e| describe(text, &e))?;
-        cfg.bindings().map_err(|e| format!("{e:#}"))?;
+        if let Err(e) = cfg.bindings_raw() {
+            return Err(with_line(text, &["hotkey_snippet", "hotkey_memo", "hotkey_meeting"], &cfg.hotkey_values(), &format!("{e:#}")));
+        }
         crate::replace::Replacer::new(&cfg.replacements).map_err(|e| format!("replacements: {e}"))?;
+        if let Err(e) = cfg.node.check_addrs() {
+            return Err(with_line(text, &["bind", "tls_bind"], &[&cfg.node.bind.join(","), &cfg.node.tls_bind.join(",")], &format!("{e:#}")));
+        }
         Ok(cfg)
     }
 
-    /// The config at start: the file, or, when it cannot be taken, the
-    /// defaults and the reason, which the daemon keeps showing in its status.
+    fn hotkey_values(&self) -> [&str; 3] {
+        [&self.hotkey_snippet, &self.hotkey_memo, &self.hotkey_meeting]
+    }
+
+    /// The config at start. A file that parses is used, and kept next to it
+    /// as the last good copy. A file that cannot be taken (a typo, a value of
+    /// the wrong type, unreadable) is not the user's wish gone: the last good
+    /// copy runs instead, and the reason goes to the status. Without a copy
+    /// the defaults run in `safe_mode`, which keeps anything destructive from
+    /// acting on settings the user never made. A missing file is a fresh
+    /// install: the defaults, nothing wrong.
     pub fn load_or_default() -> Loaded {
         Self::load_or_default_at(&Self::path())
     }
 
-    fn load_or_default_at(path: &std::path::Path) -> Loaded {
-        match Self::read(path) {
-            Ok(config) => Loaded { config, error: None },
-            Err(e) => {
-                let error = format!("{e:#}");
-                log::error!("{error}; running on the defaults until it is fixed");
-                Loaded { config: Self::default(), error: Some(error) }
+    pub(crate) fn load_or_default_at(path: &std::path::Path) -> Loaded {
+        let refused = |error: String| {
+            let good = last_good_path(path);
+            match std::fs::read_to_string(&good).map_err(|e| e.to_string()).and_then(|t| Self::parse(&t)) {
+                Ok(config) => {
+                    log::error!("{error}; running on the last good copy {}", good.display());
+                    Loaded { config, error: Some(error), fallback: Fallback::LastGood }
+                }
+                Err(why) => {
+                    log::error!("{error}; no good copy to fall back on ({why}), running on the defaults without deleting anything until it is fixed");
+                    Loaded { config: Self { safe_mode: true, ..Self::default() }, error: Some(error), fallback: Fallback::Defaults }
+                }
             }
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => match Self::parse(&text) {
+                Ok(config) => {
+                    remember_good(path, &text);
+                    Loaded { config, error: None, fallback: Fallback::None }
+                }
+                Err(e) => refused(format!("{}: {e}", path.display())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded { config: Self::default(), error: None, fallback: Fallback::None },
+            Err(e) => refused(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    /// Days a schnipsel keeps its audio under this config (0: for good); the
+    /// archive's own rule when the config sets none. None when nothing may be
+    /// deleted on it: the config is the defaults of a file that could not be
+    /// read (`safe_mode`), not the user's rule.
+    pub fn snippet_audio_days_in(&self, archive: &crate::archive::Archive) -> Result<Option<u32>> {
+        if self.safe_mode {
+            return Ok(None);
+        }
+        match self.snippet_audio_days {
+            Some(d) => Ok(Some(d)),
+            None => archive.snippet_audio_days_default().map(Some),
         }
     }
 
     /// Keys of a removed setting that this config still carries; the daemon
     /// ignores them and says so in its log.
     pub fn deprecated_keys(&self) -> Vec<&'static str> {
-        [("dbus", self.dbus.is_some())].into_iter().filter_map(|(k, set)| set.then_some(k)).collect()
+        [("dbus", self.dbus.is_some()), ("node.wake_on_lan", self.node.wake_on_lan.is_some())]
+            .into_iter()
+            .filter_map(|(k, set)| set.then_some(k))
+            .collect()
     }
 
     /// The interface language as a code ("de", "fr" …).
@@ -556,8 +677,11 @@ impl Config {
     }
 
     pub fn bindings(&self) -> Result<nurvoice_base::chord::Bindings> {
+        self.bindings_raw().with_context(|| format!("hotkeys in {}", Self::path().display()))
+    }
+
+    fn bindings_raw(&self) -> Result<nurvoice_base::chord::Bindings> {
         nurvoice_base::chord::Bindings::parse(&self.hotkey_snippet, &self.hotkey_memo, &self.hotkey_meeting)
-            .with_context(|| format!("hotkeys in {}", Self::path().display()))
     }
 
     pub fn desktop_source(&self) -> nurvoice_base::audio::Source {
@@ -596,6 +720,23 @@ impl Config {
 
     pub fn model_name(&self) -> String {
         self.asr_child().model_name()
+    }
+}
+
+/// The line of the first `key = …` in `text`.
+fn line_of_key(text: &str, key: &str) -> Option<usize> {
+    text.lines().position(|l| l.trim_start().strip_prefix(key).is_some_and(|r| r.trim_start().starts_with('='))).map(|i| i + 1)
+}
+
+/// `message` with the line of the key it is about: the first of `keys` whose
+/// name or value (`values`, same order) the message mentions, else the first
+/// of them the file has.
+fn with_line(text: &str, keys: &[&str], values: &[&str], message: &str) -> String {
+    let named = keys.iter().zip(values).find(|(k, v)| message.contains(**k) || (!v.is_empty() && message.contains(**v)));
+    let line = named.and_then(|(k, _)| line_of_key(text, k)).or_else(|| keys.iter().find_map(|k| line_of_key(text, k)));
+    match line {
+        Some(l) => format!("line {l}: {message}"),
+        None => message.to_string(),
     }
 }
 
@@ -696,22 +837,121 @@ mod tests {
         assert!(known("mic") && known("setup_done") && known("dbus") && !known("zz_no_such_key"));
     }
 
+    const MINE: &str = "snippet_audio_days = 0\nsnippet_paste = false\nmemo_clipboard = false\nhotkey_snippet = \"ctrl+alt+space\"\nkeyboards = [\"my board\"]\n";
+
+    /// The data-loss case: a typo after a good start must not bring the
+    /// defaults (30 days of audio, other shortcuts) back.
     #[test]
-    fn a_config_that_cannot_be_taken_starts_the_defaults_with_the_reason() {
+    fn a_typo_runs_the_last_good_copy_not_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        // missing: fine, the defaults
+        // a fresh install: no file, the defaults, nothing wrong, nothing kept
         let l = Config::load_or_default_at(&path);
-        assert!(l.error.is_none() && l.config.notify);
+        assert!(l.error.is_none() && l.fallback == Fallback::None && !l.config.safe_mode && l.config.notify);
+        assert!(!last_good_path(&path).exists());
+        // a good file runs as it is and is kept as the last good copy
+        std::fs::write(&path, MINE).unwrap();
+        let l = Config::load_or_default_at(&path);
+        assert!(l.error.is_none() && l.fallback == Fallback::None);
+        assert_eq!(l.config.snippet_audio_days, Some(0));
+        assert_eq!(std::fs::read_to_string(last_good_path(&path)).unwrap(), MINE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(last_good_path(&path)).unwrap().permissions().mode() & 0o777, 0o600, "it can hold peer tokens");
+        }
+        // a typo and a restart: what the user chose still runs, and the reason is shown
+        std::fs::write(&path, format!("{MINE}souunds = true\n")).unwrap();
+        let l = Config::load_or_default_at(&path);
+        let e = l.error.expect("the reason");
+        assert!(e.contains("config.toml") && e.contains("unknown field `souunds`"), "{e}");
+        assert_eq!(l.fallback, Fallback::LastGood);
+        assert!(!l.config.safe_mode, "the last good copy is the user's rule");
+        let c = l.config;
+        assert_eq!((c.snippet_audio_days, c.snippet_paste, c.memo_clipboard), (Some(0), false, false));
+        assert_eq!((c.hotkey_snippet.as_str(), c.keyboards.as_slice()), ("ctrl+alt+space", ["my board".to_string()].as_slice()));
+        // the broken file did not replace the copy
+        assert_eq!(std::fs::read_to_string(last_good_path(&path)).unwrap(), MINE);
+        // an unreadable file is the same case
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let l = Config::load_or_default_at(&path);
+        assert!(l.error.is_some() && l.fallback == Fallback::LastGood);
+        std::fs::remove_dir(&path).unwrap();
+        // fixed: the file is taken again
+        std::fs::write(&path, "notify = false\n").unwrap();
+        let l = Config::load_or_default_at(&path);
+        assert!(l.error.is_none() && !l.config.notify && l.fallback == Fallback::None);
+        assert_eq!(std::fs::read_to_string(last_good_path(&path)).unwrap(), "notify = false\n");
+    }
+
+    #[test]
+    fn without_a_good_copy_the_defaults_run_in_safe_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         std::fs::write(&path, "notify = false\nsounds = flase\n").unwrap();
         let l = Config::load_or_default_at(&path);
         let e = l.error.expect("an error");
         assert!(e.contains("config.toml") && e.contains("line 2"), "{e}");
-        assert!(l.config.notify, "none of the file is taken, the defaults run");
-        // fixed
-        std::fs::write(&path, "notify = false\n").unwrap();
-        let l = Config::load_or_default_at(&path);
-        assert!(l.error.is_none() && !l.config.notify);
+        assert_eq!(l.fallback, Fallback::Defaults);
+        assert!(l.config.notify && l.config.safe_mode, "none of the file is taken");
+        // a copy that the strict reader no longer takes does not count
+        std::fs::write(last_good_path(&path), "souunds = 1\n").unwrap();
+        assert_eq!(Config::load_or_default_at(&path).fallback, Fallback::Defaults);
+        // the file never says it itself
+        assert!(Config::parse("safe_mode = false\n").is_err());
+    }
+
+    #[test]
+    fn safe_mode_is_not_a_retention_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = crate::archive::Archive::open(dir.path()).unwrap();
+        let safe = Config { safe_mode: true, ..Config::default() };
+        assert_eq!(safe.snippet_audio_days_in(&archive).unwrap(), None, "no deleting on defaults nobody chose");
+        assert_eq!(Config::default().snippet_audio_days_in(&archive).unwrap(), Some(30), "the archive's rule of a new installation");
+        assert_eq!(parse("snippet_audio_days = 0").snippet_audio_days_in(&archive).unwrap(), Some(0));
+    }
+
+    #[test]
+    fn every_removed_field_is_read_ignored_and_not_written() {
+        let old = "dbus = true\nnote_now_max_secs = 90\nmin_short_ms = 250\n\
+            [node]\nenabled = true\n\
+            [[node.wake_on_lan]]\ndevice = \"pc\"\nmac = \"00:11:22:33:44:55\"\nbroadcast = \"192.0.2.255\"\nexpect_after_s = 30\n";
+        let c = Config::parse(old).expect("an old config still loads");
+        assert_eq!(c.deprecated_keys(), ["dbus", "node.wake_on_lan"]);
+        assert_eq!((c.memo_now_max_secs, c.min_snippet_ms), (90, 250), "renamed fields keep their value");
+        assert!(c.node.enabled);
+        let out = toml::to_string(&c).unwrap();
+        assert!(!out.contains("dbus") && !out.contains("wake_on_lan"), "{out}");
+        for key in nurvoice_base::config_keys::REMOVED_NODE {
+            assert!(Config::parse(&format!("[node]\n{key} = []\n")).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn node_addresses_are_checked_when_the_node_is_on() {
+        let e = error_of("[node]\nenabled = true\nbind = [\"bad:port\"]\n");
+        assert!(e.starts_with("line 3:") && e.contains("bad:port"), "{e}");
+        let e = error_of("[node]\nenabled = true\nbind = [\"0.0.0.0:7472\"]\n");
+        assert!(e.starts_with("line 3:") && e.contains("only on loopback"), "{e}");
+        let e = error_of("[node]\nenabled = true\ntls_bind = [\"nowhere\"]\n");
+        assert!(e.starts_with("line 3:"), "{e}");
+        assert!(Config::parse("[node]\nenabled = true\nbind = [\"127.0.0.1:7472\", \"[::1]:7472\"]\n").is_ok());
+        // a node that is off is not held to it
+        assert!(Config::parse("[node]\nbind = [\"bad:port\"]\n").is_ok());
+    }
+
+    #[test]
+    fn a_bad_shortcut_names_its_line_and_the_path_once() {
+        let e = error_of("notify = false\nhotkey_snippet = \"capslock\"\n");
+        assert!(e.starts_with("line 2:") && e.contains("capslock cannot be a hotkey"), "{e}");
+        let e = error_of("hotkey_snippet = \"ctrl+alt+space\"\nhotkey_meeting = \"capslock+space\"\n");
+        assert!(e.starts_with("line 2:"), "{e}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "hotkey_snippet = \"capslock\"\n").unwrap();
+        let shown = Config::read(&path).unwrap_err().to_string();
+        assert_eq!(shown.matches("config.toml").count(), 1, "{shown}");
     }
 
     #[test]

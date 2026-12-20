@@ -5,7 +5,7 @@
 # for the pill, null sinks, virtual test keyboard; transcription is the protocol
 # stub, so no model and no GPU.
 # Usage: tests/meeting-stress.sh [rounds]   (default 30)
-# Needs: cargo build --release -p nurvoiced --bins
+# Needs: cargo build --release -p nurvoiced -p nurvoice-ipc --bins
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tests/guard.sh
@@ -14,6 +14,7 @@ trap_signals
 export GUARD=$PWD/tests/guard.sh
 ROOT=$PWD
 BIN=$ROOT/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 ROUNDS=${1:-30}
 WORK=$(mktemp -d /tmp/nurvoice-stress.XXXXXX)
 TAG=stress-${WORK##*.}   # unique per run; the device filter matches substrings

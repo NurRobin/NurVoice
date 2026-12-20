@@ -438,6 +438,7 @@ export component AppWindow inherits Window {
     in property <bool> toast-fehler;
     // the service in the top bar: "bereit", "nimmt-auf", "erkennt", "aus",
     // "modell" (no speech model on disk), "konfig" (config.toml is not taken),
+    // "neustart" (it is fine again, the service still runs on a fallback),
     // "tasten" (runs, but the shortcuts do not work)
     in property <string> dienst-zustand: "bereit";
     in property <string> dienst-text: @tr("READY");
@@ -594,14 +595,18 @@ export component AppWindow inherits Window {
     // the top bar folds up in a narrow window: icons for settings and the
     // theme, the green LED without READY, a problem's text as its button,
     // and when even that does not fit, no wordmark
-    property <bool> kopf-warnt: root.dienst-zustand == "aus" || root.dienst-zustand == "tasten" || root.dienst-zustand == "modell" || root.dienst-zustand == "konfig";
+    property <bool> kopf-warnt: root.dienst-zustand == "aus" || root.dienst-zustand == "tasten" || root.dienst-zustand == "modell" || root.dienst-zustand == "konfig" || root.dienst-zustand == "neustart";
     property <bool> kopf-kompakt: root.width < (root.kopf-warnt ? 1320px : 1140px) + (root.wartend > 0 ? 120px : 0);
     property <bool> kopf-ohne-logo: root.kopf-kompakt && root.width < (root.kopf-warnt ? 1060px : 860px) + (root.wartend > 0 ? 40px : 0);
     // the open recording's bar, narrow: arrows alone to leaf through
     property <bool> blatt-kompakt: root.width < 1200px;
     // what the problem in the top bar asks for
     function kopf-beheben() {
-        if root.dienst-zustand == "aus" {
+        // first: with a missing keyboard permission as well, the file is what to look at
+        if root.dienst-zustand == "konfig" {
+            root.e-seite = 7;
+            root.e-oeffnen();
+        } else if root.dienst-zustand == "aus" || root.dienst-zustand == "neustart" {
             root.e-neustart();
         } else if root.dienst-zustand == "modell" {
             root.e-seite = 3;
@@ -922,6 +927,22 @@ export component AppWindow inherits Window {
                             text: @tr("START");
                             clicked => {
                                 root.e-neustart();
+                            }
+                        }
+
+                        if root.dienst-zustand == "neustart": Leise {
+                            text: @tr("RESTART");
+                            warnend: true;
+                            clicked => {
+                                root.kopf-beheben();
+                            }
+                        }
+
+                        if root.dienst-zustand == "konfig": Leise {
+                            text: @tr("SETTINGS");
+                            warnend: true;
+                            clicked => {
+                                root.kopf-beheben();
                             }
                         }
 
