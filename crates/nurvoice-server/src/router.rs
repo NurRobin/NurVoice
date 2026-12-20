@@ -1229,7 +1229,13 @@ impl Router {
                         answer.error.map_or_else(|| "cancelled".into(), |e| e.message)
                     }
                     Ok(_) => {
-                        if let Some(source) = self.cancel_on(pl, id, job).await
+                        let mut source = self.cancel_on(pl, id, job).await;
+                        // Running means DELETE signalled the engine but the
+                        // cancellation and its final result can still race.
+                        if source.as_ref().is_some_and(|j| !j.state.is_final()) {
+                            source = self.source_job(pl, id, job, 1).await;
+                        }
+                        if let Some(source) = source
                             && let Some(done) = Self::finished_source(job, source)
                         {
                             return Some(done);

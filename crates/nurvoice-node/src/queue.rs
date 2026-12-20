@@ -1141,7 +1141,7 @@ impl Queue {
             });
             e.work = None;
             e.tx.send_replace(e.job.state);
-            let ended = (!e.user_cancelled && !e.defer_notify && e.job.class != JobClass::Dictation)
+            let ended = (!e.defer_notify && e.job.class != JobClass::Dictation)
                 .then(|| (e.job.clone(), e.client.clone()));
             self.keep_final(&mut st, id);
             ended

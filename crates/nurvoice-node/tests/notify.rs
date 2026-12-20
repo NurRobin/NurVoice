@@ -90,6 +90,36 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Seen>) -> Seen {
         .unwrap()
 }
 
+#[tokio::test]
+async fn a_cancel_too_late_to_stop_the_engine_does_not_hide_its_result() {
+    use nurvoice_node::{BoxFuture, CancelToken, TranscribeJob, Transcriber};
+    use nurvoice_proto::api::{ApiError, Job, TranscriptionVerbose};
+
+    struct Finished;
+    impl Transcriber for Finished {
+        fn transcribe<'a>(
+            &'a self, _: &'a TranscribeJob, cancel: CancelToken,
+        ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Ok(heard("already done"))
+            })
+        }
+    }
+    let (base, mut rx) = receiver().await;
+    let notifier = Notifier::new(NotifyConfig {
+        webhooks: vec![Webhook { url: format!("{base}/hook"), bearer: None }],
+        ..Default::default()
+    }, config().device).unwrap();
+    let n = Node::builder(config()).tokens(tokens())
+        .transcriber(Arc::new(Finished)).notifier(notifier).build();
+    let r = call(&n, From::Net(Some(FOREIGN)), upload(&[("async", "true")], b"memo")).await;
+    let job: Job = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(n.cancel(&job.id).unwrap().state, JobState::Running);
+    assert_eq!(n.wait(&job.id).await.unwrap().state, JobState::Done);
+    assert_eq!(next(&mut rx).await.path, "/hook");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_token_cannot_suppress_an_operator_webhook() {
     use nurvoice_proto::endpoints::DEFER_NOTIFY;
