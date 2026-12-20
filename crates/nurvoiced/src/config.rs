@@ -177,9 +177,11 @@ pub struct NodeSettings {
     pub enabled: bool,
     /// Name shown in the app and in Bonjour; unset: the host name.
     pub name: Option<String>,
-    /// Plain HTTP for this machine only (loopback). Every request needs a
-    /// token there: any process, a web page in a browser (DNS rebinding) or
-    /// a reverse proxy on this machine reaches loopback too. Empty: none.
+    /// Plain HTTP for this machine only (loopback), e.g. "127.0.0.1:7472".
+    /// Every request needs a token there: any process, a web page in a
+    /// browser (DNS rebinding) or a reverse proxy on this machine reaches
+    /// loopback too. Empty (the default): none; this machine's own tools use
+    /// the local socket.
     pub bind: Vec<String>,
     /// A request without a token counts as the local user where it cannot
     /// come from anyone else: from inside the daemon, or over a Unix
@@ -298,8 +300,8 @@ impl Default for NodeSettings {
         Self {
             enabled: false,
             name: None,
-            // the network port is the protocol's; loopback gets the one below
-            bind: vec![format!("127.0.0.1:{}", nurvoice_proto::endpoints::DEFAULT_PORT - 1)],
+            // no loopback listener unless the config asks for one
+            bind: Vec::new(),
             local_without_token: true,
             tls_bind: vec![format!("0.0.0.0:{}", nurvoice_proto::endpoints::DEFAULT_PORT)],
             urls: Vec::new(),
@@ -647,6 +649,16 @@ mod tests {
         assert_eq!(expand_home_in(std::path::Path::new("~/Vault/NurVoice"), home.clone()), PathBuf::from("/home/u/Vault/NurVoice"));
         assert_eq!(expand_home_in(std::path::Path::new("~"), home.clone()), PathBuf::from("/home/u"));
         assert_eq!(expand_home_in(std::path::Path::new("/x/~"), home), PathBuf::from("/x/~"));
+    }
+
+    #[test]
+    fn the_node_opens_no_loopback_port_unless_the_config_names_one() {
+        assert!(NodeSettings::default().bind.is_empty());
+        assert!(parse("[node]\nenabled = true\n").node.bind.is_empty(), "switching the node on is not asking for loopback HTTP");
+        // an existing config that names the port keeps it
+        let c = parse("[node]\nenabled = true\nbind = [\"127.0.0.1:7472\"]\n");
+        assert_eq!(c.node.bind, ["127.0.0.1:7472"]);
+        assert_eq!(c.node.tls_bind, ["0.0.0.0:7473"], "the network port is not touched");
     }
 
     #[test]

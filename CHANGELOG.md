@@ -14,6 +14,7 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 ### Changed
 
+- **Desktop**: the node API no longer opens the plain-HTTP port on loopback (7472) when it is switched on; this machine's own tools use the local socket. A `config.toml` that names the port in `[node] bind` keeps it.
 - **License**: changed from GPL-3.0-or-later to AGPL-3.0-or-later; contributions now require the [CLA](CLA.md). Version 0.1.1 is the last version under GPL-3.0-or-later and remains available under it.
 
 ## [0.1.1] - 2026-12-12
