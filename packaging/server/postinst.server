@@ -31,8 +31,8 @@ if [ "$1" = configure ]; then
     if [ ! -e /etc/nurvoice-server/server.toml ]; then
         cat <<'MSG'
 NurVoice server: no configuration yet (nurvoicectl is in nurvoice-cli). Start from the example:
-  sudo install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
-  sudo $EDITOR /etc/nurvoice-server/server.toml     # public_urls, roles
+  sudo install -m640 /usr/share/nurvoice-server/server.gateway.example.toml /etc/nurvoice-server/server.toml
+  sudo $EDITOR /etc/nurvoice-server/server.toml     # for LAN access, enable https and set public_urls
   sudo nurvoice-server --config /etc/nurvoice-server/server.toml --check
   sudo systemctl enable --now nurvoice-server
 The service reads the file as the group nurvoice-config: root:nurvoice-config and mode 0640

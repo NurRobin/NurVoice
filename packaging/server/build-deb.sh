@@ -30,10 +30,11 @@
 #   /usr/lib/sysusers.d/nurvoice-server.conf          the group nurvoice-config (reads /etc/nurvoice-server)
 #   /usr/share/nurvoice-server/server.example.toml       lean example (router, cache, socket)
 #   /usr/share/nurvoice-server/server.full.example.toml  every option, with the worker
-#   (both also linked from /usr/share/doc/nurvoice-server)
+#   /usr/share/nurvoice-server/server.PROFILE.example.toml  the four init templates
+#   (all also linked from /usr/share/doc/nurvoice-server)
 # nurvoice-cli installs /usr/lib/nurvoice/nurvoicectl and /usr/bin/nurvoicectl.
 # Nothing starts and no /etc/nurvoice-server/server.toml is written: the server
-# needs a configuration with tokens first (see the message after the install).
+# needs a configuration first (see the message after the install).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 target=${CARGO_TARGET_DIR:-$root/target}
@@ -103,8 +104,13 @@ d=$r/usr/share/doc/nurvoice-server
 install -Dm644 "$root/deploy/server/server.lean.example.toml" "$r/usr/share/nurvoice-server/server.example.toml"
 install -Dm644 "$root/deploy/server/server.example.toml" "$r/usr/share/nurvoice-server/server.full.example.toml"
 mkdir -p "$d"
-ln -s ../../nurvoice-server/server.example.toml "$d/server.example.toml"
-ln -s ../../nurvoice-server/server.full.example.toml "$d/server.full.example.toml"
+for profile in gateway gpu home cloud; do
+  file=server.$profile.example.toml
+  install -m644 "$root/deploy/server/$file" "$r/usr/share/nurvoice-server/$file"
+done
+for f in "$r"/usr/share/nurvoice-server/*.example.toml; do
+  ln -s "../../nurvoice-server/${f##*/}" "$d/${f##*/}"
+done
 install -Dm644 "$root/LICENSE" "$d/copyright"
 install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$d/THIRD-PARTY-LICENSES.md"
 pack server "$r"

@@ -40,8 +40,12 @@ else
   fi
   bin=$work/x/usr/lib/nurvoice/nurvoice-server
   [ -L "$work/x/usr/bin/nurvoice-server" ] || { echo "smoke: no /usr/bin/nurvoice-server link" >&2; exit 1; }
-  for f in usr/lib/systemd/system/nurvoice-server.service usr/share/nurvoice-server/server.example.toml usr/share/nurvoice-server/server.full.example.toml usr/share/doc/nurvoice-server/server.example.toml; do
-    [ -f "$work/x/$f" ] || { echo "smoke: $f missing in the package" >&2; exit 1; }
+  for f in server{,.full,.gateway,.gpu,.home,.cloud}.example.toml; do
+    cmp "$work/x/usr/share/nurvoice-server/$f" "$work/x/usr/share/doc/nurvoice-server/$f"
+  done
+  for profile in gateway gpu home cloud; do
+    "$bin" init "$profile" --out "$work/$profile.toml"
+    cmp "$work/$profile.toml" "$work/x/usr/share/nurvoice-server/server.$profile.example.toml"
   done
   unit=$work/x/usr/lib/systemd/system/nurvoice-server.service
   grep -q '^ExecStart=/usr/lib/nurvoice/nurvoice-server ' "$unit" \
@@ -68,21 +72,12 @@ PY
 cat >"$work/server.toml" <<TOML
 name = "smoke"
 data_dir = "$work/data"
-roles = ["router"]
+profile = "gateway"
 [listen]
 unix = "$work/server.sock"
 http = "127.0.0.1:$http"
 https = "127.0.0.1:$https"
 public_urls = ["https://192.0.2.30:7473"]
-[[tokens]]
-client = "probe"
-token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-[[router.nodes]]
-name = "desk"
-device = "00000000-0000-4000-8000-000000000002"
-urls = ["https://192.0.2.20:7473"]
-pin = "3333333333333333333333333333333333333333333333333333333333333333"
-token = "router-token-on-desk"
 TOML
 "$bin" --config "$work/server.toml" --check
 "$bin" --config "$work/server.toml" >"$work/log" 2>&1 &

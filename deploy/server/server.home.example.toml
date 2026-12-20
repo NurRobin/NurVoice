@@ -18,4 +18,5 @@ max_mb = 2048
 max_age_days = 30
 
 # For sync, add one [[tokens]] entry per own device with client, device
-# and token_sha256. See server.example.toml for the full reference.
+# and token_sha256. See server.full.example.toml in the .deb or
+# server.example.toml in the image for the full reference.

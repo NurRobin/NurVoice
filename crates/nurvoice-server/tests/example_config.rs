@@ -129,6 +129,18 @@ fn init_writes_the_checked_profile_examples_and_never_overwrites() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn the_lean_example_still_serves_a_sync_cache_beside_the_router() {
+    let mut cfg: Config =
+        toml::from_str(include_str!("../../../deploy/server/server.lean.example.toml")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    cfg.check().unwrap();
+    let server = nurvoice_server::app::build(&cfg, None).unwrap();
+    assert!(server.router.is_some() && server.cache.is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn gateway_needs_no_worker_or_paired_pc_to_accept_the_first_join() {
     let mut cfg: Config =
         toml::from_str("profile = 'gateway'\n[listen]\nhttps = '127.0.0.1:0'").unwrap();

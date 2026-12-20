@@ -15,7 +15,7 @@ name: server-packages
 # run on Debian 12 and Raspberry Pi OS bookworm too. Each .deb is started on
 # its own architecture and answers /health (packaging/server/smoke.sh), then
 # installed and run under the runner's own systemd, upgrade included
-# (packaging/server/test-systemd.sh); each lean image answers /health too
+# (packaging/server/test-systemd.sh); each image answers /health too
 # (smoke-image.sh).
 # The images are docker-save tarballs next to the release files: this
 # repository uses no container registry. `docker load < file.tar.gz`.
@@ -177,7 +177,7 @@ jobs:
             -t "nurvoice-server:$VARIANT" -t "nurvoice-server:$version-$VARIANT" .
           docker image ls nurvoice-server
           # not a start of the worker (it needs a model): the files are there,
-          # every library they need resolves, the examples parse
+          # every library they need resolves
           docker run --rm --entrypoint sh "nurvoice-server:$VARIANT" -c '
             set -e
             ls -l /usr/lib/nurvoice
@@ -187,10 +187,8 @@ jobs:
             ffmpeg -version >/dev/null
             for f in /usr/lib/nurvoice/*; do
               if ldd "$f" | grep "not found"; then echo "missing library for $f" >&2; exit 1; fi
-            done
-            for c in server.example.toml server.lean.example.toml; do
-              /usr/lib/nurvoice/nurvoice-server --config "/etc/nurvoice-server/$c" --check
             done'
+          EXPECT_VERSION=$INPUT_VERSION packaging/server/smoke-image.sh "nurvoice-server:$VARIANT" "$VARIANT"
           mkdir out
           file="out/nurvoice-server-${VARIANT}_${version}_amd64.tar.gz"
           docker save "nurvoice-server:$VARIANT" "nurvoice-server:$version-$VARIANT" | gzip -6 >"$file"
