@@ -227,7 +227,7 @@ fn status_json(status: &StatusInfo, home: Option<&str>) -> serde_json::Value {
                     match (k.as_str(), &*v) {
                         ("names", serde_json::Value::Array(a)) => *v = (1..=a.len()).map(|n| json!(format!("<name {n}>"))).collect(),
                         ("my_name" | "me", serde_json::Value::String(s)) if !s.is_empty() => *v = json!("<set>"),
-                        ("asr_error" | "message" | "error", serde_json::Value::String(s)) => *v = json!(crash::scrub(s, home)),
+                        ("asr_error" | "config_error" | "message" | "error", serde_json::Value::String(s)) => *v = json!(crash::scrub(s, home)),
                         _ => walk(v, home),
                     }
                 }
@@ -555,6 +555,7 @@ pub mod tests {
             status: StatusInfo {
                 queued_job_running: Some(4),
                 asr_error: Some(format!("model answered \"{SAID}\"")),
+                config_error: Some(format!("line 3: unknown field `{SAID}`, got \"{SAID}\"")),
                 meeting: Some(Box::new(nurvoice_base::meeting::MeetingStatus {
                     names: vec!["Sam Kranz".into(), "Alex".into()],
                     my_name: Some("Mia Kranz".into()),

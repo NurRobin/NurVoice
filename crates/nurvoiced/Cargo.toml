@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+nurvoice-config = { path = "../nurvoice-config" }
+tempfile = "3"
 nurvoice-gpu = { path = "../nurvoice-gpu" }
 nurvoice-base = { path = "../nurvoice-base", features = ["opus"] }
 nurvoice-decode = { path = "../nurvoice-decode" }
@@ -41,7 +43,6 @@ http-body-util = "0.1"
 bytes = "1"
 
 [dev-dependencies]
-tempfile = "3"
 # the phone's core and the Connect relay for the end-to-end path tests
 nurvoice-mobile = { path = "../nurvoice-mobile" }
 nurvoice-connect = { path = "../nurvoice-connect", default-features = false, features = ["relay", "bridge"] }
@@ -52,6 +53,8 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # only the Linux test tools (fake-kbd, grab-selftest) use these
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # Stand-in AI provider for tests (program provider); contacts nothing.

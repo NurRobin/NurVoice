@@ -33,6 +33,17 @@ use serde_json::Value;
 #[cfg(windows)]
 pub mod win;
 
+/// Explicit local recovery shared by the desktop clients. The caller must
+/// obtain confirmation first; ordinary settings saves must never use this.
+pub fn reset_config(path: &std::path::Path) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 /// Address of the daemon for this user: `NURVOICE_SOCKET`, else the socket
 /// file (Unix) or the named pipe with the user's SID (Windows).
 pub fn default_addr() -> String {
@@ -136,6 +147,10 @@ pub fn default_timeout(req: &Request) -> Duration {
         Request::TranscribeFile { .. } => 24 * 60 * 60,
         // finds and reaches the other node, over a relay if need be
         Request::PairPeer { .. } => 100,
+        // the provider gets `timeout_secs`, the answer needs a moment more
+        Request::AiTest { config, .. } | Request::AiModels { config, .. } => {
+            config.timeout_secs.clamp(5, nurvoice_base::ai::MAX_TIMEOUT_SECS) + 10
+        }
         r if r.is_slow() => 15,
         _ => 5,
     })
@@ -625,6 +640,16 @@ pub fn remove_socket(addr: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_connection_test_waits_for_the_provider() {
+        use nurvoice_base::ai::AiConfig;
+        let test = |timeout_secs| Request::AiTest { config: AiConfig { timeout_secs, ..AiConfig::default() }, api_key: None };
+        assert_eq!(default_timeout(&test(120)), Duration::from_secs(130));
+        assert_eq!(default_timeout(&test(1)), Duration::from_secs(15));
+        assert_eq!(default_timeout(&test(u64::MAX)), Duration::from_secs(1810));
+        assert_eq!(default_timeout(&Request::Ping), Duration::from_secs(5));
+    }
+
     use super::*;
 
     #[test]

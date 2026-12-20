@@ -11,8 +11,7 @@
 //!
 //! `v` is the protocol version. A daemon answers a request of another version
 //! with an error of kind `Version` instead of guessing. Transport (socket,
-//! named pipe) lives in the `nurvoice-ipc` crate; on Linux the D-Bus interface
-//! is an adapter over the same `Handler`.
+//! named pipe) lives in the `nurvoice-ipc` crate.
 //!
 //! Events: a connection that sends `Subscribe` gets `Done` and from then on
 //! only event lines, pushed whenever the daemon's state changes. It sends no
@@ -569,6 +568,18 @@ pub struct StatusInfo {
     /// the next load that works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asr_error: Option<String>,
+    /// Why config.toml was not taken (an unknown key, a wrong value): the
+    /// service runs on what it last accepted, at its start on the last good
+    /// copy of the file or else the defaults, until the file is fixed. None
+    /// while the file is fine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+    /// The service started on a fallback. Independent of later file edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_restricted: bool,
+    /// The valid file differs from the settings selected at startup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_restart: bool,
     /// The configured speech model is not on disk (not downloaded yet, or
     /// removed): a dictation cannot be transcribed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -895,7 +906,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Answers requests; the daemon implements it once, and every transport
-/// (socket, D-Bus) calls it. May block, see `Request::is_slow`.
+/// (the local socket) calls it. May block, see `Request::is_slow`.
 pub trait Handler: Send + Sync + 'static {
     fn handle(&self, req: Request) -> Result<Response, Error>;
 
@@ -1295,7 +1306,6 @@ mod tests {
         }
     }
 
-    /// The D-Bus method MicTestStop returns this JSON; its keys must not change.
     #[test]
     fn hotkey_state_from_the_grab_and_on_the_wire() {
         assert_eq!(HotkeyState::of_grab(2, true, true), HotkeyState::Keyboards { count: 2 });

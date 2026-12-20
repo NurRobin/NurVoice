@@ -72,6 +72,8 @@ pub struct Hub {
     net: Mutex<Option<Arc<crate::netstate::NetBoard>>>,
     /// The configured speech model; every status says whether it is on disk.
     model: Mutex<Option<std::path::PathBuf>>,
+    /// What config.toml is at the moment (`config_watch`).
+    config: Mutex<crate::config_watch::ConfigState>,
 }
 
 pub type StatusWatch = Box<dyn Fn(&StatusInfo) + Send + Sync>;
@@ -100,6 +102,7 @@ impl Hub {
             on_status: Mutex::new(None),
             net: Mutex::new(None),
             model: Mutex::new(None),
+            config: Mutex::new(crate::config_watch::ConfigState::Fine),
         });
         let weak: Weak<Hub> = Arc::downgrade(&hub);
         hotkeys.on_change(move || {
@@ -141,7 +144,26 @@ impl Hub {
         s.sync = crate::sync::health();
         s.net = self.net.lock().unwrap().as_ref().map(|n| Box::new(n.snapshot()));
         s.model_missing = self.model.lock().unwrap().as_ref().is_some_and(|m| !m.exists());
+        match &*self.config.lock().unwrap() {
+            crate::config_watch::ConfigState::Fine => {}
+            crate::config_watch::ConfigState::Broken(e) => s.config_error = Some(e.clone()),
+            crate::config_watch::ConfigState::RestartNeeded => s.config_restart = true,
+        }
         s
+    }
+
+    /// Records what config.toml is (`config_watch`) and tells the clients;
+    /// nothing goes out when it is the same as before.
+    pub fn set_config_state(&self, state: crate::config_watch::ConfigState) {
+        {
+            let mut c = self.config.lock().unwrap();
+            if *c == state {
+                return;
+            }
+            *c = state;
+        }
+        self.status_changed();
+        self.config_changed();
     }
 
     /// The speech model the status checks for on disk.

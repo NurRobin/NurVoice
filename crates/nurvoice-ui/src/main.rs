@@ -768,6 +768,21 @@ fn kopf_zeigen(ui: &AppWindow, status: Option<&nurvoice_base::ipc::StatusInfo>) 
     ui.set_dienst_zustand(zustand.into());
     ui.set_dienst_text(text.into());
     ui.set_e_modell_fehlt(status.is_some_and(|s| s.model_missing));
+    ui.set_e_konfig_fehler(status.and_then(|s| s.config_error.clone()).unwrap_or_default().into());
+    // The open service page follows the same events, including reconnects.
+    let mut z = eigenes::zeile(status.is_some(), status.map(|s| &s.hotkeys));
+    if status.is_some_and(|s| s.config_restricted) {
+        z.oben = tr("RESTRICTED").into();
+        z.hinweis = z.oben.clone();
+        z.ok = false;
+    } else if status.is_some_and(|s| s.model_missing) && z.ok {
+        z.oben = tr("NO SPEECH MODEL").into();
+        z.ok = false;
+    }
+    ui.set_e_dienst_an(status.is_some());
+    ui.set_e_dienst(z.oben.into());
+    ui.set_e_dienst_hinweis(z.hinweis.into());
+    ui.set_e_dienst_ok(z.ok);
     // top bar, settings and assistant explain a missing permission alike
     let rechte = eigenes::rechte_fehlen(status);
     ui.set_e_rechte_fehlen(rechte);
@@ -1225,7 +1240,7 @@ struct Einst {
 }
 
 /// Config key the app sets once the empty list has played its gesture demo.
-const VORFUEHRUNG_GESEHEN: &str = "gesture_demo_seen";
+pub(crate) const VORFUEHRUNG_GESEHEN: &str = "gesture_demo_seen";
 
 /// A graphics card switch that is set only after the daemon's self-test.
 #[derive(Clone, Copy, PartialEq)]
@@ -1342,18 +1357,6 @@ fn dienst_status(ui: &AppWindow) {
     let an = settings::service_active();
     let status = an.then(|| DIENST.status().ok()).flatten();
     kopf_zeigen(ui, status.as_ref());
-    let modell_fehlt = status.as_ref().is_some_and(|s| s.model_missing);
-    let hotkeys = status.map(|s| s.hotkeys);
-    let mut z = eigenes::zeile(an, hotkeys.as_ref());
-    if modell_fehlt && z.ok {
-        z.oben = tr("NO SPEECH MODEL").into();
-        z.ok = false;
-    }
-    ui.set_e_dienst_an(an);
-    ui.set_e_dienst(z.oben.into());
-    ui.set_e_dienst_hinweis(z.hinweis.into());
-    ui.set_e_dienst_ok(z.ok);
-    ui.set_e_rechte_fehlen(z.rechte);
     ui.set_e_autostart(settings::service_enabled());
 }
 
@@ -1545,7 +1548,7 @@ fn beschleunigung_schalten(ui: &AppWindow, es: &Rc<RefCell<Einst>>, st: &Rc<RefC
 
 /// Config key set once the app ran the Vulkan self-test by itself, so a
 /// failed test does not come back on every start.
-const VULKAN_PROBIERT: &str = "vulkan_auto_tested";
+pub(crate) const VULKAN_PROBIERT: &str = "vulkan_auto_tested";
 
 /// Once per install: a card that may use the Vulkan build (the Windows setup
 /// ships no CUDA build) gets the self-test without a click, and Vulkan goes
@@ -1570,6 +1573,7 @@ fn vulkan_von_selbst(ui: &AppWindow) {
                 e.cfg.set_bool(VULKAN_PROBIERT, true);
                 if let Err(err) = e.cfg.save() {
                     eprintln!("{VULKAN_PROBIERT} not saved: {err}");
+                    return;
                 }
                 e.gpu = gpu;
             }
@@ -1608,7 +1612,19 @@ fn beschleunigung_urteil(art: Beschleunigung, r: &Result<nurvoice_base::ipc::Acc
 /// Saves the settings and restarts the service with them; false when the
 /// file could not be written.
 fn uebernehmen(ui: &AppWindow, es: &Rc<RefCell<Einst>>, st: &Rc<RefCell<State>>) -> bool {
-    if let Err(err) = es.borrow().cfg.save() {
+    let saved = es.borrow_mut().cfg.save();
+    if let Err(err) = saved {
+        let language = es.borrow().cfg.ui_language_code();
+        if language != nurvoice_base::i18n::language() {
+            sprache_anwenden(&language);
+            texte_neu(ui);
+        }
+        let mut e = es.borrow_mut();
+        e.eigene = false;
+        zeichne_einst(ui, &mut e);
+        daten::zeichne_frist(ui, &e.cfg);
+        gespraech::einst_laden(ui, &e.cfg);
+        drop(e);
         fehler(ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
         return false;
     }
@@ -1980,7 +1996,10 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
             {
                 let mut e = es2.borrow_mut();
                 e.cfg.set_ai(c);
-                e.cfg.save().map_err(|err| err.to_string())?;
+                if let Err(err) = e.cfg.save() {
+                    ki::laden(&ui, e.cfg.ai());
+                    return Err(err.to_string());
+                }
             }
             neustart_planen(&ui, &es2, &st2, 700);
             // NEU ZUSAMMENFASSEN follows the saved switch, which ki takes
@@ -2106,12 +2125,13 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let mut e = es.borrow_mut();
                 let an = e.cfg.knoten().is_none();
                 e.cfg.set_node_enabled(an);
-                geraete::einst(ui, &e.cfg);
-                daten::auffrischen_verlaesst(ui, &e.cfg);
             }
             if uebernehmen(ui, &es, &st) {
                 ui.invoke_quittiere("node".into());
             }
+            let e = es.borrow();
+            geraete::einst(ui, &e.cfg);
+            daten::auffrischen_verlaesst(ui, &e.cfg);
         });
     }
     {
@@ -2137,6 +2157,7 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let mut e = es.borrow_mut();
                 update::schalten(&mut e.cfg, an);
                 if let Err(err) = e.cfg.save() {
+                    update::einst(&ui, &e.cfg);
                     return fehler(&ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
                 }
                 update::einst(&ui, &e.cfg);
@@ -2148,6 +2169,7 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let mut e = es.borrow_mut();
                 e.cfg.set_bool("reduce_motion", an);
                 if let Err(err) = e.cfg.save() {
+                    ui.global::<T>().set_bewegt(!e.cfg.bool("reduce_motion", false));
                     return fehler(&ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
                 }
                 ui.global::<T>().set_bewegt(!an);
@@ -2237,6 +2259,18 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let spiel = sound::abspielen(Path::new(&wav));
                 es.borrow_mut().test_spiel = spiel;
             }
+        });
+    }
+    {
+        let (w, es, st) = (ui.as_weak(), es.clone(), st.clone());
+        ui.on_e_konfig_bestaetigt(move || {
+            let ui = w.unwrap();
+            if let Err(err) = settings::reset_invalid(&settings::config_path()) {
+                return fehler(&ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
+            }
+            // Reload all controls, then wait for any active recording to finish.
+            ui.invoke_e_oeffnen();
+            neustart_planen(&ui, &es, &st, 0);
         });
     }
     {
@@ -3148,6 +3182,53 @@ mod tests {
         let lang = "the client drops the websocket connection and does not reconnect cleanly after the deploy";
         assert_eq!(anriss(lang), "the client drops the websocket connection and does not…");
         assert!(anriss(&"ä".repeat(200)).chars().count() <= 61);
+    }
+
+    #[test]
+    fn status_events_refresh_an_open_service_page_after_a_restart() {
+        use nurvoice_base::ipc::{HotkeyState, StatusInfo};
+        use slint::platform::{Platform, PlatformError, WindowAdapter, software_renderer::MinimalSoftwareWindow};
+        struct Headless;
+        impl Platform for Headless {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(MinimalSoftwareWindow::new(Default::default()))
+            }
+        }
+        slint::platform::set_platform(Box::new(Headless)).unwrap();
+        let ui = AppWindow::new().unwrap();
+        ui.set_einstellungen_offen(true);
+        ui.set_e_seite(7);
+        let mut status = StatusInfo { config_restricted: true, hotkeys: HotkeyState::Keyboards { count: 1 }, ..Default::default() };
+        kopf_zeigen(&ui, Some(&status));
+        assert_eq!(ui.get_e_dienst(), "RESTRICTED");
+        assert!(!ui.get_e_dienst_ok());
+        kopf_zeigen(&ui, None);
+        assert!(!ui.get_e_dienst_an());
+        status.config_restricted = false;
+        kopf_zeigen(&ui, Some(&status));
+        assert!(ui.get_e_dienst_an() && ui.get_e_dienst_ok());
+        assert_eq!(ui.get_e_dienst(), "HOLDS 1 KEYBOARD");
+        assert!(ui.get_e_dienst_hinweis().is_empty());
+
+        // The confirmation belongs to the current error, not a later file.
+        daten::verbinden(&ui);
+        let count = Rc::new(std::cell::Cell::new(0));
+        let calls = count.clone();
+        ui.on_e_konfig_bestaetigt(move || calls.set(calls.get() + 1));
+        ui.invoke_e_konfig_reset();
+        assert!(ui.get_frage().is_empty());
+        ui.set_e_konfig_fehler("broken".into());
+        ui.invoke_e_konfig_reset();
+        assert!(!ui.get_frage().is_empty());
+        ui.invoke_frage_antwort("nein".into());
+        ui.invoke_e_konfig_reset();
+        kopf_zeigen(&ui, Some(&status));
+        ui.invoke_frage_antwort("ja".into());
+        assert_eq!(count.get(), 0);
+        ui.set_e_konfig_fehler("missing".into());
+        ui.invoke_e_konfig_reset();
+        ui.invoke_frage_antwort("ja".into());
+        assert_eq!(count.get(), 1);
     }
 
     #[test]

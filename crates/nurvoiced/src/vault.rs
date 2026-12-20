@@ -41,7 +41,7 @@ use nurvoice_base::vault::{self as text, LocalTime, Note, content_hash, same_tex
 use nurvoice_base::i18n::tr;
 
 use crate::archive::{Archive, Kind, NoteData, TrackRow, VaultFile};
-use crate::config::Config;
+use crate::config::{Config, ConfigExt};
 
 /// An editor saves in several steps (temp file, rename, attributes); the
 /// folder is read once it has been quiet this long.

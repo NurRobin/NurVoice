@@ -16,6 +16,7 @@ ST=${1:-${NURVOICE_VOICE_DIR:-$PWD/tests/voice}}   # spoken sentences, see e2e-d
 ASR_LANGUAGE=''
 if [ -f "$ST/e2e.env" ]; then . "$ST/e2e.env"; fi
 BIN=$PWD/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 WORK=$(mktemp -d /tmp/nurvoice-once.XXXXXX)
 TAG=once-${WORK##*.}   # unique per run; the device filter matches substrings
 SINK=nv_once_sink_${WORK##*.}
@@ -33,7 +34,6 @@ sleep 0.5
 cat > "$WORK/config.toml" <<EOF
 mic = "$MIC"
 notify = false
-dbus = true
 snippet_paste = false
 gpu_idle_threshold_pct = 101
 gpu_min_free_vram_mb = 0
@@ -51,7 +51,9 @@ trap_signals
 PIDS=()
 trap 'for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; end_jobs; end_bus_helpers' EXIT
 fail() { echo "FAIL: $*"; cat "$WORK/daemon.log"; exit 1; }
-BUS=(busctl --user --json=short call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1)
+# nurvoicectl against the daemon whose archive folder is $CTLDIR (the socket follows from it)
+CTLDIR=$WORK/data
+ctl() { NURVOICE_DATA_DIR="$CTLDIR" "$BIN/nurvoicectl" "$@"; }
 coproc KBD { "$BIN/fake-kbd" "$TAG"; }
 PIDS+=("$KBD_PID")
 read -r _ <&"${KBD[0]}"
@@ -78,8 +80,8 @@ echo "PASS: model kept while the dictation was held past unload_after_secs"
 sleep 15
 n=$(grep -c "transcribed " "$WORK/daemon.log")
 [ "$n" = 1 ] || fail "dictation transcribed $n times"
-SID=$("${BUS[@]}" List u 5 | python3 -c 'import json,sys; r=json.loads(json.load(sys.stdin)["data"][0]); print([x for x in r if x["kind"]=="snippet"][0]["id"])')
-v=$("${BUS[@]}" Transcripts x "$SID" | python3 -c 'import json,sys; print(len(json.loads(json.load(sys.stdin)["data"][0])))')
+SID=$(ctl list 5 | python3 -c 'import json,sys; r=json.load(sys.stdin); print([x for x in r if x["kind"]=="snippet"][0]["id"])')
+v=$(ctl transcripts "$SID" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 [ "$v" = 1 ] || fail "schnipsel $SID has $v versions"
 echo "PASS: dictation transcribed once, one version"
 INNER

@@ -19,7 +19,7 @@ use anyhow::Result;
 use crate::archive::{Archive, Kind, Status};
 use crate::asr::{Aborted, AsrParams, Transcript};
 use crate::asr_process::{AbortSignal, AsrProcess, ChildSpec};
-use crate::config::Config;
+use crate::config::{Access, Config, ConfigExt};
 use crate::events::Hub;
 use crate::node::{NodeFailure, NodeWork};
 use crate::notes::NotesHandle;
@@ -368,7 +368,7 @@ fn file_spooled(archive: &Archive, events: &Sender<Ev>, s: Spooled) {
     }
     let (kind, secs, tracks) = (s.kind, s.secs(), s.tracks.len());
     let result = archive
-        .add_recording_files(kind, 1, &s.tracks, s.samples)
+        .add_recording_files(kind, 1, &s.tracks, s.samples, s.share_allowed)
         .and_then(|id| {
             if let Some(m) = &s.meeting {
                 archive.set_meeting(id, m)?;
@@ -1253,6 +1253,7 @@ fn copy_memo(kind: Kind, enabled: bool, waited_for: bool, retranscribed: bool, r
 // ---------------------------------------------------------------- control
 
 pub struct Service {
+    access: Access,
     cfg: Config,
     archive: Archive,
     /// writes memos and gespräche to disk while they run; declared before
@@ -1365,14 +1366,16 @@ impl Service {
     /// Starts the worker, then the platform's hotkeys, whose events go to `hotkeys`.
     /// `hub` gets every change of status, archive and levels; its status is
     /// the one the control loop and the worker keep.
-    pub fn new(cfg: Config, events: Sender<Ev>, hub: Arc<Hub>, mut platform: Platform, hotkeys: Sender<HotkeyEvent>) -> Result<Self> {
+    pub fn new(cfg: Config, access: Access, events: Sender<Ev>, hub: Arc<Hub>, mut platform: Platform, hotkeys: Sender<HotkeyEvent>) -> Result<Self> {
         let root = Archive::default_root();
         let watch = Some(hub.archive_watch());
         let open = || Archive::open(&root).map(|a| a.watched(watch.clone()));
         let archive = open()?;
         // before anything records: what a new recording does about leaving this device
-        archive.set_share_mode(cfg.node.share.unwrap_or_default());
-        archive.remove_partial_tracks();
+        archive.configure_sharing(access.share);
+        if access.maintenance {
+            archive.remove_partial_tracks();
+        }
         let status = hub.status_handle();
         let (jobs_tx, jobs_rx) = channel();
         let long_job = AbortSignal::default();
@@ -1380,11 +1383,11 @@ impl Service {
         let events_for_notes = events.clone();
         let events_for_paste = events.clone();
         // before anything records: what an earlier run left in the spool
-        let leftovers = spool::leftover_dirs(&root);
+        let leftovers = if access.maintenance { spool::leftover_dirs(&root) } else { Vec::new() };
         let store = Store::spawn(open()?, jobs_tx.clone(), events.clone())?;
         let spool = {
             let tx = store.sender();
-            Spool::spawn(&root, move |s| {
+            Spool::spawn(&root, archive.exposed_by_mode(None), move |s| {
                 if let Some(tx) = &tx {
                     let _ = tx.send(Save::Spooled(s));
                 }
@@ -1429,9 +1432,12 @@ impl Service {
         if cfg.gpu_wait == nurvoice_gpu::GpuWait::Idle && asr_uses_gpu {
             platform.gpu.start_history(cfg.gpu_policy().window);
         }
-        platform.hotkeys.start(hotkeys)?;
+        if access.hotkeys {
+            platform.hotkeys.start(hotkeys)?;
+        }
         let sounds = Sounds::new(cfg.sounds, cfg.sound_volume, platform.sound);
         Ok(Self {
+            access,
             cfg,
             archive,
             spool,
@@ -1880,6 +1886,11 @@ impl Service {
                         Ok(text) if text.trim().is_empty() => {
                             self.notify(tr("Nothing recognized"), "");
                         }
+                        Ok(_) if !self.access.clipboard => {
+                            if self.short_pending == 0 && self.short.is_none() {
+                                self.overlay.set(overlay::State::Done { pasted: false });
+                            }
+                        }
                         Ok(text) => {
                             let text = typed(&text);
                             self.clipboard.set_text(&text)?;
@@ -2098,12 +2109,18 @@ impl Service {
         }
         let first = self.pruned.is_none();
         self.pruned = Some(Instant::now());
-        let days = match self.cfg.snippet_audio_days {
-            Some(d) => d,
-            None => self.archive.snippet_audio_days_default().unwrap_or_else(|e| {
+        let days = match self.access.retention(&self.cfg, &self.archive) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                if first {
+                    log::warn!("retention: skipped in restricted mode");
+                }
+                return;
+            }
+            Err(e) => {
                 log::error!("retention: {e:#}");
                 0
-            }),
+            }
         };
         if first {
             self.status.lock().unwrap().snippet_audio_days = Some(days);
@@ -2844,7 +2861,7 @@ mod tests {
                 (mic.clone(), p)
             })
             .collect();
-        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
+        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, share_allowed: true, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
         store.save(Save::Spooled(s));
         store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
         let mut names = NameMemory::default();

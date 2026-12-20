@@ -1,6 +1,7 @@
 //! nurvoicectl: talks to nurvoiced over its IPC socket and prints the answer
 //! as JSON. The address is `NURVOICE_SOCKET` or the default of the platform.
 //!
+//!   nurvoicectl config reset [--yes]   (local; also works without a running daemon)
 //!   nurvoicectl ping | status | mics | gpu | shutdown | level | stop
 //!   nurvoicectl list [N] | brief [N] | transcripts ID | timeline ID | now [ID] | capture [SECS]
 //!   nurvoicectl events [levels]   (one JSON line per event until the daemon ends the stream)
@@ -44,6 +45,7 @@ fn usage() -> ExitCode {
         "usage: nurvoicectl --version | ping|status|mics|gpu|shutdown|level|stop|list [N]|brief [N]|transcripts ID|timeline ID|now [ID]|capture [SECS]\n\
          \x20      nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]\n\
          \x20      nurvoicectl [--server [PATH]] join [-|TICKET] | pair NAME --client | transcribe FILE (Unix)\n\
+         \x20      nurvoicectl config reset [--yes]\n\
          \x20      nurvoicectl events [levels]\n\
          \x20      nurvoicectl mictest MIC GAIN_DB DENOISE | retranscribe ID JSON | resummarize ID | ai-cancel ID | raw REQUEST_LINE\n\
          \x20      nurvoicectl ai-test CONFIG_JSON [KEY] | ai-models CONFIG_JSON [KEY] | accel-test VARIANT [MODEL] | diagnose [LOG_LINES]\n\
@@ -379,6 +381,24 @@ fn events(levels: bool) -> ExitCode {
     }
 }
 
+/// Explicit recovery must work even when no service can be reached.
+fn reset_config(yes: bool) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let path = nurvoice_base::paths::config_file();
+    if !yes {
+        eprint!("Reset {} to defaults? This can remove old snippet audio after restart. [y/N] ", path.display());
+        std::io::stderr().flush()?;
+        let mut reply = String::new();
+        std::io::stdin().read_line(&mut reply)?;
+        if !matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(Error::new(ErrorKind::Interrupted, "reset cancelled"));
+        }
+    }
+    nurvoice_ipc::reset_config(&path)?;
+    println!("Reset {}. Restart nurvoiced to apply the defaults.", path.display());
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
@@ -392,6 +412,20 @@ fn main() -> ExitCode {
         }
         args
     };
+    if args.first().map(String::as_str) == Some("config") {
+        let yes = match &args[1..] {
+            [cmd] if cmd == "reset" => false,
+            [cmd, flag] if cmd == "reset" && flag == "--yes" => true,
+            _ => return usage(),
+        };
+        return match reset_config(yes) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nurvoicectl: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("--version") {
         println!("nurvoicectl {}", nurvoice_base::VERSION);
         return ExitCode::SUCCESS;

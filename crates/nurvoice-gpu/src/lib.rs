@@ -8,9 +8,8 @@ pub mod linux;
 pub mod windows;
 #[cfg(feature = "probe")]
 pub mod gpu_select;
-#[cfg(feature = "probe")]
+// The settings editor needs the queue policy, but no GPU driver.
 mod gate;
-#[cfg(feature = "probe")]
 pub use gate::*;
 
 /// The selected executable can be a CPU fallback despite GPU preferences.

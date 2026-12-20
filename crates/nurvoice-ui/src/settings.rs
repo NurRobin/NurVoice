@@ -2,13 +2,18 @@
 //! toml_edit, so comments and order stay as they are. Everything the daemon
 //! knows (microphones, GPU, whether it records) comes over its IPC socket
 //! (`dienst`); start, stop and autostart go through `ServiceControl`.
-//! Defaults mirror crates/nurvoiced/src/config.rs.
+//! Defaults mirror nurvoice_config::Config.
 
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
 use std::sync::LazyLock;
 
 use nurvoice_base::ai::{AiConfig, DEFAULT_SUMMARY_PROMPT, DEFAULT_TITLE_PROMPT, ProviderKind};
 use nurvoice_base::chord::PRESET_STANDARD;
+use nurvoice_base::i18n::tr;
 use nurvoice_base::ports::{GpuVendor, ServiceControl};
+use nurvoice_config::{read_text as read, replace_existing};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::dienst::DIENST;
@@ -58,28 +63,185 @@ pub struct Knoten {
 #[derive(Clone)]
 pub struct Settings {
     doc: DocumentMut,
+    /// Last load or successful save, not the most recent attempted save.
+    base: DocumentMut,
+    invalid_key: Option<String>,
+}
+
+/// Recheck after confirmation: the watcher may not have reported an
+/// external repair yet. Never reset a valid file from the error page.
+pub fn reset_invalid(path: &Path) -> io::Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if nurvoice_config::Config::parse(&text).is_ok() => return Err(conflict("config.toml")),
+        Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => return Err(e),
+        _ => {}
+    }
+    nurvoice_ipc::reset_config(path)
+}
+
+fn conflict(key: &str) -> io::Error {
+    io::Error::other(format!("{}: {key}", tr("config.toml changed elsewhere")))
+}
+
+/// Compare values, not spelling, key order or comments. Arrays (including
+/// arrays of tables) are one field; changing the list on both sides conflicts.
+fn fields(doc: &DocumentMut) -> io::Result<BTreeMap<Vec<String>, toml::Value>> {
+    fn collect(path: &mut Vec<String>, table: toml::Table, out: &mut BTreeMap<Vec<String>, toml::Value>) {
+        for (k, v) in table {
+            path.push(k);
+            if let toml::Value::Table(t) = v {
+                collect(path, t, out);
+            } else {
+                out.insert(path.clone(), v);
+            }
+            path.pop();
+        }
+    }
+    let mut out = BTreeMap::new();
+    collect(&mut Vec::new(), toml::from_str(&doc.to_string()).map_err(io::Error::other)?, &mut out);
+    Ok(out)
+}
+
+/// Keep the spelling, comments and order of untouched entries, including
+/// formatting changes made on disk while the editor was open.
+fn preserve_rules(original: Option<&Item>, edited: &mut Item) {
+    let Some(tables) = edited.as_array_of_tables_mut() else { return };
+    let mut existing = entries(original);
+    for t in tables.iter_mut() {
+        let same = |old: &Table| ["from", "to"].iter().all(|k| old.get(k).and_then(Item::as_str) == t.get(k).and_then(Item::as_str));
+        if let Some(i) = existing.iter().position(same) {
+            *t = existing.remove(i);
+        }
+    }
+}
+
+fn merge(base: &DocumentMut, draft: &DocumentMut, file: &mut DocumentMut) -> io::Result<()> {
+    let old = fields(base)?;
+    let edited = fields(draft)?;
+    let disk = fields(file)?;
+    for path in old.keys().chain(edited.keys().filter(|k| !old.contains_key(*k))) {
+        let (before, after, current) = (old.get(path), edited.get(path), disk.get(path));
+        if before == after || current == after {
+            continue;
+        }
+        if current != before {
+            return Err(conflict(&path.join(".")));
+        }
+        let (key, parents) = path.split_last().unwrap();
+        let mut table: &mut dyn toml_edit::TableLike = file.as_table_mut();
+        for name in parents {
+            if !table.contains_key(name) {
+                table.insert(name, toml_edit::table());
+            }
+            table = table.get_mut(name).and_then(Item::as_table_like_mut).ok_or_else(|| conflict(name))?;
+        }
+        if after.is_none() {
+            table.remove(key);
+            continue;
+        }
+        let mut item = path.iter().fold(draft.as_item(), |item, k| &item[k.as_str()]).clone();
+        if let Some(slot) = table.get_mut(key) {
+            if key == "replacements" {
+                preserve_rules(Some(slot), &mut item);
+            }
+            if let (Some(old), Some(new)) = (slot.as_value(), item.as_value_mut()) {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *slot = item;
+        } else {
+            table.insert(key, item);
+        }
+    }
+    Ok(())
+}
+
+fn write(p: &Path, expected: &str, text: &str) -> io::Result<()> {
+    nurvoice_config::Config::parse(text).map_err(io::Error::other)?;
+    let dir = p.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    if read(p)?.as_deref() != Some(expected) {
+        return Err(conflict("config.toml"));
+    }
+    replace_existing(&tmp.into_temp_path(), p)
+}
+
+/// A probe may temporarily change the active model. Undo only our own
+/// write, never a repair or another editor's subsequent changes.
+pub struct ProbeUndo {
+    before: String,
+    after: String,
+}
+
+impl ProbeUndo {
+    pub fn restore(self, p: &Path) -> io::Result<()> {
+        write(p, &self.after, &self.before)
+    }
 }
 
 impl Settings {
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(config_path()).unwrap_or_default();
-        Self { doc: text.parse().unwrap_or_default() }
+        Self::load_from(&config_path())
+    }
+
+    fn load_from(p: &Path) -> Self {
+        let doc = read(p).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or_default();
+        Self::new(doc)
+    }
+
+    fn new(doc: DocumentMut) -> Self {
+        Self { base: doc.clone(), doc, invalid_key: None }
     }
 
     #[cfg(test)]
     pub fn from_str(text: &str) -> Self {
-        Self { doc: text.parse().unwrap() }
+        Self::new(text.parse().unwrap())
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        let p = config_path();
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
+    pub fn save(&mut self) -> io::Result<()> {
+        self.save_to(&config_path())
+    }
+
+    fn save_to(&mut self, p: &Path) -> io::Result<()> {
+        self.commit(p, None).map(drop)
+    }
+
+    pub fn save_probe(&mut self, previous: Option<&ProbeUndo>) -> io::Result<ProbeUndo> {
+        self.commit(&config_path(), previous)
+    }
+
+    fn commit(&mut self, p: &Path, previous: Option<&ProbeUndo>) -> io::Result<ProbeUndo> {
+        let result = self.try_commit(p, previous);
+        if result.is_err() {
+            // Never queue a rejected change for an unrelated later save.
+            // Prefer a concurrent repair; otherwise show the last good view.
+            let disk = read(p).ok().map(Option::unwrap_or_default).filter(|s| nurvoice_config::Config::parse(s).is_ok());
+            *self = Self::new(disk.and_then(|s| s.parse().ok()).unwrap_or_else(|| self.base.clone()));
         }
-        // write next to it and rename, so the service never reads half a file
-        let tmp = p.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.doc.to_string())?;
-        std::fs::rename(tmp, p)
+        result
+    }
+
+    fn try_commit(&mut self, p: &Path, previous: Option<&ProbeUndo>) -> io::Result<ProbeUndo> {
+        if let Some(key) = &self.invalid_key {
+            return Err(io::Error::other(format!("config.toml: unknown field `{key}`")));
+        }
+        let current = std::fs::read_to_string(p)?;
+        if previous.is_some_and(|undo| current != undo.after) {
+            return Err(conflict("config.toml"));
+        }
+        let text = current.as_str();
+        nurvoice_config::Config::parse(text).map_err(io::Error::other)?;
+        let mut file = text.parse().map_err(|_| io::Error::other(tr("config.toml has an error. fix it first.")))?;
+        merge(&self.base, &self.doc, &mut file)?;
+        let mut after = file.to_string();
+        if text.split_once('\n').is_some_and(|(first, _)| first.ends_with('\r')) {
+            after = after.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        write(p, text, &after)?;
+        *self = Self::new(file);
+        let before = previous.map_or(current, |undo| undo.before.clone());
+        Ok(ProbeUndo { before, after })
     }
 
     fn get(&self, key: &str) -> Option<&toml_edit::Item> {
@@ -182,17 +344,35 @@ impl Settings {
         nurvoice_base::sound::Volume::from_name(&self.string("sound_volume", "low"))
     }
 
+    /// The service reads this file strictly and refuses a key it does not
+    /// know (`nurvoice_base::config_keys`), so the settings never write one,
+    /// in a release build either: the write is left out and reported.
+    fn writes(&mut self, key: &str) -> bool {
+        let known = nurvoice_base::config_keys::known(key);
+        if !known {
+            self.invalid_key = Some(key.to_owned());
+        }
+        known
+    }
     pub fn set_str(&mut self, key: &str, v: &str) {
-        self.doc[key] = value(v);
+        if self.writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     pub fn set_bool(&mut self, key: &str, v: bool) {
-        self.doc[key] = value(v);
+        if self.writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     pub fn set_int(&mut self, key: &str, v: i64) {
-        self.doc[key] = value(v);
+        if self.writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     pub fn set_float(&mut self, key: &str, v: f64) {
-        self.doc[key] = value(v);
+        if self.writes(key) {
+            self.doc[key] = value(v);
+        }
     }
     /// What `[node]` sends out, as the daemon reads it; `None` while the
     /// node is off (then it opens no port and binds no iroh endpoint).
@@ -238,11 +418,11 @@ impl Settings {
     /// The `[ai]` section; off and without a provider when it is missing or
     /// broken, as the daemon reads it.
     pub fn ai(&self) -> AiConfig {
-        let Some(t) = self.doc.get("ai").and_then(Item::as_table) else { return AiConfig::default() };
+        let Some(t) = self.doc.get("ai").and_then(Item::as_table_like) else { return AiConfig::default() };
         toml::from_str(&Self::als_dokument(t)).unwrap_or_default()
     }
 
-    fn als_dokument(t: &Table) -> String {
+    fn als_dokument(t: &dyn toml_edit::TableLike) -> String {
         let mut d = DocumentMut::new();
         for (k, v) in t.iter() {
             d[k] = v.clone();
@@ -257,7 +437,8 @@ impl Settings {
     /// (timeout_secs, max_tokens, anthropic_version, gpu_queue) stay as they are.
     pub fn set_ai(&mut self, c: &AiConfig) {
         if !self.doc.get("ai").is_some_and(Item::is_table) {
-            self.doc["ai"] = toml_edit::table();
+            let table = self.doc.remove("ai").and_then(|i| i.into_table().ok()).unwrap_or_default();
+            self.doc["ai"] = Item::Table(table);
         }
         let t = self.doc["ai"].as_table_mut().expect("made a table above");
         let text = |t: &mut Table, k: &str, v: &str, weg: bool| {
@@ -298,6 +479,9 @@ impl Settings {
     /// Takes over `key` from `other` as it is there, or removes it here
     /// when `other` does not have it.
     pub fn uebernehmen(&mut self, other: &Settings, key: &str) {
+        if !self.writes(key) {
+            return;
+        }
         match other.get(key) {
             Some(i) => self.doc[key] = i.clone(),
             None => {
@@ -310,14 +494,14 @@ impl Settings {
         self.get(key).is_some()
     }
     pub fn remove(&mut self, key: &str) {
-        self.doc.remove(key);
+        if matches!(key, "min_short_ms" | "note_now_max_secs") || self.writes(key) {
+            self.doc.remove(key);
+        }
     }
 
     /// The replacement table, `[[replacements]]` with `from` and `to`.
     pub fn replacements(&self) -> Vec<(String, String)> {
-        let Some(tables) = self.get("replacements").and_then(Item::as_array_of_tables) else { return vec![] };
-        tables
-            .iter()
+        entries(self.get("replacements")).iter()
             .filter_map(|t| {
                 let from = t.get("from")?.as_str()?.to_string();
                 Some((from, t.get("to").and_then(Item::as_str).unwrap_or("").to_string()))
@@ -337,7 +521,9 @@ impl Settings {
             t["to"] = value(to.as_str());
             tables.push(t);
         }
-        self.doc["replacements"] = Item::ArrayOfTables(tables);
+        let mut item = Item::ArrayOfTables(tables);
+        preserve_rules(self.get("replacements"), &mut item);
+        self.doc["replacements"] = item;
     }
 }
 
@@ -519,6 +705,321 @@ mod tests {
         assert_eq!(card(GpuVendor::Nvidia, &[]).nutzbar_mb(false), Some(8192), "builds unknown: as before");
     }
 
+    /// The service refuses a key it does not know: what the app writes into
+    /// config.toml for itself must be on the list it checks against.
+    #[test]
+    fn the_keys_the_app_writes_for_itself_are_known_to_the_service() {
+        for key in [
+            crate::assistent::MERKER,
+            crate::update::SCHLUESSEL,
+            crate::update::AUTO,
+            crate::update::KANAL,
+            crate::update::URL_SCHLUESSEL,
+            crate::gespraech::EINWILLIGUNG,
+            crate::VORFUEHRUNG_GESEHEN,
+            crate::VULKAN_PROBIERT,
+        ] {
+            assert!(nurvoice_base::config_keys::APP.contains(&key), "{key}");
+        }
+        assert_eq!(nurvoice_base::config_keys::APP.len(), 8, "a new key of the app goes on the list and into this test");
+    }
+
+    #[test]
+    fn a_key_the_service_would_refuse_is_not_written() {
+        let mut s = Settings::from_str("sounds = false\n");
+        s.set_bool("souunds", true);
+        s.set_str("souunds", "x");
+        s.set_int("souunds", 1);
+        s.set_float("souunds", 1.0);
+        s.uebernehmen(&Settings::from_str("souunds = 1\n"), "souunds");
+        assert_eq!(s.text(), "sounds = false\n", "whatever the build profile");
+        s.set_bool("sounds", true);
+        assert_eq!(s.text(), "sounds = true\n");
+    }
+
+    #[test]
+    fn confirmed_reset_handles_loss_and_damage_but_never_a_repair() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        reset_invalid(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        for bad in [b"[node".as_slice(), b"souunds = true", &[0xff]] {
+            std::fs::write(&path, bad).unwrap();
+            reset_invalid(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"");
+        }
+        let fixed = "snippet_audio_days = 0";
+        std::fs::write(&path, fixed).unwrap();
+        assert!(reset_invalid(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixed);
+    }
+
+    #[test]
+    fn neither_a_marker_nor_an_edit_can_recreate_a_lost_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        let mut s = Settings::load_from(&p);
+        std::fs::remove_file(&p).unwrap();
+        s.set_bool("gesture_demo_seen", true);
+        assert!(s.save_to(&p).is_err());
+        assert!(!p.exists());
+        let mut s = Settings::load_from(&p);
+        s.set_node_enabled(true);
+        assert!(s.commit(&p, None).is_err());
+        // Missing even at the last instant, after validation and staging.
+        let tmp = tempfile::NamedTempFile::new_in(d.path()).unwrap();
+        assert!(replace_existing(&tmp.into_temp_path(), &p).is_err());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn failed_retention_never_rides_along_on_a_later_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        let mut s = Settings::load_from(&p);
+        std::fs::write(&p, "broken = [").unwrap();
+        s.set_int("snippet_audio_days", 30);
+        assert!(s.save_to(&p).is_err());
+        assert_eq!(s.int("snippet_audio_days", -1), 0);
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        s.set_bool("gesture_demo_seen", true);
+        s.save_to(&p).unwrap();
+        assert_eq!(Settings::load_from(&p).int("snippet_audio_days", -1), 0);
+        assert!(s.bool("gesture_demo_seen", false));
+    }
+
+    #[test]
+    fn unknown_setter_rejects_the_save_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let mut s = Settings::load_from(&p);
+        s.set_bool("souunds", true);
+        assert!(s.save_to(&p).unwrap_err().to_string().contains("souunds"));
+        assert!(!p.exists());
+        std::fs::write(&p, "").unwrap();
+        s.set_bool("sounds", false);
+        s.save_to(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "sounds = false\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_cannot_replace_a_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("missing", &p).unwrap();
+        let mut s = Settings::load_from(&p);
+        s.set_bool("gesture_demo_seen", true);
+        assert!(s.save_to(&p).is_err());
+        assert!(p.is_symlink());
+    }
+
+    #[test]
+    fn preserves_crlf_when_adding_a_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "# mine\r\nsounds = true\r\n").unwrap();
+        let mut s = Settings::load_from(&p);
+        s.set_bool("setup_done", true);
+        s.save_to(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "# mine\r\nsounds = true\r\nsetup_done = true\r\n");
+    }
+
+    #[test]
+    fn appending_a_replacement_preserves_the_existing_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let old = "# names\n[[replacements]]\nfrom='a' # mine\nto  = 'b'\n";
+        std::fs::write(&p, old).unwrap();
+        let mut s = Settings::load_from(&p);
+        let mut rules = s.replacements();
+        rules.push(("c".into(), "d".into()));
+        s.set_replacements(&rules);
+        s.save_to(&p).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.starts_with(old), "{now}");
+        assert_eq!(Settings::load_from(&p).replacements(), rules);
+    }
+
+    #[test]
+    fn a_node_toggle_preserves_a_repaired_table_and_its_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[node").unwrap();
+        let mut s = Settings::load_from(&p);
+        s.set_node_enabled(true);
+        assert!(s.save_to(&p).is_err());
+        let repaired = "[node]\nshare = 'whitelist' # private\ntls_bind = []\n[[node.peers]]\ntoken = 'keep'\n";
+        std::fs::write(&p, repaired).unwrap();
+        assert!(s.knoten().is_none());
+        s.set_node_enabled(true); // explicitly retry after the repair
+        s.save_to(&p).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("share = 'whitelist' # private") && now.contains("tls_bind = []") && now.contains("token = 'keep'"), "{now}");
+        assert!(now.contains("enabled = true"));
+    }
+
+    #[test]
+    fn a_save_never_replays_old_or_previously_saved_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "mic = 'old'\nsounds = true\n").unwrap();
+        let mut s = Settings::load_from(&p);
+        std::fs::write(&p, "mic = [").unwrap();
+        s.set_bool("sounds", false);
+        assert!(s.save_to(&p).is_err());
+        std::fs::write(&p, "mic = 'repaired'\nsounds = true # keep\n").unwrap();
+        assert!(s.bool("sounds", false));
+        s.set_bool("sounds", false);
+        s.save_to(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mic = 'repaired'\nsounds = false # keep\n");
+        std::fs::write(&p, "mic = 'new'\nsounds = true\n").unwrap();
+        s.set_bool("setup_done", true);
+        s.save_to(&p).unwrap();
+        assert!(Settings::load_from(&p).bool("sounds", false));
+        assert_eq!(s.string("mic", ""), "new");
+    }
+
+    #[test]
+    fn cancelling_a_probe_does_not_undo_an_external_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let mut s = Settings::load_from(&p);
+        s.set_str("model", "probe");
+        std::fs::write(&p, "mic = 'before'").unwrap();
+        let first = s.commit(&p, None).unwrap();
+        s.set_str("model", "probe2");
+        s.commit(&p, Some(&first)).unwrap().restore(&p).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mic = 'before'");
+        let mut s = Settings::load_from(&p);
+        s.set_str("model", "probe");
+        let undo = s.commit(&p, None).unwrap();
+        std::fs::write(&p, "mic = 'repaired'").unwrap();
+        assert!(undo.restore(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mic = 'repaired'");
+    }
+
+    #[test]
+    fn editing_inline_ai_preserves_non_form_fields_and_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "ai = { enabled = true, timeout_secs = 40, url = 'http://localhost' }").unwrap();
+        let mut s = Settings::load_from(&p);
+        let mut ai = s.ai();
+        assert!(ai.enabled);
+        ai.enabled = false;
+        s.set_ai(&ai);
+        std::fs::write(&p, "ai = { enabled = true, timeout_secs = 60, url = 'http://localhost:9000' }").unwrap();
+        s.save_to(&p).unwrap();
+        assert!(!s.ai().enabled);
+        assert_eq!(s.ai().timeout_secs, 60);
+        assert_eq!(s.ai().url, "http://localhost:9000");
+    }
+
+    #[test]
+    fn inline_node_edits_and_removals_keep_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "mic = 'old'\nnode = { enabled = false }").unwrap();
+        let mut s = Settings::load_from(&p);
+        s.remove("mic");
+        s.set_node_enabled(true);
+        std::fs::write(&p, "mic = 'old'\nnode = { enabled = false, share = 'whitelist' } # mine").unwrap();
+        s.save_to(&p).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("share = 'whitelist'") && now.contains("# mine"), "{now}");
+        assert!(s.knoten().is_some() && !s.doc_has("mic"));
+    }
+
+    #[test]
+    fn conflicting_edits_of_one_field_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "mic = 'old'").unwrap();
+        let mut s = Settings::load_from(&p);
+        s.set_str("mic", "mine");
+        std::fs::write(&p, "mic = 'theirs'").unwrap();
+        assert!(s.save_to(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "mic = 'theirs'");
+        assert_eq!(s.string("mic", ""), "theirs");
+    }
+
+    #[test]
+    fn saves_must_pass_the_daemons_strict_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for bad in ["souunds = true", "[node]\nirho = true", "beam_size = 'x'", "hotkey_snippet = 'capslock'"] {
+            std::fs::write(&p, bad).unwrap();
+            let mut s = Settings::load_from(&p);
+            s.set_bool("setup_done", true);
+            assert!(s.save_to(&p).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+        }
+        std::fs::write(&p, "[node]\nbind = ['not-an-address']").unwrap();
+        let mut s = Settings::load_from(&p);
+        s.set_node_enabled(true);
+        assert!(s.save_to(&p).is_err());
+    }
+
+    #[test]
+    fn a_broken_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let broken = "model = \"x\"\nnotify = [\n";
+        std::fs::write(&p, broken).unwrap();
+        // loaded while broken: an empty document that must not replace the file
+        let mut s = Settings::load_from(&p);
+        s.set_bool("vulkan_auto_tested", true);
+        assert!(s.save_to(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), broken, "an automatic marker neither");
+        // loaded while fine, broken by hand since: the same
+        std::fs::write(&p, "model = \"x\"\n").unwrap();
+        let mut s = Settings::load_from(&p);
+        std::fs::write(&p, broken).unwrap();
+        s.set_bool("gesture_demo_seen", true);
+        assert!(s.save_to(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), broken);
+        // fixed: what was loaded while it was broken adds to the file, nothing else is lost
+        let mut s = Settings::load_from(&p);
+        std::fs::write(&p, "model = \"x\" # mine\nmic = \"m\"\n").unwrap();
+        s.set_bool("setup_done", true);
+        s.save_to(&p).unwrap();
+        let now = std::fs::read_to_string(&p).unwrap();
+        assert!(now.contains("model = \"x\" # mine") && now.contains("mic = \"m\"") && now.contains("setup_done = true"), "{now}");
+        // A missing file or directory is never created by an automatic save.
+        let q = dir.path().join("new/config.toml");
+        let mut s = Settings::load_from(&q);
+        s.set_bool("setup_done", true);
+        assert!(s.save_to(&q).is_err());
+        assert!(!q.parent().unwrap().exists());
+    }
+
+    /// What `set_ai` writes is read back by the strict reader of the service.
+    #[test]
+    fn the_ai_section_the_settings_write_passes_the_strict_reader() {
+        let mut s = Settings::from_str("");
+        let c = AiConfig {
+            enabled: true,
+            provider: Some(ProviderKind::OpenAi),
+            url: "http://localhost:11434".into(),
+            api_key_ref: Some("ollama".into()),
+            command: "claude".into(),
+            args: vec!["-p".into()],
+            title_model: "a".into(),
+            summary_model: "b".into(),
+            title_prompt: "own".into(),
+            summary_prompt: "own".into(),
+            ..AiConfig::default()
+        };
+        s.set_ai(&c);
+        s.set_node_enabled(true);
+        let doc: toml::Table = s.text().parse().unwrap();
+        let ai = toml::to_string(&doc["ai"]).unwrap();
+        assert_eq!(toml::from_str::<AiConfig>(&ai).expect("strict"), c);
+    }
+
     #[test]
     fn switching_the_node_keeps_the_rest_of_its_section() {
         let mut fresh = Settings::from_str("");
@@ -571,7 +1072,7 @@ mod tests {
 
     #[test]
     fn edits_keep_comments() {
-        let mut s = Settings { doc: "# mine\nkeyboards = [\"x\"]\n".parse().unwrap() };
+        let mut s = Settings::from_str("# mine\nkeyboards = [\"x\"]\n");
         assert_eq!(s.hotkey_snippet(), "ctrl+super+space");
         s.set_bool("snippet_paste", false);
         s.set_str("paste_keys", "ctrl+shift+v");

@@ -1,17 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-
-use nurvoice_base::ai::{AiConfig, PromptContext};
-use nurvoice_base::chord::PRESET_STANDARD;
-use nurvoice_base::sound::Volume;
+use nurvoice_base::ai::PromptContext;
+use nurvoice_base::ipc::Request;
+use nurvoice_proto::sync::BlobHash;
+pub use nurvoice_config::*;
 
 use crate::asr::AsrParams;
-use crate::replace::Rule;
-
-/// Catalog id of the speaker separation model (`speaker_model`'s default folder).
-pub const SPEAKER_MODEL_ID: &str = "sortformer-v2";
 
 /// Whether the speaker model is there: the ONNX file itself, or a folder
 /// holding one (a download writes `.part` files until it is complete).
@@ -22,402 +17,213 @@ pub fn speaker_model_ready(path: &std::path::Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|d| d.flatten().any(|e| e.path().extension().is_some_and(|x| x == "onnx")))
 }
 
-/// config.toml (nurvoice_base::paths); every field has a default, a missing file is fine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Config {
-    pub model: PathBuf,
-    /// Engine for `model` ("whisper", "parakeet", "canary", "cohere"); unset:
-    /// the transcription child takes it from the model catalog or the files.
-    pub engine: Option<String>,
-    /// Silero VAD model; transcription without VAD if the file is missing.
-    pub vad_model: PathBuf,
-    /// Speaker separation for the other side of a gespräch (Sortformer, the
-    /// catalog's `sortformer-v2`): a folder with the ONNX file, or the file.
-    /// While it is missing, the other side keeps one label.
-    pub speaker_model: PathBuf,
-    pub use_gpu: bool,
-    /// Whisper through Vulkan. The settings turn it on only after the
-    /// self-test (Request::AccelTest) passed; with the NVIDIA driver present
-    /// the CUDA build still goes first when it is installed.
-    pub vulkan: bool,
-    /// The ONNX models (Parakeet, Canary, Cohere) on the graphics card. Off:
-    /// they run on the processor, which is faster on most machines and needs
-    /// no cuDNN. The settings turn it on only after the self-test
-    /// (Request::AccelTest with an ONNX model) heard the sentence right and
-    /// the card was faster than the processor.
-    pub onnx_gpu: bool,
-    /// Recognition language ("de", "en" ...) or "auto" to let the model
-    /// detect it; unset: the system language. A language the model cannot
-    /// transcribe falls back to detection.
-    pub language: Option<String>,
-    /// Language of the interface: the app and the daemon's notifications
-    /// ("de", "en" …), "system" or unset for the system language
-    /// (`nurvoice_base::i18n::resolve`). The AI writes titles and summaries in it.
-    pub ui_language: Option<String>,
-    pub beam_size: u32,
-    /// Threads for Whisper; 0 (the default): one per physical core, at most
-    /// 8, when it runs on the processor, 4 next to a GPU.
-    pub threads: u32,
-    /// Unload Whisper after this many seconds without a job (frees VRAM).
-    pub unload_after_secs: u64,
-    /// Skip the GPU check entirely with "never".
-    pub gpu_wait: nurvoice_gpu::GpuWait,
-    /// Queued recordings wait until GPU utilisation stayed below this percentage...
-    pub gpu_idle_threshold_pct: u32,
-    /// ...for this many minutes.
-    pub gpu_idle_minutes: f64,
-    /// Whisper turbo q8_0 peaks at about 1.3 GiB; the rest is headroom for the desktop.
-    pub gpu_min_free_vram_mb: u64,
-    /// How often utilisation is sampled while something is queued.
-    pub gpu_poll_secs: u64,
-    /// Memos up to this length are transcribed right away instead of waiting for an idle GPU.
-    #[serde(alias = "note_now_max_secs")]
-    pub memo_now_max_secs: u64,
-    /// Snippets shorter than this are dropped (accidental taps).
-    #[serde(alias = "min_short_ms")]
-    pub min_snippet_ms: u64,
-    pub notify: bool,
-    /// Short feedback sounds: recording starts and stops, the schnipsel is
-    /// in, errors; the app plays its own on switches and buttons.
-    pub sounds: bool,
-    /// "low" (default), "medium" or "high".
-    pub sound_volume: Volume,
-    /// Recording indicator at the bottom of the screen (overlay.rs).
-    pub overlay: bool,
-    /// NurVoice symbol in the notification area (Windows) or system tray
-    /// (Linux StatusNotifierItem) while the service runs. Read when the
-    /// service starts.
-    pub tray: bool,
-    /// The requests of the socket on the session bus as well, as
-    /// org.nurrobin.NurVoice1 (Linux), for scripts with busctl. Off by
-    /// default: the bus reaches further than the socket (a sandboxed app
-    /// with access to the name could read transcripts and start a
-    /// recording). Read when the service starts.
-    pub dbus: bool,
-    /// "weniger bewegung", the app's switch: the pill's LEDs stand still too.
-    /// Read when the service starts.
-    pub reduce_motion: bool,
-    /// PipeWire node name of the microphone; default source if unset.
-    pub mic: Option<String>,
-    /// Fixed microphone gain in dB, applied before storing and transcribing.
-    pub mic_gain_db: f32,
-    /// RNNoise noise suppression on the microphone (dsp.rs).
-    pub mic_denoise: bool,
-    /// Push-to-talk chord for a schnipsel, held while speaking. Default: the
-    /// standard family (nurvoice_base::chord::PRESET_STANDARD), "ctrl+super+space".
-    /// A chord is ctrl, alt, shift or super plus one key; without a modifier only
-    /// "f13".."f24", "pause", "scrolllock" and "compose" (the menu key) work.
-    /// CapsLock is never a hotkey.
-    pub hotkey_snippet: String,
-    /// Memo: a chord tapped to start and again to stop; "double" (the default)
-    /// for a double tap of hotkey_snippet, the next press then stops it; "" for none.
-    pub hotkey_memo: String,
-    /// Gespräch (microphone plus desktop sound): a chord tapped to start and
-    /// again to stop, by default "ctrl+alt+super+space"; "" for none.
-    pub hotkey_meeting: String,
-    /// PipeWire sink whose sound a gespräch records; the default output if unset.
-    pub meeting_sink: Option<String>,
-    /// The user's name in gespräch transcripts (the microphone track). Unset:
-    /// a default in the system language ("Ich", "Me"); the app shows it
-    /// translated (`nurvoice_base::meeting::ME_KEY`).
-    pub my_name: Option<String>,
-    /// Run the microphone of a gespräch through the system's echo
-    /// cancellation where there is one, so the other side coming out of a
-    /// loudspeaker is not transcribed twice.
-    pub meeting_echo_cancel: bool,
-    /// After a schnipsel lands in the clipboard, also paste it into the focused window.
-    pub snippet_paste: bool,
-    /// A memo transcribed while someone waits for it (memo_now_max_secs)
-    /// also lands in the clipboard; it is not pasted.
-    pub memo_clipboard: bool,
-    /// Keys sent for pasting: "ctrl+v", "ctrl+shift+v" (terminals) or "shift+insert".
-    pub paste_keys: String,
-    /// Keyboards to grab, by name substring (see `nurvoiced --list-keyboards`).
-    /// Empty: every full keyboard that is not part of a mouse. A key remapper
-    /// that grabs the physical keyboard itself (keyd, kmonad ...) leaves only
-    /// its virtual keyboard to read; name that one, e.g. "keyd virtual keyboard".
-    pub keyboards: Vec<String>,
-    /// Keep the keyboards while the screen is locked or another user's
-    /// session is in front (Linux). Off by default: the service lets go of
-    /// them then, so it neither reads what is typed at a locked screen or in
-    /// someone else's session nor starts a recording from there. Read when
-    /// the service starts.
-    pub keyboards_when_locked: bool,
-    pub replacements: Vec<Rule>,
-    /// AI titles and summaries, section `[ai]` (nurvoice_base::ai). Off unless
-    /// `enabled = true` and a provider is set: without it the daemon contacts
-    /// no provider and starts no program.
-    pub ai: AiConfig,
-    /// Note folder, readable as an Obsidian vault: one Markdown file per memo
-    /// and gespräch with its audio (nurvoiced::vault). Unset: on for an archive
-    /// created since the folder exists, off for an older one.
-    pub vault: Option<bool>,
-    /// Days a schnipsel keeps its audio; the text stays. 0: for good. Unset:
-    /// 30 for an archive created since the rule exists, for good for an
-    /// older one (`Archive::snippet_audio_days_default`). Memos and
-    /// gespräche keep their audio regardless.
-    pub snippet_audio_days: Option<u32>,
-    /// Where the note folder lies; unset: `NurVoice` in the home folder.
-    /// A leading `~` is the home folder.
-    pub vault_dir: Option<PathBuf>,
-    /// Copies the audio into the note folder and embeds it in the notes;
-    /// false keeps the folder to text. Applies to notes written from then on.
-    pub vault_audio: bool,
-    /// The node API for the phone and other devices, section `[node]`
-    /// (crate::node). Off unless `enabled = true`.
-    pub node: NodeSettings,
+/// What the daemon found in config.toml when it started.
+pub struct Loaded {
+    pub config: Config,
+    /// Why the file was not taken as it is.
+    pub error: Option<String>,
+    /// What runs when it was not.
+    pub fallback: Fallback,
 }
 
-/// `[node]`: the same API as the headless server (protocol v1) with the
-/// roles collection and compute. Off by default; while it is off the daemon
-/// opens no port and binds no iroh endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct NodeSettings {
-    pub enabled: bool,
-    /// Name shown in the app and in Bonjour; unset: the host name.
-    pub name: Option<String>,
-    /// Plain HTTP for this machine only (loopback). Every request needs a
-    /// token there: any process, a web page in a browser (DNS rebinding) or
-    /// a reverse proxy on this machine reaches loopback too. Empty: none.
-    pub bind: Vec<String>,
-    /// A request without a token counts as the local user where it cannot
-    /// come from anyone else: from inside the daemon, or over a Unix
-    /// socket. Never on `bind` (TCP), whatever this says.
-    pub local_without_token: bool,
-    /// HTTPS for the network with the node's self-signed certificate,
-    /// which paired devices pin; every request needs a token. Empty: none.
-    pub tls_bind: Vec<String>,
-    /// Addresses a paired device tries in this order after the home
-    /// network, e.g. a NetBird or Tailscale name ("https://pc.example:7473").
-    pub urls: Vec<String>,
-    /// Announce the HTTPS port in the home network (Bonjour `_nurvoice._tcp`).
-    pub bonjour: bool,
-    /// Announce only on these interfaces ("wlan0", "en*"). Empty: on every
-    /// interface that looks like a home network, not on loopback,
-    /// container and VM bridges, veth pairs or VPN tunnels.
-    pub bonjour_interfaces: Vec<String>,
-    /// Interfaces never to announce on, beside the built-in container, VM
-    /// and VPN names (same patterns as `bonjour_interfaces`).
-    pub bonjour_ignore: Vec<String>,
-    /// Reachable by key over iroh (QUIC, through a relay when nothing else works).
-    pub iroh: bool,
-    /// Relays for iroh, in order; empty: iroh's public relays. "none": no
-    /// relay, direct connections only.
-    pub relays: Vec<String>,
-    /// With own `relays`: iroh's public relays as a fallback when none of
-    /// them connects (and named in pairing tickets). Off: only `relays`.
-    pub relay_fallback: bool,
-    /// iroh only through the relays: no UDP socket of its own, so the
-    /// node's addresses are not handed out over iroh and every iroh peer
-    /// goes through a relay (the home network and `urls` work as before).
-    pub iroh_relay_only: bool,
-    /// Other nodes this archive syncs with as a client (another PC, a
-    /// server); each needs the token it was paired with.
-    pub peers: Vec<PeerSettings>,
-    /// Seconds after a local change before the peers hear of it (changes
-    /// in a row go together). Nothing runs while nothing changes.
-    pub sync_delay_secs: u64,
-    /// Seconds after a failed peer sync before its one retry; after that
-    /// nothing until the next change.
-    pub peer_retry_secs: u64,
-    /// Who hears that a job ended (beside the paired apps' own push
-    /// targets, which they register themselves).
-    pub notify: NotifySettings,
-    /// The NurVoice Connect bridge at `notify.connect_url`: new pairing
-    /// tickets carry the node's bridge key (kept in `<archive>/node/bridge.key`)
-    /// and the node long-polls its mailbox there for uploads the phone
-    /// could not send directly. Unset: on whenever `connect_url` is set.
-    pub bridge: Option<bool>,
-    /// What this PC is in the user's group of devices: `full` (the default,
-    /// archive and sync) or `compute_only`: it computes jobs for others and
-    /// takes neither archive nor sync, in both directions. Its tickets
-    /// carry only the compute role, and clients pair as foreign ones.
-    pub role: Option<nurvoice_proto::devices::DeviceRole>,
-    /// What this PC gives to the user's other devices: `blacklist` (the
-    /// default) offers every recording but those marked local, `whitelist`
-    /// only those marked shared. Each recording can be marked at any time
-    /// (`nurvoicectl share`); the mode decides for new ones.
+/// What a start runs on when config.toml cannot be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Nothing: the file is what runs (or there is none).
+    None,
+    /// The last copy of the file that was good.
+    LastGood,
+    /// No intact copy: use defaults for manual recording only.
+    Defaults,
+}
+
+/// Capabilities of this start. A fallback is useful for local work, but
+/// neither defaults nor a possibly stale snapshot grant permission to
+/// discard data, send it elsewhere, or write into another application.
+#[derive(Clone, Copy, Debug)]
+pub struct Access {
+    pub hotkeys: bool,
+    pub clipboard: bool,
+    pub maintenance: bool,
     pub share: Option<ShareMode>,
-    /// Own jobs (recordings, dictations) go to the fastest of this PC and
-    /// its peers, by their measured speed. Unset: on whenever peers exist;
-    /// `false` keeps every job here.
-    pub place: Option<bool>,
-    /// Whether a hotkey dictation may go to a faster peer too (when `place`
-    /// is on and the share mode lets the audio leave). Unset: on. The text
-    /// still lands in the window of this PC. A peer takes it only when it is
-    /// clearly faster, and only for as long as this PC would take itself.
-    pub place_dictation: Option<bool>,
 }
 
-/// See [`NodeSettings::share`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShareMode {
-    #[default]
-    Blacklist,
-    Whitelist,
-}
-
-impl NodeSettings {
-    /// The NurVoice Connect server of `notify.connect_url`, if one is set.
-    pub fn connect_url(&self) -> Option<&str> {
-        self.notify.connect_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
-    }
-
-    /// The Connect URL the bridge runs against, if it is on.
-    pub fn bridge_url(&self) -> Option<&str> {
-        let url = self.connect_url()?;
-        self.bridge.unwrap_or(true).then_some(url)
-    }
-}
-
-/// `[node.notify]`: notification stage 1. No transcript text goes out.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct NotifySettings {
-    /// URLs that get every finished job as JSON (`POST`).
-    pub webhooks: Vec<HookSettings>,
-    /// ntfy topic URLs ("https://ntfy.sh/<topic>" or a self-hosted one).
-    pub ntfy: Vec<HookSettings>,
-    /// The NurVoice Connect gateway for apps that registered a handle
-    /// without naming one.
-    pub connect_url: Option<String>,
-}
-
-/// A webhook or ntfy topic; `token` goes as `Authorization: Bearer`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct HookSettings {
-    pub url: String,
-    pub token: Option<String>,
-}
-
-impl Default for NodeSettings {
-    fn default() -> Self {
+impl Access {
+    pub(crate) fn apply(fallback: Fallback, cfg: &mut Config) -> Self {
+        let normal = fallback == Fallback::None;
+        if !normal {
+            cfg.node.enabled = false;
+            cfg.ai.enabled = false;
+            cfg.vault = Some(false);
+            cfg.snippet_paste = false;
+            cfg.memo_clipboard = false;
+            cfg.notify = false;
+        }
         Self {
-            enabled: false,
-            name: None,
-            // the network port is the protocol's; loopback gets the one below
-            bind: vec![format!("127.0.0.1:{}", nurvoice_proto::endpoints::DEFAULT_PORT - 1)],
-            local_without_token: true,
-            tls_bind: vec![format!("0.0.0.0:{}", nurvoice_proto::endpoints::DEFAULT_PORT)],
-            urls: Vec::new(),
-            bonjour: true,
-            bonjour_interfaces: Vec::new(),
-            bonjour_ignore: Vec::new(),
-            iroh: false,
-            relays: Vec::new(),
-            relay_fallback: true,
-            iroh_relay_only: false,
-            peers: Vec::new(),
-            sync_delay_secs: 3,
-            peer_retry_secs: 300,
-            notify: NotifySettings::default(),
-            bridge: None,
-            role: None,
-            share: None,
-            place: None,
-            place_dictation: None,
+            hotkeys: fallback != Fallback::Defaults,
+            clipboard: normal,
+            maintenance: normal,
+            share: normal.then(|| cfg.node.share.unwrap_or_default()),
+        }
+    }
+
+    /// Only local reads, recording and transcription while restricted. New
+    /// operations must opt in rather than bypassing the startup policy.
+    pub fn allows(self, request: &Request) -> bool {
+        self.maintenance || matches!(request,
+            Request::Ping | Request::Status | Request::List { .. } | Request::Timeline { .. }
+            | Request::Transcripts { .. } | Request::Subscribe { .. } | Request::Shutdown
+            | Request::GpuInfo | Request::ListMicrophones | Request::ListAudioApps
+            | Request::TranscribeNow { .. } | Request::TranscribeFile { .. } | Request::Retranscribe { .. }
+            | Request::MicTestStart { .. } | Request::MicTestLevel | Request::MicTestStop
+            | Request::MeetingStart { .. } | Request::MeetingStop | Request::MeetingUpdate { .. }
+            | Request::MeetingLevels | Request::MeetingDefaults { .. }
+        )
+    }
+
+    pub fn retention(self, cfg: &Config, archive: &crate::archive::Archive) -> Result<Option<u32>> {
+        if !self.maintenance {
+            return Ok(None);
+        }
+        match cfg.snippet_audio_days {
+            Some(days) => Ok(Some(days)),
+            None => archive.snippet_audio_days_default().map(Some),
         }
     }
 }
 
-/// A node to sync with; the token is the one its pairing gave this device.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct PeerSettings {
-    /// "https://host:port" (needs `fingerprint`) or "http://127.0.0.1:port".
-    /// Empty when the peer is reached over iroh.
-    pub url: String,
-    /// The peer's iroh endpoint id (from its pairing ticket), instead of
-    /// `url`; needs `iroh` on for this node.
-    pub iroh: Option<String>,
-    /// Relays the peer is found on; empty: this node's `relays`.
-    pub relays: Vec<String>,
-    /// SHA-256 of its certificate, 64 hex digits.
-    pub fingerprint: Option<String>,
-    pub token: String,
-    /// The device id of the peer on the device list. Its list answers are
-    /// taken only from this device, and only while the list has it live
-    /// with the full role; a peer without it (reached over iroh) is known
-    /// by its endpoint id instead. Set for peers made by an introduction.
-    pub device: Option<nurvoice_proto::sync::DeviceId>,
+fn header(text: &str) -> String {
+    format!("# sha256:{}", BlobHash::of(text.as_bytes()))
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        let models = nurvoice_base::paths::models_dir();
-        let gpu = nurvoice_gpu::Policy::default();
-        Self {
-            model: nurvoice_base::paths::default_model(),
-            engine: None,
-            vad_model: models.join("ggml-silero-v5.1.2.bin"),
-            speaker_model: models.join(SPEAKER_MODEL_ID),
-            use_gpu: true,
-            vulkan: false,
-            onnx_gpu: false,
-            language: None,
-            ui_language: None,
-            beam_size: 5,
-            threads: 0,
-            unload_after_secs: 120,
-            gpu_wait: Default::default(),
-            gpu_idle_threshold_pct: gpu.threshold,
-            gpu_idle_minutes: gpu.window.as_secs_f64() / 60.0,
-            gpu_min_free_vram_mb: gpu.min_free_mb,
-            gpu_poll_secs: gpu.poll.as_secs(),
-            memo_now_max_secs: 180,
-            min_snippet_ms: 300,
-            notify: true,
-            sounds: true,
-            sound_volume: Volume::Low,
-            overlay: true,
-            tray: true,
-            dbus: false,
-            reduce_motion: false,
-            mic: None,
-            mic_gain_db: 0.0,
-            mic_denoise: false,
-            hotkey_snippet: PRESET_STANDARD.snippet.into(),
-            hotkey_memo: PRESET_STANDARD.memo.into(),
-            hotkey_meeting: PRESET_STANDARD.meeting.into(),
-            meeting_sink: None,
-            my_name: None,
-            meeting_echo_cancel: true,
-            snippet_paste: true,
-            memo_clipboard: true,
-            paste_keys: "ctrl+v".into(),
-            keyboards: Vec::new(),
-            keyboards_when_locked: false,
-            replacements: Vec::new(),
-            ai: AiConfig::default(),
-            vault: None,
-            snippet_audio_days: None,
-            vault_dir: None,
-            vault_audio: true,
-            node: NodeSettings::default(),
+fn write_copy(good: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(good.parent().unwrap_or(Path::new(".")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    writeln!(tmp, "{}", header(text))?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(good)?;
+    Ok(())
+}
+
+fn read_copy(good: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let mut file = options.open(good)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "not a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        anyhow::ensure!(meta.nlink() == 1, "unexpected hard link");
+        if meta.mode() & 0o7777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    let mut copy = String::new();
+    file.read_to_string(&mut copy)?;
+    let (sum, text) = copy.split_once('\n').context("missing checksum")?;
+    anyhow::ensure!(sum == header(text), "checksum mismatch");
+    Ok(text.to_owned())
+}
+
+/// An empty file is already a complete config. Exclusive creation publishes
+/// it atomically, before opening the archive, without replacing a racing edit.
+fn initial_text(path: &Path, root: &Path) -> std::io::Result<String> {
+    if let Some(text) = nurvoice_config::startup_text(path, root)? {
+        return Ok(text);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(file) => file.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::read_to_string(path)
+}
+
+impl Loaded {
+    /// Keep the validated source for the watcher and restrict only the
+    /// effective settings that are handed to the platform and workers.
+    pub fn runtime(&self) -> (Config, Access) {
+        let mut cfg = self.config.clone();
+        let access = Access::apply(self.fallback, &mut cfg);
+        (cfg, access)
+    }
+
+    pub fn load() -> Self {
+        Self::from_paths(&Config::path(), &crate::archive::Archive::default_root())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(path: &Path) -> Self {
+        Self::from_paths(path, path.parent().unwrap())
+    }
+
+    fn from_paths(path: &Path, root: &Path) -> Self {
+        let good = last_good_path(path);
+        let error = match initial_text(path, root) {
+            Ok(text) => match Config::parse(&text) {
+                Ok(config) => {
+                    if !read_copy(&good).is_ok_and(|s| s == text) && let Err(e) = write_copy(&good, &text) {
+                        log::warn!("last good copy {}: {e}", good.display());
+                    }
+                    return Self { config, error: None, fallback: Fallback::None };
+                }
+                Err(e) => format!("{}: {e}", path.display()),
+            },
+            Err(e) => format!("read {}: {e}", path.display()),
+        };
+        match read_copy(&good).and_then(|s| Config::parse(&s).map_err(anyhow::Error::msg)) {
+            Ok(config) => {
+                log::error!("{error}; running on the last good copy {} in restricted mode", good.display());
+                Self { config, error: Some(error), fallback: Fallback::LastGood }
+            }
+            Err(why) => {
+                log::error!("{error}; no good copy ({why}), running on the defaults in restricted mode");
+                Self { config: Config::default(), error: Some(error), fallback: Fallback::Defaults }
+            }
         }
     }
 }
 
-impl Config {
-    pub fn path() -> PathBuf {
-        nurvoice_base::paths::config_file()
-    }
+/// Daemon operations on a validated desktop configuration.
+pub trait ConfigExt {
+    fn ui_language_code(&self) -> String;
+    fn prompt_context(&self) -> PromptContext;
+    fn asr_params(&self) -> AsrParams;
+    fn asr_params_with(&self, system: Option<&str>) -> AsrParams;
+    fn speaker_child(&self) -> Option<crate::asr_process::ChildSpec>;
+    fn gpu_policy(&self) -> nurvoice_gpu::Policy;
+    fn asr_child(&self) -> crate::asr_process::ChildSpec;
+    fn desktop_source(&self) -> nurvoice_base::audio::Source;
+    fn mic_source(&self) -> nurvoice_base::audio::Source;
+    fn meeting_mic_processing(&self) -> nurvoice_base::dsp::Processing;
+    fn my_name(&self) -> Option<String>;
+    fn mic_processing(&self) -> nurvoice_base::dsp::Processing;
+    fn vault_root(&self) -> PathBuf;
+    fn model_name(&self) -> String;
+}
 
-    pub fn load() -> Result<Self> {
-        let p = Self::path();
-        match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).with_context(|| format!("parse {}", p.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
-        }
-    }
-
+impl ConfigExt for Config {
     /// The interface language as a code ("de", "fr" …).
-    pub fn ui_language_code(&self) -> String {
+    fn ui_language_code(&self) -> String {
         nurvoice_base::i18n::resolve(
             self.ui_language.as_deref(),
             self.language.as_deref(),
@@ -427,11 +233,11 @@ impl Config {
 
     /// What the AI prompts' `{language}` and `{glossary}` stand for: the
     /// interface language and the targets of the replacement table.
-    pub fn prompt_context(&self) -> PromptContext {
+    fn prompt_context(&self) -> PromptContext {
         PromptContext::new(Some(&self.ui_language_code()), self.replacements.iter().map(|r| r.to.clone()))
     }
 
-    pub fn asr_params(&self) -> AsrParams {
+    fn asr_params(&self) -> AsrParams {
         self.asr_params_with(nurvoice_platform::locale::system_language().as_deref())
     }
 
@@ -449,7 +255,7 @@ impl Config {
 
     /// The child that separates the speakers of a gespräch, when its model
     /// is there: always the processor build, so no GPU library is loaded.
-    pub fn speaker_child(&self) -> Option<crate::asr_process::ChildSpec> {
+    fn speaker_child(&self) -> Option<crate::asr_process::ChildSpec> {
         speaker_model_ready(&self.speaker_model).then(|| crate::asr_process::ChildSpec {
             model: self.speaker_model.clone(),
             engine: Some(nurvoice_models::Engine::Sortformer.name().into()),
@@ -459,7 +265,7 @@ impl Config {
         })
     }
 
-    pub fn gpu_policy(&self) -> nurvoice_gpu::Policy {
+    fn gpu_policy(&self) -> nurvoice_gpu::Policy {
         use std::time::Duration;
         nurvoice_gpu::Policy {
             threshold: self.gpu_idle_threshold_pct,
@@ -469,7 +275,7 @@ impl Config {
         }
     }
 
-    pub fn asr_child(&self) -> crate::asr_process::ChildSpec {
+    fn asr_child(&self) -> crate::asr_process::ChildSpec {
         use crate::asr_process::Accel;
         crate::asr_process::ChildSpec {
             model: self.model.clone(),
@@ -480,30 +286,25 @@ impl Config {
         }
     }
 
-    pub fn bindings(&self) -> Result<nurvoice_base::chord::Bindings> {
-        nurvoice_base::chord::Bindings::parse(&self.hotkey_snippet, &self.hotkey_memo, &self.hotkey_meeting)
-            .with_context(|| format!("hotkeys in {}", Self::path().display()))
-    }
-
-    pub fn desktop_source(&self) -> nurvoice_base::audio::Source {
+    fn desktop_source(&self) -> nurvoice_base::audio::Source {
         nurvoice_base::audio::Source::Desktop { sink: self.meeting_sink.clone() }
     }
 
-    pub fn mic_source(&self) -> nurvoice_base::audio::Source {
+    fn mic_source(&self) -> nurvoice_base::audio::Source {
         nurvoice_base::audio::Source::Mic { target: self.mic.clone() }
     }
 
     /// The microphone of a gespräch: as configured, plus echo cancellation.
-    pub fn meeting_mic_processing(&self) -> nurvoice_base::dsp::Processing {
+    fn meeting_mic_processing(&self) -> nurvoice_base::dsp::Processing {
         nurvoice_base::dsp::Processing { echo_cancel: self.meeting_echo_cancel, ..self.mic_processing() }
     }
 
     /// The `my_name` setting, None when unset or blank.
-    pub fn my_name(&self) -> Option<String> {
+    fn my_name(&self) -> Option<String> {
         self.my_name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
     }
 
-    pub fn mic_processing(&self) -> nurvoice_base::dsp::Processing {
+    fn mic_processing(&self) -> nurvoice_base::dsp::Processing {
         nurvoice_base::dsp::Processing {
             gain_db: self.mic_gain_db.clamp(-12.0, 30.0),
             denoise: self.mic_denoise,
@@ -512,14 +313,14 @@ impl Config {
     }
 
     /// The note folder in use.
-    pub fn vault_root(&self) -> PathBuf {
+    fn vault_root(&self) -> PathBuf {
         match &self.vault_dir {
             Some(d) => expand_home(d),
             None => nurvoice_base::paths::vault_dir(),
         }
     }
 
-    pub fn model_name(&self) -> String {
+    fn model_name(&self) -> String {
         self.asr_child().model_name()
     }
 }
@@ -539,7 +340,7 @@ fn expand_home_in(p: &std::path::Path, home: Option<PathBuf>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nurvoice_base::chord::{Binding, Bindings, Gesture, Hotkey};
+    use nurvoice_base::{chord::{Binding, Bindings, Gesture, Hotkey}, sound::Volume};
 
     fn parse(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
@@ -551,6 +352,201 @@ mod tests {
         assert_eq!(parse("").gpu_wait, GpuWait::Idle);
         assert_eq!(parse("gpu_wait = \"never\"").gpu_wait, GpuWait::Never);
         assert!(toml::from_str::<Config>("gpu_wait = \"sometimes\"").is_err());
+    }
+
+    fn error_of(text: &str) -> String {
+        Config::parse(text).expect_err("an error")
+    }
+
+    #[test]
+    fn a_typo_in_a_key_is_an_error_naming_the_line() {
+        let e = error_of("notify = false\nsouunds = false\n");
+        assert_eq!(e, "line 2: unknown field `souunds`");
+        // in a section, too
+        let e = error_of("[node]\nenabled = true\nirho = true\n");
+        assert!(e.starts_with("line 3: unknown field `irho`"), "{e}");
+        let e = error_of("[ai]\nenabled = true\nprovder = \"program\"\n");
+        assert!(e.contains("unknown field `provder`"), "{e}");
+        let e = error_of("[[replacements]]\nfrom = \"a\"\nto = \"b\"\nwhen = \"c\"\n");
+        assert!(e.contains("unknown field `when`"), "{e}");
+        let e = error_of("[[node.peers]]\nurl = \"http://127.0.0.1:1\"\ntokn = \"t\"\n");
+        assert!(e.contains("unknown field `tokn`"), "{e}");
+    }
+
+    #[test]
+    fn a_wrong_value_and_a_bad_chord_or_rule_are_errors_too() {
+        assert!(error_of("beam_size = \"many\"\n").starts_with("line 1:"));
+        assert!(error_of("hotkey_snippet = \"capslock\"\n").contains("capslock cannot be a hotkey"));
+        assert!(error_of("this is not toml").contains("line 1"));
+    }
+
+    #[test]
+    fn removed_and_app_keys_pass_the_strict_reader() {
+        let c = Config::parse("dbus = true\nsetup_done = true\nupdate_check = true\nupdate_auto = true\nupdate_channel = \"dev\"\n").unwrap();
+        assert_eq!(c.deprecated_keys(), ["dbus"]);
+        for key in nurvoice_base::config_keys::APP {
+            let accepted = ["true", "\"x\""].iter().any(|v| Config::parse(&format!("{key} = {v}\n")).is_ok());
+            assert!(accepted, "{key}");
+        }
+        // none of them is written back by the daemon's own serializer
+        let out = toml::to_string(&c).unwrap();
+        for key in nurvoice_base::config_keys::APP.iter().chain(nurvoice_base::config_keys::REMOVED) {
+            assert!(!out.contains(key), "{key}");
+        }
+    }
+
+    /// The list the app checks its writes against is what the reader accepts.
+    #[test]
+    fn the_key_list_matches_what_the_reader_accepts() {
+        use nurvoice_base::config_keys::{APP, DAEMON, REMOVED, known};
+        let e = toml::from_str::<Config>("zz_no_such_key = 1\n").err().unwrap().to_string();
+        let list = e.split("expected one of ").nth(1).expect("serde lists the fields").lines().next().unwrap();
+        let mut accepted: Vec<&str> = list.split(", ").map(|k| k.trim().trim_matches('`')).collect();
+        accepted.sort_unstable();
+        let mut ours: Vec<&str> = DAEMON.iter().chain(APP).chain(REMOVED).copied().collect();
+        // the old spellings the reader still takes
+        ours.extend(["note_now_max_secs", "min_short_ms"]);
+        ours.sort_unstable();
+        assert_eq!(accepted, ours);
+        assert!(known("mic") && known("setup_done") && known("dbus") && !known("zz_no_such_key"));
+    }
+
+    const MINE: &str = "snippet_audio_days = 0\nsnippet_paste = false\nmemo_clipboard = false\nhotkey_snippet = \"ctrl+alt+space\"\nkeyboards = [\"my board\"]\n";
+
+    /// The data-loss case: a typo after a good start must not bring the
+    /// defaults (30 days of audio, other shortcuts) back.
+    #[test]
+    fn a_typo_runs_the_last_good_copy_not_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // The daemon creates the first config and keeps its snapshot.
+        let l = Loaded::at(&path);
+        assert!(l.error.is_none() && l.fallback == Fallback::None && l.config.notify);
+        assert_eq!(read_copy(&last_good_path(&path)).unwrap(), "");
+        // a good file runs as it is and is kept as the last good copy
+        std::fs::write(&path, MINE).unwrap();
+        let l = Loaded::at(&path);
+        assert!(l.error.is_none() && l.fallback == Fallback::None);
+        assert_eq!(l.config.snippet_audio_days, Some(0));
+        assert_eq!(read_copy(&last_good_path(&path)).unwrap(), MINE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(last_good_path(&path)).unwrap().permissions().mode() & 0o777, 0o600, "it can hold peer tokens");
+        }
+        // a typo and a restart: what the user chose still runs, and the reason is shown
+        std::fs::write(&path, format!("{MINE}souunds = true\n")).unwrap();
+        let l = Loaded::at(&path);
+        let e = l.error.expect("the reason");
+        assert!(e.contains("config.toml") && e.contains("unknown field `souunds`"), "{e}");
+        assert_eq!(l.fallback, Fallback::LastGood);
+        let c = l.config;
+        assert_eq!((c.snippet_audio_days, c.snippet_paste, c.memo_clipboard), (Some(0), false, false));
+        assert_eq!((c.hotkey_snippet.as_str(), c.keyboards.as_slice()), ("ctrl+alt+space", ["my board".to_string()].as_slice()));
+        // the broken file did not replace the copy
+        assert_eq!(read_copy(&last_good_path(&path)).unwrap(), MINE);
+        // an unreadable file is the same case
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let l = Loaded::at(&path);
+        assert!(l.error.is_some() && l.fallback == Fallback::LastGood);
+        std::fs::remove_dir(&path).unwrap();
+        // fixed: the file is taken again
+        std::fs::write(&path, "notify = false\n").unwrap();
+        let l = Loaded::at(&path);
+        assert!(l.error.is_none() && !l.config.notify && l.fallback == Fallback::None);
+        assert_eq!(read_copy(&last_good_path(&path)).unwrap(), "notify = false\n");
+    }
+
+    #[test]
+    fn without_a_good_copy_the_defaults_run_in_safe_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "notify = false\nsounds = flase\n").unwrap();
+        let l = Loaded::at(&path);
+        let e = l.error.expect("an error");
+        assert!(e.contains("config.toml") && e.contains("line 2"), "{e}");
+        assert_eq!(l.fallback, Fallback::Defaults);
+        assert!(l.config.notify, "none of the file is taken");
+        // a copy that the strict reader no longer takes does not count
+        std::fs::write(last_good_path(&path), "souunds = 1\n").unwrap();
+        assert_eq!(Loaded::at(&path).fallback, Fallback::Defaults);
+        // the file never says it itself
+        assert!(Config::parse("safe_mode = false\n").is_err());
+    }
+
+    #[test]
+    fn restrictions_cover_both_fallbacks_but_keep_the_users_hotkeys() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = crate::archive::Archive::open(dir.path()).unwrap();
+        for fallback in [Fallback::Defaults, Fallback::LastGood, Fallback::None] {
+            let mut cfg = parse("vault = true\n[ai]\nenabled = true\n[node]\nenabled = true");
+            let access = Access::apply(fallback, &mut cfg);
+            let normal = fallback == Fallback::None;
+            assert_eq!(access.retention(&cfg, &archive).unwrap(), normal.then_some(30));
+            assert_eq!(access.share, normal.then_some(ShareMode::Blacklist));
+            assert_eq!(access.hotkeys, fallback != Fallback::Defaults);
+            assert!(access.allows(&Request::MeetingStop) && access.allows(&Request::Status));
+            for req in [Request::DeleteAll, Request::DeleteAudio { id: 1 }, Request::EmptyTrash,
+                        Request::SetShare { id: 1, mark: None }, Request::SetVault { on: true, dir: None, audio: None }] {
+                assert_eq!(access.allows(&req), normal);
+            }
+            for allowed in [cfg.node.enabled, cfg.ai.enabled, cfg.vault.unwrap(), cfg.snippet_paste,
+                            cfg.memo_clipboard, access.clipboard, access.maintenance] {
+                assert_eq!(allowed, normal);
+            }
+        }
+    }
+
+    #[test]
+    fn every_removed_field_is_read_ignored_and_not_written() {
+        let old = "dbus = true\nnote_now_max_secs = 90\nmin_short_ms = 250\n\
+            [node]\nenabled = true\n\
+            [[node.wake_on_lan]]\ndevice = \"pc\"\nmac = \"00:11:22:33:44:55\"\nbroadcast = \"192.0.2.255\"\nexpect_after_s = 30\n";
+        let c = Config::parse(old).expect("an old config still loads");
+        assert_eq!(c.deprecated_keys(), ["dbus", "node.wake_on_lan"]);
+        assert_eq!((c.memo_now_max_secs, c.min_snippet_ms), (90, 250), "renamed fields keep their value");
+        assert!(c.node.enabled);
+        let out = toml::to_string(&c).unwrap();
+        assert!(!out.contains("dbus") && !out.contains("wake_on_lan"), "{out}");
+        for key in nurvoice_base::config_keys::REMOVED_NODE {
+            assert!(Config::parse(&format!("[node]\n{key} = []\n")).is_ok(), "{key}");
+        }
+    }
+
+    #[test]
+    fn node_addresses_are_checked_when_the_node_is_on() {
+        let e = error_of("[node]\nenabled = true\nbind = [\"bad:port\"]\n");
+        assert!(e.starts_with("line 3:") && e.contains("bad:port"), "{e}");
+        let e = error_of("[node]\nenabled = true\nbind = [\"0.0.0.0:7472\"]\n");
+        assert!(e.starts_with("line 3:") && e.contains("only on loopback"), "{e}");
+        let e = error_of("[node]\nenabled = true\ntls_bind = [\"nowhere\"]\n");
+        assert!(e.starts_with("line 3:"), "{e}");
+        assert!(Config::parse("[node]\nenabled = true\nbind = [\"127.0.0.1:7472\", \"[::1]:7472\"]\n").is_ok());
+        // a node that is off is not held to it
+        assert!(Config::parse("[node]\nbind = [\"bad:port\"]\n").is_ok());
+    }
+
+    #[test]
+    fn a_bad_shortcut_names_its_line_and_the_path_once() {
+        let e = error_of("notify = false\nhotkey_snippet = \"capslock\"\n");
+        assert!(e.starts_with("line 2:") && e.contains("capslock cannot be a hotkey"), "{e}");
+        let e = error_of("hotkey_snippet = \"ctrl+alt+space\"\nhotkey_meeting = \"capslock+space\"\n");
+        assert!(e.starts_with("line 2:"), "{e}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "hotkey_snippet = \"capslock\"\n").unwrap();
+        let shown = Config::read(&path).unwrap_err().to_string();
+        assert_eq!(shown.matches("config.toml").count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn a_config_with_the_removed_dbus_key_still_loads() {
+        let c = parse("dbus = true\nnotify = false\n");
+        assert_eq!(c.deprecated_keys(), ["dbus"]);
+        assert!(!c.notify, "the rest is read as usual");
+        assert!(parse("").deprecated_keys().is_empty());
+        assert!(!toml::to_string(&c).unwrap().contains("dbus"), "never written back");
     }
 
     #[test]
@@ -636,6 +632,16 @@ mod tests {
     }
 
     #[test]
+    fn the_node_opens_no_loopback_port_unless_the_config_names_one() {
+        assert!(NodeSettings::default().bind.is_empty());
+        assert!(parse("[node]\nenabled = true\n").node.bind.is_empty(), "switching the node on is not asking for loopback HTTP");
+        // an existing config that names the port keeps it
+        let c = parse("[node]\nenabled = true\nbind = [\"127.0.0.1:7472\"]\n");
+        assert_eq!(c.node.bind, ["127.0.0.1:7472"]);
+        assert_eq!(c.node.tls_bind, ["0.0.0.0:7473"], "the network port is not touched");
+    }
+
+    #[test]
     fn a_node_config_from_before_relay_only_keeps_its_relays_and_url_peers() {
         let c = parse("[node]\nenabled = true\niroh = true\nrelays = [\"https://relay.example.org\"]\n[[node.peers]]\nurl = \"http://127.0.0.1:1\"\ntoken = \"t\"\n");
         assert!(c.node.relay_fallback, "the public relays stay the fallback");
@@ -660,5 +666,142 @@ mod tests {
         let c = parse("hotkey_meeting = \"capslock+space\"\n");
         let e = format!("{:#}", c.bindings().unwrap_err());
         assert!(e.contains("hotkey_meeting") && e.contains("no longer supported"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+
+    #[test]
+    fn a_fresh_start_creates_the_file_before_the_archive() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("new/config.toml");
+        let root = d.path().join("data");
+        assert_eq!(Loaded::from_paths(&p, &root).fallback, Fallback::None);
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+        assert!(!root.exists());
+        let _archive = crate::archive::Archive::open(&root).unwrap();
+        assert_eq!(Loaded::from_paths(&p, &root).fallback, Fallback::None);
+    }
+
+    #[test]
+    fn an_existing_archive_never_gets_a_fresh_installs_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let archive = crate::archive::Archive::open(d.path()).unwrap();
+        let l = Loaded::at(&p);
+        assert_eq!(l.fallback, Fallback::Defaults);
+        assert!(!p.exists());
+        let (cfg, access) = l.runtime();
+        assert_eq!(access.retention(&cfg, &archive).unwrap(), None);
+        assert!(!access.hotkeys);
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::None);
+    }
+
+    #[test]
+    fn a_missing_config_with_a_snapshot_is_not_a_fresh_install() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        Loaded::at(&p);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::LastGood);
+        std::fs::write(last_good_path(&p), "").unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_not_a_fresh_install() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::os::unix::fs::symlink("missing", &p).unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+        assert!(Config::read(&p).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn even_a_truncated_snapshot_is_private_in_a_read_only_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let good = last_good_path(&p);
+        std::fs::write(&p, "broken = [").unwrap();
+        for valid in [false, true] {
+            write_copy(&good, "sounds = false").unwrap();
+            if !valid { std::fs::write(&good, "truncated").unwrap(); }
+            let set = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            set(&good, 0o644);
+            let ino = good.metadata().unwrap().ino();
+            set(d.path(), 0o500);
+            let loaded = Loaded::at(&p);
+            set(d.path(), 0o700);
+            assert_eq!(good.metadata().unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(good.metadata().unwrap().ino(), ino);
+            assert_eq!(loaded.fallback, if valid { Fallback::LastGood } else { Fallback::Defaults });
+        }
+        let other = d.path().join("other");
+        std::fs::rename(&good, &other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&other, &good).unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+        assert_eq!(other.metadata().unwrap().mode() & 0o777, 0o644);
+    }
+
+    #[test]
+    fn the_bad_address_names_its_own_list() {
+        let err = Config::parse("[node]\nenabled = true\nbind = ['127.0.0.1:0']\ntls_bind = ['[::1]:0', 'bad']").unwrap_err();
+        assert!(err.starts_with("line 4:"), "{err}");
+        let err = Config::parse("node.enabled = true\nnode.bind = [\n '127.0.0.1:0',\n '0.0.0.0:0',\n]").unwrap_err();
+        assert!(err.starts_with("line 4:"), "{err}");
+    }
+
+    #[test]
+    fn different_extensions_do_not_share_a_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let q = d.path().join("config.conf");
+        std::fs::write(&p, "mic = 'mine'").unwrap();
+        Loaded::at(&p);
+        std::fs::write(&q, "broken = [").unwrap();
+        assert_eq!(Loaded::at(&q).fallback, Fallback::Defaults);
+    }
+
+    #[test]
+    fn even_a_valid_toml_prefix_is_not_a_good_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "notify = false\nsnippet_audio_days = 0\n").unwrap();
+        Loaded::at(&p);
+        std::fs::write(&p, "notify = [").unwrap();
+        let good = last_good_path(&p);
+        let original = std::fs::read_to_string(&good).unwrap();
+        for prefix in [original.split_once("snippet_audio_days").unwrap().0, ""] {
+            std::fs::write(&good, prefix).unwrap();
+            assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_preexisting_temp_file_and_a_permissive_copy_never_leak_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let good = last_good_path(&p);
+        let tmp = good.with_extension("toml.tmp");
+        std::fs::write(&tmp, "unrelated").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&p, "[[node.peers]]\ntoken = 'private'").unwrap();
+        Loaded::at(&p);
+        let mode = || std::fs::metadata(&good).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "unrelated");
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Loaded::at(&p);
+        assert_eq!(mode(), 0o600);
     }
 }

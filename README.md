@@ -290,6 +290,7 @@ No account, no telemetry, no crash upload. What each program can reach: [docs/se
 
 - **Rights:** keyboard (above), microphone and computer sound only while recording, clipboard and the focused window for pasting, network only for the table above.
 - **Data:** settings in `~/.config/nurvoice/config.toml`, recordings, transcripts and models in `~/.local/share/nurvoice`, log in `journalctl --user -u nurvoiced`. Windows: `%APPDATA%\NurVoice` and `%LOCALAPPDATA%\NurVoice`.
+- **Reset settings:** Run `nurvoicectl config reset`, confirm the reset and restart `nurvoiced` to use the defaults, including the default audio retention period.
 - **Uninstall:** `sudo apt remove nurvoice`, `sudo pacman -R nurvoice`, `./NurVoice-*.AppImage uninstall`, `scripts/uninstall.sh`, or Settings > Apps on Windows. Package managers keep your recordings; delete the folders above to remove them.
 
 </details>

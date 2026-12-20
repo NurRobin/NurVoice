@@ -37,6 +37,9 @@ const META: &str = "meta.json";
 struct Meta {
     #[serde(default)]
     started_ms: Option<u64>,
+    /// Absence in older spools is not permission to share.
+    #[serde(default)]
+    share_allowed: bool,
     kind: Kind,
     /// per track, in order
     sources: Vec<Source>,
@@ -49,6 +52,7 @@ pub struct Spooled {
     pub started_ms: u64,
     pub stopped_ms: u64,
     pub recovered: bool,
+    pub share_allowed: bool,
     pub kind: Kind,
     pub dir: PathBuf,
     pub tracks: Vec<(Source, PathBuf)>,
@@ -98,10 +102,10 @@ pub struct Spool {
 
 impl Spool {
     /// `root`: the archive's folder. `done` gets every finished recording.
-    pub fn spawn(root: &Path, done: impl FnMut(Spooled) + Send + 'static) -> Result<Self> {
+    pub fn spawn(root: &Path, share_allowed: bool, done: impl FnMut(Spooled) + Send + 'static) -> Result<Self> {
         let (tx, rx) = channel::<Cmd>();
         let dir = root.join(DIR);
-        let thread = thread::Builder::new().name("spool".into()).spawn(move || run(&dir, rx, done))?;
+        let thread = thread::Builder::new().name("spool".into()).spawn(move || run(&dir, share_allowed, rx, done))?;
         // folders of an earlier run are named lower; leftovers() files them
         let next = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         Ok(Self { root: root.to_path_buf(), tx: Some(tx), thread: Some(thread), next })
@@ -202,6 +206,7 @@ impl Track {
 }
 
 struct Running {
+    share_allowed: bool,
     started_ms: u64,
     kind: Kind,
     dir: PathBuf,
@@ -212,7 +217,10 @@ struct Running {
 
 impl Running {
     fn meta(&self) -> Meta {
-        Meta { started_ms: Some(self.started_ms), kind: self.kind, sources: self.tracks.iter().map(|t| t.source.clone()).collect(), meeting: self.meeting.clone() }
+        Meta {
+            share_allowed: self.share_allowed, started_ms: Some(self.started_ms), kind: self.kind,
+            sources: self.tracks.iter().map(|t| t.source.clone()).collect(), meeting: self.meeting.clone(),
+        }
     }
 
     fn write_meta(&self) {
@@ -250,7 +258,10 @@ impl Running {
             tracks.push((t.source.clone(), t.path.clone()));
             t.close()?;
         }
-        Ok(Spooled { started_ms: self.started_ms, stopped_ms, recovered: false, kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting })
+        Ok(Spooled {
+            started_ms: self.started_ms, stopped_ms, recovered: false, share_allowed: self.share_allowed,
+            kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting,
+        })
     }
 }
 
@@ -265,9 +276,9 @@ fn track_path(dir: &Path, i: usize) -> PathBuf {
     dir.join(format!("{i}.opus"))
 }
 
-fn begin(spool: &Path, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Running {
+fn begin(spool: &Path, share_allowed: bool, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Running {
     let dir = spool.join(key.0.to_string());
-    let mut run = Running { started_ms, kind, dir, tracks: Vec::new(), meeting, begun: Instant::now() };
+    let mut run = Running { share_allowed, started_ms, kind, dir, tracks: Vec::new(), meeting, begun: Instant::now() };
     let made = std::fs::create_dir_all(&run.dir);
     for (i, (source, rec, before)) in tracks.into_iter().enumerate() {
         let path = track_path(&run.dir, i);
@@ -288,7 +299,7 @@ fn begin(spool: &Path, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Sourc
     run
 }
 
-fn run(spool: &Path, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Spooled)) {
+fn run(spool: &Path, share_allowed: bool, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Spooled)) {
     let mut running: HashMap<Key, Running> = HashMap::new();
     loop {
         // nothing running: sleep until a recording starts
@@ -307,7 +318,7 @@ fn run(spool: &Path, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Sp
         };
         match cmd {
             Some(Cmd::Begin { key, started_ms, kind, tracks, meeting }) => {
-                running.insert(key, begin(spool, key, started_ms, kind, tracks, meeting));
+                running.insert(key, begin(spool, share_allowed, key, started_ms, kind, tracks, meeting));
             }
             Some(Cmd::Switch { key, track, source, rec, at }) => {
                 if let Some(r) = running.get_mut(&key)
@@ -377,6 +388,23 @@ pub fn recover(dir: &Path) -> Option<Spooled> {
         let _ = std::fs::remove_dir_all(dir);
         return None;
     };
+    // Preflight every track before rewriting the first. A missing track
+    // still permits partial recovery; a false end must not truncate audio.
+    for i in 0..meta.sources.len() {
+        let path = track_path(dir, i);
+        match opusfile::has_hidden_page(&path) {
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(true) => {
+                log::warn!("spool {}: valid Ogg page after damaged data, keeping original", path.display());
+                return None;
+            }
+            Err(e) => {
+                log::warn!("spool {}: {e}, keeping original", path.display());
+                return None;
+            }
+        }
+    }
     let mut tracks = Vec::new();
     let mut samples = 0;
     for (i, source) in meta.sources.iter().enumerate() {
@@ -396,7 +424,7 @@ pub fn recover(dir: &Path) -> Option<Spooled> {
     }
     let duration = samples as u64 * 1000 / RATE as u64;
     let started_ms = meta.started_ms.unwrap_or_else(|| nurvoice_sync::now_ms().saturating_sub(duration));
-    Some(Spooled { started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true, kind: meta.kind, dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting })
+    Some(Spooled { started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true, share_allowed: meta.share_allowed, kind: meta.kind, dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting })
 }
 
 #[cfg(test)]
@@ -423,7 +451,7 @@ mod tests {
 
     fn spool(root: &Path) -> (Spool, Receiver<Spooled>) {
         let (tx, rx) = channel();
-        let s = Spool::spawn(root, move |d| {
+        let s = Spool::spawn(root, false, move |d| {
             let _ = tx.send(d);
         })
         .unwrap();
@@ -485,6 +513,77 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_segment_count_cannot_hide_later_audio() {
+        // Two headers, then seven one-second pages of a 300 Hz tone, no EOS.
+        let original = include_bytes!("../tests/fixtures/spool-no-eos.opus");
+        let fourth = original.windows(4).enumerate().filter(|(_, b)| *b == b"OggS").nth(3).unwrap().0;
+        assert_eq!(original[fourth + 26], 50);
+        for count in [51, 54, 114, 178] {
+            let d = tempfile::tempdir().unwrap();
+            let first = track_path(d.path(), 0);
+            let second = track_path(d.path(), 1);
+            let mut damaged = original.to_vec();
+            damaged[fourth + 26] = count;
+            let meta = r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}],"share_allowed":true}"#;
+            std::fs::write(&first, original).unwrap();
+            std::fs::write(&second, &damaged).unwrap();
+            std::fs::write(d.path().join(META), meta).unwrap();
+            assert!(!opusfile::has_hidden_page(&first).unwrap());
+            assert!(recover(d.path()).is_none(), "truncated recording filed for {count}");
+            assert!(std::fs::read(&first).unwrap() == original[..], "first track changed for {count}");
+            assert!(std::fs::read(&second).unwrap() == damaged, "second track changed for {count}");
+            assert_eq!(std::fs::read_to_string(d.path().join(META)).unwrap(), meta);
+            assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let track = track_path(dir.path(), 0);
+        for offset in [0, 22] { // lost capture pattern or bad CRC with a correct length
+            let mut damaged = original.to_vec();
+            damaged[fourth + offset] ^= 1;
+            std::fs::write(&track, damaged).unwrap();
+            assert!(opusfile::has_hidden_page(&track).unwrap());
+        }
+    }
+
+    #[test]
+    fn bogus_page_length_with_valid_following_pages_preserves_the_whole_spool() {
+        let d = tempfile::tempdir().unwrap();
+        let first = track_path(d.path(), 0);
+        let second = track_path(d.path(), 1);
+        let tone: Vec<_> = (0..7 * RATE).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
+        opusfile::write(&first, &tone).unwrap();
+        let original = std::fs::read(&first).unwrap();
+        let mut damaged = original.clone();
+        let middle = damaged.windows(4).enumerate().filter(|(_, b)| *b == b"OggS").nth(3).unwrap().0;
+        // The second audio page now claims more bytes than remain in the file.
+        damaged[middle + 26..middle + 27 + 255].fill(255);
+        std::fs::write(&second, &damaged).unwrap();
+        let meta = r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}]}"#;
+        std::fs::write(d.path().join(META), meta).unwrap();
+        assert!(recover(d.path()).is_none(), "do not file just the first second");
+        assert!(std::fs::read(&first).unwrap() == original);
+        assert!(std::fs::read(&second).unwrap() == damaged);
+        assert_eq!(std::fs::read_to_string(d.path().join(META)).unwrap(), meta);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
+        // A later marker with an invalid CRC is not a recoverable page.
+        for i in middle + 282..damaged.len() - 27 {
+            if &damaged[i..i + 4] == b"OggS" { damaged[i + 22] ^= 1; }
+        }
+        std::fs::write(&second, &damaged).unwrap();
+        assert!(!opusfile::has_hidden_page(&second).unwrap());
+    }
+
+    #[test]
+    fn a_missing_track_still_allows_partial_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        opusfile::write(&track_path(d.path(), 0), &vec![0.1; RATE as usize]).unwrap();
+        std::fs::write(d.path().join(META), r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}]}"#).unwrap();
+        let saved = recover(d.path()).unwrap();
+        assert_eq!(saved.tracks.len(), 1);
+        assert!(!saved.share_allowed, "legacy metadata never grants permission to share");
+    }
+
+    #[test]
     fn what_a_crash_leaves_is_recovered() {
         let root = tmp("crash");
         let (mut s, _rx) = spool(&root);
@@ -501,6 +600,7 @@ mod tests {
         assert_eq!(dirs.len(), 1);
         let r = recover(&dirs[0]).unwrap();
         assert_eq!(r.kind, Kind::Memo);
+        assert!(!r.share_allowed);
         assert!((4 * RATE as usize..=5 * RATE as usize).contains(&r.samples), "{}", r.samples);
         assert_eq!(opusfile::read(&r.tracks[0].1).unwrap().len(), r.samples);
         // a folder without meta.json is not a recording

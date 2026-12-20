@@ -290,6 +290,7 @@ Kein Konto, keine Telemetrie, kein Absturz-Upload. Was jedes Programm erreicht: 
 
 - **Rechte:** Tastatur (oben), Mikrofon und Ton des Rechners nur während einer Aufnahme, Zwischenablage und aktives Fenster zum Einfügen, Netz nur für die Tabelle oben.
 - **Daten:** Einstellungen in `~/.config/nurvoice/config.toml`, Aufnahmen, Transkripte und Modelle in `~/.local/share/nurvoice`, Protokoll mit `journalctl --user -u nurvoiced`. Windows: `%APPDATA%\NurVoice` und `%LOCALAPPDATA%\NurVoice`.
+- **Einstellungen zurücksetzen:** Mit `nurvoicectl config reset`, deiner Bestätigung und einem Neustart von `nurvoiced` gelten wieder die Standardwerte, auch für die Aufbewahrung von Audio.
 - **Deinstallieren:** `sudo apt remove nurvoice`, `sudo pacman -R nurvoice`, `./NurVoice-*.AppImage uninstall`, `scripts/uninstall.sh` oder unter Windows Einstellungen > Apps. Paketmanager lassen deine Aufnahmen liegen; zum Entfernen die Ordner oben löschen.
 
 </details>

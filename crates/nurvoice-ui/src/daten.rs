@@ -30,6 +30,7 @@ enum Frage {
     /// one recording; the second choice deletes only its audio
     Eine(i64),
     Alles,
+    Konfig,
     Absturz(CrashInfo),
 }
 
@@ -276,7 +277,7 @@ pub fn status(ui: &AppWindow, status: Option<&nurvoice_base::ipc::StatusInfo>) {
     zeichne_frist(ui, &cfg);
 }
 
-fn zeichne_frist(ui: &AppWindow, cfg: &Settings) {
+pub(crate) fn zeichne_frist(ui: &AppWindow, cfg: &Settings) {
     let d = ui.global::<Daten>();
     match frist(cfg) {
         Some(t) => {
@@ -334,6 +335,7 @@ fn notiz_setzen(ui: &AppWindow, an: bool, ordner: Option<PathBuf>, audio: Option
             e.cfg.set_bool("vault_audio", a);
         }
         if let Err(err) = e.cfg.save() {
+            zeichne_notiz(ui, &e.cfg);
             return crate::fehler(ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
         }
     }
@@ -543,6 +545,11 @@ fn antwort(ui: &AppWindow, wahl: &str) {
             }
             absturz_zeigen(ui);
         }
+        (Frage::Konfig, answer) => {
+            if answer == "ja" && !ui.get_e_konfig_fehler().is_empty() {
+                ui.invoke_e_konfig_bestaetigt();
+            }
+        }
         (_, "nein") => {}
         (Frage::Eine(id), wahl) => {
             let nur_audio = wahl == "zwei";
@@ -735,6 +742,15 @@ pub fn verbinden(ui: &AppWindow) {
             if let Some(ui) = w.upgrade() {
                 let n = ui.global::<Daten>().get_anzahl();
                 frage_alles(&ui, n);
+            }
+        });
+    }
+    {
+        let w = ui.as_weak();
+        ui.on_e_konfig_reset(move || {
+            if let Some(ui) = w.upgrade() && !ui.get_e_konfig_fehler().is_empty() {
+                fragen(&ui, Frage::Konfig, tr("RESET SETTINGS?"),
+                    tr("the default retention period may delete old snippet audio."), "", tr("RESET"), "");
             }
         });
     }

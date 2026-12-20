@@ -18,7 +18,8 @@ use std::thread;
 use anyhow::{Context, Result};
 use nurvoice_base::ports::Options;
 use nurvoiced::archive::Archive;
-use nurvoiced::config::Config;
+use nurvoiced::config::{Config, ConfigExt, Fallback, Loaded, last_good_path};
+use nurvoiced::config_watch::ConfigState;
 use nurvoiced::events::Hub;
 use nurvoiced::ipc::Daemon;
 use nurvoiced::node::{DaemonEngine, HostOptions, NodeHost};
@@ -60,7 +61,9 @@ fn run() -> Result<()> {
     // when a shutdown signal arrives
     let signals = nurvoice_platform::block_shutdown_signals()?;
 
-    let cfg = Config::load()?;
+    let loaded = Loaded::load();
+    let (cfg, access) = loaded.runtime();
+    let Loaded { config: running, error: config_error, fallback } = loaded;
     // notifications and messages for the app in the interface language
     nurvoice_base::i18n::set_language(&cfg.ui_language_code());
     nurvoice_base::overlay::set_still(cfg.reduce_motion);
@@ -70,6 +73,10 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    let source = if fallback == Fallback::LastGood { last_good_path(&Config::path()) } else { Config::path() };
+    for key in cfg.deprecated_keys() {
+        log::warn!("{}: `{key}` is no longer supported and is ignored", source.display());
+    }
     if cfg.ai.active() && cfg.ai.unencrypted() {
         log::warn!("the ai provider is reached over http://: recordings and the key cross the network unencrypted");
     }
@@ -78,7 +85,10 @@ fn run() -> Result<()> {
     let server = nurvoice_ipc::Server::bind(&addr).with_context(|| format!("IPC socket {addr}"))?;
 
     let (tx, rx) = channel::<Ev>();
-    let status: SharedStatus = Arc::new(Mutex::new(Default::default()));
+    let status: SharedStatus = Arc::new(Mutex::new(nurvoice_base::ipc::StatusInfo {
+        config_restricted: fallback != Fallback::None,
+        ..Default::default()
+    }));
 
     let (hk_tx, hk_rx) = channel();
     let keyboards = match std::env::var("NURVOICE_DEVICE_FILTER") {
@@ -108,10 +118,17 @@ fn run() -> Result<()> {
     }
     let hub = Hub::new(status.clone(), platform.hotkeys.watch(), platform.overlay.watch(), last_crash);
     hub.set_model(cfg.model.clone());
+    let config_state = config_error.map_or(ConfigState::Fine, ConfigState::Broken);
+    hub.set_config_state(config_state.clone());
+    // a typo made while it runs shows up at once; what runs stays as it is
+    let _config_watch = {
+        let hub = hub.clone();
+        nurvoiced::config_watch::start(Config::path(), running, config_state, move |s| hub.set_config_state(s))
+    };
     if !cfg.model.exists() {
         log::warn!("no speech model at {}: dictations cannot be transcribed until one is downloaded", cfg.model.display());
     }
-    let service = Service::new(cfg.clone(), tx.clone(), hub.clone(), platform, hk_tx)?;
+    let service = Service::new(cfg.clone(), access, tx.clone(), hub.clone(), platform, hk_tx)?;
     // the node API for the phone and other devices; a failure costs only it
     let node = if cfg.node.enabled {
         let link = Arc::new(NodeLink::new(tx.clone()).with_status(status.clone()));
@@ -143,19 +160,12 @@ fn run() -> Result<()> {
 
     let daemon = Arc::new(
         Daemon::new(Archive::open(&Archive::default_root())?, tx.clone(), status, cfg.asr_params())
+            .with_access(access)
             .with_ai(cfg.ai.clone(), cfg.prompt_context())
             .with_asr_config(&cfg)
             .with_node(node.clone())
             .with_hub(hub.clone()),
     );
-    // the socket is what the app and nurvoicectl use; the bus is an extra the
-    // config turns on, and a name someone else holds must not stop the service
-    #[cfg(target_os = "linux")]
-    if cfg.dbus
-        && let Err(e) = nurvoice_platform::linux::dbus::serve(daemon.clone())
-    {
-        log::warn!("no session bus interface: {e:#}");
-    }
     server.spawn(daemon)?;
 
     let sig_tx = tx.clone();

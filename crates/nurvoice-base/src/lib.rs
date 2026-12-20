@@ -6,6 +6,7 @@ pub mod ai;
 pub mod asr_proto;
 pub mod audio;
 pub mod chord;
+pub mod config_keys;
 pub mod crash;
 pub mod datetime;
 #[cfg(feature = "dsp")]

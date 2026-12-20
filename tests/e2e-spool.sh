@@ -22,6 +22,7 @@ for b in nurvoiced nurvoicectl fake-kbd asr-stub; do
 done
 WORK=$(mktemp -d /tmp/nurvoice-spool.XXXXXX)
 export WORK TAG=spool-${WORK##*.} MICSINK=nv_spool_micsink_${WORK##*.} MIC=nv_spool_mic_${WORK##*.} DESK=nv_spool_desk_${WORK##*.}
+grep -q 'NurVoice selftest.*LIBINPUT_IGNORE_DEVICE.*1' /etc/udev/rules.d/90-nurvoice-selftest.rules || exit 1
 mods=()
 cleanup() {
   rc=$?
@@ -42,6 +43,8 @@ snippet_paste = false
 vault = false
 hotkey_snippet = "ctrl+alt+space"
 hotkey_memo = "ctrl+alt+shift+space"
+[node]
+share = "blacklist"
 CFG
 # 20 s of a 300 Hz tone at -12 dBFS, played in a loop where audio is needed
 python3 -I - "$WORK/tone.wav" <<'PY'
@@ -144,6 +147,35 @@ sleep 0.5
 [ "$(spooled)" = 0 ] || fail "the spool folder stayed"
 pass "a stopped memo is filed whole ($ms ms) and its spool folder is gone"
 prev=$id
+
+# A meeting started under a fallback must stay private even if the config
+# has been repaired before the crash recovery runs.
+kill "$D"; wait "$D" 2>/dev/null || true
+cp "$WORK/config.toml" "$WORK/valid.toml"
+printf 'bad = [\n' >"$WORK/config.toml"
+start
+ctl status | python3 -c 'import json,sys; assert json.load(sys.stdin).get("config_error")' || fail "no fallback"
+ctl meeting-start desktop >/dev/null
+play "$DESK"
+sleep 6
+kill -9 "$D"; wait "$D" 2>/dev/null || true
+stop_play "$DESK"
+# A second restricted start must leave every earlier spool byte alone.
+spool_files=("$WORK"/data/spool/*/{meta.json,0.opus,1.opus})
+sha256sum "${spool_files[@]}" >"$WORK/spool.sha256"
+start
+sleep 1
+kill "$D"; wait "$D" 2>/dev/null || true
+sha256sum --check --quiet "$WORK/spool.sha256" || fail "restricted startup touched a pending recording"
+[ "$(sqlite3 "$WORK/data/nurvoice.db" 'SELECT max(id) FROM recordings')" = "$prev" ] || fail "restricted startup filed the spool"
+pass "restricted restart leaves pending recordings untouched"
+mv "$WORK/valid.toml" "$WORK/config.toml"
+start
+wait_newest meeting "$prev" || fail "restricted meeting not recovered"
+read -r id kind ms st < <(newest)
+[ "$(sqlite3 "$WORK/data/nurvoice.db" "SELECT exposed FROM recordings WHERE id = $id")" = 0 ] || fail "recovery exposed a restricted meeting"
+prev=$id
+pass "a restricted meeting stays local after a crash and a regular restart"
 
 # 4) a long gespräch: memory of the daemon
 if [ "$SPOOL_MINUTES" -gt 0 ]; then

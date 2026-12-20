@@ -18,7 +18,7 @@
 # transcribing state can be photographed; no model, no GPU.
 # Usage: tests/pill-check.sh [shot-dir]   (default /tmp/nv-pille-shots)
 #   PILL_LANG=de: the pill's words in German (the checks are the same)
-# Needs: cargo build --release -p nurvoiced --bins && cargo build --release -p nurvoice-platform --example pill-probe
+# Needs: cargo build --release -p nurvoiced -p nurvoice-ipc --bins && cargo build --release -p nurvoice-platform --example pill-probe
 #        weston, Xvfb, xclip, xwininfo, ImageMagick (import)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,6 +28,7 @@ trap_signals
 export GUARD=$PWD/tests/guard.sh
 ROOT=$PWD
 BIN=$ROOT/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 SHOTS=${1:-/tmp/nv-pille-shots}
 WORK=$(mktemp -d /tmp/nurvoice-pill.XXXXXX)
 # keyboard tag unique per run (the device filter matches substrings; the suffix has a fixed length)
@@ -60,7 +61,6 @@ cat >"$WORK/config.toml" <<EOF
 mic = "$MIC"
 meeting_sink = "$DESK"
 notify = false
-dbus = true
 snippet_paste = false
 mic_denoise = false
 mic_gain_db = 0
@@ -137,7 +137,9 @@ teardown() {
 trap teardown EXIT
 fail() { echo "FAIL: $*"; echo "--- daemon log ---"; cat "$WORK/daemon.log"; echo "--- probe ---"; cat "$WORK/probe.log"; exit 1; }
 pass() { echo "PASS: $*"; }
-BUS=(busctl --user --json=short call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1)
+# nurvoicectl against the daemon whose archive folder is $CTLDIR (the socket follows from it)
+CTLDIR=$WORK/data
+ctl() { NURVOICE_DATA_DIR="$CTLDIR" "$BIN/nurvoicectl" "$@"; }
 SOCK=nv-pill-$$
 
 start_kwin() {
@@ -302,7 +304,7 @@ rm -f "$WORK/fail"
 pass "error: transcribing until the transcription failed, then hidden"
 
 # 4) memo (double tap), 20 s, with clicks and a key on the pill's spot
-status() { "${BUS[@]}" Status | python3 -c 'import json,sys; print(str(json.loads(json.load(sys.stdin)["data"][0])[sys.argv[1]]).lower())' "$1"; }
+status() { ctl status | python3 -c 'import json,sys; print(str(json.load(sys.stdin)[sys.argv[1]]).lower())' "$1"; }
 m=$(mark)
 # at a human pace (taps of 120 ms, 180 ms apart), so the first tap's pill is on screen
 std_down; kbd down space; kbd sleep 120; kbd up space; kbd sleep 180; kbd down space; kbd sleep 120; kbd up space; std_up
@@ -375,7 +377,7 @@ wait_state "$m" hidden || fail "pill not hidden after the memo"
 grep "overlay: .*showing it again" "$WORK/daemon.log" | tail -1 | sed 's/^/  /'
 pass "compositor restart during a memo: the pill comes back"
 
-overlay_kind() { "${BUS[@]}" Status | python3 -c 'import json,sys; print(json.loads(json.load(sys.stdin)["data"][0]).get("overlay"))'; }
+overlay_kind() { ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get("overlay"))'; }
 [ "$(overlay_kind)" = layer_shell ] || fail "status overlay: $(overlay_kind), want layer_shell"
 pass "status names the indicator: layer_shell"
 
@@ -399,13 +401,15 @@ teardown() {
 trap teardown EXIT
 fail() { echo "FAIL: $*"; echo "--- daemon log ---"; cat "$WORK/daemon-fb.log" 2>/dev/null; exit 1; }
 pass() { echo "PASS: $*"; }
-BUS=(busctl --user --json=short call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1)
+# nurvoicectl against the daemon whose archive folder is $CTLDIR (the socket follows from it)
+CTLDIR=$WORK/data-fb
+ctl() { NURVOICE_DATA_DIR="$CTLDIR" "$BIN/nurvoicectl" "$@"; }
 TAG2=pfb-${WORK##*.}
 coproc KBD { "$BIN/fake-kbd" "$TAG2"; }
 PIDS+=("$KBD_PID")
 read -r _ <&"${KBD[0]}"
 kbd() { echo "$*" >&"${KBD[1]}"; }
-status_of() { "${BUS[@]}" Status | python3 -c 'import json,sys; print(json.loads(json.load(sys.stdin)["data"][0]).get(sys.argv[1]))' "$1"; }
+status_of() { ctl status | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1]))' "$1"; }
 states_since() { tail -n +"$(($1 + 1))" "$WORK/daemon-fb.log" | grep -oE "overlay: (recording|memo|transcribing|pasted|copied|hidden)\b" | cut -d" " -f2 | tr '\n' ' ' | sed 's/ $//'; }
 pill_windows() { xwininfo -root -tree 2>/dev/null | grep -c '"nurvoice-indicator"' || true; }
 n=20

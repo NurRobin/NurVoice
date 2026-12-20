@@ -5,7 +5,7 @@
 # for the pill, null sinks, virtual test keyboard; transcription is the protocol
 # stub, so no model and no GPU.
 # Usage: tests/meeting-stress.sh [rounds]   (default 30)
-# Needs: cargo build --release -p nurvoiced --bins
+# Needs: cargo build --release -p nurvoiced -p nurvoice-ipc --bins
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tests/guard.sh
@@ -14,6 +14,7 @@ trap_signals
 export GUARD=$PWD/tests/guard.sh
 ROOT=$PWD
 BIN=$ROOT/target/release
+[ -x "$BIN/nurvoicectl" ] || { echo "missing $BIN/nurvoicectl (cargo build --release -p nurvoice-ipc --bins)"; exit 1; }
 ROUNDS=${1:-30}
 WORK=$(mktemp -d /tmp/nurvoice-stress.XXXXXX)
 TAG=stress-${WORK##*.}   # unique per run; the device filter matches substrings
@@ -40,7 +41,6 @@ cat >"$WORK/config.toml" <<EOF
 mic = "$MIC"
 meeting_sink = "$DESK"
 notify = false
-dbus = true
 snippet_paste = false
 gpu_idle_threshold_pct = 0
 memo_now_max_secs = 0
@@ -73,8 +73,10 @@ threads() {
 }
 fail() { echo "FAIL: $*"; echo "--- threads ---"; threads || true; echo "--- daemon log ---"; tail -n 60 "$WORK/daemon.log"; exit 1; }
 pass() { echo "PASS: $*"; }
-BUS=(busctl --user --json=short call org.nurrobin.NurVoice /org/nurrobin/NurVoice org.nurrobin.NurVoice1)
-status() { "${BUS[@]}" Status | python3 -c 'import json,sys; print(str(json.loads(json.load(sys.stdin)["data"][0])[sys.argv[1]]).lower())' "$1"; }
+# nurvoicectl against the daemon whose archive folder is $CTLDIR (the socket follows from it)
+CTLDIR=$WORK/data
+ctl() { NURVOICE_DATA_DIR="$CTLDIR" "$BIN/nurvoicectl" "$@"; }
+status() { ctl status | python3 -c 'import json,sys; print(str(json.load(sys.stdin)[sys.argv[1]]).lower())' "$1"; }
 wait_status() {
   for _ in $(seq 40); do [ "$(status meeting_recording)" = "$1" ] && return 0; sleep 0.05; done
   return 1

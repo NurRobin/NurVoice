@@ -167,6 +167,51 @@ pub fn read_salvage(path: &Path) -> Result<Vec<f32>> {
     }
 }
 
+/// Consume exactly one physical page. Its length is trustworthy only after
+/// PageParser has verified the CRC over the header, lacing table and payload.
+fn valid_page(f: &mut impl Read) -> std::io::Result<bool> {
+    let mut header = [0; 27];
+    f.read_exact(&mut header)?;
+    if !header.starts_with(b"OggS") {
+        return Ok(false);
+    }
+    let Ok((mut page, count)) = ogg::reading::PageParser::new(header) else { return Ok(false) };
+    let mut segments = vec![0; count];
+    f.read_exact(&mut segments)?;
+    let mut payload = vec![0; page.parse_segments(segments)];
+    f.read_exact(&mut payload)?;
+    Ok(page.parse_packet_data(payload).is_ok())
+}
+
+/// A torn last page permits partial recovery. A CRC-valid page beyond a
+/// gap means repair would silently discard later audio. Check all tracks
+/// before changing any of them, with at most one Ogg page in memory.
+pub fn has_hidden_page(path: &Path) -> std::io::Result<bool> {
+    use std::io::{BufRead, ErrorKind, SeekFrom};
+    let mut f = BufReader::new(File::open(path)?);
+    let mut gap = false;
+    while !f.fill_buf()?.is_empty() {
+        let start = f.stream_position()?;
+        match valid_page(&mut f) {
+            Ok(true) if gap => return Ok(true),
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(e),
+        }
+        // Retry one byte past the candidate, never past its claimed end:
+        // even a length that fits can skip the next real capture pattern.
+        gap = true;
+        f.seek(SeekFrom::Start(start + 1))?;
+        f.skip_until(b'O')?;
+        if f.fill_buf()?.is_empty() {
+            break;
+        }
+        f.seek_relative(-1)?;
+    }
+    Ok(false)
+}
+
 /// Makes a file a [`Writer`] left behind (a crash, a power cut) whole again:
 /// decodes what is readable, up to a torn last page, and writes it as a
 /// finished file in its place. Returns the number of samples.
@@ -392,6 +437,7 @@ mod tests {
         let whole = std::fs::read(&p).unwrap();
         // ... and a power cut tore the last page
         std::fs::write(&p, &whole[..whole.len() - 40]).unwrap();
+        assert!(!has_hidden_page(&p).unwrap());
         let n = repair(&p).unwrap();
         assert!((rate * 3..=rate * 5).contains(&n), "{n} samples kept of {}", samples.len());
         let back = read(&p).unwrap();

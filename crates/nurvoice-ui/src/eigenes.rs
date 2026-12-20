@@ -113,8 +113,9 @@ pub fn zeile(laeuft: bool, status: Option<&HotkeyState>) -> Zeile {
 
 /// The service in the list's top bar: (state for the LED, text). `status`
 /// is `None` when the daemon does not answer. States: "bereit", "nimmt-auf",
-/// "erkennt", "aus", "modell" (no speech model on disk), "tasten" (runs,
-/// but the shortcuts do not work).
+/// "erkennt", "aus", "modell" (no speech model on disk), "konfig" (config.toml
+/// is not taken), "neustart" (changed config or restricted start),
+/// "tasten" (runs, but the shortcuts do not work).
 pub fn kopf(status: Option<&StatusInfo>) -> (&'static str, String) {
     let Some(s) = status else { return ("aus", tr("SERVICE OFF").into()) };
     if s.short_recording || s.long_recording || s.meeting_recording {
@@ -122,6 +123,15 @@ pub fn kopf(status: Option<&StatusInfo>) -> (&'static str, String) {
     }
     if s.queued_job_running.is_some() {
         return ("erkennt", tr("TRANSCRIBING …").into());
+    }
+    if s.config_error.is_some() {
+        return ("konfig", tr("CONFIG ERROR").into());
+    }
+    if s.config_restart {
+        return ("neustart", tr("RESTART NEEDED").into());
+    }
+    if s.config_restricted {
+        return ("neustart", tr("RESTRICTED").into());
     }
     if s.model_missing {
         return ("modell", tr("NO SPEECH MODEL").into());
@@ -224,6 +234,19 @@ mod tests {
         // without a model nothing can be transcribed, whatever the keys do
         assert_eq!(kopf(Some(&StatusInfo { model_missing: true, ..keine.clone() })), ("modell", "NO SPEECH MODEL".into()));
         assert_eq!(kopf(Some(&StatusInfo { model_missing: true, short_recording: true, ..ok.clone() })).0, "nimmt-auf");
+        // a config the service refused: it runs on the defaults, the bar says so
+        let kaputt = StatusInfo { config_error: Some("line 2: unknown field `x`".into()), ..ok.clone() };
+        assert_eq!(kopf(Some(&kaputt)), ("konfig", "CONFIG ERROR".into()));
+        assert_eq!(kopf(Some(&StatusInfo { short_recording: true, ..kaputt })).0, "nimmt-auf");
+        // fixed, but the service still runs on a fallback: not "ready"
+        let neu = StatusInfo { config_restart: true, ..ok.clone() };
+        assert_eq!(kopf(Some(&neu)), ("neustart", "RESTART NEEDED".into()));
+        let restricted = StatusInfo { config_restricted: true, ..ok.clone() };
+        assert_eq!(kopf(Some(&restricted)), ("neustart", "RESTRICTED".into()));
+        let broken = StatusInfo { config_error: Some("line 1".into()), ..restricted.clone() };
+        assert_eq!(kopf(Some(&broken)).0, "konfig");
+        let changed = StatusInfo { config_restart: true, ..restricted };
+        assert_eq!(kopf(Some(&changed)).1, "RESTART NEEDED");
         // a daemon from before the hotkey field: assume it works
         assert_eq!(kopf(Some(&StatusInfo::default())).0, "bereit");
     }

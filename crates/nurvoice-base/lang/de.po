@@ -499,6 +499,30 @@ msgstr "HÄLT 1 TASTATUR"
 msgid "NO KEYBOARD"
 msgstr "KEINE TASTATUR"
 
+msgid "CONFIG ERROR"
+msgstr "KONFIG-FEHLER"
+
+msgid "RESET SETTINGS?"
+msgstr "EINSTELLUNGEN ZURÜCKSETZEN?"
+
+msgid "the default retention period may delete old snippet audio."
+msgstr "mit der standardfrist können alte schnipsel ihr audio verlieren."
+
+msgid "RESET"
+msgstr "ZURÜCKSETZEN"
+
+msgid "RESTRICTED"
+msgstr "EINGESCHRÄNKT"
+
+msgid "RESTART NEEDED"
+msgstr "NEUSTART NÖTIG"
+
+msgid "config.toml changed elsewhere"
+msgstr "config.toml wurde anderswo geändert"
+
+msgid "config.toml has an error. fix it first."
+msgstr "config.toml hat einen fehler. erst beheben."
+
 msgid "NO SPEECH MODEL"
 msgstr "KEIN SPRACHMODELL"
 
