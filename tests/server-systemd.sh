@@ -36,7 +36,7 @@ for _ in $(seq 1 60); do
 done
 echo "systemd in the container: ${state:-?}"
 docker exec "$name" mkdir /t
-docker cp "$root/packaging/server/test-systemd.sh" "$name:/t/test-systemd.sh"
+for f in test-systemd.sh cli-smoke.sh make-wav.sh; do docker cp "$root/packaging/server/$f" "$name:/t/$f"; done
 docker cp "$server" "$name:/t/"
 docker cp "$cli" "$name:/t/"
 docker exec "$name" bash /t/test-systemd.sh "/t/$(basename "$server")" "/t/$(basename "$cli")"

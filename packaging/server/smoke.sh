@@ -8,6 +8,7 @@
 #   packaging/server/smoke.sh --binary path/to/nurvoice-server     (no .deb, e.g. under qemu)
 # shellcheck disable=SC2015  # `A && B || fail` is meant as a check
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 pid=
 cleanup() { [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; rm -rf "$work"; }
@@ -15,6 +16,7 @@ trap cleanup EXIT
 
 if [ "${1:-}" = --binary ]; then
   bin=$(readlink -f "${2:?usage: smoke.sh --binary FILE}")
+  ctl=
   example=
 else
   deb=$(readlink -f "${1:?usage: smoke.sh FILE.deb [CLI.deb] | --binary FILE}")
@@ -28,11 +30,13 @@ else
     fi
   }
   unpack "$deb" "$work/x"
+  ctl=
   if [ -n "${2:-}" ]; then
     mkdir "$work/c"
     unpack "$(readlink -f "$2")" "$work/c"
     [ -L "$work/c/usr/bin/nurvoicectl" ] || { echo "smoke: no /usr/bin/nurvoicectl link in the cli package" >&2; exit 1; }
-    "$work/c/usr/lib/nurvoice/nurvoicectl" --version
+    ctl=$work/c/usr/lib/nurvoice/nurvoicectl
+    "$ctl" --version
   fi
   bin=$work/x/usr/lib/nurvoice/nurvoice-server
   [ -L "$work/x/usr/bin/nurvoice-server" ] || { echo "smoke: no /usr/bin/nurvoice-server link" >&2; exit 1; }
@@ -69,6 +73,7 @@ roles = ["router"]
 unix = "$work/server.sock"
 http = "127.0.0.1:$http"
 https = "127.0.0.1:$https"
+public_urls = ["https://192.0.2.30:7473"]
 [[tokens]]
 client = "probe"
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -89,6 +94,11 @@ for _ in $(seq 1 60); do
 done
 [ -n "${body:-}" ] || { echo "smoke: no answer from /health:" >&2; cat "$work/log" >&2; exit 1; }
 echo "$body"
+if [ -n "$ctl" ]; then
+  # nurvoicectl of the cli package over the socket of this server
+  "$here/make-wav.sh" "$work/a.wav"
+  NURVOICE_SERVER_SOCKET=$work/server.sock "$here/cli-smoke.sh" "$work/a.wav" "$ctl"
+fi
 [ -S "$work/server.sock" ] || { echo "smoke: no Unix socket at $work/server.sock" >&2; exit 1; }
 case $body in
   *'"roles":["router"]'*) ;;

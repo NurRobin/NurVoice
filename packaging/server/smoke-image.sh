@@ -7,6 +7,7 @@
 #
 #   [EXPECT_VERSION=0.2.0-dev.5+abc1234] packaging/server/smoke-image.sh nurvoice-server:lean
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
 image=${1:?usage: smoke-image.sh IMAGE}
 work=$(mktemp -d)
 name=nurvoice-smoke-$$
@@ -25,6 +26,7 @@ roles = ["router"]
 unix = "/run/nurvoice-server/server.sock"
 http = "127.0.0.1:7472"
 https = "0.0.0.0:7473"
+public_urls = ["https://192.0.2.30:7473"]
 [[tokens]]
 client = "probe"
 token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -51,7 +53,7 @@ fi
 grep -q "No such file" "$work/control" || { echo "smoke: the control run failed for another reason:" >&2; cat "$work/control" >&2; exit 1; }
 # the private socket directory the compose file mounts, for the container's user
 docker run -d --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --tmpfs /run/nurvoice-server:uid=10001,gid=10001,mode=0700 \
+  --tmpfs /run/nurvoice-server:uid=10001,gid=10001,mode=0700 --tmpfs /tmp:uid=10001,gid=10001 \
   -v "$name:/var/lib/nurvoice-server" "$name-cfg" >/dev/null
 # the image has bash but no curl: HTTP by hand on the loopback listener
 ask='exec 3<>/dev/tcp/127.0.0.1/7472 && printf "GET /health HTTP/1.0\r\n\r\n" >&3 && cat <&3'
@@ -67,6 +69,9 @@ case $reply in
   *' 200 '*'"roles":["router"]'*) ;;
   *) echo "smoke: /health is not 200 with the role router" >&2; exit 1 ;;
 esac
+# nurvoicectl in the container, over the socket, as the gateway instructions use it
+docker exec -i "$name" bash -s /tmp/a.wav <"$here/make-wav.sh"
+"$here/cli-smoke.sh" /tmp/a.wav docker exec -i "$name" nurvoicectl
 if [ -n "${EXPECT_VERSION:-}" ]; then
   case $reply in *"\"version\":\"$EXPECT_VERSION\""*) ;; *) echo "smoke: /health does not report version $EXPECT_VERSION" >&2; exit 1 ;; esac
   docker run --rm --entrypoint nurvoicectl "$image" --version | grep -q "$EXPECT_VERSION" || { echo "smoke: nurvoicectl --version is not $EXPECT_VERSION" >&2; exit 1; }

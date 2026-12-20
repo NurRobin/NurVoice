@@ -21,6 +21,7 @@ set -euo pipefail
 server=$(readlink -f "${1:?usage: test-systemd.sh SERVER.deb CLI.deb}")
 cli=$(readlink -f "${2:?usage: test-systemd.sh SERVER.deb CLI.deb}")
 export DEBIAN_FRONTEND=noninteractive
+here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 step() { printf '\n=== %s\n' "$*"; }
@@ -128,6 +129,13 @@ echo "runs as: $user"
 [ -S /run/nurvoice-server/server.sock ] || fail "no socket in /run/nurvoice-server"
 [ "$(stat -c %a /run/nurvoice-server)" = 700 ] || fail "/run/nurvoice-server is not mode 0700"
 curl -fsS --unix-socket /run/nurvoice-server/server.sock http://localhost/health | grep -q '"roles"' || fail "root gets no answer on the socket"
+echo "nurvoicectl as root, over /run/nurvoice-server/server.sock:"
+"$here/make-wav.sh" "$work/a.wav"
+"$here/cli-smoke.sh" "$work/a.wav" nurvoicectl || fail "nurvoicectl does not work against the service"
+if runuser -u nobody -- nurvoicectl --server pair smoke2 --client >/dev/null 2>"$work/err"; then
+  fail "an unprivileged user paired a client through the socket"
+fi
+echo "unprivileged nurvoicectl: $(head -1 "$work/err")"
 if runuser -u nobody -- test -S /run/nurvoice-server/server.sock; then
   fail "an unprivileged user can even see the socket (the directory is mode 0700)"
 fi
