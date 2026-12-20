@@ -77,9 +77,11 @@ own = false
 # keep_finished_secs = 900
 
 # The cloud entrance: grants signed by NurVoice Connect's gate instead of
-# tokens (`Authorization: Grant <token>`). Off without this section. Only for
-# profile cloud (remove [[tokens]], storage, [router] and [cache]). A grant makes a foreign client (like a
-# tester) owned by its device key and counted per bucket (Apple account).
+# tokens (`Authorization: Grant <token>`). Start with `nurvoice-server init cloud`.
+# To convert this example, set profile = "cloud", replace [worker] with
+# [processor] and remove [[tokens]], storage, [router] and [cache].
+# A grant makes a foreign client (like a tester) owned by its device key
+# and counted per bucket (Apple account).
 # Free audio of all buckets (beta, review and the free sample) counts
 # against `free_minutes_per_day`; beyond it, or beyond a bucket's allowance
 # (a day, a month, the sample), a job waits instead of failing and is not
