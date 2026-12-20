@@ -309,12 +309,10 @@ impl Ablauf {
 /// The assistant while it is open.
 struct Lauf {
     ablauf: Ablauf,
-    /// config.toml as it was on opening; None when there was none
-    datei: Option<String>,
     /// the model the daemon runs with (changes after a probe restart)
     dienst_modell: String,
     /// the draft was written for the probe and has to go back on ABBRECHEN
-    vorlaeufig: bool,
+    vorlaeufig: Option<settings::ProbeUndo>,
     /// (node name, label); the first is the system default
     mics: Vec<(String, String)>,
     /// the service's microphones `mics` was made from
@@ -498,7 +496,6 @@ fn zeichnen(ui: &AppWindow, l: &Lauf) {
 /// Opens the assistant on a fresh copy of the config.
 pub fn oeffnen(ui: &AppWindow) {
     let cfg = Settings::load();
-    let datei = std::fs::read_to_string(settings::config_path()).ok();
     let (catalog, dir) = modell_lage();
     let gpu = settings::gpu();
     let empfohlen = modelle::empfehlung(&catalog, gpu.as_ref().and_then(|g| g.nutzbar_mb(cfg.vulkan()))).cloned();
@@ -518,8 +515,7 @@ pub fn oeffnen(ui: &AppWindow) {
     let l = Lauf {
         dienst_modell: ablauf.original.model(),
         ablauf,
-        datei,
-        vorlaeufig: false,
+        vorlaeufig: None,
         mics,
         dienst_mics,
         gpu,
@@ -567,16 +563,13 @@ fn schliessen(ui: &AppWindow, abgebrochen: bool) {
     }
     ui.set_e_test("".into());
     if abgebrochen {
-        if l.vorlaeufig {
+        if let Some(undo) = l.vorlaeufig {
             let p = settings::config_path();
-            let r = match &l.datei {
-                Some(t) => std::fs::write(&p, t),
-                None => std::fs::remove_file(&p),
-            };
-            if let Err(e) = r {
+            if let Err(e) = undo.restore(&p) {
                 eprintln!("assistent: {} nicht zurückgeschrieben: {e}", p.display());
+            } else {
+                std::thread::spawn(settings::restart_service);
             }
-            std::thread::spawn(settings::restart_service);
         }
         ki::laden(ui, Settings::load().ai());
     }
@@ -710,7 +703,7 @@ fn fertig(ui: &AppWindow) {
     });
 }
 
-fn speichern(ui: &AppWindow, cfg: Settings) {
+fn speichern(ui: &AppWindow, mut cfg: Settings) {
     let Some((es, st)) = geteilt() else { return };
     if let Err(e) = cfg.save() {
         mit_lauf(|l| l.speichert = false);
@@ -799,8 +792,8 @@ fn probe(ui: &AppWindow) {
         return test_starten(ui);
     }
     let gespeichert = mit_lauf(|l| {
-        l.ablauf.entwurf.save().map(|_| {
-            l.vorlaeufig = true;
+        l.ablauf.entwurf.save_probe(l.vorlaeufig.as_ref()).map(|undo| {
+            l.vorlaeufig = Some(undo);
             l.dienst_modell = l.ablauf.entwurf.model();
         })
     });

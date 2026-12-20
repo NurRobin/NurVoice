@@ -1609,7 +1609,7 @@ fn beschleunigung_urteil(art: Beschleunigung, r: &Result<nurvoice_base::ipc::Acc
 /// Saves the settings and restarts the service with them; false when the
 /// file could not be written.
 fn uebernehmen(ui: &AppWindow, es: &Rc<RefCell<Einst>>, st: &Rc<RefCell<State>>) -> bool {
-    if let Err(err) = es.borrow().cfg.save() {
+    if let Err(err) = es.borrow_mut().cfg.save() {
         fehler(ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
         return false;
     }
@@ -2107,12 +2107,15 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let mut e = es.borrow_mut();
                 let an = e.cfg.knoten().is_none();
                 e.cfg.set_node_enabled(an);
-                geraete::einst(ui, &e.cfg);
-                daten::auffrischen_verlaesst(ui, &e.cfg);
             }
             if uebernehmen(ui, &es, &st) {
                 ui.invoke_quittiere("node".into());
+            } else {
+                es.borrow_mut().cfg = settings::Settings::load();
             }
+            let e = es.borrow();
+            geraete::einst(ui, &e.cfg);
+            daten::auffrischen_verlaesst(ui, &e.cfg);
         });
     }
     {

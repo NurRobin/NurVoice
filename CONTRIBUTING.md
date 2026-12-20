@@ -28,6 +28,7 @@ cargo clippy --workspace --exclude nurvoice-asr -- -D warnings
 | `nurvoice-base` | platform-neutral core: keys and the chord state machine, DSP, paths, IPC types, translations. Pure Rust, no OS API, so it type-checks for every target from Linux |
 | `nurvoice-decode` | shared audio decoder for desktop and server workers: bounded 16 kHz mono output |
 | `nurvoice-platform` | OS backends behind the traits of `nurvoice-base`: keyboard grab and paste, audio, overlay, tray, clipboard (Linux, Windows; macOS not written yet) |
+| `nurvoice-config` | desktop settings, defaults and strict validation shared by the app and service |
 | `nurvoiced` | the service: shortcuts, recording, queue, archive (SQLite + Opus), notes folder, AI summaries |
 | `nurvoice-asr` | the transcription child (whisper.cpp, ONNX Runtime) |
 | `nurvoice-diar` | speaker separation for meetings |
@@ -57,7 +58,7 @@ cargo clippy --workspace --exclude nurvoice-asr -- -D warnings
 | `tests/ui-pages.sh` | screenshots of every page, settings page and assistant step in English and German, at the app's own and its smallest size |
 | `tests/first-start.sh` | first start without a model, without keyboard access and without NVIDIA: daemon status, choice of the transcription build, screenshots |
 | `tests/e2e-onnx.sh`, `tests/e2e-gpu-idle.sh`, `tests/e2e-spool.sh` | ONNX models, a long note waiting for an idle GPU, recordings surviving a kill |
-| `tests/config-strict.sh` | a typo in `config.toml` shows up in `nurvoicectl status` while the service runs on; a wrong file at start runs the defaults; no loopback port for the node API by default |
+| `tests/config-strict.sh` | a typo in `config.toml` shows up in `nurvoicectl status` while the service runs on; a wrong file at start restricts both the last good copy and the defaults; no loopback port for the node API by default |
 | `tests/e2e-dictation-once.sh` | a dictation is transcribed once and keeps its model while held |
 | `tests/e2e-tray.sh`, `tests/pill-check.sh`, `tests/ui-start.sh`, `tests/ui-playback.sh` | tray icon, recording pill, app start and playback |
 | `tests/update-check.sh`, `tests/appimage-update.sh` | update lookup and the self-replacing AppImage |

@@ -438,7 +438,7 @@ export component AppWindow inherits Window {
     in property <bool> toast-fehler;
     // the service in the top bar: "bereit", "nimmt-auf", "erkennt", "aus",
     // "modell" (no speech model on disk), "konfig" (config.toml is not taken),
-    // "neustart" (it is fine again, the service still runs on a fallback),
+    // "neustart" (valid settings differ from the running ones),
     // "tasten" (runs, but the shortcuts do not work)
     in property <string> dienst-zustand: "bereit";
     in property <string> dienst-text: @tr("READY");
