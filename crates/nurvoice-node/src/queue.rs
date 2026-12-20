@@ -117,6 +117,7 @@ const LIMITED_KEPT: usize = 16;
 // Keep only unknown cancellations, scoped to the submitting identity.
 const EARLY_CANCEL_TTL: Duration = Duration::from_secs(600);
 const MAX_EARLY_CANCELS: usize = 1024;
+const MAX_EARLY_CANCELS_PER_OWNER: usize = 128;
 
 #[derive(Default)]
 struct EarlyCancels(VecDeque<(tokio::time::Instant, Owner, JobId)>);
@@ -128,13 +129,19 @@ impl EarlyCancels {
         }
     }
 
-    fn remember(&mut self, owner: Owner, id: JobId) {
+    fn remember(&mut self, owner: Owner, id: JobId) -> Result<(), ApiError> {
         self.prune();
         self.0.retain(|(_, who, job)| who != &owner || *job != id);
-        if self.0.len() == MAX_EARLY_CANCELS {
-            self.0.pop_front();
+        // Neither limit lets one client evict another client's cancellation.
+        let count = self.0.iter().filter(|(_, who, _)| who == &owner).count();
+        if count >= MAX_EARLY_CANCELS_PER_OWNER || self.0.len() >= MAX_EARLY_CANCELS {
+            let Some(oldest) = self.0.iter().position(|(_, who, _)| who == &owner) else {
+                return Err(ApiError::new(ErrorCode::Busy, "too many pending cancellations"));
+            };
+            self.0.remove(oldest);
         }
         self.0.push_back((tokio::time::Instant::now(), owner, id));
+        Ok(())
     }
 
     fn contains(&mut self, owner: &Owner, id: JobId) -> bool {
@@ -750,7 +757,7 @@ impl Queue {
     pub(crate) fn cancel(self: &Arc<Self>, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
         let mut st = self.lock();
         let Some(e) = st.jobs.get_mut(id) else {
-            st.early_cancels.remember(caller.owner(), *id);
+            st.early_cancels.remember(caller.owner(), *id)?;
             return Err(job_not_found());
         };
         if !caller.may_access(&e.owner) {
@@ -1192,18 +1199,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn early_cancellations_are_bounded_and_repeated_ids_use_one_slot() {
+    fn early_cancellations_only_evict_the_same_owners_oldest_entry() {
         let mut cancels = EarlyCancels::default();
+        let protected = JobId::new();
+        cancels.remember(Owner::Local, protected).unwrap();
+        let other = Owner::Client("other".into());
         let first = JobId::new();
-        cancels.remember(Owner::Local, first);
-        for _ in 1..MAX_EARLY_CANCELS {
-            cancels.remember(Owner::Local, JobId::new());
+        cancels.remember(other.clone(), first).unwrap();
+        for _ in 1..MAX_EARLY_CANCELS_PER_OWNER {
+            cancels.remember(other.clone(), JobId::new()).unwrap();
         }
         let last = JobId::new();
-        cancels.remember(Owner::Local, last);
-        cancels.remember(Owner::Local, last);
+        cancels.remember(other.clone(), last).unwrap();
+        cancels.remember(other.clone(), last).unwrap();
+        assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS_PER_OWNER + 1);
+        assert!(!cancels.contains(&other, first));
+        assert!(cancels.contains(&other, last));
+        assert!(cancels.contains(&Owner::Local, protected));
+    }
+
+    #[test]
+    fn full_early_cancel_table_never_displaces_another_owner() {
+        let mut cancels = EarlyCancels::default();
+        let protected = JobId::new();
+        cancels.remember(Owner::Local, protected).unwrap();
+        for i in 1..MAX_EARLY_CANCELS {
+            cancels.remember(Owner::Client(i.to_string()), JobId::new()).unwrap();
+        }
+        let new = Owner::Client("new".into());
+        assert_eq!(cancels.remember(new, JobId::new()).unwrap_err().code, ErrorCode::Busy);
+        let existing = Owner::Client("1".into());
+        let next = JobId::new();
+        cancels.remember(existing.clone(), next).unwrap();
         assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS);
-        assert!(!cancels.contains(&Owner::Local, first));
-        assert!(cancels.contains(&Owner::Local, last));
+        assert!(cancels.contains(&existing, next));
+        assert!(cancels.contains(&Owner::Local, protected));
     }
 }
