@@ -5707,6 +5707,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nurvoice-decode"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "hound",
+ "log",
+ "nurvoice-base",
+ "symphonia",
+]
+
+[[package]]
 name = "nurvoice-diar"
 version = "0.2.0"
 dependencies = [
@@ -5908,6 +5919,7 @@ dependencies = [
  "hyper",
  "log",
  "nurvoice-base",
+ "nurvoice-decode",
  "nurvoice-gpu",
  "nurvoice-net",
  "nurvoice-node",
@@ -5980,6 +5992,7 @@ dependencies = [
  "nurvoice-ai",
  "nurvoice-base",
  "nurvoice-connect",
+ "nurvoice-decode",
  "nurvoice-gpu",
  "nurvoice-ipc",
  "nurvoice-mobile",
@@ -5994,7 +6007,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "symphonia",
  "tempfile",
  "time",
  "tokio",
@@ -8614,11 +8626,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
 dependencies = [
  "lazy_static",
+ "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
  "symphonia-codec-aac",
  "symphonia-core",
  "symphonia-format-isomp4",
  "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-flac"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c91565e180aea25d9b80a910c546802526ffd0072d0b8974e3ebe59b686c9976"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+ "symphonia-utils-xiph",
 ]
 
 [[package]]

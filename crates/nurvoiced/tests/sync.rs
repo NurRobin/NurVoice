@@ -335,14 +335,17 @@ async fn an_upload_with_archive_lands_in_the_collection_and_syncs_on() {
 /// What the iPhone records (AAC in M4A) and what people share (MP3) are
 /// transcribed and archived, not answered with 415.
 #[tokio::test]
-async fn m4a_and_mp3_uploads_are_transcribed_and_archived() {
+async fn compressed_uploads_are_transcribed_and_archived() {
     let rb = dir("m4a");
     let host = serve_decoding(&rb, Arc::new(FakeDaemon::default()));
     let phone = host.tokens().add("iphone", true, None).unwrap();
     let route = TcpRoute::parse(&format!("http://{}", host.reachable().local[0]), None).unwrap();
     for (name, ct, bytes) in [
-        ("a.m4a", "audio/mp4", &include_bytes!("data/tone-1s.m4a")[..]),
-        ("a.mp3", "audio/mpeg", &include_bytes!("data/tone-1s.mp3")[..]),
+        ("a.m4a", "audio/mp4", &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a")[..]),
+        ("tail.m4a", "audio/mp4", &include_bytes!("../../nurvoice-decode/tests/data/tone-tail.m4a")[..]),
+        ("a.aac", "audio/aac", &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.aac")[..]),
+        ("a.mp3", "audio/mpeg", &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3")[..]),
+        ("a.flac", "audio/flac", &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.flac")[..]),
     ] {
         let boundary = "nurvoice-test-boundary";
         let mut body = Vec::new();
@@ -417,7 +420,7 @@ async fn the_phone_dictates_into_the_pc() {
         let route = route.clone();
         async move { route.send(req).await.unwrap().status().as_u16() }
     };
-    let m4a = include_bytes!("data/tone-1s.m4a").to_vec();
+    let m4a = include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a").to_vec();
     for ct in ["text/plain", "application/octet-stream", "multipart/form-data; boundary=x", "audio/L16; rate=1"] {
         assert_eq!(post(ct, pcm.clone()).await, 415, "{ct}");
     }
@@ -425,7 +428,7 @@ async fn the_phone_dictates_into_the_pc() {
     assert_eq!(post("audio/mp4", m4a).await, 200, "the iPhone's own format");
     let n = daemon.dictated.lock().unwrap()[1].0;
     assert!((15_000..=17_500).contains(&n), "a second of audio: {n}");
-    assert_eq!(post("audio/mpeg", include_bytes!("data/tone-1s.mp3").to_vec()).await, 200);
+    assert_eq!(post("audio/mpeg", include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3").to_vec()).await, 200);
     drop(host);
     let _ = std::fs::remove_dir_all(rb);
 }
@@ -572,7 +575,7 @@ async fn a_phone_track_joins_a_gespraech_and_queues_it_again() {
 #[tokio::test]
 async fn an_m4a_phone_track_from_the_iphone_loads() {
     let rb = dir("phone-m4a");
-    let bytes = include_bytes!("data/tone-1s.m4a").to_vec();
+    let bytes = include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a").to_vec();
     let (tracks, offsets) = phone_track(&rb, bytes, "audio/mp4", 500).await;
     assert_eq!(offsets, [0, 0, 500]);
     let n = tracks[2].1.len();
@@ -585,7 +588,7 @@ async fn an_m4a_phone_track_from_the_iphone_loads() {
 #[tokio::test]
 async fn a_synced_track_with_an_absurd_offset_starts_at_zero() {
     let rb = dir("phone-offset");
-    let bytes = include_bytes!("data/tone-1s.mp3").to_vec();
+    let bytes = include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3").to_vec();
     let (tracks, offsets) = phone_track(&rb, bytes, "audio/mpeg", i64::MIN).await;
     assert_eq!(offsets, [0, 0, 0]);
     let laid = nurvoiced::align::lay_phone_over(tracks, &offsets);

@@ -63,7 +63,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04 AS runtime-cuda
 
 FROM runtime-${ASR}
 ARG FFMPEG
-# ffmpeg reads what WAV and Ogg/Opus do not cover (m4a from iOS, mp3, video)
+# Optional fallback for WebM and other containers or codecs not built in.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && if [ "$FFMPEG" = 1 ]; then apt-get install -y --no-install-recommends ffmpeg; fi \

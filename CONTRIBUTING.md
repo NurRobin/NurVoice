@@ -26,6 +26,7 @@ cargo clippy --workspace --exclude nurvoice-asr -- -D warnings
 | Crate | What it does |
 |---|---|
 | `nurvoice-base` | platform-neutral core: keys and the chord state machine, DSP, paths, IPC types, translations. Pure Rust, no OS API, so it type-checks for every target from Linux |
+| `nurvoice-decode` | shared audio decoder for desktop and server workers: bounded 16 kHz mono output |
 | `nurvoice-platform` | OS backends behind the traits of `nurvoice-base`: keyboard grab and paste, audio, overlay, tray, clipboard (Linux, Windows; macOS not written yet) |
 | `nurvoiced` | the service: shortcuts, recording, queue, archive (SQLite + Opus), notes folder, AI summaries |
 | `nurvoice-asr` | the transcription child (whisper.cpp, ONNX Runtime) |
