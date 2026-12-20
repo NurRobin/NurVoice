@@ -11,40 +11,43 @@ struct BoxRef {
     kind: [u8; 4],
 }
 
-/// The boxes lying back to back in `data[pos..end]`. Handles the 64-bit
-/// size (`size == 1`) and "to the end" (`size == 0`) forms. `None` unless
-/// the boxes fill the range exactly.
+/// Read just the next box. A fragmented upload has a moof/mdat pair for
+/// every fragment, so the top level must not need a list or a count limit.
+fn box_at(data: &[u8], pos: usize, end: usize) -> Option<BoxRef> {
+    let left = end.checked_sub(pos)?;
+    if left < 8 {
+        return None;
+    }
+    let kind = data.get(pos + 4..pos + 8)?.try_into().ok()?;
+    let (size, header) = match word(data, pos)? {
+        0 => (left, 8),
+        1 => {
+            let big = u64::from_be_bytes(data.get(pos + 8..pos + 16)?.try_into().ok()?);
+            (usize::try_from(big).ok()?, 16)
+        }
+        n => (n, 8),
+    };
+    if size < header || size > left {
+        return None;
+    }
+    Some(BoxRef {
+        start: pos,
+        end: pos + size,
+        header,
+        kind,
+    })
+}
+
+/// Bounded sibling lists inside a track, fragment or metadata box.
 fn parse_boxes(data: &[u8], mut pos: usize, end: usize) -> Option<Vec<BoxRef>> {
     let mut out = Vec::new();
     while pos < end {
-        let left = end - pos;
-        // Bound the walk itself, even for an upload made of tiny boxes.
-        if left < 8 || out.len() >= 4096 {
+        if out.len() >= 4096 {
             return None;
         }
-        let size32 = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
-        let kind: [u8; 4] = data.get(pos + 4..pos + 8)?.try_into().ok()?;
-        let (size, header) = match size32 {
-            0 => (left, 8),
-            1 => {
-                if left < 16 {
-                    return None;
-                }
-                let big = u64::from_be_bytes(data.get(pos + 8..pos + 16)?.try_into().ok()?);
-                (usize::try_from(big).ok()?, 16)
-            }
-            n => (n as usize, 8),
-        };
-        if size < header || size > left {
-            return None;
-        }
-        out.push(BoxRef {
-            start: pos,
-            end: pos + size,
-            header,
-            kind,
-        });
-        pos += size;
+        let b = box_at(data, pos, end)?;
+        pos = b.end;
+        out.push(b);
     }
     Some(out)
 }
@@ -55,9 +58,11 @@ const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
 /// Do not let a table reserve memory from an unchecked entry count before
 /// any audio packets have gone through the sample budget.
 pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
-    let boxes = parse_boxes(data, 0, data.len())
-        .ok_or_else(|| anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"))?;
-    for b in boxes {
+    let mut pos = 0;
+    while pos < data.len() {
+        let b = box_at(data, pos, data.len())
+            .ok_or_else(|| anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"))?;
+        pos = b.end;
         let valid = match &b.kind {
             b"moov" => {
                 check_tables(data, b, &TABLE_PATH).and_then(|_| check_tables(data, b, &[*b"mvex"]))
@@ -155,11 +160,19 @@ fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
 }
 
 fn child<'a>(parent: &'a [u8], kind: &[u8; 4], index: usize) -> Option<&'a [u8]> {
-    let b = parse_boxes(parent, 0, parent.len())?
-        .into_iter()
-        .filter(|b| &b.kind == kind)
-        .nth(index)?;
-    Some(&parent[b.start + b.header..b.end])
+    let mut pos = 0;
+    let mut found = 0;
+    while pos < parent.len() {
+        let b = box_at(parent, pos, parent.len())?;
+        pos = b.end;
+        if &b.kind == kind {
+            if found == index {
+                return Some(&parent[b.start + b.header..b.end]);
+            }
+            found += 1;
+        }
+    }
+    None
 }
 
 /// The selected track's playable interval (skip, length), in decoded frames.
@@ -296,26 +309,25 @@ pub fn faststart(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 }
 
 fn try_faststart(bytes: &[u8]) -> Option<Vec<u8>> {
-    // cheap checks before listing the boxes of a large upload
-    if bytes.get(4..8) != Some(b"ftyp".as_slice()) {
+    let ftyp = box_at(bytes, 0, bytes.len())?;
+    if &ftyp.kind != b"ftyp" {
         return None;
     }
-    let boxes = parse_boxes(bytes, 0, bytes.len())?;
-    // an audio file has a handful of top-level boxes
-    if boxes.len() > 64 {
-        return None;
+    let mut pos = ftyp.end;
+    let mut media = false;
+    let mut index = None;
+    while pos < bytes.len() {
+        let b = box_at(bytes, pos, bytes.len())?;
+        pos = b.end;
+        match &b.kind {
+            b"mdat" => media = true,
+            b"moov" if !media || index.is_some() => return None,
+            b"moov" => index = Some(b),
+            b"moof" => return None,
+            _ => {}
+        }
     }
-    let ftyp = *boxes.first().filter(|b| &b.kind == b"ftyp")?;
-    let mut moovs = boxes.iter().enumerate().filter(|(_, b)| &b.kind == b"moov");
-    let (moov_at, moov) = moovs.next().map(|(i, b)| (i, *b))?;
-    if moovs.next().is_some() {
-        return None;
-    }
-    // already index first, or no media data in front of it
-    if !boxes[..moov_at].iter().any(|b| &b.kind == b"mdat") {
-        return None;
-    }
-
+    let moov = index?;
     let mut index = bytes[moov.start + moov.header..moov.end].to_vec();
     // the header is written again with an explicit size and its old width,
     // so the box keeps its length and whatever followed it stays in place
@@ -467,6 +479,37 @@ mod tests {
             &[mp4_box(b"trak", &[]), mp4_box(b"udta", &meta)].concat(),
         );
         assert_eq!(playback(&moov, 0, 48_000), Some((2112, 48_000)));
+    }
+
+    #[test]
+    fn thousands_of_fragments_decode_and_the_last_one_is_still_checked() {
+        // Repeat one silent 1024-frame AAC fragment from a frag_every_frame
+        // file. The data offset is relative to each moof (default-base-is-moof).
+        let seed = include_bytes!("../tests/data/fragmented.mp4");
+        let starts: Vec<_> = parse_boxes(seed, 0, seed.len())
+            .unwrap()
+            .into_iter()
+            .filter(|b| &b.kind == b"moof")
+            .map(|b| b.start)
+            .collect();
+        let mut bytes = seed[..starts[1]].to_vec();
+        let mut fragment = seed[starts[1]..starts[2]].to_vec();
+        let at = |kind: &[u8]| fragment.windows(4).position(|k| k == kind).unwrap();
+        let sequence = at(b"mfhd") + 8;
+        let timestamp = at(b"tfdt") + 8;
+        let size = at(b"tfhd") + 16;
+        for i in 1..2111u32 {
+            fragment[sequence..sequence + 4].copy_from_slice(&(i + 1).to_be_bytes());
+            fragment[timestamp..timestamp + 8]
+                .copy_from_slice(&(u64::from(i) * 1024).to_be_bytes());
+            bytes.extend_from_slice(&fragment);
+        }
+        let samples = crate::decode(&bytes, None).unwrap();
+        assert_eq!(samples.len(), 720_554);
+        let last = bytes.len() - fragment.len() + size;
+        bytes[last..last + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let err = check_index(&bytes).unwrap_err();
+        assert!(err.is::<crate::Unsupported>() && !err.is::<crate::OtherFormat>());
     }
 
     fn kinds(bytes: &[u8]) -> Vec<[u8; 4]> {
