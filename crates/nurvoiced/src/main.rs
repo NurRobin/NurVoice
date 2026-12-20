@@ -85,7 +85,10 @@ fn run() -> Result<()> {
     let server = nurvoice_ipc::Server::bind(&addr).with_context(|| format!("IPC socket {addr}"))?;
 
     let (tx, rx) = channel::<Ev>();
-    let status: SharedStatus = Arc::new(Mutex::new(Default::default()));
+    let status: SharedStatus = Arc::new(Mutex::new(nurvoice_base::ipc::StatusInfo {
+        config_restricted: fallback != Fallback::None,
+        ..Default::default()
+    }));
 
     let (hk_tx, hk_rx) = channel();
     let keyboards = match std::env::var("NURVOICE_DEVICE_FILTER") {

@@ -53,6 +53,8 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 # only the Linux test tools (fake-kbd, grab-selftest) use these
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # Stand-in AI provider for tests (program provider); contacts nothing.

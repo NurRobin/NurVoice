@@ -92,14 +92,6 @@ impl Access {
     }
 }
 
-/// The whole path, including the extension, identifies the snapshot. Keep
-/// it beside the original, also for a custom NURVOICE_CONFIG directory.
-pub fn last_good_path(path: &Path) -> PathBuf {
-    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let key = BlobHash::of(full.as_os_str().as_encoded_bytes());
-    path.with_file_name(format!(".nurvoice-{key}.last-good"))
-}
-
 fn header(text: &str) -> String {
     format!("# sha256:{}", BlobHash::of(text.as_bytes()))
 }
@@ -120,18 +112,28 @@ fn write_copy(good: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn read_copy(good: &Path) -> Result<String> {
-    let meta = good.symlink_metadata()?;
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let mut file = options.open(good)?;
+    let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "not a regular file");
-    let copy = std::fs::read_to_string(good)?;
-    let (sum, text) = copy.split_once('\n').context("missing checksum")?;
-    anyhow::ensure!(sum == header(text), "checksum mismatch");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o7777 != 0o600 {
-            write_copy(good, text)?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        anyhow::ensure!(meta.nlink() == 1, "unexpected hard link");
+        if meta.mode() & 0o7777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    let mut copy = String::new();
+    file.read_to_string(&mut copy)?;
+    let (sum, text) = copy.split_once('\n').context("missing checksum")?;
+    anyhow::ensure!(sum == header(text), "checksum mismatch");
     Ok(text.to_owned())
 }
 
@@ -145,13 +147,18 @@ impl Loaded {
     }
 
     pub fn load() -> Self {
-        Self::at(&Config::path())
+        Self::from_paths(&Config::path(), &crate::archive::Archive::default_root())
     }
 
+    #[cfg(test)]
     pub(crate) fn at(path: &Path) -> Self {
+        Self::from_paths(path, path.parent().unwrap())
+    }
+
+    fn from_paths(path: &Path, root: &Path) -> Self {
         let good = last_good_path(path);
-        let error = match std::fs::read_to_string(path) {
-            Ok(text) => match Config::parse(&text) {
+        let error = match nurvoice_config::startup_text(path, root) {
+            Ok(Some(text)) => match Config::parse(&text) {
                 Ok(config) => {
                     if !read_copy(&good).is_ok_and(|s| s == text) && let Err(e) = write_copy(&good, &text) {
                         log::warn!("last good copy {}: {e}", good.display());
@@ -160,7 +167,7 @@ impl Loaded {
                 }
                 Err(e) => format!("{}: {e}", path.display()),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None) => {
                 return Self { config: Config::default(), error: None, fallback: Fallback::None };
             }
             Err(e) => format!("read {}: {e}", path.display()),
@@ -647,6 +654,72 @@ mod tests {
 #[cfg(test)]
 mod regression {
     use super::*;
+
+    #[test]
+    fn an_existing_archive_never_gets_a_fresh_installs_defaults() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        assert_eq!(Loaded::at(&p).fallback, Fallback::None);
+        let archive = crate::archive::Archive::open(d.path()).unwrap();
+        let l = Loaded::at(&p);
+        assert_eq!(l.fallback, Fallback::Defaults);
+        let (cfg, access) = l.runtime();
+        assert_eq!(access.retention(&cfg, &archive).unwrap(), None);
+        assert!(!access.hotkeys);
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::None);
+    }
+
+    #[test]
+    fn a_missing_config_with_a_snapshot_is_not_a_fresh_install() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        Loaded::at(&p);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::LastGood);
+        std::fs::write(last_good_path(&p), "").unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_not_a_fresh_install() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::os::unix::fs::symlink("missing", &p).unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+        assert!(Config::read(&p).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn even_a_truncated_snapshot_is_private_in_a_read_only_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        let good = last_good_path(&p);
+        std::fs::write(&p, "broken = [").unwrap();
+        for valid in [false, true] {
+            write_copy(&good, "sounds = false").unwrap();
+            if !valid { std::fs::write(&good, "truncated").unwrap(); }
+            let set = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            set(&good, 0o644);
+            let ino = good.metadata().unwrap().ino();
+            set(d.path(), 0o500);
+            let loaded = Loaded::at(&p);
+            set(d.path(), 0o700);
+            assert_eq!(good.metadata().unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(good.metadata().unwrap().ino(), ino);
+            assert_eq!(loaded.fallback, if valid { Fallback::LastGood } else { Fallback::Defaults });
+        }
+        let other = d.path().join("other");
+        std::fs::rename(&good, &other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&other, &good).unwrap();
+        assert_eq!(Loaded::at(&p).fallback, Fallback::Defaults);
+        assert_eq!(other.metadata().unwrap().mode() & 0o777, 0o644);
+    }
 
     #[test]
     fn the_bad_address_names_its_own_list() {

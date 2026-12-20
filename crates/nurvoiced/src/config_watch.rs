@@ -36,10 +36,17 @@ pub struct ConfigWatch {
 
 pub fn state(path: &Path, running: &Config) -> ConfigState {
     match Config::read(path) {
-        Ok(cfg) if &cfg == running => ConfigState::Fine,
+        Ok(cfg) if cfg.same_service_settings(running) => ConfigState::Fine,
         Ok(_) => ConfigState::RestartNeeded,
         Err(e) => ConfigState::Broken(format!("{e:#}")),
     }
+}
+
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr, windows: bool) -> bool {
+    a == b || (windows && match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a.to_uppercase() == b.to_uppercase(),
+        _ => a.eq_ignore_ascii_case(b),
+    })
 }
 
 /// Calls `report` with the state each time it differs from the last report,
@@ -56,7 +63,7 @@ pub fn start(path: PathBuf, running: Config, known: ConfigState, report: impl Fn
     let mut watcher = match notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
         if let Ok(ev) = ev
             && !ev.kind.is_access()
-            && ev.paths.iter().any(|p| p.file_name() == Some(name.as_os_str()))
+            && ev.paths.iter().any(|p| p.file_name().is_some_and(|n| same_name(n, &name, cfg!(windows))))
         {
             let _ = tx.send(());
         }
@@ -71,10 +78,11 @@ pub fn start(path: PathBuf, running: Config, known: ConfigState, report: impl Fn
         log::warn!("{} is not watched: {e}", dir.display());
         return None;
     }
+    // Check synchronously before a fresh start creates its first archive.
+    let initial = state(&path, &running);
     let spawned = thread::Builder::new().name("config-watch".into()).spawn(move || {
         let mut last = known;
-        let check = |last: &mut ConfigState| {
-            let now = state(&path, &running);
+        let check = |last: &mut ConfigState, now: ConfigState| {
             if now == *last {
                 return;
             }
@@ -87,7 +95,7 @@ pub fn start(path: PathBuf, running: Config, known: ConfigState, report: impl Fn
             report(now);
         };
         // the watch is set up: whatever changed since the first read shows now
-        check(&mut last);
+        check(&mut last, initial);
         // ends when the watcher, which holds the sender, is dropped
         while rx.recv().is_ok() {
             loop {
@@ -97,7 +105,7 @@ pub fn start(path: PathBuf, running: Config, known: ConfigState, report: impl Fn
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            check(&mut last);
+            check(&mut last, state(&path, &running));
         }
     });
     spawned.ok()?;
@@ -132,7 +140,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "notify = false\n").unwrap();
-        let running = Config::read(&path).unwrap();
+        let running = crate::config::Loaded::at(&path).config;
         assert_eq!(state(&path, &running), ConfigState::Fine);
         let (tx, rx) = channel();
         let _w = start(path.clone(), running, ConfigState::Fine, move |p| {
@@ -151,9 +159,33 @@ mod tests {
         // a wrong value is an error too
         save(&path, "beam_size = \"many\"\n");
         broken(next(&rx));
-        // a file that is gone is the defaults
+        // The snapshot still exists: this is not a fresh installation.
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(next(&rx), ConfigState::RestartNeeded);
+        broken(next(&rx));
+    }
+
+    #[test]
+    fn windows_events_match_without_case() {
+        use std::ffi::OsStr;
+        let (a, b) = (OsStr::new("Config.TOML"), OsStr::new("config.toml"));
+        assert!(same_name(a, b, true));
+        assert!(!same_name(a, b, false));
+        assert!(!same_name(a, OsStr::new("config.toml.tmp"), true));
+    }
+
+    #[test]
+    fn ui_markers_and_retired_keys_do_not_require_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let running = Config::default();
+        for key in nurvoice_base::config_keys::APP.iter().chain(nurvoice_base::config_keys::REMOVED) {
+            save(&path, &format!("{key} = true"));
+            assert_eq!(state(&path, &running), ConfigState::Fine, "{key}");
+        }
+        save(&path, "[[node.wake_on_lan]]\nmac = 'old'");
+        assert_eq!(state(&path, &running), ConfigState::Fine);
+        save(&path, "gesture_demo_seen = true\n[node]\nshare = 'whitelist'");
+        assert_eq!(state(&path, &running), ConfigState::RestartNeeded);
     }
 
     #[test]

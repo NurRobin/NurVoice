@@ -574,6 +574,9 @@ pub struct StatusInfo {
     /// while the file is fine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_error: Option<String>,
+    /// The service started on a fallback. Independent of later file edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_restricted: bool,
     /// The valid file differs from the settings selected at startup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_restart: bool,

@@ -141,6 +141,7 @@ grep -q "retention: skipped" "$WORK/daemon.log" || fail "retention ran on a fall
 save "${base}${retain}"
 wait_error no >/dev/null || fail "repair not detected"
 wait_restart False
+ctl status | python3 -c 'import json,sys; assert json.load(sys.stdin).get("config_restricted")' || fail "identical repair hid restricted mode"
 save "${base}${retain}vault = false
 "
 wait_restart True
@@ -161,11 +162,25 @@ kbd_pid=$KBD_PID; kill "$kbd_pid"; wait "$kbd_pid" 2>/dev/null || true
 [ -f "$audio" ] || fail "defaults nobody chose deleted the audio of an old schnipsel"
 pass "without a good copy the defaults run in safe mode: nothing is deleted, the status says why"
 
-# the control: a rule the user really made does delete (the test can tell)
+# A lost config or a dangling link is not a new install. Neither may
+# release a recording or delete an old one, even without any snapshot.
 kill "$D"; wait "$D" 2>/dev/null || true
+rm "$CFG"
+for case in missing dangling; do
+  if [ "$case" = dangling ]; then ln -s "$WORK/missing-target" "$CFG"; fi
+  test_daemon "$CFG"
+  ctl status | python3 -c 'import json,sys; s=json.load(sys.stdin); assert s.get("config_error") and s.get("config_restricted")' || fail "$case config was treated as fresh"
+  private_recording
+  [ -f "$audio" ] || fail "$case config deleted audio"
+  kill "$D"; wait "$D" 2>/dev/null || true
+done
+pass "missing file and dangling symlink both protect an existing archive"
+
+# the control: a rule the user really made does delete (the test can tell)
 save "${base}snippet_audio_days = 30
 "
 test_daemon "$CFG"
+ctl status | python3 -c 'import json,sys; assert not json.load(sys.stdin).get("config_restricted")' || fail "regular restart still restricted"
 for _ in $(seq 100); do [ -f "$audio" ] || break; sleep 0.1; done
 [ ! -f "$audio" ] || fail "retention of 30 days did not delete the old schnipsel's audio (the test proves nothing)"
 pass "control: the user's own 30-day rule deletes the old audio"

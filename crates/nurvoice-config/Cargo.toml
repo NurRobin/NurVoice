@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 nurvoice-base = { path = "../nurvoice-base", default-features = false }
 nurvoice-gpu = { path = "../nurvoice-gpu", default-features = false }
-nurvoice-proto = { path = "../nurvoice-proto", default-features = false }
+nurvoice-proto = { path = "../nurvoice-proto" }
 anyhow = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

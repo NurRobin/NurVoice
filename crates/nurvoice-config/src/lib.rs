@@ -3,7 +3,8 @@
 
 pub mod replace;
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -11,13 +12,14 @@ use serde::{Deserialize, Serialize};
 use nurvoice_base::ai::AiConfig;
 use nurvoice_base::chord::PRESET_STANDARD;
 use nurvoice_base::sound::Volume;
+use nurvoice_proto::sync::BlobHash;
 
 use crate::replace::Rule;
 
 /// Catalog id of the speaker separation model (`speaker_model`'s default folder).
 pub const SPEAKER_MODEL_ID: &str = "sortformer-v2";
 
-/// config.toml (nurvoice_base::paths); every field has a default, a missing file is fine.
+/// config.toml (nurvoice_base::paths); missing fields have defaults.
 /// An unknown field is an error, not something to skip: a typo must not
 /// leave a setting silently unset (`Config::parse`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -478,6 +480,39 @@ impl Default for Config {
     }
 }
 
+/// The whole path, including the extension, identifies the snapshot. Keep
+/// it beside the original, also for a custom NURVOICE_CONFIG directory.
+pub fn last_good_path(path: &Path) -> PathBuf {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let key = BlobHash::of(full.as_os_str().as_encoded_bytes());
+    path.with_file_name(format!(".nurvoice-{key}.last-good"))
+}
+
+/// A missing link target is a read error, not permission to replace a link.
+pub fn read_text(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && absent(path) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Only an installation with neither a snapshot nor an archive may use
+/// unrestricted defaults. An unreadable path does not prove absence.
+pub fn startup_text(path: &Path, root: &Path) -> io::Result<Option<String>> {
+    let text = read_text(path)?;
+    if text.is_none() && (!absent(&last_good_path(path))
+        || ["nurvoice.db", "nurvoice.db-wal", "spool", "audio"].iter().any(|name| !absent(&root.join(name))))
+    {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "configuration missing"));
+    }
+    Ok(text)
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         nurvoice_base::paths::config_file()
@@ -487,13 +522,17 @@ impl Config {
         Self::read(&Self::path())
     }
 
-    /// The file at `path`, read strictly; a missing file is the defaults.
-    pub fn read(path: &std::path::Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(s) => Self::parse(&s).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    /// The file at `path`, read strictly against the active archive.
+    pub fn read(path: &Path) -> Result<Self> {
+        match startup_text(path, &nurvoice_base::paths::data_root()).with_context(|| format!("read {}", path.display()))? {
+            Some(s) => Self::parse(&s).map_err(|e| anyhow::anyhow!("{}: {e}", path.display())),
+            None => Ok(Self::default()),
         }
+    }
+
+    /// The serializer deliberately omits UI markers and retired settings.
+    pub fn same_service_settings(&self, other: &Self) -> bool {
+        self == other || matches!((toml::to_string(self), toml::to_string(other)), (Ok(a), Ok(b)) if a == b)
     }
 
     /// `text` as a config: every key must be known, every value of its type,
