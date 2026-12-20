@@ -120,10 +120,47 @@ Push notices and background uploads go through [NurVoice Connect](#self-hosting)
 
 Everything the phone talks to can run on your own machines. Both parts are optional.
 
-- **Headless server** (`nurvoice-server`): the PC's transcription service for a machine without a desktop, such as a home server or a container. Roles: *worker* transcribes, *router* is one address for all clients and hands each job to whichever node is free, *cache* keeps sync data until every device has it. Docker and systemd files: [deploy/server](deploy/server). An archive that a newer build migrated is refused by an older build from this version on; rolling back to an older build: [deploy/review/README.md](deploy/review/README.md#rolling-back-to-an-older-build).
+- **Headless server** (`nurvoice-server`): the PC's transcription service for a machine without a desktop, such as a home server or a container. Roles: *worker* transcribes, *router* is one address for all clients and hands each job to whichever node is free, *cache* keeps sync data until every device has it. Docker and systemd files: [deploy/server](deploy/server). The releases carry a lean `.deb` (router and cache, x86-64 and arm64) and the container images (`docker load < FILE`). An archive that a newer build migrated is refused by an older build from this version on; rolling back to an older build: [deploy/review/README.md](deploy/review/README.md#rolling-back-to-an-older-build).
 - **NurVoice Connect** (`nurvoice-connect`): push wake-ups without content, an iroh relay, and an encrypted mailbox so the phone can upload in the background. It has no accounts and cannot read what it stores. Docker files and a VPS setup: [deploy/connect](deploy/connect).
 
 What each of them can see: [docs/security.md](docs/security.md). NurVoice is under the AGPL: whoever offers a modified NurVoice to others over a network must offer them its source.
+
+### A gateway on a Raspberry Pi
+
+A small always-on machine that hands jobs to your PC, so phones and scripts have one address. It needs a 64-bit system; the server package needs a `systemd` and a glibc of Debian 12 (Raspberry Pi OS bookworm) or newer, or Ubuntu 22.04 or newer. The commands `join` and `pair --client` come with the release that follows 0.1.1.
+
+1. **64-bit?** `uname -m` prints `aarch64` and `dpkg --print-architecture` prints `arm64`. A 32-bit system (`armhf`) is not supported.
+2. **Download** `nurvoice-server_*_arm64.deb`, `nurvoice-cli_*_arm64.deb`, `SHA256SUMS` and `SHA256SUMS.minisig` from the [releases page](https://github.com/NurRobin/NurVoice/releases) into one folder (x86-64 machines: the `amd64` files).
+3. **Check them** (see "Check a download" below):
+   ```sh
+   minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j
+   sha256sum -c --ignore-missing SHA256SUMS
+   ```
+4. **Install both packages in one command:** `sudo apt install ./nurvoice-server_*_arm64.deb ./nurvoice-cli_*_arm64.deb`. `nurvoice-cli` is `nurvoicectl`. On a computer that has the desktop package of this release (`0.2.0-1` or newer) install only `nurvoice-server`, it accepts the desktop package instead of `nurvoice-cli`; later server updates do not touch the desktop package. An older desktop package (0.1.1, or the 0.2.0 without the `-1`) has to be upgraded first, otherwise apt offers to remove it.
+5. **Configure.** The package makes `/etc/nurvoice-server` readable for the service only (group `nurvoice-config`); a file put there with `install -m640` is right:
+   ```sh
+   sudo install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
+   sudo editor /etc/nurvoice-server/server.toml    # public_urls: the address of this machine
+   sudo nurvoice-server --config /etc/nurvoice-server/server.toml --check
+   ```
+   The example is a router with the Unix socket `/run/nurvoice-server/server.sock` switched on and no PC named in it. The service runs as a throwaway user; the socket directory is closed to everyone else, so the command line needs `sudo`.
+6. **Start:** `sudo systemctl enable --now nurvoice-server`, then `curl http://127.0.0.1:7472/health`. An upgrade of the package restarts a running service by itself.
+7. **On the PC** (with the node API on): `nurvoicectl pair gateway foreign` prints a pairing code (and a QR code) that works once.
+8. **On the gateway:** `sudo nurvoicectl join -` and paste the code (finish with Ctrl-D); `sudo nurvoicectl join` without an argument asks for it hidden. The PC is remembered in the server's data directory, no entry in `server.toml`. For a phone or a script on your network: `sudo nurvoicectl pair phone --client`.
+9. **Try it:** `sudo nurvoicectl transcribe message.m4a` on the gateway sends the file through the router to the PC and prints the text.
+
+The same lean server is the container image `nurvoice-server-lean_*_arm64.tar.gz` (`_amd64` on x86-64). It needs its own start, not `docker-compose.yml` (that builds the full image from source):
+
+```sh
+docker load < nurvoice-server-lean_*_arm64.tar.gz
+docker run --rm --entrypoint cat nurvoice-server:lean /etc/nurvoice-server/server.lean.example.toml >server.toml
+editor server.toml                                    # public_urls: the address of this machine
+sudo chown 10001:10001 server.toml && sudo chmod 600 server.toml    # the container's user reads it
+docker compose -f deploy/server/docker-compose.lean.yml up -d       # from a clone of the repository, or copy that file
+docker compose -f deploy/server/docker-compose.lean.yml exec server nurvoicectl join -   # then the PC's code, as in step 8
+```
+
+[docker-compose.lean.yml](deploy/server/docker-compose.lean.yml) runs `nurvoice-server:lean` read-only, without capabilities, with the lean example and a private tmpfs for the socket of `nurvoicectl` (`/run/nurvoice-server`, closed to everyone but the container's user). The same as a single command: `docker run -d --name nurvoice-server --read-only --cap-drop ALL --tmpfs /run/nurvoice-server:uid=10001,gid=10001,mode=0700 -v nurvoice-server-data:/var/lib/nurvoice-server -v "$PWD/server.toml:/etc/nurvoice-server/server.toml:ro" -p 7473:7473 nurvoice-server:lean`. Everything in step 7 and 8 is `docker exec -it nurvoice-server nurvoicectl ...` then. The images with a speech worker are `nurvoice-server-full_*_amd64.tar.gz` (and `-full-compat` for processors with AVX and F16C but without AVX2, FMA or BMI2, such as Ivy Bridge; slower).
 
 ## Install
 

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+# /etc/nurvoice-server (the configuration) and /var/lib/nurvoice-server (keys,
+# pairings, cache) belong to the operator: not removed, not even on purge
+exit 0

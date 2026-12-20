@@ -1,0 +1,2 @@
+# the group that may read /etc/nurvoice-server (the service runs as a DynamicUser with it)
+g nurvoice-config -

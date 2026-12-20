@@ -8,6 +8,8 @@ dist
 spikes
 docs
 packaging
+# the check that a build for older CPUs has no AVX2 (CPU_BASELINE=ivybridge)
+!packaging/server/check-baseline.sh
 tests
 assets/*
 !assets/sounds

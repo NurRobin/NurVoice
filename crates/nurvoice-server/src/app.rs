@@ -288,7 +288,7 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let tokens = Arc::new(tokens_from(cfg)?);
 
     let mut nc = NodeConfig::new(device, name.clone(), roles);
-    nc.version = env!("CARGO_PKG_VERSION").into();
+    nc.version = nurvoice_base::VERSION.into();
     nc.local_without_token = cfg.local_without_token;
     nc.concurrency = 1;
     if let Some(w) = &cfg.worker {

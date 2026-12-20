@@ -3,7 +3,9 @@ name: release
 # A tag v0.2.0-rc1 (or v0.2.0) builds every package and puts them on a
 # release DRAFT: .deb, AppImage, the source archive with its PKGBUILD, the
 # Arch package built from that PKGBUILD, the Windows setup and zip
-# (marked experimental), SHA256SUMS and its signature. Nothing is published: a person reads the draft
+# (marked experimental), nurvoice-server (.deb for amd64 and arm64, container
+# images as docker-save tarballs; server-packages.yml), SHA256SUMS and its
+# signature. Nothing is published: a person reads the draft
 # and presses "Publish release". A release that is already published is
 # never touched again.
 # Actions are pinned to a commit, with the tag it was at in a comment: a tag
@@ -170,8 +172,20 @@ jobs:
             target/packages/*-Setup.exe
           if-no-files-found: error
 
+  server:
+    # nurvoice-server: lean .deb (amd64, arm64), lean images, full image; the
+    # same commit and, like the other jobs, no cache
+    needs: version
+    uses: ./.github/workflows/server-packages.yml
+    with:
+      ref: ${{ needs.version.outputs.commit }}
+      version: ${{ needs.version.outputs.version }}
+      cache: false
+      full-image: true
+      compat-image: true
+
   draft:
-    needs: [version, linux, arch, windows]
+    needs: [version, linux, arch, windows, server]
     runs-on: ubuntu-24.04
     # holds the secret NURVOICE_RELEASE_MINISIGN_KEY (release key, tags only)
     # and, if the key has a password, NURVOICE_RELEASE_MINISIGN_PASSWORD
@@ -250,6 +264,7 @@ jobs:
           - Arch Linux: `nurvoice-*.pkg.tar.zst`, or build `PKGBUILD` with `nurvoice.install` and the source archive next to it
           - other distributions: `NurVoice-*.AppImage`
           - Windows 10/11 (experimental): `NurVoice-*-experimental-Setup.exe` (installs for the current user, no administrator rights), or `NurVoice-*-windows-x64-experimental.zip` with `install.ps1`
+          - Server without a desktop (router, cache): `nurvoice-server_*_<amd64|arm64>.deb` together with `nurvoice-cli_*_<amd64|arm64>.deb` (install both in one command, `sudo apt install ./nurvoice-server_*.deb ./nurvoice-cli_*.deb`; a computer with the desktop package needs only the server one; Debian 12 and newer, Ubuntu 22.04 and newer, Raspberry Pi OS), or the container image `nurvoice-server-lean_*_<amd64|arm64>.tar.gz`; with the speech worker (CPU): `nurvoice-server-full_*_amd64.tar.gz` (for a processor with AVX and F16C but without AVX2, FMA or BMI2, such as Ivy Bridge: `nurvoice-server-full-compat_*_amd64.tar.gz`, slower; older ones are not supported). Load an image with `docker load < FILE`.
 
           Check the files with `sha256sum -c SHA256SUMS` and the list itself with `minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j`.
           EOF

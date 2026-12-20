@@ -120,10 +120,47 @@ Push-Meldungen und Uploads im Hintergrund laufen über [NurVoice Connect](#selbs
 
 Alles, womit das Handy spricht, kann auf deinen eigenen Maschinen laufen. Beide Teile sind optional.
 
-- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server).
+- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server). Die Releases enthalten ein schlankes `.deb` (Router und Cache, x86-64 und arm64) und die Container-Images (`docker load < DATEI`).
 - **NurVoice Connect** (`nurvoice-connect`): Weck-Pushes ohne Inhalt, ein iroh-Relay und ein verschlüsseltes Postfach, über das das Handy im Hintergrund hochladen kann. Es hat keine Konten und kann nicht lesen, was es speichert. Docker-Dateien und eine VPS-Einrichtung: [deploy/connect](deploy/connect).
 
 Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch). NurVoice steht unter der AGPL: Wer ein verändertes NurVoice anderen über ein Netzwerk anbietet, muss ihnen dessen Quelltext anbieten.
+
+### Ein Gateway auf dem Raspberry Pi
+
+Ein kleiner Rechner, der immer läuft und Aufträge an deinen PC weitergibt, damit Handys und Skripte eine Adresse haben. Er braucht ein 64-Bit-System mit `systemd` und mindestens Debian 12 (Raspberry Pi OS bookworm) oder Ubuntu 22.04. Die Befehle `join` und `pair --client` kommen mit dem Release nach 0.1.1.
+
+1. **64 Bit?** `uname -m` meldet `aarch64`, `dpkg --print-architecture` meldet `arm64`. Ein 32-Bit-System (`armhf`) wird nicht unterstützt.
+2. **Herunterladen:** `nurvoice-server_*_arm64.deb`, `nurvoice-cli_*_arm64.deb`, `SHA256SUMS` und `SHA256SUMS.minisig` von der [Releases-Seite](https://github.com/NurRobin/NurVoice/releases) in einen Ordner (auf x86-64-Rechnern die `amd64`-Dateien).
+3. **Prüfen** (siehe „Download prüfen“ unten):
+   ```sh
+   minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j
+   sha256sum -c --ignore-missing SHA256SUMS
+   ```
+4. **Beide Pakete in einem Befehl installieren:** `sudo apt install ./nurvoice-server_*_arm64.deb ./nurvoice-cli_*_arm64.deb`. `nurvoice-cli` ist `nurvoicectl`. Auf einem Rechner mit dem Desktop-Paket dieses Releases (`0.2.0-1` oder neuer) genügt `nurvoice-server`: Es nimmt das Desktop-Paket statt `nurvoice-cli`, und spätere Server-Updates lassen das Desktop-Paket in Ruhe. Ein älteres Desktop-Paket (0.1.1 oder das 0.2.0 ohne das `-1`) muss zuerst aktualisiert werden, sonst schlägt apt vor, es zu entfernen.
+5. **Einrichten.** Das Paket legt `/etc/nurvoice-server` so an, dass nur der Dienst mitlesen kann (Gruppe `nurvoice-config`); eine Datei dort mit `install -m640` ist richtig:
+   ```sh
+   sudo install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
+   sudo editor /etc/nurvoice-server/server.toml    # public_urls: die Adresse dieses Rechners
+   sudo nurvoice-server --config /etc/nurvoice-server/server.toml --check
+   ```
+   Das Beispiel ist ein Router mit eingeschaltetem Unix-Socket `/run/nurvoice-server/server.sock`, ohne einen PC darin. Der Dienst läuft als Wegwerf-Benutzer; das Socket-Verzeichnis ist für alle anderen zu, die Kommandozeile braucht also `sudo`.
+6. **Starten:** `sudo systemctl enable --now nurvoice-server`, dann `curl http://127.0.0.1:7472/health`. Ein Update des Pakets startet einen laufenden Dienst von selbst neu.
+7. **Am PC** (mit eingeschalteter Knoten-API): `nurvoicectl pair gateway foreign` gibt einen Kopplungscode aus (und einen QR-Code), der einmal gilt.
+8. **Am Gateway:** `sudo nurvoicectl join -` und den Code einfügen (mit Strg-D abschließen); `sudo nurvoicectl join` ohne Argument fragt ihn verdeckt ab. Der PC wird im Datenordner des Servers gemerkt, nichts in `server.toml`. Für ein Handy oder ein Skript im Netz: `sudo nurvoicectl pair phone --client`.
+9. **Ausprobieren:** `sudo nurvoicectl transcribe nachricht.m4a` am Gateway schickt die Datei über den Router an den PC und gibt den Text aus.
+
+Derselbe schlanke Server ist das Container-Image `nurvoice-server-lean_*_arm64.tar.gz` (`_amd64` auf x86-64). Es braucht einen eigenen Start, nicht `docker-compose.yml` (die baut das volle Image aus dem Quelltext):
+
+```sh
+docker load < nurvoice-server-lean_*_arm64.tar.gz
+docker run --rm --entrypoint cat nurvoice-server:lean /etc/nurvoice-server/server.lean.example.toml >server.toml
+editor server.toml                                    # public_urls: die Adresse dieses Rechners
+sudo chown 10001:10001 server.toml && sudo chmod 600 server.toml    # der Benutzer des Containers liest sie
+docker compose -f deploy/server/docker-compose.lean.yml up -d       # aus einem Klon des Repositorys, oder die Datei kopieren
+docker compose -f deploy/server/docker-compose.lean.yml exec server nurvoicectl join -   # dann der Code des PCs, wie in Schritt 8
+```
+
+[docker-compose.lean.yml](deploy/server/docker-compose.lean.yml) startet `nurvoice-server:lean` schreibgeschützt, ohne Capabilities, mit dem schlanken Beispiel und einem privaten tmpfs für den Socket von `nurvoicectl` (`/run/nurvoice-server`, zu für alle außer dem Benutzer des Containers). Dasselbe als ein Befehl: `docker run -d --name nurvoice-server --read-only --cap-drop ALL --tmpfs /run/nurvoice-server:uid=10001,gid=10001,mode=0700 -v nurvoice-server-data:/var/lib/nurvoice-server -v "$PWD/server.toml:/etc/nurvoice-server/server.toml:ro" -p 7473:7473 nurvoice-server:lean`. Alles aus Schritt 7 und 8 ist dann `docker exec -it nurvoice-server nurvoicectl ...`. Die Images mit Sprach-Worker sind `nurvoice-server-full_*_amd64.tar.gz` (und `-full-compat` für Prozessoren mit AVX und F16C, aber ohne AVX2, FMA oder BMI2, etwa Ivy Bridge; langsamer).
 
 ## Installieren
 

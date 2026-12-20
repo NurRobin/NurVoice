@@ -1,0 +1,203 @@
+name: server-packages
+
+# nurvoice-server as a release artifact, called by linux.yml (pull requests),
+# dev.yml (rolling release dev) and release.yml (release draft):
+#   - the lean server (cargo --no-default-features: router, cache, collection;
+#     no worker, so no recognition library, no libopus, no cmake or clang) as
+#     .deb with systemd unit and example server.toml, for amd64 and arm64,
+#     plus nurvoice-cli (nurvoicectl), which the server package needs; the
+#     desktop package provides nurvoice-cli itself
+#   - the lean container image for amd64 and arm64
+#   - the full image with the worker (CPU engine, ffmpeg) for amd64, and for
+#     releases a second one for older CPUs (no AVX2, FMA, BMI2)
+# Every build runs natively: amd64 on ubuntu-22.04, arm64 on ubuntu-22.04-arm,
+# so no cross toolchain and no emulation. 22.04 (glibc 2.35) lets the .deb
+# run on Debian 12 and Raspberry Pi OS bookworm too. Each .deb is started on
+# its own architecture and answers /health (packaging/server/smoke.sh), then
+# installed and run under the runner's own systemd, upgrade included
+# (packaging/server/test-systemd.sh); each lean image answers /health too
+# (smoke-image.sh).
+# The images are docker-save tarballs next to the release files: this
+# repository uses no container registry. `docker load < file.tar.gz`.
+# The CUDA image (several GB, over the 2 GiB a release file may have) is not
+# built here: docker build --build-arg ASR=cuda, see deploy/server/Dockerfile.
+# Actions are pinned to a commit, with the tag it was at in a comment: what
+# these jobs build is put on a release the app and the operators install from.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'commit to build (default: the commit of the calling run)'
+        type: string
+        default: ''
+      version:
+        description: 'NURVOICE_VERSION of a dev build (0.2.0-dev.5+abc1234); default: Cargo.toml'
+        type: string
+        default: ''
+      cache:
+        description: 'use the Rust build cache (not for what is signed and released)'
+        type: boolean
+        default: true
+      full-image:
+        description: 'also build the full image with the worker (large)'
+        type: boolean
+        default: false
+      compat-image:
+        description: 'and the full image for CPUs without AVX2 (needs full-image)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    # bash -eo pipefail: a failing `docker save | gzip` fails the step
+    shell: bash
+
+jobs:
+  deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: inputs.cache
+        with:
+          key: server-${{ matrix.arch }}
+      - name: Lean release build and .deb
+        env:
+          NURVOICE_VERSION: ${{ inputs.version }}
+        run: |
+          # an empty NURVOICE_VERSION would name the file nurvoice-server__amd64.deb
+          [ -n "$NURVOICE_VERSION" ] || unset NURVOICE_VERSION
+          packaging/server/build-deb.sh
+          for deb in target/packages/*.deb; do
+            dpkg-deb --info "$deb"
+            dpkg-deb --contents "$deb"
+          done
+      - name: The program starts here and answers /health
+        env:
+          EXPECT_VERSION: ${{ inputs.version }}
+        run: |
+          uname -m
+          packaging/server/smoke.sh target/packages/nurvoice-server_*.deb target/packages/nurvoice-cli_*.deb
+      - name: Installed and run by this machine's systemd, upgrade included
+        # act (scripts/ci-local.sh) runs in a container without systemd; tests/server-systemd.sh does it there
+        if: ${{ !env.ACT }}
+        run: |
+          sudo packaging/server/test-systemd.sh target/packages/nurvoice-server_*.deb target/packages/nurvoice-cli_*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-deb-${{ matrix.arch }}
+          path: target/packages/*.deb
+          if-no-files-found: error
+
+  image-lean:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Image
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version=${INPUT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+          version=${version%%+*}
+          args=()
+          [ -z "$INPUT_VERSION" ] || args+=(--build-arg "NURVOICE_VERSION=$INPUT_VERSION")
+          docker build -f deploy/server/Dockerfile --build-arg LEAN=1 --build-arg ASR=none "${args[@]}" \
+            -t nurvoice-server:lean -t "nurvoice-server:$version-lean" .
+          docker image ls nurvoice-server
+          EXPECT_VERSION=$INPUT_VERSION packaging/server/smoke-image.sh nurvoice-server:lean
+          mkdir out
+          file="out/nurvoice-server-lean_${version}_${{ matrix.arch }}.tar.gz"
+          docker save nurvoice-server:lean "nurvoice-server:$version-lean" | gzip -9 >"$file"
+          packaging/server/check-image-tar.sh "$file" nurvoice-server:lean "nurvoice-server:$version-lean"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-image-lean-${{ matrix.arch }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+          # the tarball is gzip already
+          compression-level: 0
+
+  image-full:
+    if: inputs.full-image
+    strategy:
+      fail-fast: false
+      matrix:
+        # full: whisper.cpp for AVX2/FMA/BMI2 (Haswell, 2013, and newer), the
+        # fast one; full-compat: AVX and F16C only (Ivy Bridge, 2012), slower
+        variant: ${{ fromJSON(inputs.compat-image && '["full","full-compat"]' || '["full"]') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Image with the worker (CPU engine)
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          version=${INPUT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+          version=${version%%+*}
+          baseline=haswell
+          [ "$VARIANT" != full-compat ] || baseline=ivybridge
+          args=()
+          [ -z "$INPUT_VERSION" ] || args+=(--build-arg "NURVOICE_VERSION=$INPUT_VERSION")
+          # a build for ivybridge checks its whisper.cpp libraries for AVX2, FMA and BMI2
+          # instructions before linking (Dockerfile, packaging/server/check-baseline.sh)
+          docker build -f deploy/server/Dockerfile --build-arg CPU_BASELINE=$baseline "${args[@]}" \
+            -t "nurvoice-server:$VARIANT" -t "nurvoice-server:$version-$VARIANT" .
+          docker image ls nurvoice-server
+          # not a start of the worker (it needs a model): the files are there,
+          # every library they need resolves, the examples parse
+          docker run --rm --entrypoint sh "nurvoice-server:$VARIANT" -c '
+            set -e
+            ls -l /usr/lib/nurvoice
+            test -x /usr/lib/nurvoice/nurvoice-server
+            test -x /usr/lib/nurvoice/nurvoice-asr-cpu
+            nurvoicectl --version
+            ffmpeg -version >/dev/null
+            for f in /usr/lib/nurvoice/*; do
+              if ldd "$f" | grep "not found"; then echo "missing library for $f" >&2; exit 1; fi
+            done
+            for c in server.example.toml server.lean.example.toml; do
+              /usr/lib/nurvoice/nurvoice-server --config "/etc/nurvoice-server/$c" --check
+            done'
+          mkdir out
+          file="out/nurvoice-server-${VARIANT}_${version}_amd64.tar.gz"
+          docker save "nurvoice-server:$VARIANT" "nurvoice-server:$version-$VARIANT" | gzip -6 >"$file"
+          packaging/server/check-image-tar.sh "$file" "nurvoice-server:$VARIANT" "nurvoice-server:$version-$VARIANT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-image-${{ matrix.variant }}-amd64
+          path: out/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0

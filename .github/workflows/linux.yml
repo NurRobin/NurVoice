@@ -125,3 +125,10 @@ jobs:
           name: nurvoice-linux-x86_64
           path: target/packages/*
           if-no-files-found: error
+
+  server:
+    # the lean nurvoice-server as .deb and image, built and started on an
+    # amd64 and an arm64 runner (the full image only in dev.yml and release.yml).
+    # Not on a push to main: dev.yml builds and publishes every main anyway.
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/server-packages.yml
