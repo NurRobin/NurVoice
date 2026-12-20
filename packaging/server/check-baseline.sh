@@ -22,9 +22,26 @@ for f in "$@"; do
     *) engine=named ;;
   esac
   report=$(objdump -d --no-show-raw-insn "$f" | awk -v engine="$engine" '
+    # What an Ivy Bridge processor (AVX, F16C) lacks, as objdump prints it (AT&T syntax):
+    #  - FMA (vfmadd, vfmsub, vfnmadd, vfnmsub, vfmaddsub, vfmsubadd)
+    #  - BMI1 and BMI2 (andn, bextr, blsi, blsmsk, blsr, bzhi, mulx, pdep, pext, rorx, sarx, shlx, shrx)
+    #  - AVX2 with an xmm operand too: vpsllv/vpsrlv/vpsrav, vpmaskmov, vpblendd, vpbroadcast*,
+    #    vpgather*/vgather*, and vbroadcastss/sd from a register
+    #  - AVX2 on ymm only: vperm2i128, vpermd/q/pd/ps, vinserti128, vextracti128, vbroadcasti128,
+    #    and every vp* integer instruction on ymm except vptest, vpermilps/pd and vperm2f128 (AVX)
+    #  - AVX-512 (zmm, mask registers)
+    function avx2(line) {
+      if (line ~ /[[:space:]](vfm(add|sub)|vfnm(add|sub))[0-9a-z]*[[:space:]]/) return 1
+      if (line ~ /[[:space:]](andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx)[[:space:]]/) return 1
+      if (line ~ /[[:space:]](vpsllv|vpsrlv|vpsrav|vpmaskmov|vpblendd|vpbroadcast|vpgather|vgather)[a-z0-9]*[[:space:]]/) return 1
+      if (line ~ /[[:space:]]vbroadcast(ss|sd)[[:space:]]+%xmm/) return 1
+      if (line ~ /[[:space:]](vperm2i128|vpermd|vpermq|vpermpd|vpermps|vinserti128|vextracti128|vbroadcasti128)[[:space:]]/) return 1
+      if (line ~ /[[:space:]]vp[a-z0-9]+[[:space:]].*%ymm/ && line !~ /[[:space:]](vptest|vpermilp[sd]|vperm2f128)[[:space:]]/) return 1
+      if (line ~ /%zmm|%k[0-7]/) return 1
+      return 0
+    }
     /^[0-9a-f]+ <.*>:$/ { fn = $2; counted = (engine == "all" || fn ~ /ggml|whisper/); if (counted) funcs++; next }
-    counted && /[[:space:]](vfn?m(add|sub)[0-9a-z]*|vperm(d|ps|q|2i128)|vinserti128|vextracti128|vpgather[a-z]*|vpbroadcast[a-z]|shlx|shrx|sarx|rorx|bzhi|pdep|pext|mulx)[[:space:]]/ { hits++; if (hits <= 20) print fn " " $0; next }
-    counted && /[[:space:]]vp(add|sub|mul|and|or|xor|cmp|min|max|abs|sll|srl|sra|shuf|unpck|pack|mov|blend|madd|sad|avg)[a-z0-9]*[[:space:]].*%ymm/ { hits++; if (hits <= 20) print fn " " $0 }
+    counted && avx2($0) { hits++; if (hits <= 20) print fn " " $0 }
     END { printf "functions %d\nhits %d\n", funcs, hits }')
   funcs=$(sed -n 's/^functions //p' <<<"$report")
   hits=$(sed -n 's/^hits //p' <<<"$report")

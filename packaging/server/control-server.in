@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: @ARCH@
 Maintainer: @MAINTAINER@
 Installed-Size: @SIZE@
-Depends: libc6 (>= @GLIBC@), libgcc-s1, nurvoice-cli (>= @VERSION@)
+Depends: libc6 (>= @GLIBC@), libgcc-s1, nurvoice-cli (>= 0.2.0~~) | nurvoice (>= 0.2.0-1~)
 Recommends: ca-certificates
 Section: net
 Priority: optional

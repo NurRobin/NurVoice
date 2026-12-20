@@ -9,7 +9,7 @@ shift
 [ -s "$file" ] || { echo "check-image-tar: $file is empty or missing" >&2; exit 1; }
 gzip -t "$file" || { echo "check-image-tar: $file is not a complete gzip file" >&2; exit 1; }
 tar -tzf "$file" >/dev/null || { echo "check-image-tar: $file is not a complete tar archive" >&2; exit 1; }
-tar -tzf "$file" | grep -qx manifest.json || { echo "check-image-tar: no manifest.json in $file" >&2; exit 1; }
+tar -tzf "$file" | grep -Fx manifest.json >/dev/null || { echo "check-image-tar: no manifest.json in $file" >&2; exit 1; }
 tar -xzOf "$file" manifest.json | python3 -I -c '
 import json, sys
 tags = {t for image in json.load(sys.stdin) for t in image.get("RepoTags") or []}

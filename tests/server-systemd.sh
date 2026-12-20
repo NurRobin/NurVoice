@@ -5,11 +5,14 @@
 # start a privileged container (systemd wants to manage its own cgroup); nothing
 # of the host's desktop is touched.
 #
-#   [BASE_IMAGE=ubuntu:22.04] tests/server-systemd.sh [DIR]
+#   [BASE_IMAGE=ubuntu:22.04] [MAIN_DESKTOP_DEB=nurvoice_0.2.0_amd64.deb] tests/server-systemd.sh [DIR]
 #       DIR holds nurvoice-server_*.deb and nurvoice-cli_*.deb of one version
 #       (default target/packages). BASE_IMAGE is the system to try them on
 #       (default debian:trixie-slim); the packages must fit it (a .deb built on a
-#       newer glibc than the image's does not install).
+#       newer glibc than the image's does not install). MAIN_DESKTOP_DEB is the real
+#       desktop package main built before the Debian revision (a CI artifact of linux.yml
+#       on main, 0.2.0 without -1): the check that nurvoice-cli and it do not collide.
+#       It needs glibc 2.39: debian:trixie-slim (the default) does, Ubuntu 22.04 does not.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 dir=$(readlink -f "${1:-$root/target/packages}")
@@ -39,4 +42,9 @@ docker exec "$name" mkdir /t
 for f in test-systemd.sh cli-smoke.sh make-wav.sh; do docker cp "$root/packaging/server/$f" "$name:/t/$f"; done
 docker cp "$server" "$name:/t/"
 docker cp "$cli" "$name:/t/"
-docker exec "$name" bash /t/test-systemd.sh "/t/$(basename "$server")" "/t/$(basename "$cli")"
+extra=()
+if [ -n "${MAIN_DESKTOP_DEB:-}" ]; then
+  docker cp "$MAIN_DESKTOP_DEB" "$name:/t/"
+  extra=("/t/$(basename "$MAIN_DESKTOP_DEB")")
+fi
+docker exec "$name" bash /t/test-systemd.sh "/t/$(basename "$server")" "/t/$(basename "$cli")" "${extra[@]}"

@@ -16,8 +16,12 @@
 # --no-build packages existing target/release/nurvoice-server (built with
 # --no-default-features) and nurvoicectl. NURVOICE_VERSION (0.2.0-dev.5+abc1234)
 # names a dev build: the .deb is then 0.2.0~dev.5, which sorts before 0.2.0, and
-# the +sha stays out of the file name. NURVOICE_MAINTAINER sets the Maintainer
-# field. NURVOICE_OUT_DIR is where the .deb files go (default target/packages). Uses dpkg-deb when it is there, otherwise assembles the ar archive itself.
+# the +sha stays out of the file name. Every version gets the Debian revision -1
+# (NURVOICE_DEB_REVISION), as the desktop package has it: 0.2.0-1, 0.2.0~dev.5-1.
+# The dependencies name fixed floors, not this build's version (control-server.in).
+# NURVOICE_MAINTAINER sets the Maintainer field. NURVOICE_OUT_DIR is where the .deb
+# files go (default target/packages). Uses dpkg-deb when it is there, otherwise
+# assembles the ar archive itself.
 #
 # nurvoice-server installs:
 #   /usr/lib/nurvoice/nurvoice-server        the program (the unit starts it there)
@@ -47,6 +51,10 @@ version=${NURVOICE_VERSION:-$cargo_version}
 version=${version%%+*}
 name_version=$version
 case $version in *-*) version=${version/-/\~} ;; esac
+# the Debian revision, as the desktop package has it (packaging/deb/build-deb.sh)
+revision=${NURVOICE_DEB_REVISION:-1}
+version=$version-$revision
+name_version=$name_version-$revision
 
 out=$(realpath -m "${NURVOICE_OUT_DIR:-$root/target/packages}")
 mkdir -p "$out"

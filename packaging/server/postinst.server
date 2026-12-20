@@ -33,7 +33,7 @@ if [ "$1" = configure ]; then
 NurVoice server: no configuration yet (nurvoicectl is in nurvoice-cli). Start from the example:
   sudo install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
   sudo $EDITOR /etc/nurvoice-server/server.toml     # public_urls, roles
-  nurvoice-server --config /etc/nurvoice-server/server.toml --check
+  sudo nurvoice-server --config /etc/nurvoice-server/server.toml --check
   sudo systemctl enable --now nurvoice-server
 The service reads the file as the group nurvoice-config: root:nurvoice-config and mode 0640
 (what install -m640 makes in that directory). A file only root can read does not start.

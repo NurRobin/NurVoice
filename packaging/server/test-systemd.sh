@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Installs the server packages the way the instructions say and runs them under
 # the real systemd of this machine: the DynamicUser service must read the
-# root-owned configuration (LoadCredential), the Unix socket must appear in the
-# private runtime directory, an upgrade restarts a running service, a first
+# root-owned configuration (through the group nurvoice-config), the Unix socket must
+# appear in the private runtime directory, an upgrade restarts a running service, a first
 # install starts nothing, and the packages find their way next to the desktop
 # package (an old one that does not provide nurvoice-cli, and a new one that does).
 #
@@ -11,15 +11,23 @@
 # installs and removes packages here, including a stand-in package called
 # nurvoice.
 #
-#   packaging/server/test-systemd.sh SERVER.deb CLI.deb
+#   packaging/server/test-systemd.sh SERVER.deb CLI.deb [MAIN-DESKTOP.deb]
 #
-# For the upgrade step it repacks both with a higher version (VERSION.1).
+# For the upgrade step it repacks both with a higher version (VERSION.1). The new
+# desktop stand-in takes the version of SERVER.deb, so the test follows the
+# versions of the build; the old ones are fixed regressions: 0.1.1 (the last
+# release) and 0.2.0 (what main built before the Debian revision -1 came: no
+# Provides, but nurvoicectl). The optional MAIN-DESKTOP.deb is the real desktop
+# package of that 0.2.0 (a CI artifact of main); it needs a system that installs it
+# (glibc 2.39 and its dependencies), so it is a local run: tests/server-systemd.sh.
 # shellcheck disable=SC2015  # `A && B || fail` is meant as a check
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
 [ -d /run/systemd/system ] || { echo "systemd is not this system's init" >&2; exit 2; }
 server=$(readlink -f "${1:?usage: test-systemd.sh SERVER.deb CLI.deb}")
 cli=$(readlink -f "${2:?usage: test-systemd.sh SERVER.deb CLI.deb}")
+main_desktop=
+[ -z "${3:-}" ] || main_desktop=$(readlink -f "$3")
 export DEBIAN_FRONTEND=noninteractive
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -27,7 +35,8 @@ trap 'rm -rf "$work"' EXIT
 step() { printf '\n=== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; systemctl status nurvoice-server --no-pager 2>&1 | tail -15 >&2 || true; journalctl -u nurvoice-server --no-pager -n 15 2>&1 >&2 || true; exit 1; }
 installed() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true; }
-apt_install() { apt-get install -y -qq -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold "$@"; }
+# --allow-downgrades: a dev build's 0.2.0~dev.N-1 is older than the old 0.2.0 on purpose
+apt_install() { apt-get install -y -qq --allow-downgrades -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold "$@"; }
 wait_health() {
   for _ in $(seq 1 40); do
     if curl -fsS http://127.0.0.1:7472/health >"$work/health" 2>/dev/null; then return 0; fi
@@ -70,35 +79,58 @@ clean() {
 
 clean
 
-step "an old desktop package (0.1.1, no Provides) and the server: no file collision, no half-installed state"
+# the desktop package of this build: the version of the server package, and what
+# packaging/deb/control.in declares
+new_version=$(dpkg-deb -f "$server" Version)
+fake_desktop "$new_version" "Provides: nurvoice-cli (= $new_version)"$'\nConflicts: nurvoice-cli\nReplaces: nurvoice-cli'
+new_desktop=$work/nurvoice_$new_version.deb
+echo "this build: server $new_version, desktop stand-in $new_version"
+# the old ones: the release 0.1.1, and the 0.2.0 that main built before the revision -1
 fake_desktop 0.1.1 ''
-fake_desktop 0.2.0 $'Provides: nurvoice-cli (= 0.2.0)\nConflicts: nurvoice-cli\nReplaces: nurvoice-cli'
-apt_install "$work/nurvoice_0.1.1.deb" >/dev/null
-# nurvoice-cli breaks desktop packages older than 0.2.0: with no newer one at hand
-# apt takes the old one out (it says so, and asks, unless -y); it must never leave
-# a package unpacked on a file that two packages own
-apt_install "$server" "$cli" >"$work/out" 2>&1 || true
-grep -i "removing nurvoice \|breaks\|conflict\|dpkg: error" "$work/out" | head -5 || true
-dpkg --audit >"$work/audit" 2>&1
-[ ! -s "$work/audit" ] || { cat "$work/audit"; fail "dpkg is left with half-installed packages"; }
-[ "$(installed nurvoice-server)" != unpacked ] || fail "nurvoice-server is left unpacked"
-echo "result: nurvoice $(installed nurvoice), nurvoice-cli $(installed nurvoice-cli), nurvoice-server $(installed nurvoice-server)"
-clean
+fake_desktop 0.2.0 ''
+olds=("0.1.1:$work/nurvoice_0.1.1.deb" "0.2.0 of main:$work/nurvoice_0.2.0.deb")
+[ -z "$main_desktop" ] || { apt-get update -qq >/dev/null; olds+=("the real 0.2.0 of main:$main_desktop"); }
 
-step "the way out: the new desktop package in the same command, the server needs no nurvoice-cli then"
-apt_install "$work/nurvoice_0.1.1.deb" >/dev/null
-apt_install "$work/nurvoice_0.2.0.deb" "$server" >/dev/null
-[ "$(installed nurvoice)" = installed ] && [ "$(dpkg-query -W -f='${Version}' nurvoice)" = 0.2.0 ] || fail "the desktop package was not upgraded"
-[ "$(installed nurvoice-server)" = installed ] || fail "server not installed next to the new desktop package"
-[ "$(installed nurvoice-cli)" != installed ] || fail "nurvoice-cli installed next to a desktop package that provides it"
-nurvoicectl | grep -q 'stand-in' || fail "nurvoicectl is not the desktop package's"
-clean
+for entry in "${olds[@]}"; do
+  label=${entry%%:*}
+  old=${entry#*:}
+  step "an old desktop package ($label, no Provides) and the server: no file collision, no half-installed state"
+  apt_install "$old" >/dev/null
+  # nurvoice-cli breaks desktop packages before the revision -1: with no newer one at
+  # hand apt takes the old one out (it says so, and asks, unless -y); it must never
+  # leave a package unpacked on a file that two packages own
+  apt_install "$server" "$cli" >"$work/out" 2>&1 || true
+  grep -i "removing nurvoice \|breaks\|conflict\|overwrite\|dpkg: error" "$work/out" | head -5 || true
+  dpkg --audit >"$work/audit" 2>&1
+  [ ! -s "$work/audit" ] || { cat "$work/audit"; fail "dpkg is left with half-installed packages ($label)"; }
+  grep -q "trying to overwrite" "$work/out" && { cat "$work/out"; fail "a file collision with the old desktop package ($label)"; }
+  [ "$(installed nurvoice-server)" != unpacked ] || fail "nurvoice-server is left unpacked ($label)"
+  echo "result: nurvoice $(installed nurvoice), nurvoice-cli $(installed nurvoice-cli), nurvoice-server $(installed nurvoice-server)"
+  clean
+
+  step "the way out ($label): the new desktop package in the same command, the server needs no nurvoice-cli then"
+  apt_install "$old" >/dev/null
+  apt_install "$new_desktop" "$server" >/dev/null
+  [ "$(installed nurvoice)" = installed ] && [ "$(dpkg-query -W -f='${Version}' nurvoice)" = "$new_version" ] || fail "the desktop package was not upgraded ($label)"
+  [ "$(installed nurvoice-server)" = installed ] || fail "server not installed next to the new desktop package ($label)"
+  [ "$(installed nurvoice-cli)" != installed ] || fail "nurvoice-cli installed next to a desktop package that provides it ($label)"
+  clean
+done
 
 step "the new desktop package over a server with nurvoice-cli: the desktop package replaces the cli package"
 apt_install "$server" "$cli" >/dev/null
-apt_install "$work/nurvoice_0.2.0.deb" >/dev/null
+apt_install "$new_desktop" >/dev/null
 [ "$(installed nurvoice-cli)" != installed ] || fail "nurvoice-cli stays next to the desktop package"
 [ "$(installed nurvoice-server)" = installed ] || fail "the server went with nurvoice-cli"
+nurvoicectl | grep -q 'stand-in' || fail "nurvoicectl is not the desktop package's"
+clean
+
+step "a server update next to the new desktop package keeps the desktop package"
+apt_install "$new_desktop" "$server" >/dev/null
+apt_install "$server2" >"$work/out" 2>&1 || { cat "$work/out"; fail "the server update was refused next to the desktop package"; }
+grep -i "removing nurvoice " "$work/out" && fail "the server update takes the desktop package out"
+[ "$(installed nurvoice)" = installed ] || fail "the desktop package is gone after the server update"
+[ "$(dpkg-query -W -f='${Version}' nurvoice-server)" = "$(dpkg-deb -f "$server2" Version)" ] || fail "the server was not updated"
 clean
 
 step "first install: nothing starts"

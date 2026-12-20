@@ -7,7 +7,9 @@
 #                                        act runs a job's `needs` first, so packages
 #                                        brings test along). Job server (the nurvoice-server
 #                                        .deb and lean image, server-packages.yml) runs its
-#                                        amd64 leg only: act has no arm64 runner.
+#                                        amd64 leg only (act has no arm64 runner and no
+#                                        systemd: tests/server-systemd.sh covers that); it
+#                                        runs as workflow_dispatch, since the job skips push.
 #   scripts/ci-local.sh release          release.yml dry run: version, linux, arch
 #                                        for tag $CI_TAG (default v<Cargo version>-rc1)
 #
@@ -72,7 +74,11 @@ linux)
     echo "=== linux.yml: $j"
     # -j runs this job alone; packages does not wait for test here
     extra=()
+    event=push
     if [ "$j" = server ]; then
+      # the job runs for pull_request and workflow_dispatch only: with `push` act
+      # skips it and calls that green
+      event=workflow_dispatch
       extra=(--matrix arch:amd64)
       # act copies the local clone only for a bare actions/checkout (as in the
       # release dry run below): drop its `with` in the throwaway clone
@@ -84,7 +90,17 @@ s = re.sub(r"(uses: actions/checkout@[^\n]*\n)        with:\n          ref: [^\n
 open(p, "w").write(s)
 PY
     fi
-    if (cd "$src" && act push -W .github/workflows/linux.yml -j "$j" "${common[@]}" "${extra[@]}"); then
+    if [ "$j" = server ]; then
+      # act's artifact server cannot take actions/upload-artifact v7, so the job always
+      # ends red at that step; it is green here when the steps before it all ran
+      log=$dir/server.log
+      (cd "$src" && act "$event" -W .github/workflows/linux.yml -j "$j" "${common[@]}" "${extra[@]}") 2>&1 | tee "$log" || true
+      ok=1
+      for step in "Lean release build and .deb" "The program starts here and answers /health" "Image"; do
+        grep -q "Success - Main $step" "$log" || { echo "=== server: step \"$step\" did not run or failed"; ok=0; }
+      done
+      if [ "$ok" = 1 ]; then echo "=== $j: green (up to the artifact upload)"; else echo "=== $j: RED"; red+=("$j"); fi
+    elif (cd "$src" && act "$event" -W .github/workflows/linux.yml -j "$j" "${common[@]}" "${extra[@]}"); then
       echo "=== $j: green"
     else
       echo "=== $j: RED"; red+=("$j")
