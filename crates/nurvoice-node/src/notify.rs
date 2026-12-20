@@ -235,11 +235,6 @@ impl Notifier {
         }
     }
 
-    pub(crate) fn has_destinations(&self, client: Option<&ClientInfo>) -> bool {
-        !self.cfg.webhooks.is_empty() || !self.cfg.ntfy.is_empty()
-            || client.is_some_and(|c| c.may_register_push() || !self.targets_of(c).is_empty())
-    }
-
     /// Fire and forget, from the queue. Dictations and cancelled jobs send
     /// nothing.
     pub(crate) fn job_finished(self: &Arc<Self>, job: &Job, client: Option<&ClientInfo>) {

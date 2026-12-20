@@ -538,6 +538,33 @@ async fn long_poll_waits_for_the_result() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_early_delete_is_authenticated_owner_scoped_and_expires() {
+    let fake = Arc::new(Fake::default());
+    let n = node(fake.clone());
+    let del = |id: JobId, token| {
+        call(&n, From::Net(token), Request::delete(format!("/v1/jobs/{id}"))
+            .body(Body::empty()).unwrap())
+    };
+    let post = |id: JobId, token| {
+        call(&n, From::Net(Some(token)), upload(&[("job_id", &id.to_string())], b"memo"))
+    };
+    let other = JobId::new();
+    assert_eq!(del(other, Some(FOREIGN)).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(post(other, OWN).await.status, StatusCode::OK);
+    let id = JobId::new();
+    assert_eq!(del(id, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(del(id, Some(FOREIGN)).await.status, StatusCode::NOT_FOUND);
+    let rejected = post(id, FOREIGN).await;
+    assert_eq!(rejected.status, StatusCode::CONFLICT);
+    assert_eq!(rejected.json()["error"]["code"], "cancelled");
+    assert_eq!(post(id, FOREIGN).await.status, StatusCode::CONFLICT);
+    assert_eq!(fake.started().len(), 1);
+    tokio::time::advance(Duration::from_secs(601)).await;
+    assert_eq!(post(id, FOREIGN).await.status, StatusCode::OK);
+    assert_eq!(fake.started().len(), 2);
+}
+
 #[tokio::test]
 async fn cancel_queued_and_running() {
     let (fake, _gate) = Fake::gated();

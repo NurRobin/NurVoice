@@ -94,7 +94,6 @@ struct Entry {
     cancel: CancelToken,
     preempted: bool,
     user_cancelled: bool,
-    defer_notify: bool,
     tx: watch::Sender<JobState>,
     client: Option<ClientInfo>,
     /// Ended as failed when it arrived (the client's day was used up).
@@ -114,8 +113,39 @@ const REFUSED_KEPT: usize = 4;
 /// fetched.
 const LIMITED_KEPT: usize = 16;
 
+// A DELETE can overtake the multipart upload on another connection.
+// Keep only unknown cancellations, scoped to the submitting identity.
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(600);
+const MAX_EARLY_CANCELS: usize = 1024;
+
+#[derive(Default)]
+struct EarlyCancels(VecDeque<(tokio::time::Instant, Owner, JobId)>);
+
+impl EarlyCancels {
+    fn prune(&mut self) {
+        while self.0.front().is_some_and(|(at, _, _)| at.elapsed() >= EARLY_CANCEL_TTL) {
+            self.0.pop_front();
+        }
+    }
+
+    fn remember(&mut self, owner: Owner, id: JobId) {
+        self.prune();
+        self.0.retain(|(_, who, job)| who != &owner || *job != id);
+        if self.0.len() == MAX_EARLY_CANCELS {
+            self.0.pop_front();
+        }
+        self.0.push_back((tokio::time::Instant::now(), owner, id));
+    }
+
+    fn contains(&mut self, owner: &Owner, id: JobId) -> bool {
+        self.prune();
+        self.0.iter().any(|(_, who, job)| who == owner && *job == id)
+    }
+}
+
 #[derive(Default)]
 struct State {
+    early_cancels: EarlyCancels,
     jobs: HashMap<JobId, Entry>,
     pending: BTreeSet<(JobClass, u64, JobId)>,
     /// Running jobs other than dictations.
@@ -248,11 +278,7 @@ impl Queue {
     /// another client is a conflict. A job that failed or was cancelled
     /// does not answer a repeated submit: that is a retry, and the job
     /// runs again under its id.
-    pub(crate) fn submit(
-        self: &Arc<Self>,
-        mut sub: Submission,
-        defer_notify: bool,
-    ) -> Result<(Job, bool), ApiError> {
+    pub(crate) fn submit(self: &Arc<Self>, mut sub: Submission) -> Result<(Job, bool), ApiError> {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
         let own = sub.client.as_ref().is_none_or(|c| c.own);
@@ -282,6 +308,9 @@ impl Queue {
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);
+            if st.early_cancels.contains(&sub.owner, id) {
+                return Err(cancelled_error());
+            }
             let progress = Progress::for_job(id);
             if let Some(e) = st.jobs.get(&id) {
                 if e.owner != sub.owner
@@ -402,7 +431,6 @@ impl Queue {
                 cancel: CancelToken::new(),
                 preempted: false,
                 user_cancelled: false,
-                defer_notify,
                 tx,
                 client: sub.client,
                 refused: used_up.is_some(),
@@ -530,6 +558,7 @@ impl Queue {
     /// under the name next finds nothing of its predecessor.
     pub(crate) fn forget_owner(&self, client: &str) {
         let owner = Owner::Client(client.to_string());
+        self.lock().early_cancels.0.retain(|(_, who, _)| who != &owner);
         self.forget(|e| e.owner == owner);
     }
 
@@ -717,26 +746,11 @@ impl Queue {
         Ok(self.view(&st, &st.jobs[id], caller.own()))
     }
 
-    /// Only the router that submitted the winning job releases its event.
-    /// Taking the flag under the queue lock makes repeated confirms harmless.
-    pub(crate) fn confirm_result(&self, id: &JobId, caller: &Caller) -> Result<(), ApiError> {
-        let mut st = self.lock();
-        let e = st.jobs.get_mut(id).filter(|e| caller.may_access(&e.owner)).ok_or_else(job_not_found)?;
-        if matches!(e.job.state, JobState::Done | JobState::Failed)
-            && std::mem::take(&mut e.defer_notify)
-            && let Some(n) = &self.notifier
-        {
-            let (job, client) = (e.job.clone(), e.client.clone());
-            drop(st);
-            n.job_finished(&job, client.as_ref());
-        }
-        Ok(())
-    }
-
     /// Cancels a queued or running job; a final job is returned unchanged.
     pub(crate) fn cancel(self: &Arc<Self>, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
         let mut st = self.lock();
         let Some(e) = st.jobs.get_mut(id) else {
+            st.early_cancels.remember(caller.owner(), *id);
             return Err(job_not_found());
         };
         if !caller.may_access(&e.owner) {
@@ -1141,8 +1155,8 @@ impl Queue {
             });
             e.work = None;
             e.tx.send_replace(e.job.state);
-            let ended = (!e.defer_notify && e.job.class != JobClass::Dictation)
-                .then(|| (e.job.clone(), e.client.clone()));
+            let ended =
+                (e.job.class != JobClass::Dictation).then(|| (e.job.clone(), e.client.clone()));
             self.keep_final(&mut st, id);
             ended
         };
@@ -1171,4 +1185,25 @@ pub(crate) fn too_large(client_limit: Option<usize>) -> ApiError {
         None => "upload too large".into(),
     };
     ApiError::new(ErrorCode::PayloadTooLarge, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_cancellations_are_bounded_and_repeated_ids_use_one_slot() {
+        let mut cancels = EarlyCancels::default();
+        let first = JobId::new();
+        cancels.remember(Owner::Local, first);
+        for _ in 1..MAX_EARLY_CANCELS {
+            cancels.remember(Owner::Local, JobId::new());
+        }
+        let last = JobId::new();
+        cancels.remember(Owner::Local, last);
+        cancels.remember(Owner::Local, last);
+        assert_eq!(cancels.0.len(), MAX_EARLY_CANCELS);
+        assert!(!cancels.contains(&Owner::Local, first));
+        assert!(cancels.contains(&Owner::Local, last));
+    }
 }

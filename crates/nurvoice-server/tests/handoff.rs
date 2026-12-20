@@ -23,6 +23,9 @@ use tokio::sync::{Notify, Semaphore, mpsc};
 enum Stop {
     Probe,
     Accepted,
+    BeforeSubmit,
+    Body,
+    BadGateway,
     Refuse,
     Delete,
     Record,
@@ -32,6 +35,8 @@ struct Front {
     stop: Stop,
     probes: AtomicUsize,
     posts: AtomicUsize,
+    deletes: AtomicUsize,
+    late_status: AtomicUsize,
     polls: std::sync::Mutex<Vec<String>>,
     entered: Notify,
     release: Notify,
@@ -62,8 +67,27 @@ async fn intercept(State(f): State<Arc<Front>>, req: Request, next: Next) -> Res
     {
         f.pause().await;
     }
+    if req.method() == Method::DELETE {
+        f.deletes.fetch_add(1, SeqCst);
+    }
     if upload {
         f.posts.fetch_add(1, SeqCst);
+        if f.stop == Stop::BeforeSubmit {
+            // Preserve a fully received request even if the router drops
+            // the connection before the worker gets around to submitting it.
+            let (parts, body) = req.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let request = Request::from_parts(parts, axum::body::Body::from(body));
+            return tokio::spawn(async move {
+                f.pause().await;
+                let response = next.run(request).await;
+                f.late_status
+                    .store(response.status().as_u16().into(), SeqCst);
+                response
+            })
+            .await
+            .unwrap();
+        }
         if f.stop == Stop::Refuse {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
@@ -80,6 +104,16 @@ async fn intercept(State(f): State<Arc<Front>>, req: Request, next: Next) -> Res
     if upload && f.stop == Stop::Accepted {
         f.pause().await;
     }
+    if upload && f.stop == Stop::BadGateway {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    if upload && f.stop == Stop::Body {
+        use futures_util::{StreamExt, stream};
+        let prefix =
+            stream::once(async { Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{")) });
+        let body = axum::body::Body::from_stream(prefix.chain(stream::pending()));
+        return (StatusCode::ACCEPTED, body).into_response();
+    }
     response
 }
 
@@ -88,6 +122,8 @@ async fn front(node: &FakeNode, stop: Stop) -> (NodeEntry, Arc<Front>) {
         stop,
         probes: 0.into(),
         posts: 0.into(),
+        deletes: 0.into(),
+        late_status: 0.into(),
         polls: Default::default(),
         entered: Notify::new(),
         release: Notify::new(),
@@ -150,6 +186,144 @@ async fn cancel(rs: &RouterServer, id: JobId) {
     )
     .await;
     assert_eq!(r.json()["state"], "cancelled");
+}
+
+async fn short_answer(entries: Vec<NodeEntry>) -> (RouterServer, JobId) {
+    let cfg = RouterConfig {
+        gpu_wait_max: Duration::ZERO,
+        answer_timeout: Duration::from_millis(300),
+        ..quick()
+    };
+    let rs = router_server(entries, cfg).await;
+    let r = upload(&rs.route, Some(PHONE), &[("async", "true")], b"memo").await;
+    (rs, serde_json::from_slice::<Job>(&r.body).unwrap().id)
+}
+
+#[tokio::test]
+async fn an_uncertain_post_cancels_the_replacement_before_or_after_registration() {
+    for stop in [
+        Stop::BeforeSubmit,
+        Stop::Accepted,
+        Stop::Body,
+        Stop::BadGateway,
+    ] {
+        let (a, _gate) = waiting(None).await;
+        let (engine, _blocked) = Fake::gated("B");
+        let b = FakeNode::start(engine, 11).await;
+        let (entry, f) = front(&b, stop).await;
+        let c = FakeNode::start(Fake::new("C"), 12).await;
+        let (rs, id) = short_answer(vec![a.entry(), entry, c.entry()]).await;
+        let done = result(&rs, id).await;
+        assert_eq!(done.node, Some(c.device));
+        assert_eq!(done.result.unwrap().job_id, Some(id));
+        assert_eq!(f.deletes.load(SeqCst), 1);
+        f.release.notify_one();
+        if stop == Stop::BeforeSubmit {
+            until("late POST answered", || f.late_status.load(SeqCst) != 0).await;
+            assert_eq!(f.late_status.load(SeqCst), 409);
+            assert!(b.engine.started().is_empty());
+        } else {
+            until("accepted copy cancelled", || {
+                b.node.job(&id).unwrap().state == JobState::Cancelled
+            })
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_response_body_also_times_out_on_the_first_post() {
+    let (engine, _blocked) = Fake::gated("A");
+    let a = FakeNode::start(engine, 10).await;
+    let (entry, f) = front(&a, Stop::Body).await;
+    let b = FakeNode::start(Fake::new("B"), 11).await;
+    let (rs, id) = short_answer(vec![entry, b.entry()]).await;
+    let done = result(&rs, id).await;
+    assert_eq!(done.result.unwrap().text, "B: memo");
+    assert_eq!(f.deletes.load(SeqCst), 1);
+    assert_eq!(a.node.wait(&id).await.unwrap().state, JobState::Cancelled);
+}
+
+#[tokio::test]
+async fn a_recovered_worker_can_return_once_after_hard_failure_without_ping_pong() {
+    let (a, gate) = waiting(None).await;
+    let (engine, _blocked) = Fake::gated("B");
+    let b = FakeNode::start(engine, 11).await;
+    let c = FakeNode::start(Fake::new("C"), 12).await;
+    let (rs, id) = start(vec![a.entry(), b.entry(), c.entry()]).await;
+    until("handoff to B", || {
+        a.node
+            .job(&id)
+            .is_ok_and(|j| j.state == JobState::Cancelled)
+    })
+    .await;
+    assert!(!a.node.health().waiting_for_gpu());
+    b.kill();
+    until("A gets the same job back", || a.engine.started().len() == 2).await;
+    // The second admission can block again. This must not cause another
+    // voluntary move, even though C is available and the deadline is zero.
+    let snapshot = get(&rs.route, &job_result_path(&id, 1), Some(PHONE)).await;
+    let snapshot: Job = serde_json::from_slice(&snapshot.body).unwrap();
+    assert!(snapshot.gpu_wait_ms.is_some());
+    gate.add_permits(1);
+    let done = result(&rs, id).await;
+    assert_eq!(done.result.unwrap().text, "A: memo");
+    assert_eq!(a.engine.started().len(), 2);
+    assert_eq!(b.engine.started().len(), 1);
+    assert!(c.engine.started().is_empty());
+}
+
+#[tokio::test]
+async fn a_client_fallback_must_be_available_and_worth_the_move() {
+    use nurvoice_server::router::{FALLBACK_HEADER, FALLBACK_TOKEN_HEADER};
+    for (busy, rate) in [(true, None), (false, Some(2.0)), (false, None)] {
+        let (a, gate) = waiting(None).await;
+        let (engine, release_b) = Fake::gated("fallback");
+        engine.gpu_wait.store(busy, SeqCst);
+        let b = FakeNode::start_measured(engine, 11, rate).await;
+        if busy {
+            let route =
+                nurvoice_net::client::TcpRoute::parse(&format!("http://{}", b.addr), None).unwrap();
+            upload(&route, Some(ROUTER_TOKEN), &[("async", "true")], b"other").await;
+            until("fallback is waiting", || b.node.health().waiting_for_gpu()).await;
+        }
+        let (entry, f) = front(&b, Stop::Record).await;
+        let Link::Remote { target, .. } = entry.link else {
+            unreachable!()
+        };
+        let cfg = RouterConfig {
+            allow_fallback: true,
+            fallback_loopback: true,
+            gpu_wait_max: Duration::ZERO,
+            ..quick()
+        };
+        let rs = router_server(vec![a.entry()], cfg).await;
+        let r = upload_with(
+            &rs.route,
+            Some(PHONE),
+            &[("async", "true")],
+            &vec![b'a'; 320_000],
+            &[
+                (FALLBACK_HEADER, target.urls[0].clone()),
+                (FALLBACK_TOKEN_HEADER, ROUTER_TOKEN.into()),
+            ],
+        )
+        .await;
+        let id = serde_json::from_slice::<Job>(&r.body).unwrap().id;
+        if !busy && rate.is_none() {
+            release_b.add_permits(1);
+            let done = result(&rs, id).await;
+            assert_eq!(done.node, Some(b.device));
+            assert_eq!(done.state, JobState::Done);
+            assert_eq!(f.posts.load(SeqCst), 1);
+            continue;
+        }
+        until("fallback checked twice", || f.probes.load(SeqCst) >= 2).await;
+        assert_eq!(f.posts.load(SeqCst), 0);
+        gate.add_permits(1);
+        assert_eq!(result(&rs, id).await.node, Some(a.device));
+        release_b.add_permits(1);
+    }
 }
 
 #[tokio::test]
@@ -270,9 +444,8 @@ async fn a_finished_delete_reply_wins_even_when_the_replacement_fails() {
     assert_eq!(done.result.unwrap().text, "A: memo");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_workers_finish_but_only_the_winners_notifier_fires() {
-    let (tx, mut rx) = mpsc::unbounded_channel();
+async fn webhooks() -> (impl Fn(u8) -> Notifier, mpsc::UnboundedReceiver<JobEvent>) {
+    let (tx, rx) = mpsc::unbounded_channel();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/hook", l.local_addr().unwrap());
     let app = axum::Router::new().route(
@@ -286,7 +459,7 @@ async fn two_workers_finish_but_only_the_winners_notifier_fires() {
         l,
         NetHandler::for_router(app),
     ));
-    let notifier = |id| {
+    let notifier = move |id| {
         Notifier::new(
             NotifyConfig {
                 webhooks: vec![Webhook {
@@ -299,6 +472,31 @@ async fn two_workers_finish_but_only_the_winners_notifier_fires() {
         )
         .unwrap()
     };
+    (notifier, rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_worker_notifies_even_if_the_router_runs_out_of_targets() {
+    let (notifier, mut rx) = webhooks().await;
+    let engine = Fake::new("A");
+    engine.fail.store(true, SeqCst);
+    let a = FakeNode::with_notifier(engine, 10, None, Some(notifier(10))).await;
+    let (rs, id) = start(vec![a.entry()]).await;
+    let done = result(&rs, id).await;
+    assert_eq!(
+        done.error.unwrap().code,
+        nurvoice_proto::api::ErrorCode::NoNode
+    );
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((event.job, event.state), (id, JobState::Failed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_finished_workers_notify_independently_with_the_same_job_id() {
+    let (notifier, mut rx) = webhooks().await;
     let (a, gate) = waiting(Some(notifier(10))).await;
     let (entry, f) = front(&a, Stop::Delete).await;
     let b = FakeNode::with_notifier(Fake::new("B"), 11, None, Some(notifier(11))).await;
@@ -308,15 +506,18 @@ async fn two_workers_finish_but_only_the_winners_notifier_fires() {
     gate.add_permits(1);
     assert_eq!(a.node.wait(&id).await.unwrap().state, JobState::Done);
     f.release.notify_one();
-    assert_eq!(result(&rs, id).await.node, Some(a.device));
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((event.job, event.node), (id, a.device));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+    let done = result(&rs, id).await;
+    assert_eq!(done.node, Some(a.device));
+    assert_eq!(done.id, id);
+    assert_eq!(done.result.unwrap().job_id, Some(id));
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
-            .is_err()
-    );
+            .unwrap()
+            .unwrap();
+        assert_eq!((event.job, event.state), (id, JobState::Done));
+        nodes.push(event.node);
+    }
+    assert!(nodes.contains(&a.device) && nodes.contains(&b.device));
 }

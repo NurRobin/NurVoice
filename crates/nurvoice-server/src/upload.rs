@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame;
+use nurvoice_proto::api::JobId;
 use tokio::sync::Notify;
 
 /// A request body the router sends to a node. Its error is a concrete
@@ -39,6 +40,7 @@ pub fn empty_body() -> ReqBody {
 #[derive(Default)]
 struct State {
     chunks: Vec<Bytes>,
+    job_id: Option<JobId>,
     bytes: usize,
     /// `Some(Ok)`: complete; `Some(Err)`: abandoned, readers fail.
     end: Option<Result<(), String>>,
@@ -123,6 +125,17 @@ impl Upload {
 
     pub fn end_file(&self) {
         self.push(&b"\r\n"[..]);
+    }
+
+    /// The ID can arrive after the file. Publish it before any reader
+    /// can take the closing boundary, so even the first POST can be revoked.
+    pub(crate) fn finish_job(&self, id: JobId) {
+        self.lock().job_id = Some(id);
+        self.finish();
+    }
+
+    pub(crate) fn job_id(&self) -> Option<JobId> {
+        self.lock().job_id
     }
 
     /// Writes the closing boundary; readers reach the end.

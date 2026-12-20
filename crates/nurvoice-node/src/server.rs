@@ -27,7 +27,7 @@ use nurvoice_proto::api::{
 };
 use nurvoice_proto::endpoints::{
     BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
-    DEFER_NOTIFY, TRANSCRIPTIONS, PUSH, job_path,
+    TRANSCRIPTIONS, PUSH, job_path,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -460,7 +460,7 @@ impl Node {
     /// Queues a job from inside the process (e.g. a dictation with
     /// [`Submission::dictation`]). Returns the job and whether it is new.
     pub fn submit(&self, sub: Submission) -> Result<(Job, bool), ApiError> {
-        self.shared.queue.submit(sub, false)
+        self.shared.queue.submit(sub)
     }
 
     /// Waits until the job is final (as the local user).
@@ -720,7 +720,6 @@ fn router(shared: Arc<Shared>) -> Router {
             get(get_job).delete(cancel_job),
         )
         .route(&format!("{JOBS_PREFIX}{{id}}/result"), get(get_job))
-        .route(&format!("{JOBS_PREFIX}{{id}}/notify"), post(confirm_result))
         .route(SYNC, post(replica::post_sync).layer(sync_limit))
         .route(
             &format!("{BLOBS_PREFIX}{{hash}}"),
@@ -778,16 +777,10 @@ fn multipart_error(e: axum::extract::multipart::MultipartError) -> Failure {
     }
 }
 
-/// Trusted only inside this process. A network client cannot create an
-/// HTTP extension, and the original token still controls job permissions.
-#[derive(Clone, Copy)]
-pub struct LocalRouter;
-
 async fn transcriptions(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
     headers: HeaderMap,
-    local_router: Option<axum::Extension<LocalRouter>>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, Failure> {
     // everything that can turn the upload down without its body comes
@@ -863,19 +856,7 @@ async fn transcriptions(
     }
     caller.restrict(&mut req)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
-    let deferred = headers.get(DEFER_NOTIFY);
-    let trusted = caller.own() || local_router.is_some();
-    let defer = req.r#async && trusted && s.queue.notifier().is_some()
-        && deferred.is_some_and(|v| v == "1" || v == "required");
-    // Do not accept a speculative second copy if it could publish an
-    // event without the router's approval. Never let a shared token
-    // suppress operator notifications by sending a header of its own.
-    if !trusted && deferred.is_some_and(|v| v == "required")
-        && s.queue.notifier().is_some_and(|n| n.has_destinations(caller.client()))
-    {
-        return Err(Failure::new(ErrorCode::Conflict, "cannot defer worker notifications"));
-    }
-    let (job, new) = s.queue.submit(sub, defer)?;
+    let (job, new) = s.queue.submit(sub)?;
     // The upload took its time; the pairing may have been removed since
     // the token was looked at. Looked up once more with the job in the
     // queue: a removal before this moment is found here, one after it
@@ -889,9 +870,6 @@ async fn transcriptions(
     if req.r#async {
         let mut resp = (StatusCode::ACCEPTED, Json(&job)).into_response();
         let h = resp.headers_mut();
-        if defer {
-            h.insert(DEFER_NOTIFY, HeaderValue::from_static("1"));
-        }
         h.insert(
             LOCATION,
             HeaderValue::from_str(&job_path(&job.id)).expect("ascii"),
@@ -964,20 +942,14 @@ async fn get_job(
     Ok(resp)
 }
 
-async fn confirm_result(
-    State(s): State<Arc<Shared>>,
-    Auth(caller): Auth,
-    Path(id): Path<String>,
-) -> Result<StatusCode, Failure> {
-    s.queue.confirm_result(&parse_job_id(&id)?, &caller)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn cancel_job(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
     Path(id): Path<String>,
 ) -> Result<Json<Job>, Failure> {
     let id = parse_job_id(&id)?;
+    if !s.has_engine {
+        return Err(crate::error::not_found("job"));
+    }
     Ok(Json(s.queue.cancel(&id, &caller)?))
 }

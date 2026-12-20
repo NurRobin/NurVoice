@@ -48,7 +48,7 @@ use nurvoice_proto::api::{
     Roles, TranscriptionRequest, TranscriptionVerbose, form,
 };
 use nurvoice_proto::endpoints::{
-    DEFER_NOTIFY, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
+    HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
     WANTS_SPEAKERS, job_path, job_result_path,
 };
 use nurvoice_proto::pairing::parse_hex32;
@@ -231,7 +231,7 @@ impl Sender {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pick {
     Slot(usize),
     Fallback,
@@ -243,14 +243,24 @@ struct Placement {
     route: Option<Route>,
     node: Option<DeviceId>,
     speakers: bool,
-    defer_notify: bool,
 }
 
 #[derive(Default)]
 struct Attempts {
-    excluded: HashSet<usize>,
-    tried_fallback: bool,
+    failed: HashSet<Pick>,
+    /// A voluntary departure is not a failure. Only hard failover can
+    /// return here; the recovered worker cannot initiate a second move.
+    left: HashSet<Pick>,
 }
+
+impl Attempts {
+    fn allows(&self, pick: Pick, replacing: Option<(&Placement, Duration)>) -> bool {
+        !self.failed.contains(&pick)
+            && replacing.is_none_or(|(old, _)| old.pick != pick && !self.left.contains(&pick))
+    }
+}
+
+type Rank = (bool, bool, bool);
 
 enum Fail {
     NoNode,
@@ -323,11 +333,11 @@ impl RJob {
         state: JobState,
         result: Option<TranscriptionVerbose>,
         error: Option<ApiError>,
-    ) -> bool {
+    ) {
         let id = {
             let mut j = self.job.lock().unwrap_or_else(|p| p.into_inner());
             if j.state.is_final() {
-                return false;
+                return;
             }
             j.state = state;
             j.finished_ms = Some(nurvoice_sync::now_ms());
@@ -369,7 +379,6 @@ impl RJob {
         }
         log::info!("job {id}: {state:?}");
         self.version.send_modify(|v| *v += 1);
-        true
     }
 }
 
@@ -709,7 +718,7 @@ impl Router {
         h: &Health,
         speakers: bool,
         replacing: Option<&Placement>,
-    ) -> Option<(bool, bool, bool)> {
+    ) -> Option<Rank> {
         if !h.roles.contains(Roles::COMPUTE) {
             return None;
         }
@@ -727,8 +736,7 @@ impl Router {
     /// How the node looks to [`placement::choose`]: what it measured, or a
     /// slow guess for a model it has not measured yet or a node that
     /// reports nothing. Jobs placed since its `/health` count as waiting.
-    fn candidate(&self, i: usize, h: &Health, audio_s: f64) -> Candidate {
-        let sent = f64::from(self.seen(i).sent);
+    fn candidate(pick: Pick, h: &Health, sent: u32, audio_s: f64) -> Candidate {
         let mut speeds: Vec<NodeSpeed> = h
             .speeds
             .iter()
@@ -743,10 +751,10 @@ impl Router {
             });
         }
         for s in &mut speeds {
-            s.queued_audio_s += sent * audio_s;
+            s.queued_audio_s += f64::from(sent) * audio_s;
         }
         Candidate {
-            id: i.to_string(),
+            id: format!("{pick:?}"),
             kind: CandidateKind::Own,
             reachable: true,
             path_s: 0.0,
@@ -763,50 +771,72 @@ impl Router {
             .is_none_or(|seconds| seconds < elapsed.as_secs_f64())
     }
 
+    fn assess(
+        &self,
+        pick: Pick,
+        h: &Health,
+        sender: &Sender,
+        attempts: &Attempts,
+        replacing: Option<(&Placement, Duration)>,
+    ) -> Option<(Rank, Candidate)> {
+        let sent = match pick {
+            Pick::Slot(i) => self.seen(i).sent,
+            Pick::Fallback => 0,
+        };
+        let rank = Self::rank(h, sender.speakers, replacing.map(|r| r.0))?;
+        let queue = h.queue_len.saturating_add(sent);
+        if queue >= self.inner.cfg.max_queue || (attempts.left.contains(&pick)
+            && (h.waiting_for_gpu() || h.dictation_active || h.running.is_some() || queue != 0))
+        {
+            return None;
+        }
+        let candidate = Self::candidate(pick, h, sent, sender.audio_s);
+        if let Some((_, elapsed)) = replacing
+            && !Self::worth_moving(&candidate, sender.audio_s, elapsed)
+        {
+            log::info!("GPU wait {elapsed:?}: {} would take longer", self.name(pick));
+            return None;
+        }
+        Some((rank, candidate))
+    }
+
     /// Speaker separation first for meetings, then admission and dictation.
     /// Within the best rank, prefer model class and then earliest finish.
     async fn choose(
         &self,
-        exclude: &HashSet<usize>,
-        speakers: bool,
-        audio_s: f64,
+        attempts: &Attempts,
+        sender: &Sender,
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<Placement> {
         let probes = (0..self.slots.len())
-            .filter(|i| !exclude.contains(i))
-            .map(|i| async move { (i, self.health_of(i, false).await) });
+            .filter(|&i| attempts.allows(Pick::Slot(i), replacing))
+            .map(|i| async move {
+                let returning = attempts.left.contains(&Pick::Slot(i));
+                (i, self.health_of(i, returning).await)
+            });
         let mut seen = Vec::new();
         for (i, got) in join_all(probes).await {
             let Some((h, route)) = got else { continue };
-            if h.queue_len.saturating_add(self.seen(i).sent) < self.inner.cfg.max_queue
-                && let Some(rank) = Self::rank(&h, speakers, replacing.map(|r| r.0))
-            {
-                let candidate = self.candidate(i, &h, audio_s);
-                if let Some((_, elapsed)) = replacing
-                    && !Self::worth_moving(&candidate, audio_s, elapsed)
-                {
-                    log::info!("GPU wait {elapsed:?}: {} would take longer", self.name(Pick::Slot(i)));
-                    continue;
-                }
+            let pick = Pick::Slot(i);
+            if let Some((rank, candidate)) = self.assess(pick, &h, sender, attempts, replacing) {
                 let node = match &self.slots[i].entry.link {
                     Link::Local(n) => n.config().device,
                     Link::Remote { target, .. } => target.device,
                 };
                 seen.push((rank, candidate, Placement {
-                    pick: Pick::Slot(i), route, node: Some(node), speakers: h.speakers(), defer_notify: false,
+                    pick, route, node: Some(node), speakers: h.speakers(),
                 }));
             }
         }
         let best = seen.iter().map(|s| s.0).min()?;
         let field: Vec<Candidate> =
             seen.iter().filter(|s| s.0 == best).map(|s| s.1.clone()).collect();
-        let (id, _) = placement::choose(&field, audio_s, None, true)?;
-        let i: usize = id.parse().ok()?;
+        let (id, _) = placement::choose(&field, sender.audio_s, None, true)?;
         let selected = seen.into_iter().find(|s| s.1.id == id)?.2;
-        // a remote node's health is reused for `health_ttl`, so jobs placed
-        // meanwhile are counted on top; the node in the process is asked
-        // live every time and its queue already holds them
-        if matches!(self.slots[i].entry.link, Link::Remote { .. }) {
+        // Remote health is cached; local health already includes these jobs.
+        if let Pick::Slot(i) = selected.pick
+            && matches!(self.slots[i].entry.link, Link::Remote { .. })
+        {
             self.seen(i).sent += 1;
         }
         Some(selected)
@@ -825,7 +855,6 @@ impl Router {
         let (route, token) = match pick {
             Pick::Slot(i) => match &self.slots[i].entry.link {
                 Link::Local(node) => {
-                    req.extensions_mut().insert(nurvoice_node::LocalRouter);
                     // a forwarded request is local only if its caller was
                     match &sender.auth {
                         Some(auth) => {
@@ -891,14 +920,21 @@ impl Router {
         };
         let req = Request::post(TRANSCRIPTIONS)
             .header(CONTENT_TYPE, upload.content_type())
-            .header(DEFER_NOTIFY, if speculative { "required" } else { "1" })
             .body(body)
             .expect("static request");
         // the client's upload and the node's answer have separate limits:
         // a slow client is no reason to give up on the node. The node's
         // limit starts once it has the whole body, not when the client is
         // done: after a failover the router sends the upload anew.
-        let sending = self.send(target.pick, target.route.as_ref(), fallback, sender, req, None);
+        let sending = async {
+            let response = self.send(target.pick, target.route.as_ref(), fallback, sender, req, None).await?;
+            // Early headers also start the answer deadline, even when the
+            // peer declined to read the upload. Never reset it for the body.
+            body_sent.notify_one();
+            let status = response.status();
+            let body = read_all(response.into_body()).await?;
+            Ok::<_, String>((status, body))
+        };
         tokio::pin!(sending);
         let sent = tokio::select! {
             r = &mut sending => r,
@@ -919,56 +955,74 @@ impl Router {
                 }
             }
         };
-        let resp = match sent {
-            Ok(r) => r,
-            Err(_) if upload.failed() => return Err(PostErr::Aborted),
-            Err(e) if !upload.complete() => return Err(PostErr::Skip(e)),
-            Err(e) => return Err(PostErr::Retry(e)),
-        };
-        let status = resp.status();
-        target.defer_notify = resp.headers().get(DEFER_NOTIFY).is_some_and(|v| v == "1");
-        let body = read_all(resp.into_body()).await;
         if upload.failed() {
             return Err(PostErr::Aborted);
         }
-        let body = body.map_err(PostErr::Retry)?;
-        if status.is_success() {
-            let job = serde_json::from_slice::<Job>(&body)
-                .map_err(|e| PostErr::Retry(format!("node answered no job: {e}")))?;
-            target.node = job.node.or(target.node);
-            return Ok(job);
-        }
-        let e = api_error(status, &body);
-        if retryable(e.code) {
-            Err(PostErr::Retry(format!(
-                "{}: {}",
-                status.as_u16(),
-                e.message
-            )))
-        } else {
-            Err(PostErr::Final(e))
-        }
+        let uncertain = match sent {
+            Ok((status, body)) if status.is_success() => match serde_json::from_slice::<Job>(&body) {
+                Ok(job) => {
+                    target.node = job.node.or(target.node);
+                    return Ok(job);
+                }
+                Err(e) => format!("node answered no job: {e}"),
+            },
+            Ok((status, body)) => {
+                let error = api_error(status, &body);
+                if !retryable(error.code) {
+                    return Err(PostErr::Final(error));
+                }
+                let why = format!("{}: {}", status.as_u16(), error.message);
+                // A gateway error can hide a successful submission. A
+                // structured refusal from the worker is unambiguous.
+                if !status.is_server_error() || serde_json::from_slice::<ErrorBody>(&body).is_ok() {
+                    return Err(PostErr::Retry(why));
+                }
+                why
+            }
+            Err(why) => why,
+        };
+        // Until the job ID and final boundary are available, this reader
+        // cannot have submitted anything. Otherwise DELETE may even race
+        // ahead of registration on the worker's other connection.
+        let Some(id) = upload.job_id() else { return Err(PostErr::Skip(uncertain)) };
+        self.delete_on(target, id, fallback, sender).await;
+        Err(PostErr::Retry(uncertain))
     }
 
     async fn target(
         &self,
         sender: &Sender,
         fallback: Option<&Fallback>,
-        attempts: &mut Attempts,
+        attempts: &Attempts,
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<Placement> {
-        if let Some(pl) = self.choose(&attempts.excluded, sender.speakers, sender.audio_s, replacing).await {
+        if let Some(pl) = self.choose(attempts, sender, replacing).await {
             return Some(pl);
         }
-        if attempts.tried_fallback || fallback.is_none()
-            || replacing.is_some_and(|(old, _)| sender.speakers && old.speakers)
-        {
+        let fallback = fallback?;
+        let pick = Pick::Fallback;
+        if !attempts.allows(pick, replacing) {
             return None;
         }
-        attempts.tried_fallback = true;
-        Some(Placement {
-            pick: Pick::Fallback, route: None, node: None, speakers: false, defer_notify: false,
-        })
+        let mut pl = Placement { pick, route: None, node: None, speakers: false };
+        if replacing.is_some() || attempts.left.contains(&pick) {
+            // Use the already vetted, pinned route and only the fallback's token.
+            let probe = async {
+                let req = Request::get(HEALTH).body(empty_body()).ok()?;
+                let resp = self.send(pick, None, Some(fallback), sender, req, None).await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let bytes = http_body_util::Limited::new(resp.into_body(), 1 << 20)
+                    .collect().await.ok()?.to_bytes();
+                serde_json::from_slice::<Health>(&bytes).ok()
+            };
+            let h = tokio::time::timeout(self.inner.cfg.health_timeout, probe).await.ok()??;
+            self.assess(pick, &h, sender, attempts, replacing)?;
+            pl.node = h.device;
+            pl.speakers = h.speakers();
+        }
+        Some(pl)
     }
 
     /// Picks a node and hands the upload over, moving on while nodes fail.
@@ -994,9 +1048,7 @@ impl Router {
                     log::info!("upload to {} broke off: {why}", self.name(target.pick));
                 }
             }
-            if let Pick::Slot(i) = target.pick {
-                attempts.excluded.insert(i);
-            }
+            attempts.failed.insert(target.pick);
         }
         Err(Fail::NoNode)
     }
@@ -1141,14 +1193,15 @@ impl Router {
     /// replacement, up to and including the reply to DELETE.
     async fn source_job(&self, pl: &Placement, id: JobId, job: &RJob, wait: u32) -> Option<Job> {
         let req = Request::get(job_result_path(&id, wait)).body(empty_body()).ok()?;
-        self.worker_job(pl, id, job, req, Duration::from_secs(u64::from(wait) + 5)).await
+        self.worker_job(pl, id, job.fallback.as_ref(), &job.sender, req, Duration::from_secs(u64::from(wait) + 5)).await
     }
 
     async fn worker_job(
-        &self, pl: &Placement, id: JobId, job: &RJob, req: Request<ReqBody>, timeout: Duration,
+        &self, pl: &Placement, id: JobId, fallback: Option<&Fallback>, sender: &Sender,
+        req: Request<ReqBody>, timeout: Duration,
     ) -> Option<Job> {
         tokio::time::timeout(timeout, async {
-            let resp = self.send(pl.pick, pl.route.as_ref(), job.fallback.as_ref(), &job.sender, req, None).await.ok()?;
+            let resp = self.send(pl.pick, pl.route.as_ref(), fallback, sender, req, None).await.ok()?;
             if !resp.status().is_success() {
                 return None;
             }
@@ -1176,11 +1229,10 @@ impl Router {
         attempts: &mut Attempts,
         elapsed: Duration,
     ) -> Option<Follow> {
-        if let Pick::Slot(i) = pl.pick {
-            attempts.excluded.insert(i);
-        }
-        if attempts.excluded.len() == self.slots.len()
-            && (job.fallback.is_none() || attempts.tried_fallback)
+        let replacing = Some((pl, elapsed));
+        if attempts.left.contains(&pl.pick)
+            || (!(0..self.slots.len()).any(|i| attempts.allows(Pick::Slot(i), replacing))
+                && (job.fallback.is_none() || !attempts.allows(Pick::Fallback, replacing)))
         {
             return None;
         }
@@ -1195,7 +1247,7 @@ impl Router {
         let mut pending = None;
         let transfer = async {
             while let Some(mut target) = self.target(
-                &job.sender, job.fallback.as_ref(), attempts, Some((pl, elapsed)),
+                &job.sender, job.fallback.as_ref(), attempts, replacing,
             ).await {
                 let name = self.name(target.pick);
                 let Some(current) = self.source_job(pl, id, job, 0).await else {
@@ -1215,11 +1267,6 @@ impl Router {
                 }
                 if job.cancel.is_cancelled() {
                     return Some(Follow::Cancelled);
-                }
-                // Exclude refusals for this job only. In particular a 413
-                // here must not prevent a larger worker taking the upload.
-                if let Pick::Slot(i) = target.pick {
-                    attempts.excluded.insert(i);
                 }
                 pending = Some(target.clone());
                 let posted = self.post(&mut target, upload, job.fallback.as_ref(), &job.sender, true).await;
@@ -1247,6 +1294,8 @@ impl Router {
                     Err(PostErr::Skip(why) | PostErr::Retry(why)) => why,
                     Err(PostErr::Aborted) => "upload aborted".into(),
                 };
+                // A refusal (including 413) only excludes this target for this job.
+                attempts.failed.insert(target.pick);
                 pending = None;
                 log::info!("job {id}: GPU wait {elapsed:?}, {name} refused transfer: {why}");
             }
@@ -1271,24 +1320,18 @@ impl Router {
     }
 
     async fn cancel_on(&self, pl: &Placement, id: JobId, job: &RJob) -> Option<Job> {
+        self.delete_on(pl, id, job.fallback.as_ref(), &job.sender).await
+    }
+
+    async fn delete_on(
+        &self, pl: &Placement, id: JobId, fallback: Option<&Fallback>, sender: &Sender,
+    ) -> Option<Job> {
         let req = Request::delete(job_path(&id)).body(empty_body()).expect("static request");
-        let answer = self.worker_job(pl, id, job, req, Duration::from_secs(5)).await;
+        let answer = self.worker_job(pl, id, fallback, sender, req, Duration::from_secs(5)).await;
         if answer.is_none() {
             log::debug!("cancel of {id} on {} not confirmed", self.name(pl.pick));
         }
         answer
-    }
-
-    async fn confirm_result(&self, pl: &Placement, id: JobId, job: &RJob) {
-        if !pl.defer_notify {
-            return;
-        }
-        let req = Request::post(format!("{}/notify", job_path(&id)))
-            .body(empty_body()).expect("static request");
-        let sent = self.send(pl.pick, pl.route.as_ref(), job.fallback.as_ref(), &job.sender, req, Some(Duration::from_secs(5))).await;
-        if !sent.is_ok_and(|r| r.status().is_success()) {
-            log::warn!("job {id}: could not confirm result on {}", self.name(pl.pick));
-        }
     }
 
     async fn drive(
@@ -1352,26 +1395,23 @@ impl Router {
                                 "job {id}: GPU wait on {}, moving to {}",
                                 self.name(pl.pick), self.name(next.pick)
                             );
+                            attempts.left.insert(pl.pick);
                             res = Ok(next);
                             continue;
                         }
                         Follow::Done(r) => {
-                            if job.finish(JobState::Done, Some(r), None) {
-                                self.confirm_result(&pl, id, &job).await;
-                            }
+                            job.finish(JobState::Done, Some(r), None);
                             return;
                         }
                         Follow::Final(e) => {
-                            if job.finish(JobState::Failed, None, Some(e)) {
-                                self.confirm_result(&pl, id, &job).await;
-                            }
+                            job.finish(JobState::Failed, None, Some(e));
                             return;
                         }
                         Follow::Cancelled => return,
                         Follow::Retry(why) => {
                             log::warn!("job {id}: failing over from {}: {why}", self.name(pl.pick));
+                            attempts.failed.insert(pl.pick);
                             if let Pick::Slot(i) = pl.pick {
-                                attempts.excluded.insert(i);
                                 self.mark_down(i);
                             }
                             let (r, j, pl2) = (self.clone(), job.clone(), pl.clone());
@@ -1863,7 +1903,7 @@ async fn post_transcriptions(
     for (k, v) in forward_fields(&req, &caller).to_form_fields() {
         upload.push_field(k, &v);
     }
-    upload.finish();
+    upload.finish_job(id);
     guard.0 = None;
     tokio::spawn(r.clone().drive(job.clone(), first));
     r.answer(job, &req, &caller).await
@@ -1931,7 +1971,7 @@ mod tests {
         })).unwrap();
         let mut busy = free.clone();
         busy.gpu_wait_since_ms = Some(42);
-        let current = Placement { pick: Pick::Slot(0), route: None, node: None, speakers: false, defer_notify: false };
+        let current = Placement { pick: Pick::Slot(0), route: None, node: None, speakers: false };
         assert!(Router::rank(&free, false, None).unwrap() < Router::rank(&busy, false, None).unwrap());
         assert!(Router::rank(&busy, false, Some(&current)).is_none());
         assert!(Router::rank(&free, false, Some(&current)).is_some());

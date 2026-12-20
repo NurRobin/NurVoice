@@ -5,7 +5,6 @@
 //!   synchronous or `async=true` (202 + job).
 //! - `GET /v1/jobs`, `GET|DELETE /v1/jobs/{id}`, `GET /v1/jobs/{id}/result`
 //!   with `?wait=<s>` as long poll for the app's background download.
-//! - `POST /v1/jobs/{id}/notify`: release the winning routed job's event.
 //! - `GET /health`.
 //! - `POST /v1/sync`, `HEAD|GET|PUT /v1/blobs/{hash}` behind the
 //!   [`SyncStore`] and [`BlobStore`] traits.
@@ -66,7 +65,7 @@ pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};
 pub use push::PushBook;
 pub use queue::{QueueStats, Submission};
 pub use replica::{BlobStat, BlobStore, MemoryBlobs, SyncCaller, SyncStore};
-pub use server::{LocalRouter, Node, NodeBuilder, StreamListener};
+pub use server::{Node, NodeBuilder, StreamListener};
 pub use speed::SpeedBook;
 pub use usage::AudioUsage;
 

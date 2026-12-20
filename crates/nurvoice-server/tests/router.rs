@@ -645,7 +645,7 @@ async fn a_retry_after_failure_or_cancel_runs_again() {
 }
 
 /// The node behind a front that holds every upload back for `delay`.
-async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
+async fn slow_to_accept(node: &FakeNode, delay: Duration, drain_only: bool) -> NodeEntry {
     use nurvoice_net::server::Handler;
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front = l.local_addr().unwrap();
@@ -657,6 +657,17 @@ async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
             async move {
                 if req.method() == hyper::Method::POST {
                     tokio::time::sleep(delay).await;
+                    if drain_only {
+                        // Answer only after EOF. Hashing and decoding a large
+                        // file are not part of this transport timing test.
+                        use http_body_util::BodyExt;
+                        let mut body = req.into_body();
+                        while let Some(frame) = body.frame().await {
+                            frame.unwrap();
+                        }
+                        return hyper::Response::builder().status(415)
+                            .body(nurvoice_net::empty()).unwrap();
+                    }
                 }
                 h.call(req).await
             }
@@ -677,7 +688,7 @@ async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
 async fn a_cancel_while_placing_reaches_the_node() {
     let (fa, _gate) = Fake::gated("A");
     let a = FakeNode::start(fa, 10).await;
-    let entry = slow_to_accept(&a, Duration::from_millis(700)).await;
+    let entry = slow_to_accept(&a, Duration::from_millis(700), false).await;
     let rs = router_server(vec![entry], quick()).await;
     let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"weg").await);
     // the node has not answered the upload yet
@@ -751,13 +762,13 @@ async fn the_answer_limit_starts_once_the_node_has_the_whole_upload() {
     // the node reads nothing for a while: with an upload larger than the
     // socket buffers the router is still sending long after the client
     // finished
-    let entry = slow_to_accept(&a, Duration::from_millis(1200)).await;
+    let entry = slow_to_accept(&a, Duration::from_millis(1200), true).await;
     let cfg = RouterConfig {
         answer_timeout: Duration::from_millis(400),
         ..quick()
     };
     let rs = router_server(vec![entry], cfg).await;
     let audio = vec![b'x'; 48 << 20];
-    let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], &audio).await);
-    until("A has the job", || a.node.job(&j.id).is_ok()).await;
+    let reply = upload(&rs.route, Some(PHONE), &[], &audio).await;
+    assert_eq!(reply.status, 415, "expected the worker response, not a timeout");
 }
