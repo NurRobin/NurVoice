@@ -120,7 +120,7 @@ Push notices and background uploads go through [NurVoice Connect](#self-hosting)
 
 Everything the phone talks to can run on your own machines. Both parts are optional.
 
-- **Headless server** (`nurvoice-server`): the PC's transcription service for a machine without a desktop, such as a home server or a container. Roles: *worker* transcribes, *router* is one address for all clients and hands each job to whichever node is free, *cache* keeps sync data until every device has it. Docker and systemd files: [deploy/server](deploy/server). The releases carry a lean `.deb` (router and cache, x86-64 and arm64) and the container images (`docker load < FILE`). An archive that a newer build migrated is refused by an older build from this version on; rolling back to an older build: [deploy/review/README.md](deploy/review/README.md#rolling-back-to-an-older-build).
+- **Headless server** (`nurvoice-server`): the PC's transcription service for a machine without a desktop, such as a home server or a container. Choose a profile in `server.toml`: `gateway` only forwards jobs, `gpu` transcribes and can also route, `home` adds a cache or an archive, and `cloud` accepts Connect grants. With `[processor]`, audio goes to an external service and `/health` reports `external_processor: true`. Docker and systemd files: [deploy/server](deploy/server). The releases carry a lean `.deb` (router and cache, x86-64 and arm64) and the container images (`docker load < FILE`). An archive that a newer build migrated is refused by an older build from this version on; rolling back to an older build: [deploy/review/README.md](deploy/review/README.md#rolling-back-to-an-older-build).
 - **NurVoice Connect** (`nurvoice-connect`): push wake-ups without content, an iroh relay, and an encrypted mailbox so the phone can upload in the background. It has no accounts and cannot read what it stores. Docker files and a VPS setup: [deploy/connect](deploy/connect).
 
 What each of them can see: [docs/security.md](docs/security.md). NurVoice is under the AGPL: whoever offers a modified NurVoice to others over a network must offer them its source.
@@ -255,7 +255,7 @@ Nothing is archived by default. `--keep` saves the audio and transcript as a mem
 
 ### Use a gateway without a local model
 
-Run `nurvoice-server` with `roles = ["router"]` and the Unix socket from the [example configuration](deploy/server/server.example.toml). On each PC with the node API enabled, run `nurvoicectl pair gateway foreign`. Then run these commands as the gateway's socket owner:
+`nurvoice-server init gateway` writes [server.toml](deploy/server/server.gateway.example.toml) in the current directory. Use `--out PATH` to write elsewhere. Existing files are never replaced. For LAN clients, enable `https` and `public_urls`. Install the file at `/etc/nurvoice-server/server.toml` with read access for the service and start it. On each PC with the node API enabled, run `nurvoicectl pair gateway foreign`. Then run these commands as the gateway's socket owner:
 
 ```sh
 nurvoicectl join - < ticket.txt       # one NV1 code from stdin

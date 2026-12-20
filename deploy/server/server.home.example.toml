@@ -1,0 +1,21 @@
+# Transcribe, route to this worker or paired PCs, and store sync data.
+profile = "home"
+# "cache" holds sync data temporarily. To keep a full archive replica,
+# change this to "collection" and remove the [cache] section below.
+storage = "cache"
+
+[listen]
+https = "0.0.0.0:7473"
+unix = "/run/nurvoice-server/server.sock"  # for nurvoicectl join
+
+[worker]
+# Install the ASR binary next to nurvoice-server and supply the model.
+model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
+gpu = false
+
+[cache]
+max_mb = 2048
+max_age_days = 30
+
+# For sync, add one [[tokens]] entry per own device with client, device
+# and token_sha256. See server.example.toml for the full reference.

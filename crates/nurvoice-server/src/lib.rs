@@ -1,5 +1,6 @@
 //! The headless NurVoice server: the node API (nurvoice-node) without the
-//! desktop parts, with roles chosen in its configuration:
+//! desktop parts. The `gateway`, `gpu`, `home` and `cloud` profiles
+//! select the roles below (legacy `roles` lists are still read):
 //!
 //! - `worker`: transcribes in the `nurvoice-asr` child, one job at a time,
 //!   the model unloaded after a while without jobs ([`worker`]).
@@ -15,7 +16,7 @@
 //! All roles answer on the same API over every listener: loopback HTTP,
 //! HTTPS with a pinned self-signed certificate, the Unix socket and iroh.
 //!
-//! Besides the clients of its configuration a worker takes testers
+//! A dedicated non-cloud worker can also take testers
 //! ([`testers`]): guests with a token and limits of their own, added and
 //! revoked while it runs.
 

@@ -1,0 +1,21 @@
+# Forward audio to paired PCs. No model or worker build needed.
+profile = "gateway"
+# Keep data_dir private: joined.toml contains PC credentials; clients.toml
+# stores client token hashes. Both tables reload without a restart.
+# data_dir = "/var/lib/nurvoice-server"
+
+[listen]
+# Only the socket owner can join a PC or issue client codes. The systemd
+# service provides the directory. For a custom path use NURVOICE_SERVER_SOCKET.
+unix = "/run/nurvoice-server/server.sock"
+# Optional LAN access: enable both lines, using the gateway's actual address.
+# https = "0.0.0.0:7473"
+# public_urls = ["https://192.0.2.30:7473"]
+# Plain HTTP off loopback exposes tokens and audio; it requires an explicit
+# http_on_network = true (e.g. behind a TLS proxy).
+
+# On each PC with the node API enabled: nurvoicectl pair gateway foreign
+# As the socket owner: nurvoicectl join   (paste the NV1 code at the prompt)
+# Only pinned HTTPS routes are used for PCs added with join.
+# Then: nurvoicectl transcribe message.m4a
+# With LAN access: nurvoicectl pair automation --client

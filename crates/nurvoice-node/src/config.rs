@@ -35,6 +35,8 @@ pub struct NodeConfig {
     /// Shown name, e.g. the host name.
     pub name: String,
     pub roles: Roles,
+    /// This worker sends audio to an external transcription service.
+    pub external_processor: bool,
     /// Program version for `/health`.
     pub version: String,
     /// Unix-socket and in-process requests without a token count as the
@@ -81,6 +83,7 @@ impl NodeConfig {
             device,
             name: name.into(),
             roles,
+            external_processor: false,
             version: env!("CARGO_PKG_VERSION").into(),
             local_without_token: true,
             loopback_without_token: false,

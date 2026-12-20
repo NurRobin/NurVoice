@@ -1,0 +1,22 @@
+# Dedicated worker for grants from NurVoice Connect. No routing, archive,
+# device tokens or testers. Set the gate key and processor key before use.
+profile = "cloud"
+
+[listen]
+# Behind a local TLS proxy. Never expose plain HTTP to the Internet.
+http = "127.0.0.1:7472"
+
+[processor]
+# Sends audio to this external service. Keep the API key out of this file.
+provider = "groq"
+endpoint = "https://api.groq.com/openai"
+model = "whisper-large-v3-turbo"
+api_key_file = "/run/secrets/processor-key"
+
+[cloud]
+# Replace this disposable public key with the key from your trusted gate
+# (GET /connect/v1/grant/key). Configure gate.cloud_mailbox at Connect
+# before enabling the bridge.
+gate_keys = ["1bcba20b64a597c5a5e008ca9b261b145a32dcb4e7a6d7a819c1c7c10f6cbead"]
+trial_minutes_total = 60
+subscription_minutes_per_month = 900

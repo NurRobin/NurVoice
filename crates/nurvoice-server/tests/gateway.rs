@@ -16,7 +16,7 @@ use tower::ServiceExt;
 fn config(dir: &tempfile::TempDir) -> Config {
     let mut cfg: Config = toml::from_str(
         r#"
-        roles = ["router"]
+        profile = "gateway"
         name = "gateway"
         [listen]
         https = "192.0.2.1:7473"
@@ -149,6 +149,18 @@ async fn only_the_socket_can_manage_pairings_and_clients_never_inherit_jobs() {
     assert!(s.tokens.authenticate(new).is_none());
     assert!(s.tokens.authenticate("static").unwrap().own);
     cfg.local_without_token = false;
+    // Without owner access this gateway cannot bootstrap through join.
+    cfg.router.nodes.push(
+        toml::from_str(
+            r#"
+        name = "desk"
+        device = "00000000-0000-4000-8000-000000000002"
+        urls = ["http://127.0.0.1:7473"]
+        token = "test"
+    "#,
+        )
+        .unwrap(),
+    );
     post(
         &build(&cfg, None).unwrap(),
         "/local/v1/pair",

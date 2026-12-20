@@ -575,6 +575,10 @@ pub struct Health {
     /// Program version, e.g. `0.2.0`.
     pub version: String,
     pub roles: Roles,
+    /// This worker sends audio to an external transcription service. Absence
+    /// is not a privacy guarantee: older nodes do not report the capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_processor: Option<bool>,
     /// Filled only for an authorized caller from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,
@@ -645,6 +649,7 @@ impl Health {
             protocol: self.protocol,
             version: self.version.clone(),
             roles: self.roles,
+            external_processor: self.external_processor,
             device: None,
             own: None,
             former_devices: Vec::new(),
@@ -880,6 +885,7 @@ mod tests {
             protocol: crate::PROTOCOL_VERSION,
             version: "0.2.0".into(),
             roles: Roles::COMPUTE | Roles::COLLECTION,
+            external_processor: None,
             device: Some(DeviceId::new()),
             own: Some(true),
             former_devices: Vec::new(),

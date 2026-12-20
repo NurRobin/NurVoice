@@ -120,7 +120,7 @@ Push-Meldungen und Uploads im Hintergrund laufen über [NurVoice Connect](#selbs
 
 Alles, womit das Handy spricht, kann auf deinen eigenen Maschinen laufen. Beide Teile sind optional.
 
-- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server). Die Releases enthalten ein schlankes `.deb` (Router und Cache, x86-64 und arm64) und die Container-Images (`docker load < DATEI`).
+- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Das Profil in `server.toml` legt fest, was er tut: `gateway` verteilt nur, `gpu` schreibt ab und verteilt auf Wunsch, `home` ergänzt einen Zwischenspeicher oder ein Archiv, `cloud` nimmt Zusagen von Connect an. Mit `[processor]` geht Audio an einen externen Dienst. Das meldet `/health` als `external_processor: true`. Docker- und systemd-Dateien: [deploy/server](deploy/server). Die Releases enthalten ein schlankes `.deb` (Router und Cache, x86-64 und arm64) und die Container-Images (`docker load < DATEI`).
 - **NurVoice Connect** (`nurvoice-connect`): Weck-Pushes ohne Inhalt, ein iroh-Relay und ein verschlüsseltes Postfach, über das das Handy im Hintergrund hochladen kann. Es hat keine Konten und kann nicht lesen, was es speichert. Docker-Dateien und eine VPS-Einrichtung: [deploy/connect](deploy/connect).
 
 Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch). NurVoice steht unter der AGPL: Wer ein verändertes NurVoice anderen über ein Netzwerk anbietet, muss ihnen dessen Quelltext anbieten.
@@ -255,7 +255,7 @@ Nur mit `--keep` landen Ton und Transkript als Notiz im Archiv. Wenn du KI-Zusam
 
 ### Gateway ohne eigenes Sprachmodell
 
-Starte `nurvoice-server` mit `roles = ["router"]` und dem Unix-Socket aus der [Beispielkonfiguration](deploy/server/server.example.toml). Führe auf jedem PC mit aktivierter Knoten-API `nurvoicectl pair gateway foreign` aus. Auf dem Gateway brauchst du das Benutzerkonto, dem der Socket gehört:
+`nurvoice-server init gateway` schreibt eine [server.toml](deploy/server/server.gateway.example.toml) ins aktuelle Verzeichnis. Mit `--out PFAD` wählst du einen anderen Ort. Vorhandene Dateien bleiben unverändert. Für LAN-Clients aktiviere `https` und `public_urls`. Installiere die Datei für den Dienst lesbar unter `/etc/nurvoice-server/server.toml` und starte ihn. Führe auf jedem PC mit aktivierter Knoten-API `nurvoicectl pair gateway foreign` aus. Auf dem Gateway brauchst du das Benutzerkonto, dem der Socket gehört:
 
 ```sh
 nurvoicectl join - < ticket.txt       # einen NV1-Code von stdin lesen

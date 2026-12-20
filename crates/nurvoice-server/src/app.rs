@@ -31,7 +31,7 @@ use nurvoice_proto::sync::{BlobHash, DeviceId, SwarmStatus};
 use crate::blobs::{FileBlobs, blocking};
 use crate::cache::{Cache, CacheConfig, CacheSync};
 use crate::collection::Collection;
-use crate::config::{Config, Role};
+use crate::config::{Config, Profile, Role};
 use crate::router::{Gate, Link, NodeEntry, Router, RouterConfig, Who};
 use crate::tokens::ConfigTokens;
 
@@ -94,14 +94,14 @@ fn host_name() -> String {
 /// nodes without the limits of this server's queue, and next to a
 /// collection or a cache a guest has no business at all.
 pub fn takes_testers(cfg: &Config) -> bool {
-    cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
+    cfg.profile != Some(Profile::Cloud) && takes_cloud(cfg)
 }
 
-/// A server takes cloud grants only under the same condition as testers:
+/// Like testers, cloud grants require a dedicated worker:
 /// a cloud client is foreign, and its limits hold in this server's own
 /// queue.
 pub fn takes_cloud(cfg: &Config) -> bool {
-    takes_testers(cfg)
+    cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
 }
 
 /// The clients of `[[tokens]]`, and the testers table where the server
@@ -280,6 +280,7 @@ fn notify_config(n: &crate::config::NotifySection) -> Result<nurvoice_node::Noti
 /// Builds the server from its configuration. `p2p` is the bound iroh
 /// endpoint, when there is one (routes to nodes over iroh need it).
 pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
+    cfg.check_roles()?;
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     let device = device_id(cfg)?;
@@ -290,6 +291,7 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let mut nc = NodeConfig::new(device, name.clone(), roles);
     nc.version = nurvoice_base::VERSION.into();
     nc.local_without_token = cfg.local_without_token;
+    nc.external_processor = cfg.processor.is_some();
     nc.concurrency = 1;
     if let Some(w) = &cfg.worker {
         nc.max_queued = w.max_queued;
@@ -347,11 +349,6 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let mut collection = None;
     let mut cache = None;
     if cfg.has(Role::Collection) {
-        if cfg.has(Role::Cache) {
-            log::warn!(
-                "roles collection and cache: the collection keeps everything, the cache is off"
-            );
-        }
         let blobs = blobs.clone().expect("blobs");
         let c = Arc::new(Collection::open(&cfg.data_dir, device, blobs.clone())?);
         b = b
