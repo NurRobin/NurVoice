@@ -8,6 +8,26 @@ use nurvoice_server::config::{Config, Role, UnixSocket};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_nurvoice-server");
 
+#[cfg(unix)]
+#[test]
+fn image_smoke_listener_does_not_depend_on_the_last_table() {
+    let template = include_str!("../../../deploy/server/server.gateway.example.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gateway.toml");
+    // Also cover a configuration in which another table follows [listen].
+    for suffix in ["", "\n[[router.nodes]]\nname = 'desk'\n"] {
+        std::fs::write(&path, format!("{template}{suffix}")).unwrap();
+        let output = Command::new("sed")
+            .args(["-f", concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/server/gateway-smoke.sed")])
+            .arg(&path).output().unwrap();
+        assert!(output.status.success());
+        let cfg: Config = toml::from_str(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        assert_eq!(cfg.listen.http.unwrap().port(), 7472);
+        assert_eq!(cfg.listen.https.unwrap().port(), 7473);
+        assert_eq!(cfg.router.gpu_wait_max_secs, Some(60));
+    }
+}
+
 #[tokio::test]
 async fn the_example_configuration_binds_its_listeners() {
     let text = include_str!("../../../deploy/server/server.example.toml");
