@@ -216,11 +216,26 @@ Der Dienst verarbeitet lokale Dateien einzeln. Diktate haben Vorrang. Ab welcher
 
 Nur mit `--keep` landen Ton und Transkript als Notiz im Archiv. Wenn du KI-Zusammenfassungen aktiviert hast, bekommt dann auch der eingestellte Anbieter das Transkript.
 
+### Gateway ohne eigenes Sprachmodell
+
+Starte `nurvoice-server` mit `roles = ["router"]` und dem Unix-Socket aus der [Beispielkonfiguration](deploy/server/server.example.toml). Führe auf jedem PC mit aktivierter Knoten-API `nurvoicectl pair gateway foreign` aus. Auf dem Gateway brauchst du das Benutzerkonto, dem der Socket gehört:
+
+```sh
+nurvoicectl join - < ticket.txt       # einen NV1-Code von stdin lesen
+nurvoicectl transcribe nachricht.m4a
+nurvoicectl pair automation --client   # optional: eigener Code für einen LAN-Client
+```
+
+Für die verdeckte Eingabe starte `nurvoicectl join` ohne Argument. `join NV1...` funktioniert weiterhin, aber der Code kann in der Prozessliste und im Shell-Verlauf stehen. `pair NAME foreign` geht an den Desktop-Dienst, `pair NAME --client` immer an den Server.
+
+Das Gateway schickt die Aufnahme als fremden Auftrag an einen gekoppelten PC. Fällt der aus, kann ein anderer übernehmen. Läuft lokal auch `nurvoiced`, wählst du mit `nurvoicectl --server transcribe nachricht.m4a` das Gateway. Einen abweichenden Socket-Pfad gibst du direkt nach `--server` an. `--keep` braucht den Desktop-Dienst.
+
 ## Was deinen Rechner verlässt
 
 | Was | Wann |
 |---|---|
-| Ton deiner Aufnahmen | nie (wird lokal abgeschrieben) |
+| Ton von Desktop-Aufnahmen | bleibt bei lokaler Transkription auf diesem PC |
+| Dateien für `nurvoicectl transcribe` | Wenn `nurvoiced` nicht läuft und ein Gateway-Socket vorhanden ist oder du `--server` wählst, schickt das Gateway den Ton an einen gekoppelten Rechner. |
 | Aufnahmen vom Handy | nur an deinen eigenen PC, direkt oder Ende-zu-Ende-verschlüsselt |
 | Sprachmodell (Hugging Face) | wenn du eins auswählst |
 | Transkripte von Notizen und Gesprächen | nur mit eingeschalteter KI-Zusammenfassung, an den Anbieter deiner Wahl (auch lokal) |

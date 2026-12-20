@@ -139,6 +139,9 @@ pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
     if takes_testers(cfg) {
         t = t.with_testers(&cfg.testers_file(), cfg.testers.limits());
     }
+    if cfg.has(Role::Router) {
+        t.paired = Some(Arc::new(crate::pairing::Clients::new(&cfg.data_dir)));
+    }
     Ok(t)
 }
 
@@ -186,7 +189,7 @@ pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
                 anyhow::ensure!(
                     !ticket.token.is_empty(),
                     "ticket of node {:?} carries a one-time pairing code, not a token; \
-                     give the node's device, token, urls and pin instead",
+                     use nurvoicectl join instead",
                     n.name
                 );
                 NodeTarget::from_ticket(&ticket, &[])
@@ -398,18 +401,23 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         tokens: tokens.clone(),
         local_without_token: cfg.local_without_token,
     };
+    let joined = cfg.data_dir.join(crate::pairing::JOINED);
     let router = if cfg.has(Role::Router) {
         let entries = node_entries(cfg, &node)?;
-        Some(Router::new(
-            router_config(cfg),
-            entries,
-            Selector::new(Client::new(p2p)),
-            gate.clone(),
-        ))
+        let selector = Selector::new(Client::new(p2p));
+        let router = Router::new(router_config(cfg), entries, selector, gate.clone());
+        Some(router.with_joined(joined.clone()))
     } else {
         None
     };
-    let app = compose(&node, router.as_ref(), cache.as_ref(), gate, tokens.clone());
+    let mut app = compose(&node, router.as_ref(), cache.as_ref(), gate.clone(), tokens.clone());
+    if let Some(clients) = &tokens.paired {
+        let mut ticket = ticket_for_token(cfg, String::new(), None)?;
+        ticket.bridge_key = None;
+        app = app.merge(crate::pairing::routes(
+            gate, clients.clone(), ticket, cfg.listen.https, joined,
+        ));
+    }
     Ok(Server {
         device,
         name,
@@ -570,8 +578,9 @@ async fn health(State(s): State<HealthState>, parts: Parts) -> Json<Health> {
     let full = caller.is_ok();
     // The PCs behind the router are the owner's business: a shared
     // device sees the router's own health, not its hosts.
-    let own = caller.is_ok_and(|c| c.own());
+    let own = caller.as_ref().is_ok_and(|c| c.own());
     let mut h = s.node.health();
+    h.own = caller.ok().and_then(|c| c.client().map(|client| client.own));
     if let Some(r) = &s.router {
         h.queue_len += r.active();
         if own {

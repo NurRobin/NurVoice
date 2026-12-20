@@ -216,11 +216,26 @@ The daemon processes one local file at a time. Dictations take priority. Longer 
 
 Nothing is archived by default. `--keep` saves the audio and transcript as a memo. If AI summaries are enabled, the configured provider also receives the transcript.
 
+### Use a gateway without a local model
+
+Run `nurvoice-server` with `roles = ["router"]` and the Unix socket from the [example configuration](deploy/server/server.example.toml). On each PC with the node API enabled, run `nurvoicectl pair gateway foreign`. Then run these commands as the gateway's socket owner:
+
+```sh
+nurvoicectl join - < ticket.txt       # one NV1 code from stdin
+nurvoicectl transcribe message.m4a
+nurvoicectl pair automation --client   # optional: give a LAN client its own code
+```
+
+For hidden input, run `nurvoicectl join` without arguments. `join NV1...` still works, but the code can appear in the process list and shell history. Use `pair NAME foreign` on the desktop and `pair NAME --client` on the gateway, even when both services run locally.
+
+The gateway sends audio to a paired PC at foreign priority. If that PC fails, another can take over. When `nurvoiced` is running locally, use `nurvoicectl --server transcribe message.m4a` to select the gateway. For a different socket, add its path after `--server`. `--keep` requires the desktop daemon.
+
 ## What leaves your computer
 
 | What | When |
 |---|---|
-| Audio of your recordings | never (transcribed locally) |
+| Audio recorded on the desktop | stays local when transcribed on this PC |
+| Files passed to `nurvoicectl transcribe` | When `nurvoiced` is unavailable and a gateway socket exists, or you select `--server`, the gateway sends the audio to a paired PC. |
 | Phone recordings | to your own PC only, directly or end-to-end encrypted |
 | Speech model download (Hugging Face) | when you pick a model |
 | Transcripts of memos and meetings | only if you switch on AI summaries, to the provider you choose (local works too) |

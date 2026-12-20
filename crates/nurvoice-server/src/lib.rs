@@ -24,6 +24,7 @@ pub mod blobs;
 pub mod cache;
 pub mod collection;
 pub mod config;
+mod pairing;
 #[cfg(feature = "worker")]
 pub mod decode;
 #[cfg(feature = "worker")]

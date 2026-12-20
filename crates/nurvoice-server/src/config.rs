@@ -719,11 +719,19 @@ impl Config {
             }
             p.check()?;
         }
-        if self.has(Role::Router) && self.router.nodes.is_empty() {
-            log::warn!("role router without [[router.nodes]]: only client fallbacks are tried");
-        }
         if self.router.nodes.iter().any(|n| n.local) && !self.has(Role::Worker) {
             bail!("router node with local = true needs the worker role");
+        }
+        for url in &self.listen.public_urls {
+            nurvoice_net::client::parse_node_uri(url).context("listen.public_urls")?;
+        }
+        for n in self.router.nodes.iter().filter(|n| !n.local) {
+            let ticket = n.ticket.as_deref().map(str::parse::<nurvoice_proto::pairing::PairingTicket>)
+                .transpose().with_context(|| format!("ticket of node {:?}", n.name))?;
+            for url in ticket.as_ref().map_or(&n.urls, |t| &t.addrs) {
+                nurvoice_net::client::parse_node_uri(url)
+                    .with_context(|| format!("URL of router node {:?}", n.name))?;
+            }
         }
         for t in &self.tokens {
             if t.token.is_none() == t.token_sha256.is_none() {
@@ -789,6 +797,20 @@ mod tests {
         assert_eq!(idle.gpu_min_free_vram_mb, 512);
         assert_eq!(parse("gpu_wait = \"never\"").unwrap().gpu_wait, GpuWait::Never);
         assert!(parse("gpu_wait = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn static_routes_and_public_urls_reject_invalid_ports() {
+        let mut cfg = Config::minimal(vec![Role::Router]);
+        let mut node: NodeConfigEntry = toml::from_str("name = 'desk'").unwrap();
+        node.urls.push("http://[::1]:7473".into());
+        cfg.router.nodes.push(node);
+        cfg.check().unwrap();
+        cfg.router.nodes[0].urls.push("http://127.0.0.1:hello".into());
+        assert!(cfg.check().is_err());
+        cfg.router.nodes.clear();
+        cfg.listen.public_urls.push("https://pc.example:99999".into());
+        assert!(cfg.check().is_err());
     }
 
     #[test]

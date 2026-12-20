@@ -33,6 +33,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
+use nurvoice_node::redeem::{RedeemGate, REDEEM_BODY_TIMEOUT};
 use nurvoice_node::{
     ArchiveHook, ArchiveItem, BoxFuture, CancelToken, ClientInfo, NetHandler, Node, NodeConfig, PairKind, Peer, TokenStore,
     TranscribeJob, Transcriber,
@@ -40,7 +41,7 @@ use nurvoice_node::{
 use nurvoice_proto::devices::{AcceptRequest, DeviceRole, NewDevice, RedeemProof};
 use nurvoice_proto::api::{ApiError, ClipboardRequest, ErrorBody, ErrorCode, Roles, Segment as ApiSegment, TranscriptionJson, TranscriptionVerbose};
 use nurvoice_proto::endpoints::{PAIR_ACCEPT, PAIR_REDEEM};
-use nurvoice_proto::pairing::{PairingTicket, REDEEM_REPEAT_SECS, RedeemAnswer, RedeemRequest};
+use nurvoice_proto::pairing::{PairingTicket, REDEEM_REPEAT_SECS, RedeemAnswer};
 use nurvoice_proto::sync::{BlobHash, DeviceId, Uid};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -65,23 +66,6 @@ const CLIPBOARD_WAIT: Duration = Duration::from_secs(10);
 
 /// Largest dictation upload.
 const MAX_DICTATION_BYTES: usize = 64 << 20;
-
-/// Largest body of `POST /v1/pair/redeem`.
-const MAX_REDEEM_BYTES: usize = 4096;
-
-/// How long the body of `POST /v1/pair/redeem` may take. It is the one
-/// body the node reads from a caller without a token, so a peer that sends
-/// the head and then nothing must not hold its connection for good.
-const REDEEM_BODY_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Pairing codes one network source may try per [`REDEEM_WINDOW`]. There is
-/// nothing to guess in 244 random bits; this keeps a flood away from the
-/// archive database and the log.
-const REDEEM_TRIES: u32 = 10;
-const REDEEM_WINDOW: Duration = Duration::from_secs(60);
-/// Sources the gate remembers; beyond that the oldest makes room for a
-/// source not seen yet.
-const REDEEM_SOURCES: usize = 4096;
 
 /// How long the phone waits for the text of its dictation.
 const DICTATION_WAIT: Duration = Duration::from_secs(120);
@@ -1122,75 +1106,6 @@ struct DaemonHandler {
     link: Option<Arc<LinkCtx>>,
 }
 
-/// Who tries a pairing code: an address (IPv6 by /64) or an iroh endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum RedeemSource {
-    V4(std::net::Ipv4Addr),
-    V6([u8; 8]),
-    Iroh([u8; 32]),
-}
-
-impl RedeemSource {
-    /// `None` for this machine (loopback, the Unix socket), which is not
-    /// held back.
-    fn of(peer: Option<&nurvoice_net::Peer>) -> Option<Self> {
-        let ip = match peer? {
-            nurvoice_net::Peer::Tcp(a) | nurvoice_net::Peer::Tls(a) => a.ip().to_canonical(),
-            nurvoice_net::Peer::Iroh(id) => return Some(RedeemSource::Iroh(*id.as_bytes())),
-            nurvoice_net::Peer::Unix => return None,
-        };
-        match ip {
-            _ if ip.is_loopback() => None,
-            std::net::IpAddr::V4(a) => Some(RedeemSource::V4(a)),
-            std::net::IpAddr::V6(a) => {
-                let mut net = [0u8; 8];
-                net.copy_from_slice(&a.octets()[..8]);
-                Some(RedeemSource::V6(net))
-            }
-        }
-    }
-}
-
-/// Counts the pairing codes each network source tried in the running
-/// window. No timer: entries that ran out go when the table is full.
-#[derive(Default)]
-struct RedeemGate {
-    tries: Mutex<std::collections::HashMap<RedeemSource, (std::time::Instant, u32)>>,
-}
-
-impl RedeemGate {
-    /// Whether `source` may try one more code at `now`; counts the try.
-    fn admit(&self, source: RedeemSource, now: std::time::Instant) -> bool {
-        let mut m = self.tries.lock().unwrap_or_else(|p| p.into_inner());
-        let fresh = |since: &std::time::Instant| now.saturating_duration_since(*since) < REDEEM_WINDOW;
-        if let Some((since, n)) = m.get_mut(&source) {
-            if !fresh(since) {
-                (*since, *n) = (now, 0);
-            }
-            if *n >= REDEEM_TRIES {
-                return false;
-            }
-            *n += 1;
-            return true;
-        }
-        if m.len() >= REDEEM_SOURCES {
-            m.retain(|_, (since, _)| fresh(since));
-            if m.len() >= REDEEM_SOURCES {
-                // Full of sources still counting (endpoint ids cost nothing
-                // to make): the oldest goes. Refusing the new source instead
-                // would let a flood of made-up sources keep a real phone
-                // from pairing; the gate only spares database and log.
-                let oldest = m.iter().min_by_key(|(_, (since, _))| *since).map(|(k, _)| *k);
-                if let Some(k) = oldest {
-                    m.remove(&k);
-                }
-            }
-        }
-        m.insert(source, (now, 1));
-        true
-    }
-}
-
 type BoxResponse = Pin<Box<dyn Future<Output = Response<nurvoice_net::Body>> + Send>>;
 
 fn json_response<T: serde::Serialize>(status: StatusCode, v: &T) -> Response<nurvoice_net::Body> {
@@ -1232,21 +1147,7 @@ impl nurvoice_net::server::Handler for DaemonHandler {
 /// code that is unknown, used or expired is the same in each case. Not for
 /// web pages: the code comes from a QR code, never from a browser.
 async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<Arc<LinkCtx>>, req: Request<Incoming>) -> Result<Response<nurvoice_net::Body>, ApiError> {
-    let h = req.headers();
-    if h.contains_key(hyper::header::ORIGIN) || h.contains_key("sec-fetch-site") || h.contains_key("sec-fetch-mode") {
-        return Err(api_error(ErrorCode::Forbidden, "a web page cannot pair"));
-    }
-    if let Some(source) = RedeemSource::of(req.extensions().get::<nurvoice_net::Peer>())
-        && !gate.admit(source, std::time::Instant::now())
-    {
-        return Err(api_error(ErrorCode::RateLimited, "too many pairing attempts; try again in a minute").with_retry(REDEEM_WINDOW.as_secs() as u32));
-    }
-    let body = tokio::time::timeout(REDEEM_BODY_TIMEOUT, http_body_util::Limited::new(req.into_body(), MAX_REDEEM_BYTES).collect())
-        .await
-        .map_err(|_| api_error(ErrorCode::BadRequest, "pairing body: not received in time"))?
-        .map_err(|e| api_error(ErrorCode::PayloadTooLarge, format!("pairing body: {e}")))?
-        .to_bytes();
-    let r: RedeemRequest = serde_json::from_slice(&body).map_err(|e| api_error(ErrorCode::BadRequest, format!("pairing body: {e}")))?;
+    let r = gate.read(req).await?;
     let got = tokio::task::spawn_blocking(move || match (&r.proof, &link) {
         (Some(proof), Some(link)) => {
             let (book, book2) = (link.book.clone(), link.book.clone());
@@ -1991,21 +1892,7 @@ impl Drop for NodeHost {
 /// it names one.
 fn lan_addrs(tls: &[SocketAddr], s: &NodeSettings) -> Vec<String> {
     let filter = nurvoice_net::discovery::InterfaceFilter { only: s.bonjour_interfaces.clone(), ignore: s.bonjour_ignore.clone() };
-    let host = nurvoice_net::discovery::host_addrs();
-    let picked: Vec<std::net::IpAddr> = filter.select(&host).into_iter().map(|a| a.ip).filter(|ip| !ip.is_loopback() && !nurvoice_net::discovery::is_link_local(*ip)).collect();
-    let mut out = Vec::new();
-    for a in tls {
-        if a.ip().is_unspecified() {
-            for ip in picked.iter().filter(|ip| ip.is_ipv4() == a.is_ipv4() || a.is_ipv6()) {
-                out.push(SocketAddr::new(*ip, a.port()).to_string());
-            }
-        } else if !a.ip().is_loopback() {
-            out.push(a.to_string());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+    filter.lan_addrs(tls)
 }
 
 fn name_for_bonjour(s: &NodeSettings) -> String {
@@ -2297,27 +2184,6 @@ async fn wait_at_peer(
 
 #[cfg(test)]
 mod tests {
-    /// A table full of made-up sources (iroh endpoint ids cost nothing)
-    /// must not keep a source it has not seen from trying a code.
-    #[test]
-    fn a_full_redeem_gate_still_admits_a_new_source() {
-        let gate = RedeemGate::default();
-        let now = std::time::Instant::now();
-        for i in 0..REDEEM_SOURCES as u32 + 10 {
-            let mut id = [0u8; 32];
-            id[..4].copy_from_slice(&i.to_be_bytes());
-            assert!(gate.admit(RedeemSource::Iroh(id), now), "source {i}");
-        }
-        assert!(gate.tries.lock().unwrap().len() <= REDEEM_SOURCES);
-        // and one source is still held to its share
-        let phone = RedeemSource::V4([192, 0, 2, 7].into());
-        for _ in 0..REDEEM_TRIES {
-            assert!(gate.admit(phone, now));
-        }
-        assert!(!gate.admit(phone, now));
-        assert!(gate.admit(phone, now + REDEEM_WINDOW));
-    }
-
     use super::*;
     use nurvoice_node::{Audio, Progress};
     use nurvoice_proto::api::{JobClass, JobId, TranscriptionRequest};

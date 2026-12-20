@@ -191,6 +191,28 @@ pub fn is_link_local(ip: IpAddr) -> bool {
 }
 
 impl InterfaceFilter {
+    /// Listener addresses on the home network. Expand wildcard binds on the
+    /// same interfaces we would announce over Bonjour.
+    pub fn lan_addrs(&self, tls: &[SocketAddr]) -> Vec<String> {
+        let host = host_addrs();
+        let picked = self.select(&host);
+        let mut out = Vec::new();
+        for a in tls {
+            if a.ip().is_unspecified() {
+                for ip in picked.iter().map(|a| a.ip) {
+                    if !is_link_local(ip) && (ip.is_ipv4() == a.is_ipv4() || a.is_ipv6()) {
+                        out.push(SocketAddr::new(ip, a.port()).to_string());
+                    }
+                }
+            } else if !a.ip().is_loopback() {
+                out.push(a.to_string());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Whether the interface (by name and kind) may carry the announcement.
     /// Named in `only`, it may, whatever it looks like.
     pub fn interface_allowed(&self, name: &str, kind: IfaceKind, p2p: bool) -> bool {

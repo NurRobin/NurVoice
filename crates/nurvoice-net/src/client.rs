@@ -116,14 +116,28 @@ pub struct TcpRoute {
     pub pin: Option<[u8; 32]>,
 }
 
+/// Parse an address for a node before storing it or choosing a route.
+/// `Uri::port_u16()` alone cannot tell an omitted port from an invalid one.
+pub fn parse_node_uri(base_url: &str) -> Result<Uri, NetError> {
+    let uri: Uri = base_url.trim().parse()
+        .map_err(|e| NetError::Config(format!("invalid node URL: {e}")))?;
+    let authority = uri.authority().ok_or_else(|| NetError::Config("node URL has no host".into()))?;
+    let host_port = authority.as_str().rsplit('@').next().expect("at least one part");
+    // The host includes IPv6 brackets, so only the suffix can contain a port.
+    let suffix = &host_port[authority.host().len()..];
+    if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(|s| {
+        s.bytes().all(|b| b.is_ascii_digit()) && uri.port_u16().is_some_and(|port| port != 0)
+    }) {
+        return Err(NetError::Config("node URL port must be a number from 1 to 65535".into()));
+    }
+    Ok(uri)
+}
+
 impl TcpRoute {
     /// Parses a base URL. `https` needs `pin` (there is no CA trust);
     /// `http` is allowed only to a loopback address.
     pub fn parse(base_url: &str, pin: Option<[u8; 32]>) -> Result<Self, NetError> {
-        let uri: Uri = base_url
-            .trim()
-            .parse()
-            .map_err(|e| NetError::Config(format!("URL {base_url:?}: {e}")))?;
+        let uri = parse_node_uri(base_url)?;
         let tls = match uri.scheme_str() {
             Some("https") => true,
             Some("http") => false,
@@ -565,6 +579,22 @@ mod tests {
                 sock.tcp_user_timeout().unwrap(),
                 Some(Duration::from_secs(60))
             );
+        }
+    }
+
+    #[test]
+    fn only_a_missing_port_gets_the_default() {
+        let pin = Some([7; 32]);
+        for host in ["http://127.0.0.1", "http://[::1]", "https://pc.example", "https://[2001:db8::1]"] {
+            for port in ["", "0", "00000", "65536", "99999", "hello", "+80", "-1"] {
+                let url = format!("{host}:{port}/");
+                assert!(TcpRoute::parse(&url, pin).is_err(), "{url}");
+            }
+            for port in [1, 65535] {
+                assert_eq!(TcpRoute::parse(&format!("{host}:{port}"), pin).unwrap().port, port);
+            }
+            let default = if host.starts_with("https:") { 7473 } else { 80 };
+            assert_eq!(TcpRoute::parse(host, pin).unwrap().port, default);
         }
     }
 

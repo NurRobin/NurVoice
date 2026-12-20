@@ -1,8 +1,25 @@
 # NurVoice headless server, example configuration (no secrets in here).
 # Copy to server.toml and adjust. Check it with:
 #   nurvoice-server --config server.toml --check
-# Print the pairing link (QR code) for a client of [[tokens]]:
+# Legacy pairing link for a [[tokens]] entry with a plaintext token:
 #   nurvoice-server --config server.toml --ticket phone
+
+# For a gateway without a local model, start with just these settings:
+#   roles = ["router"]
+#   [listen]
+#   unix = "/run/nurvoice-server/server.sock"
+#   https = "0.0.0.0:7473"
+#   public_urls = ["https://192.0.2.30:7473"]  # use your gateway's address
+# The service creates the socket directory. Run the CLI as the socket owner.
+# On each PC with the node API enabled: nurvoicectl pair gateway foreign
+# On the gateway: nurvoicectl join - < ticket.txt  (one NV1 code on stdin)
+# Or run nurvoicectl join for hidden input. join NV1... exposes the code in argv.
+# Only pinned HTTPS routes are used for PCs added with join.
+# For a LAN client: nurvoicectl pair automation --client
+# Locally: nurvoicectl transcribe message.m4a
+# Keep data_dir private: joined.toml contains the credentials for the PCs.
+# clients.toml holds only hashes. Remove a row to revoke access. The router
+# reads changes on demand. No [[tokens]] or [[router.nodes]] needed.
 
 name = "server"
 data_dir = "/var/lib/nurvoice-server"
@@ -146,10 +163,10 @@ max_upload_mb = 256
 # https with a pin, to a public address only. Off unless set.
 allow_fallback = false
 
-# The nodes, in the order they are tried.
+# Optional static nodes, in addition to the PCs paired with join.
 [[router.nodes]]
 name = "desk"
-# A pairing ticket of the node is the easiest way:
+# Only legacy tickets with a token work here. Use join for one-time codes.
 # ticket = "NV1..."
 device = "00000000-0000-4000-8000-000000000002"
 urls = ["https://192.0.2.20:7473"]

@@ -103,7 +103,8 @@ pub fn parse_stored(code: &str) -> Result<PairingTicket, String> {
         return Err("the code names no way to reach the node".into());
     }
     for a in &t.addrs {
-        if a.starts_with("https://") && t.tls_sha256.is_none() {
+        let uri = nurvoice_net::client::parse_node_uri(a).map_err(|e| e.to_string())?;
+        if uri.scheme_str() == Some("https") && t.tls_sha256.is_none() {
             return Err(format!(
                 "{a}: https address without a certificate fingerprint"
             ));
@@ -185,6 +186,16 @@ mod tests {
             ..t
         };
         assert!(parse(&empty.encode()).is_err());
+    }
+
+    #[test]
+    fn a_bad_port_is_an_error_even_with_another_route() {
+        for url in ["http://127.0.0.1:0", "https://pc.example:99999", "https://[::1]:hello"] {
+            let mut t = ticket();
+            t.addrs.push(url.into());
+            assert!(parse(&t.to_uri()).is_err());
+            assert!(parse_stored(&stored_form(&t)).is_err());
+        }
     }
 
     #[test]

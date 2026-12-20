@@ -369,7 +369,6 @@ where
 
 struct Inner {
     cfg: RouterConfig,
-    slots: Vec<Slot>,
     selector: Selector,
     gate: Gate,
     jobs: Mutex<HashMap<JobId, Arc<RJob>>>,
@@ -385,7 +384,7 @@ struct Arriving {
 
 impl Drop for Arriving {
     fn drop(&mut self) {
-        let mut m = self.router.0.arriving.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = self.router.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(n) = m.get_mut(&self.owner) {
             *n -= 1;
             if *n == 0 {
@@ -397,11 +396,29 @@ impl Drop for Arriving {
 
 /// The router role. Cheap to clone.
 #[derive(Clone)]
-pub struct Router(Arc<Inner>);
+pub struct Router {
+    inner: Arc<Inner>,
+    slots: Slots,
+    joined: Option<Arc<Joined>>,
+}
+
+type Slots = Arc<[Arc<Slot>]>;
+
+struct Joined {
+    path: std::path::PathBuf,
+    cached: Mutex<Option<(crate::tokens::Stamp, Slots)>>,
+}
+
+fn slot(entry: NodeEntry) -> Arc<Slot> {
+    Arc::new(Slot {
+        entry,
+        seen: Mutex::default(),
+    })
+}
 
 impl FromRef<Router> for Gate {
     fn from_ref(r: &Router) -> Gate {
-        r.0.gate.clone()
+        r.inner.gate.clone()
     }
 }
 
@@ -435,24 +452,60 @@ impl Router {
         selector.lan_timeout = cfg.health_timeout;
         selector.url_timeout = cfg.health_timeout;
         selector.iroh_timeout = cfg.iroh_health_timeout;
-        Router(Arc::new(Inner {
-            cfg,
-            slots: nodes
-                .into_iter()
-                .map(|entry| Slot {
-                    entry,
-                    seen: Mutex::default(),
-                })
-                .collect(),
-            selector,
-            gate,
-            jobs: Mutex::default(),
-            arriving: Mutex::default(),
-        }))
+        Router {
+            slots: nodes.into_iter().map(slot).collect(),
+            joined: None,
+            inner: Arc::new(Inner {
+                cfg,
+                selector,
+                gate,
+                jobs: Mutex::default(),
+                arriving: Mutex::default(),
+            }),
+        }
+    }
+
+    pub(crate) fn with_joined(mut self, path: std::path::PathBuf) -> Self {
+        self.joined = Some(Arc::new(Joined {
+            path,
+            cached: Mutex::default(),
+        }));
+        self
+    }
+
+    /// Keep slot indices, credentials and routes together for the entire
+    /// job, including long polls, cancellation and failover across a reload.
+    fn snapshot(&self) -> Self {
+        let Some(joined) = &self.joined else {
+            return self.clone();
+        };
+        let mut cache = joined.cached.lock().unwrap_or_else(|p| p.into_inner());
+        let stamp = crate::tokens::stamp(&joined.path);
+        let slots = match &*cache {
+            Some((seen, slots)) if *seen == stamp => slots.clone(),
+            _ => match crate::pairing::entries(&joined.path) {
+                Ok(entries) => {
+                    let slots: Slots = self.slots.iter().cloned()
+                        .chain(entries.into_iter().map(slot))
+                        .collect();
+                    *cache = Some((stamp, slots.clone()));
+                    slots
+                }
+                Err(e) => {
+                    log::error!("cannot load joined nodes: {e}");
+                    self.slots.clone()
+                }
+            },
+        };
+        Self {
+            inner: self.inner.clone(),
+            slots,
+            joined: None,
+        }
     }
 
     pub fn config(&self) -> &RouterConfig {
-        &self.0.cfg
+        &self.inner.cfg
     }
 
     /// Jobs not final yet (the router's `queue_len`).
@@ -469,7 +522,7 @@ impl Router {
     fn admit(&self, caller: &Caller) -> Result<Arriving, Failure> {
         let owner = caller.owner();
         let busy = |msg: &str| {
-            Failure(ApiError::new(ErrorCode::Busy, msg).with_retry(self.0.cfg.poll_hint_s.max(1)))
+            Failure(ApiError::new(ErrorCode::Busy, msg).with_retry(self.inner.cfg.poll_hint_s.max(1)))
         };
         let (mut all, mut own) = (0usize, 0usize);
         for j in self.jobs().values() {
@@ -479,13 +532,13 @@ impl Router {
                 own += usize::from(j.owner == owner);
             }
         }
-        let mut arriving = self.0.arriving.lock().unwrap_or_else(|p| p.into_inner());
+        let mut arriving = self.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
         all += arriving.values().sum::<usize>();
         own += arriving.get(&owner).copied().unwrap_or(0);
-        if all >= self.0.cfg.max_active_jobs.max(1) {
+        if all >= self.inner.cfg.max_active_jobs.max(1) {
             return Err(busy("too many jobs at once"));
         }
-        if !matches!(caller, Caller::Local) && own >= self.0.cfg.max_active_per_client.max(1) {
+        if !matches!(caller, Caller::Local) && own >= self.inner.cfg.max_active_per_client.max(1) {
             return Err(busy("too many jobs of this client at once"));
         }
         *arriving.entry(owner.clone()).or_insert(0) += 1;
@@ -496,12 +549,12 @@ impl Router {
     }
 
     fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<JobId, Arc<RJob>>> {
-        self.0.jobs.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The paths the router takes over from the node.
     pub fn routes(&self) -> axum::Router {
-        let limit = DefaultBodyLimit::max(self.0.cfg.max_upload_bytes.saturating_add(1 << 20));
+        let limit = DefaultBodyLimit::max(self.inner.cfg.max_upload_bytes.saturating_add(1 << 20));
         axum::Router::new()
             .route(TRANSCRIPTIONS, post(post_transcriptions).layer(limit))
             .route(JOBS, get(list_jobs))
@@ -516,7 +569,7 @@ impl Router {
     // --- nodes ---------------------------------------------------------------
 
     fn seen(&self, i: usize) -> std::sync::MutexGuard<'_, Seen> {
-        self.0.slots[i]
+        self.slots[i]
             .seen
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -524,7 +577,7 @@ impl Router {
 
     fn mark_down(&self, i: usize) {
         let mut s = self.seen(i);
-        s.down_until = Some(Instant::now() + self.0.cfg.down_for);
+        s.down_until = Some(Instant::now() + self.inner.cfg.down_for);
         s.checked = None;
         s.health = None;
     }
@@ -532,7 +585,7 @@ impl Router {
     /// The node's `/health` and the route that answered; `None` when it
     /// cannot be reached. `fresh` skips the reuse window.
     async fn health_of(&self, i: usize, fresh: bool) -> Option<(Health, Option<Route>)> {
-        let slot = &self.0.slots[i];
+        let slot = &self.slots[i];
         let target = match &slot.entry.link {
             Link::Local(node) => return Some((node.health(), None)),
             Link::Remote { target, .. } => target,
@@ -545,12 +598,12 @@ impl Router {
             }
             if !fresh
                 && let (Some(at), Some(h)) = (s.checked, &s.health)
-                && now.duration_since(at) < self.0.cfg.health_ttl
+                && now.duration_since(at) < self.inner.cfg.health_ttl
             {
                 return Some((h.clone(), s.route.clone()));
             }
         }
-        match self.0.selector.select(target, &[]).await {
+        match self.inner.selector.select(target, &[]).await {
             Ok(sel) => {
                 let mut s = self.seen(i);
                 if s.down_until.is_some() {
@@ -581,7 +634,11 @@ impl Router {
     /// asked within the reuse window are asked now, in the background; the
     /// answer waits for them at most `health_timeout`, then gives what it has.
     pub async fn hosts(&self) -> Vec<Host> {
-        let probes: Vec<_> = (0..self.0.slots.len())
+        self.snapshot().probe_hosts().await
+    }
+
+    async fn probe_hosts(&self) -> Vec<Host> {
+        let probes: Vec<_> = (0..self.slots.len())
             .map(|i| {
                 let r = self.clone();
                 tokio::spawn(async move {
@@ -589,9 +646,8 @@ impl Router {
                 })
             })
             .collect();
-        let _ = tokio::time::timeout(self.0.cfg.health_timeout, join_all(probes)).await;
-        self.0
-            .slots
+        let _ = tokio::time::timeout(self.inner.cfg.health_timeout, join_all(probes)).await;
+        self.slots
             .iter()
             .enumerate()
             .map(|(i, slot)| {
@@ -618,7 +674,7 @@ impl Router {
         }
         let q = h.queue_len + self.seen(i).sent;
         let dictating = h.dictation_active || h.running == Some(JobClass::Dictation);
-        if q >= self.0.cfg.max_queue {
+        if q >= self.inner.cfg.max_queue {
             None
         } else {
             Some(u8::from(dictating))
@@ -667,7 +723,7 @@ impl Router {
         speakers: bool,
         audio_s: f64,
     ) -> Option<(usize, Option<Route>)> {
-        let probes = (0..self.0.slots.len())
+        let probes = (0..self.slots.len())
             .filter(|i| !exclude.contains(i))
             .map(|i| async move { (i, self.health_of(i, false).await) });
         let mut seen = Vec::new();
@@ -686,7 +742,7 @@ impl Router {
         // a remote node's health is reused for `health_ttl`, so jobs placed
         // meanwhile are counted on top; the node in the process is asked
         // live every time and its queue already holds them
-        if matches!(self.0.slots[i].entry.link, Link::Remote { .. }) {
+        if matches!(self.slots[i].entry.link, Link::Remote { .. }) {
             self.seen(i).sent += 1;
         }
         Some((i, route))
@@ -703,7 +759,7 @@ impl Router {
     ) -> Result<Response<RespBody>, String> {
         let foreign = sender.foreign;
         let (route, token) = match pick {
-            Pick::Slot(i) => match &self.0.slots[i].entry.link {
+            Pick::Slot(i) => match &self.slots[i].entry.link {
                 Link::Local(node) => {
                     // a forwarded request is local only if its caller was
                     match &sender.auth {
@@ -741,7 +797,7 @@ impl Router {
             let v = HeaderValue::from_str(&format!("Bearer {t}")).map_err(|e| e.to_string())?;
             req.headers_mut().insert(AUTHORIZATION, v);
         }
-        let sent = self.0.selector.client.send(&route, req);
+        let sent = self.inner.selector.client.send(&route, req);
         let sent = match timeout {
             Some(t) => tokio::time::timeout(t, sent)
                 .await
@@ -775,12 +831,12 @@ impl Router {
         let sent = tokio::select! {
             r = &mut sending => r,
             _ = body_sent.notified() => {
-                match tokio::time::timeout(self.0.cfg.answer_timeout, &mut sending).await {
+                match tokio::time::timeout(self.inner.cfg.answer_timeout, &mut sending).await {
                     Ok(r) => r,
                     Err(_) => Err("no answer in time".into()),
                 }
             }
-            _ = tokio::time::sleep(self.0.cfg.upload_timeout) => {
+            _ = tokio::time::sleep(self.inner.cfg.upload_timeout) => {
                 if upload.complete() {
                     // the client was done in time; the node takes too long
                     // to take the body
@@ -843,7 +899,7 @@ impl Router {
             {
                 Ok(job) => {
                     let node = match pick {
-                        Pick::Slot(i) => match &self.0.slots[i].entry.link {
+                        Pick::Slot(i) => match &self.slots[i].entry.link {
                             Link::Local(n) => Some(n.config().device),
                             Link::Remote { target, .. } => job.node.or(Some(target.device)),
                         },
@@ -872,7 +928,7 @@ impl Router {
 
     fn name(&self, pick: Pick) -> &str {
         match pick {
-            Pick::Slot(i) => &self.0.slots[i].entry.name,
+            Pick::Slot(i) => &self.slots[i].entry.name,
             Pick::Fallback => "fallback",
         }
     }
@@ -1011,7 +1067,7 @@ impl Router {
                         None,
                         Some(
                             ApiError::new(ErrorCode::NoNode, "no node can take the job now")
-                                .with_retry(self.0.cfg.down_for.as_secs() as u32),
+                                .with_retry(self.inner.cfg.down_for.as_secs() as u32),
                         ),
                     );
                     return;
@@ -1054,7 +1110,7 @@ impl Router {
                             let (r, j, pl2) = (self.clone(), job.clone(), pl.clone());
                             tokio::spawn(async move { r.cancel_on(&pl2, id, &j).await });
                             moves += 1;
-                            if moves > self.0.slots.len() + 1 {
+                            if moves > self.slots.len() + 1 {
                                 res = Err(Fail::NoNode);
                                 continue;
                             }
@@ -1146,9 +1202,9 @@ impl Router {
             .filter_map(|(id, j)| j.view().finished_ms.map(|t| (t, *id)))
             .collect();
         done.sort();
-        let over = done.len().saturating_sub(self.0.cfg.keep_finished);
+        let over = done.len().saturating_sub(self.inner.cfg.keep_finished);
         for (i, (t, id)) in done.into_iter().enumerate() {
-            if i < over || now.saturating_sub(t) > self.0.cfg.keep_finished_ms {
+            if i < over || now.saturating_sub(t) > self.inner.cfg.keep_finished_ms {
                 jobs.remove(&id);
             }
         }
@@ -1172,7 +1228,7 @@ impl Router {
                             job.retry_after_s = Some(if timeout.is_some_and(|t| !t.is_zero()) {
                                 0
                             } else {
-                                self.0.cfg.poll_hint_s
+                                self.inner.cfg.poll_hint_s
                             });
                         }
                         return job;
@@ -1195,7 +1251,7 @@ impl Router {
         if req.r#async {
             let mut job = j.for_caller(caller);
             if !job.state.is_final() {
-                job.retry_after_s = Some(self.0.cfg.poll_hint_s);
+                job.retry_after_s = Some(self.inner.cfg.poll_hint_s);
             }
             let mut resp = (StatusCode::ACCEPTED, Json(&job)).into_response();
             let h = resp.headers_mut();
@@ -1484,10 +1540,10 @@ async fn post_transcriptions(
     mp: Result<Multipart, MultipartRejection>,
 ) -> Result<axum::response::Response, Failure> {
     let mut mp = mp.map_err(|e| bad_request(e.body_text()))?;
-    let max = r.0.cfg.max_upload_bytes;
+    let max = r.inner.cfg.max_upload_bytes;
     let header_key = idempotency_key(&headers)?;
-    let fallback = if r.0.cfg.allow_fallback && caller.own() {
-        let internal_ok = r.0.cfg.fallback_loopback || matches!(caller, Caller::Local);
+    let fallback = if r.inner.cfg.allow_fallback && caller.own() {
+        let internal_ok = r.inner.cfg.fallback_loopback || matches!(caller, Caller::Local);
         parse_fallback(&headers, internal_ok).await?
     } else {
         None
@@ -1506,6 +1562,7 @@ async fn post_transcriptions(
         return r.answer(j, &req, &caller).await;
     }
     let arriving = r.admit(&caller)?;
+    let r = r.snapshot();
     let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
     let mut guard = FailOnDrop(Some(upload.clone()));
     let first = tokio::spawn({
