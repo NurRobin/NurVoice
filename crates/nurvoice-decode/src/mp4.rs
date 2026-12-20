@@ -154,6 +154,83 @@ fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
     Some(())
 }
 
+fn child<'a>(parent: &'a [u8], kind: &[u8; 4], index: usize) -> Option<&'a [u8]> {
+    let b = parse_boxes(parent, 0, parent.len())?
+        .into_iter()
+        .filter(|b| &b.kind == kind)
+        .nth(index)?;
+    Some(&parent[b.start + b.header..b.end])
+}
+
+/// The selected track's playable interval (skip, length), in decoded frames.
+/// Symphonia numbers tracks by their position in moov, starting at zero.
+pub(super) fn playback(data: &[u8], track: u32, rate: u32) -> Option<(u64, u64)> {
+    let moov = child(data, b"moov", 0)?;
+    let trak = child(moov, b"trak", track as usize)?;
+    let window = edit(moov, trak, rate).or_else(|| itunes(moov))?;
+    // Do not decode an unbounded leading edit outside the caller's budget.
+    (window.0 <= u64::from(rate) && window.1 > 0).then_some(window)
+}
+
+fn timescale(header: &[u8]) -> Option<u64> {
+    match header.first()? {
+        0 => Some(word(header, 12)? as u64),
+        1 => Some(word(header, 20)? as u64),
+        _ => None,
+    }
+}
+
+fn edit(moov: &[u8], trak: &[u8], rate: u32) -> Option<(u64, u64)> {
+    let list = child(child(trak, b"edts", 0)?, b"elst", 0)?;
+    // A single, normal-speed edit describes the encoder priming and end
+    // padding. Multiple edits would require splicing the timeline.
+    if word(list, 4)? != 1 {
+        return None;
+    }
+    let (duration, start, speed) = match list[0] {
+        0 => (
+            word(list, 8)? as u64,
+            word(list, 12)? as u64,
+            word(list, 16)?,
+        ),
+        1 => (
+            u64::from_be_bytes(list.get(8..16)?.try_into().ok()?),
+            u64::from_be_bytes(list.get(16..24)?.try_into().ok()?),
+            word(list, 24)?,
+        ),
+        _ => return None,
+    };
+    if speed != 1 << 16 || duration == 0 {
+        return None;
+    }
+    // media_time uses the track clock; segment_duration uses the movie clock.
+    let movie = timescale(child(moov, b"mvhd", 0)?)?;
+    let media = timescale(child(child(trak, b"mdia", 0)?, b"mdhd", 0)?)?;
+    let frames = |ticks: u64, scale| ticks.checked_mul(u64::from(rate))?.checked_div(scale);
+    Some((frames(start, media)?, frames(duration, movie)?))
+}
+
+fn itunes(moov: &[u8]) -> Option<(u64, u64)> {
+    let meta = child(child(moov, b"udta", 0)?, b"meta", 0)?;
+    let tags = child(meta.get(4..)?, b"ilst", 0)?;
+    for tag in parse_boxes(tags, 0, tags.len())? {
+        if &tag.kind != b"----" {
+            continue;
+        }
+        let fields = &tags[tag.start + tag.header..tag.end];
+        if child(fields, b"name", 0)?.get(4..)? != b"iTunSMPB" {
+            continue;
+        }
+        // Reserved, priming, padding, original frame count, ... (hex).
+        let text = std::str::from_utf8(child(fields, b"data", 0)?.get(8..)?).ok()?;
+        let mut words = text.split_ascii_whitespace();
+        let skip = u64::from_str_radix(words.nth(1)?, 16).ok()?;
+        let len = u64::from_str_radix(words.nth(1)?, 16).ok()?;
+        return Some((skip, len));
+    }
+    None
+}
+
 /// Applies `map` to every entry of the `stco`/`co64` tables below
 /// `buf[start..end]`, which holds the children of the box at `depth`
 /// of [`TABLE_PATH`]. `None` on malformed structure or a failing `map`.
@@ -374,6 +451,22 @@ mod tests {
                     .is::<crate::Unsupported>()
             );
         }
+    }
+
+    #[test]
+    fn itunes_priming_and_original_length_without_an_edit() {
+        let name = mp4_box(b"name", b"\0\0\0\0iTunSMPB");
+        let data = mp4_box(
+            b"data",
+            b"\0\0\0\x01\0\0\0\0 00000000 00000840 00000100 000000000000BB80",
+        );
+        let tag = mp4_box(b"----", &[name, data].concat());
+        let meta = mp4_box(b"meta", &[vec![0; 4], mp4_box(b"ilst", &tag)].concat());
+        let moov = mp4_box(
+            b"moov",
+            &[mp4_box(b"trak", &[]), mp4_box(b"udta", &meta)].concat(),
+        );
+        assert_eq!(playback(&moov, 0, 48_000), Some((2112, 48_000)));
     }
 
     fn kinds(bytes: &[u8]) -> Vec<[u8; 4]> {

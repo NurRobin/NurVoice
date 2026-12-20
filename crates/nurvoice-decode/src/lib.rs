@@ -372,13 +372,25 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
     if let Some(r) = rate {
         check_rate(r)?;
     }
+    // With gapless mode off, Xing reports the untrimmed frame count. Only
+    // use it with a LAME delay, never with a bitrate-based duration estimate.
+    let params = &track.codec_params;
+    let (mut skip, mut remaining) = if ext == "m4a" {
+        rate.and_then(|hz| mp4::playback(bytes, id, hz)).unwrap_or((0, u64::MAX))
+    } else if let Some(delay) = params.delay {
+        let delay = u64::from(delay);
+        let padding = u64::from(params.padding.unwrap_or(0));
+        (delay, params.n_frames.and_then(|n| n.checked_sub(delay + padding)).unwrap_or(u64::MAX))
+    } else {
+        (0, u64::MAX)
+    };
     let mut dec = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| anyhow!(OtherFormat).context(Unsupported(format!("{ext}: {e}"))))?;
     let mut out: Option<Resampler> = None;
     let mut mono: Vec<f32> = Vec::new();
     let mut buf: Option<SampleBuffer<f32>> = None;
-    loop {
+    while remaining > 0 {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -405,8 +417,15 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
             *b = SampleBuffer::new(decoded.capacity() as u64, spec);
         }
         b.copy_interleaved_ref(decoded);
+        // Decode the priming packets to warm up the codec, but count and
+        // resample only the frames that will actually reach transcription.
+        let frames = b.samples().len() / ch;
+        let start = skip.min(frames as u64) as usize;
+        skip -= start as u64;
+        let take = remaining.min((frames - start) as u64) as usize;
+        remaining -= take as u64;
         mono.clear();
-        mono.extend(b.samples().chunks(ch).map(|c| c.iter().sum::<f32>() / ch as f32));
+        mono.extend(b.samples()[start * ch..(start + take) * ch].chunks_exact(ch).map(|c| c.iter().sum::<f32>() / ch as f32));
         let r = out.get_or_insert_with(|| Resampler::new(packet_rate, RATE));
         check_limit(r.taken + mono.len() as u64, packet_rate, max)?;
         r.push(&mono);
@@ -508,9 +527,8 @@ mod tests {
     const M4A: &[u8] = include_bytes!("../tests/data/tone-1s.m4a");
     const MP3: &[u8] = include_bytes!("../tests/data/tone-1s.mp3");
 
-    /// About one second at 16 kHz, give or take the codec's padding.
-    fn about_one_second(s: &[f32]) {
-        assert!((15_000..=17_500).contains(&s.len()), "{} samples", s.len());
+    fn one_second(s: &[f32]) {
+        assert_eq!(s.len(), 16_000);
         let peak = s.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(peak > 0.05, "a tone, not silence (peak {peak})");
     }
@@ -531,11 +549,11 @@ mod tests {
 
     #[test]
     fn m4a_and_mp3_from_the_phone() {
-        about_one_second(&decode(M4A, Some("audio/mp4")).unwrap());
-        about_one_second(&decode(M4A, None).unwrap());
-        about_one_second(&decode(MP3, Some("audio/mpeg")).unwrap());
-        about_one_second(&decode(MP3, None).unwrap());
-        about_one_second(&decode_declared(M4A, Some("audio/x-m4a")).unwrap());
+        one_second(&decode(M4A, Some("audio/mp4")).unwrap());
+        one_second(&decode(M4A, None).unwrap());
+        one_second(&decode(MP3, Some("audio/mpeg")).unwrap());
+        one_second(&decode(MP3, None).unwrap());
+        one_second(&decode_declared(M4A, Some("audio/x-m4a")).unwrap());
     }
 
     #[test]
@@ -552,17 +570,27 @@ mod tests {
         padded.extend(b"free");
         padded.resize(moov - 4 + size as usize, 0);
         padded.extend(&bytes[moov - 4..]);
-        about_one_second(&decode(&padded, None).unwrap());
+        one_second(&decode(&padded, None).unwrap());
     }
 
     #[test]
     fn flac_and_adts_by_signature_and_media_type() {
-        for (bytes, ct) in [
-            (&include_bytes!("../tests/data/tone-1s.flac")[..], "audio/flac"),
-            (include_bytes!("../tests/data/tone-1s.aac"), "audio/aac"),
-        ] {
-            about_one_second(&decode(bytes, None).unwrap());
-            about_one_second(&decode_declared(bytes, Some(ct)).unwrap());
+        let flac = include_bytes!("../tests/data/tone-1s.flac");
+        one_second(&decode(flac, None).unwrap());
+        one_second(&decode_declared(flac, Some("audio/flac")).unwrap());
+        // ADTS contains all 48 AAC frames but no gapless metadata.
+        let adts = include_bytes!("../tests/data/tone-1s.aac");
+        assert_eq!(decode(adts, None).unwrap().len(), 16_384);
+        assert_eq!(decode_declared(adts, Some("audio/aac")).unwrap().len(), 16_384);
+    }
+
+    #[test]
+    fn only_audible_frames_count_toward_the_budget() {
+        let short = include_bytes!("../tests/data/tone-5ms.m4a");
+        for (bytes, expected) in [(M4A, 16_000), (MP3, 16_000), (&short[..], 80)] {
+            assert_eq!(decode_with_limit(bytes, None, expected).unwrap().len(), expected);
+            let err = decode_with_limit(bytes, None, expected - 1).unwrap_err();
+            assert!(err.is::<TooLong>());
         }
     }
 
@@ -624,7 +652,7 @@ mod tests {
         // a synced track file, whatever its format
         let m4a = dir.join("blob");
         std::fs::write(&m4a, M4A).unwrap();
-        about_one_second(&read_file(&m4a).unwrap());
+        one_second(&read_file(&m4a).unwrap());
         assert_eq!(read_file(&path).unwrap().len(), tone.len());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -658,8 +686,8 @@ mod tests {
         // the 1 s fixtures give 16000 samples: a smaller budget stops them
         assert!(compressed_within(M4A, "m4a", 8_000).is_err());
         assert!(compressed_within(MP3, "mp3", 8_000).is_err());
-        about_one_second(&compressed_within(M4A, "m4a", 17_000).unwrap());
-        about_one_second(&compressed_within(MP3, "mp3", 17_000).unwrap());
+        one_second(&compressed_within(M4A, "m4a", 17_000).unwrap());
+        one_second(&compressed_within(MP3, "mp3", 17_000).unwrap());
     }
 
     #[test]

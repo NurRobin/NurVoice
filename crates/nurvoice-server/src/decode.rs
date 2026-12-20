@@ -237,21 +237,48 @@ mod tests {
     #[test]
     fn built_in_formats_decode_without_ffmpeg_and_stop_at_the_upload_budget() {
         let missing = Path::new("no-such-ffmpeg");
-        for bytes in [
-            &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a")[..],
-            include_bytes!("../../nurvoice-decode/tests/data/tone-tail.m4a"),
-            include_bytes!("../../nurvoice-decode/tests/data/tone-1s.aac"),
-            include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3"),
-            include_bytes!("../../nurvoice-decode/tests/data/tone-1s.flac"),
+        for (bytes, expected) in [
+            (
+                &include_bytes!("../../nurvoice-decode/tests/data/tone-1s.m4a")[..],
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-tail.m4a"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-5ms.m4a"),
+                80,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-1s.aac"),
+                16_384,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/tone-1s.flac"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/two-opus.ogg"),
+                16_000,
+            ),
+            (
+                include_bytes!("../../nurvoice-decode/tests/data/opus-vorbis.ogg"),
+                16_000,
+            ),
         ] {
             let samples = to_16k_mono(bytes, None).unwrap();
-            assert!((15_000..=17_500).contains(&samples.len()));
+            assert_eq!(samples.len(), expected);
             assert!(samples.iter().any(|s| s.abs() > 0.05));
             assert_eq!(
-                to_16k_mono_within(bytes, Some(missing), samples.len()).unwrap(),
+                to_16k_mono_within(bytes, Some(missing), expected).unwrap(),
                 samples
             );
-            let e = to_16k_mono_within(bytes, Some(missing), 8_000).unwrap_err();
+            let e = to_16k_mono_within(bytes, Some(missing), expected - 1).unwrap_err();
             assert_eq!(e.code, ErrorCode::PayloadTooLarge);
             assert_eq!(e.param.as_deref(), Some("file"));
         }
@@ -406,9 +433,10 @@ mod tests {
             return;
         }
         let s = to_16k_mono(&bytes, None).unwrap_or_else(|e| panic!("{}", e.message));
-        assert!(s.len().abs_diff(48_000) < 3_000, "{} samples", s.len());
+        assert_eq!(s.len(), 48_000);
         let s = with_ffmpeg(&ff, &bytes, MAX_SAMPLES).unwrap_or_else(|e| panic!("{}", e.message));
-        assert!(s.len().abs_diff(48_000) < 3_000, "{} samples", s.len());
+        // The pipe decoder can retain the final partial AAC frame.
+        assert!(s.len().abs_diff(48_000) < 400, "{} samples", s.len());
     }
 
     #[test]
@@ -418,6 +446,6 @@ mod tests {
         let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
         nurvoice_base::opusfile::write(&p, &tone).unwrap();
         let s = to_16k_mono(&std::fs::read(&p).unwrap(), None).unwrap();
-        assert!(s.len().abs_diff(16_000) < 1_000, "{} samples", s.len());
+        assert_eq!(s.len(), 16_000);
     }
 }

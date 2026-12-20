@@ -369,11 +369,12 @@ async fn compressed_uploads_are_transcribed_and_archived() {
         assert_eq!(status, 200, "{name}: {}", String::from_utf8_lossy(&body));
         let v: TranscriptionVerbose = serde_json::from_slice(&body).unwrap();
         assert_eq!(v.text, "vom Worker", "{name}");
-        assert!((0.9..=1.1).contains(&v.duration), "{name}: {} s", v.duration);
+        let expected = if ct == "audio/aac" { 16_384 } else { 16_000 };
+        assert_eq!(v.duration, expected as f64 / 16_000.0, "{name}");
         let b = open_shared(&rb);
         let row = by_uid(&b, &v.recording.expect("archived").to_string()).unwrap();
         let n = b.load_audio(row.id).unwrap().len();
-        assert!((15_000..=17_500).contains(&n), "{name}: archived {n} samples");
+        assert_eq!(n, expected, "{name}: archived {n} samples");
     }
     drop(host);
     let _ = std::fs::remove_dir_all(rb);
@@ -427,7 +428,7 @@ async fn the_phone_dictates_into_the_pc() {
     assert_eq!(post("audio/wav", m4a.clone()).await, 400, "an M4A sent as WAV");
     assert_eq!(post("audio/mp4", m4a).await, 200, "the iPhone's own format");
     let n = daemon.dictated.lock().unwrap()[1].0;
-    assert!((15_000..=17_500).contains(&n), "a second of audio: {n}");
+    assert_eq!(n, 16_000);
     assert_eq!(post("audio/mpeg", include_bytes!("../../nurvoice-decode/tests/data/tone-1s.mp3").to_vec()).await, 200);
     drop(host);
     let _ = std::fs::remove_dir_all(rb);
@@ -579,7 +580,7 @@ async fn an_m4a_phone_track_from_the_iphone_loads() {
     let (tracks, offsets) = phone_track(&rb, bytes, "audio/mp4", 500).await;
     assert_eq!(offsets, [0, 0, 500]);
     let n = tracks[2].1.len();
-    assert!((15_000..=17_500).contains(&n), "about a second: {n} samples");
+    assert_eq!(n, 16_000);
     assert_eq!(nurvoiced::align::lay_phone_over(tracks, &offsets).len(), 2);
     let _ = std::fs::remove_dir_all(rb);
 }
