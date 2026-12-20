@@ -1344,9 +1344,14 @@ fn dienst_status(ui: &AppWindow) {
     let status = an.then(|| DIENST.status().ok()).flatten();
     kopf_zeigen(ui, status.as_ref());
     let modell_fehlt = status.as_ref().is_some_and(|s| s.model_missing);
+    let restricted = status.as_ref().is_some_and(|s| s.config_restricted);
     let hotkeys = status.map(|s| s.hotkeys);
     let mut z = eigenes::zeile(an, hotkeys.as_ref());
-    if modell_fehlt && z.ok {
+    if restricted {
+        z.oben = tr("RESTRICTED").into();
+        z.hinweis = z.oben.clone();
+        z.ok = false;
+    } else if modell_fehlt && z.ok {
         z.oben = tr("NO SPEECH MODEL").into();
         z.ok = false;
     }
@@ -1571,6 +1576,7 @@ fn vulkan_von_selbst(ui: &AppWindow) {
                 e.cfg.set_bool(VULKAN_PROBIERT, true);
                 if let Err(err) = e.cfg.save() {
                     eprintln!("{VULKAN_PROBIERT} not saved: {err}");
+                    return;
                 }
                 e.gpu = gpu;
             }
@@ -1609,7 +1615,19 @@ fn beschleunigung_urteil(art: Beschleunigung, r: &Result<nurvoice_base::ipc::Acc
 /// Saves the settings and restarts the service with them; false when the
 /// file could not be written.
 fn uebernehmen(ui: &AppWindow, es: &Rc<RefCell<Einst>>, st: &Rc<RefCell<State>>) -> bool {
-    if let Err(err) = es.borrow_mut().cfg.save() {
+    let saved = es.borrow_mut().cfg.save();
+    if let Err(err) = saved {
+        let language = es.borrow().cfg.ui_language_code();
+        if language != nurvoice_base::i18n::language() {
+            sprache_anwenden(&language);
+            texte_neu(ui);
+        }
+        let mut e = es.borrow_mut();
+        e.eigene = false;
+        zeichne_einst(ui, &mut e);
+        daten::zeichne_frist(ui, &e.cfg);
+        gespraech::einst_laden(ui, &e.cfg);
+        drop(e);
         fehler(ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
         return false;
     }
@@ -1981,7 +1999,10 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
             {
                 let mut e = es2.borrow_mut();
                 e.cfg.set_ai(c);
-                e.cfg.save().map_err(|err| err.to_string())?;
+                if let Err(err) = e.cfg.save() {
+                    ki::laden(&ui, e.cfg.ai());
+                    return Err(err.to_string());
+                }
             }
             neustart_planen(&ui, &es2, &st2, 700);
             // NEU ZUSAMMENFASSEN follows the saved switch, which ki takes
@@ -2110,8 +2131,6 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
             }
             if uebernehmen(ui, &es, &st) {
                 ui.invoke_quittiere("node".into());
-            } else {
-                es.borrow_mut().cfg = settings::Settings::load();
             }
             let e = es.borrow();
             geraete::einst(ui, &e.cfg);
@@ -2141,6 +2160,7 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let mut e = es.borrow_mut();
                 update::schalten(&mut e.cfg, an);
                 if let Err(err) = e.cfg.save() {
+                    update::einst(&ui, &e.cfg);
                     return fehler(&ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
                 }
                 update::einst(&ui, &e.cfg);
@@ -2152,6 +2172,7 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 let mut e = es.borrow_mut();
                 e.cfg.set_bool("reduce_motion", an);
                 if let Err(err) = e.cfg.save() {
+                    ui.global::<T>().set_bewegt(!e.cfg.bool("reduce_motion", false));
                     return fehler(&ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
                 }
                 ui.global::<T>().set_bewegt(!an);

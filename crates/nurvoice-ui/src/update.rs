@@ -765,6 +765,7 @@ pub fn verbinden(ui: &AppWindow) {
             let mut cfg = Settings::load();
             cfg.set_str(KANAL, c.key());
             if let Err(e) = cfg.save() {
+                einst(&ui, &cfg);
                 return fehlschlag(&ui, &trf("not saved: {error}", &[("error", &e)]));
             }
             // what was found belongs to the old channel
@@ -788,6 +789,7 @@ pub fn verbinden(ui: &AppWindow) {
             let mut cfg = Settings::load();
             modus_setzen(&mut cfg, m);
             if let Err(e) = cfg.save() {
+                einst(&ui, &cfg);
                 return fehlschlag(&ui, &trf("not saved: {error}", &[("error", &e)]));
             }
             einst(&ui, &cfg);

@@ -799,6 +799,7 @@ fn probe(ui: &AppWindow) {
     });
     let g = ui.global::<Assistent>();
     if let Some(Err(e)) = gespeichert {
+        neu_zeichnen(ui);
         g.set_probe_hinweis(trf("could not set the new model: {error}", &[("error", &e)]).into());
         return;
     }

@@ -502,6 +502,9 @@ msgstr "KEINE TASTATUR"
 msgid "CONFIG ERROR"
 msgstr "KONFIG-FEHLER"
 
+msgid "RESTRICTED"
+msgstr "EINGESCHRÄNKT"
+
 msgid "RESTART NEEDED"
 msgstr "NEUSTART NÖTIG"
 

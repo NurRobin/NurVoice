@@ -276,7 +276,7 @@ pub fn status(ui: &AppWindow, status: Option<&nurvoice_base::ipc::StatusInfo>) {
     zeichne_frist(ui, &cfg);
 }
 
-fn zeichne_frist(ui: &AppWindow, cfg: &Settings) {
+pub(crate) fn zeichne_frist(ui: &AppWindow, cfg: &Settings) {
     let d = ui.global::<Daten>();
     match frist(cfg) {
         Some(t) => {
@@ -334,6 +334,7 @@ fn notiz_setzen(ui: &AppWindow, an: bool, ordner: Option<PathBuf>, audio: Option
             e.cfg.set_bool("vault_audio", a);
         }
         if let Err(err) = e.cfg.save() {
+            zeichne_notiz(ui, &e.cfg);
             return crate::fehler(ui, &st.borrow(), &trf("not saved: {error}", &[("error", &err)]));
         }
     }
