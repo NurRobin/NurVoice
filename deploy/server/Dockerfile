@@ -53,6 +53,9 @@ ARG LEAN
 ARG CPU_BASELINE
 # --build-arg CARGO_BUILD_JOBS=3 limits the build (unset: all processors)
 ARG CARGO_BUILD_JOBS
+# the version the programs report (nurvoice-server in /health, nurvoicectl --version),
+# for a dev build 0.2.0-dev.5+abc1234; unset: the version of Cargo.toml
+ARG NURVOICE_VERSION
 # whisper.cpp would otherwise tune its processor code to the build machine
 # (AVX-512 on a new desktop) and die with an invalid opcode on an older
 # server; OFF targets AVX2/FMA/F16C (Haswell and newer).
@@ -82,7 +85,12 @@ RUN case "$CPU_BASELINE" in \
  && cp target/release/nurvoicectl /out/bin/ \
  && if [ "$ASR" != none ]; then \
       cargo build --locked --release -p nurvoice-asr --bin nurvoice-asr --no-default-features --features "$ASR" \
-      && cp target/release/nurvoice-asr "/out/bin/nurvoice-asr-$ASR"; \
+      && cp target/release/nurvoice-asr "/out/bin/nurvoice-asr-$ASR" \
+      && if [ "$CPU_BASELINE" = ivybridge ]; then \
+           libs=$(find target/release/build -path '*whisper-rs-sys*' \( -name 'libggml*.a' -o -name 'libwhisper*.a' \)) \
+           && [ -n "$libs" ] \
+           && packaging/server/check-baseline.sh $libs; \
+         fi; \
     fi
 
 FROM debian:trixie-slim AS runtime-cpu

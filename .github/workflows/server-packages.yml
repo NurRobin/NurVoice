@@ -13,8 +13,10 @@ name: server-packages
 # Every build runs natively: amd64 on ubuntu-22.04, arm64 on ubuntu-22.04-arm,
 # so no cross toolchain and no emulation. 22.04 (glibc 2.35) lets the .deb
 # run on Debian 12 and Raspberry Pi OS bookworm too. Each .deb is started on
-# its own architecture and answers /health (packaging/server/smoke.sh), each
-# lean image too (smoke-image.sh).
+# its own architecture and answers /health (packaging/server/smoke.sh), then
+# installed and run under the runner's own systemd, upgrade included
+# (packaging/server/test-systemd.sh); each lean image answers /health too
+# (smoke-image.sh).
 # The images are docker-save tarballs next to the release files: this
 # repository uses no container registry. `docker load < file.tar.gz`.
 # The CUDA image (several GB, over the 2 GiB a release file may have) is not
@@ -51,6 +53,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    # bash -eo pipefail: a failing `docker save | gzip` fails the step
+    shell: bash
+
 jobs:
   deb:
     strategy:
@@ -84,9 +91,16 @@ jobs:
             dpkg-deb --contents "$deb"
           done
       - name: The program starts here and answers /health
+        env:
+          EXPECT_VERSION: ${{ inputs.version }}
         run: |
           uname -m
           packaging/server/smoke.sh target/packages/nurvoice-server_*.deb target/packages/nurvoice-cli_*.deb
+      - name: Installed and run by this machine's systemd, upgrade included
+        # act (scripts/ci-local.sh) runs in a container without systemd; tests/server-systemd.sh does it there
+        if: ${{ !env.ACT }}
+        run: |
+          sudo packaging/server/test-systemd.sh target/packages/nurvoice-server_*.deb target/packages/nurvoice-cli_*.deb
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-deb-${{ matrix.arch }}
@@ -114,13 +128,16 @@ jobs:
         run: |
           version=${INPUT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
           version=${version%%+*}
-          docker build -f deploy/server/Dockerfile --build-arg LEAN=1 --build-arg ASR=none \
+          args=()
+          [ -z "$INPUT_VERSION" ] || args+=(--build-arg "NURVOICE_VERSION=$INPUT_VERSION")
+          docker build -f deploy/server/Dockerfile --build-arg LEAN=1 --build-arg ASR=none "${args[@]}" \
             -t nurvoice-server:lean -t "nurvoice-server:$version-lean" .
           docker image ls nurvoice-server
-          packaging/server/smoke-image.sh nurvoice-server:lean
+          EXPECT_VERSION=$INPUT_VERSION packaging/server/smoke-image.sh nurvoice-server:lean
           mkdir out
-          docker save nurvoice-server:lean "nurvoice-server:$version-lean" | gzip -9 >"out/nurvoice-server-lean_${version}_${{ matrix.arch }}.tar.gz"
-          ls -l out
+          file="out/nurvoice-server-lean_${version}_${{ matrix.arch }}.tar.gz"
+          docker save nurvoice-server:lean "nurvoice-server:$version-lean" | gzip -9 >"$file"
+          packaging/server/check-image-tar.sh "$file" nurvoice-server:lean "nurvoice-server:$version-lean"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-image-lean-${{ matrix.arch }}
@@ -152,7 +169,11 @@ jobs:
           version=${version%%+*}
           baseline=haswell
           [ "$VARIANT" != full-compat ] || baseline=ivybridge
-          docker build -f deploy/server/Dockerfile --build-arg CPU_BASELINE=$baseline \
+          args=()
+          [ -z "$INPUT_VERSION" ] || args+=(--build-arg "NURVOICE_VERSION=$INPUT_VERSION")
+          # a build for ivybridge checks its whisper.cpp libraries for AVX2, FMA and BMI2
+          # instructions before linking (Dockerfile, packaging/server/check-baseline.sh)
+          docker build -f deploy/server/Dockerfile --build-arg CPU_BASELINE=$baseline "${args[@]}" \
             -t "nurvoice-server:$VARIANT" -t "nurvoice-server:$version-$VARIANT" .
           docker image ls nurvoice-server
           # not a start of the worker (it needs a model): the files are there,
@@ -163,24 +184,17 @@ jobs:
             test -x /usr/lib/nurvoice/nurvoice-server
             test -x /usr/lib/nurvoice/nurvoice-asr-cpu
             nurvoicectl --version
-            ffmpeg -version | head -1
+            ffmpeg -version >/dev/null
             for f in /usr/lib/nurvoice/*; do
               if ldd "$f" | grep "not found"; then echo "missing library for $f" >&2; exit 1; fi
             done
             for c in server.example.toml server.lean.example.toml; do
               /usr/lib/nurvoice/nurvoice-server --config "/etc/nurvoice-server/$c" --check
             done'
-          if [ "$baseline" = ivybridge ]; then
-            # the engine of the compat image has no AVX2, FMA or BMI2 instruction in ggml
-            # (the ONNX Runtime in the same file picks its kernels at run time)
-            c=$(docker create "nurvoice-server:$VARIANT")
-            docker cp "$c:/usr/lib/nurvoice/nurvoice-asr-cpu" asr
-            docker rm "$c" >/dev/null
-            packaging/server/check-baseline.sh asr
-          fi
           mkdir out
-          docker save "nurvoice-server:$VARIANT" "nurvoice-server:$version-$VARIANT" | gzip -6 >"out/nurvoice-server-${VARIANT}_${version}_amd64.tar.gz"
-          ls -l out
+          file="out/nurvoice-server-${VARIANT}_${version}_amd64.tar.gz"
+          docker save "nurvoice-server:$VARIANT" "nurvoice-server:$version-$VARIANT" | gzip -6 >"$file"
+          packaging/server/check-image-tar.sh "$file" "nurvoice-server:$VARIANT" "nurvoice-server:$version-$VARIANT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: server-image-${{ matrix.variant }}-amd64

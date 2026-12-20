@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             "--check" => check = true,
             "--ticket" => ticket = Some(args.next().context(USAGE)?),
             "--version" | "-V" => {
-                println!("nurvoice-server {}", env!("CARGO_PKG_VERSION"));
+                println!("nurvoice-server {}", nurvoice_base::VERSION);
                 return Ok(());
             }
             _ => bail!("unexpected argument {a:?}\n{USAGE}"),
@@ -304,7 +304,7 @@ async fn run(cfg: Config) -> Result<()> {
     let server = app::build(&cfg, p2p.clone())?;
     log::info!(
         "nurvoice-server {} as {} ({}), roles {:?}",
-        env!("CARGO_PKG_VERSION"),
+        nurvoice_base::VERSION,
         server.name,
         server.device,
         cfg.roles

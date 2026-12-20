@@ -125,6 +125,32 @@ Everything the phone talks to can run on your own machines. Both parts are optio
 
 What each of them can see: [docs/security.md](docs/security.md). NurVoice is under the AGPL: whoever offers a modified NurVoice to others over a network must offer them its source.
 
+### A gateway on a Raspberry Pi
+
+A small always-on machine that hands jobs to your PC, so phones and scripts have one address. It needs a 64-bit system; the server package needs a `systemd` and a glibc of Debian 12 (Raspberry Pi OS bookworm) or newer, or Ubuntu 22.04 or newer. The commands `join` and `pair --client` come with the release that follows 0.1.1.
+
+1. **64-bit?** `uname -m` prints `aarch64` and `dpkg --print-architecture` prints `arm64`. A 32-bit system (`armhf`) is not supported.
+2. **Download** `nurvoice-server_*_arm64.deb`, `nurvoice-cli_*_arm64.deb`, `SHA256SUMS` and `SHA256SUMS.minisig` from the [releases page](https://github.com/NurRobin/NurVoice/releases) into one folder (x86-64 machines: the `amd64` files).
+3. **Check them** (see "Check a download" below):
+   ```sh
+   minisign -Vm SHA256SUMS -P RWTkuSPKXSlaPw37KJ+/4nPYzOm3Sutv0AkxWaa+CvGiv4C6ZtebiT+j
+   sha256sum -c --ignore-missing SHA256SUMS
+   ```
+4. **Install both packages in one command:** `sudo apt install ./nurvoice-server_*_arm64.deb ./nurvoice-cli_*_arm64.deb`. `nurvoice-cli` is `nurvoicectl`. On a computer that has the desktop package (0.2.0 or newer), install only `nurvoice-server`: the desktop package already provides `nurvoice-cli`. A desktop package older than 0.2.0 has to be upgraded first (otherwise apt offers to remove it).
+5. **Configure.** The package makes `/etc/nurvoice-server` readable for the service only (group `nurvoice-config`); a file put there with `install -m640` is right:
+   ```sh
+   sudo install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
+   sudo editor /etc/nurvoice-server/server.toml    # public_urls: the address of this machine
+   sudo nurvoice-server --config /etc/nurvoice-server/server.toml --check
+   ```
+   The example is a router with the Unix socket `/run/nurvoice-server/server.sock` switched on and no PC named in it. The service runs as a throwaway user; the socket directory is closed to everyone else, so the command line needs `sudo`.
+6. **Start:** `sudo systemctl enable --now nurvoice-server`, then `curl http://127.0.0.1:7472/health`. An upgrade of the package restarts a running service by itself.
+7. **On the PC** (with the node API on): `nurvoicectl pair gateway foreign` prints a pairing code (and a QR code) that works once.
+8. **On the gateway:** `sudo nurvoicectl join -` and paste the code (finish with Ctrl-D); `sudo nurvoicectl join` without an argument asks for it hidden. The PC is remembered in the server's data directory, no entry in `server.toml`. For a phone or a script on your network: `sudo nurvoicectl pair phone --client`.
+9. **Try it:** `sudo nurvoicectl transcribe message.m4a` on the gateway sends the file through the router to the PC and prints the text.
+
+The same lean server is the container image `nurvoice-server-lean_*_arm64.tar.gz` (`docker load < FILE`, then run it as in [deploy/server/docker-compose.yml](deploy/server/docker-compose.yml); `docker exec NAME nurvoicectl ...`). The images with a speech worker are `nurvoice-server-full_*_amd64.tar.gz` (and `-full-compat` for processors with AVX and F16C but without AVX2, FMA or BMI2, such as Ivy Bridge; slower).
+
 ## Install
 
 Packages are on the [releases page](https://github.com/NurRobin/NurVoice/releases).

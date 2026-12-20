@@ -1,16 +1,42 @@
 #!/bin/sh
 set -e
 if [ "$1" = configure ]; then
+    # the group the DynamicUser service reads its configuration with
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+        systemd-sysusers /usr/lib/sysusers.d/nurvoice-server.conf || true
+    fi
+    if ! getent group nurvoice-config >/dev/null; then
+        addgroup --system nurvoice-config
+    fi
+    # root writes, the group reads, and a file put in here (install -m640) gets the
+    # group (setgid); files from an earlier try that are root's get it too
+    install -d -m 2750 -o root -g nurvoice-config /etc/nurvoice-server
+    chgrp nurvoice-config /etc/nurvoice-server 2>/dev/null || true
+    chmod 2750 /etc/nurvoice-server
+    for f in /etc/nurvoice-server/*.toml; do
+        [ -f "$f" ] && [ "$(stat -c %G "$f")" = root ] && chgrp nurvoice-config "$f"
+    done
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload || true
+        # an upgrade (the old version is $2) restarts a running service onto the
+        # new program; a first install starts nothing, it has no configuration yet
+        if [ -n "$2" ]; then
+            if command -v deb-systemd-invoke >/dev/null 2>&1; then
+                deb-systemd-invoke try-restart nurvoice-server.service || true
+            else
+                systemctl try-restart nurvoice-server.service || true
+            fi
+        fi
     fi
     if [ ! -e /etc/nurvoice-server/server.toml ]; then
         cat <<'MSG'
 NurVoice server: no configuration yet (nurvoicectl is in nurvoice-cli). Start from the example:
-  sudo install -Dm640 /usr/share/doc/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
-  sudo $EDITOR /etc/nurvoice-server/server.toml     # tokens, router nodes
+  sudo install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
+  sudo $EDITOR /etc/nurvoice-server/server.toml     # public_urls, roles
   nurvoice-server --config /etc/nurvoice-server/server.toml --check
   sudo systemctl enable --now nurvoice-server
+The service reads the file as the group nurvoice-config: root:nurvoice-config and mode 0640
+(what install -m640 makes in that directory). A file only root can read does not start.
 MSG
     fi
 fi

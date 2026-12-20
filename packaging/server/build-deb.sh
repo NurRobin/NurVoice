@@ -17,14 +17,16 @@
 # --no-default-features) and nurvoicectl. NURVOICE_VERSION (0.2.0-dev.5+abc1234)
 # names a dev build: the .deb is then 0.2.0~dev.5, which sorts before 0.2.0, and
 # the +sha stays out of the file name. NURVOICE_MAINTAINER sets the Maintainer
-# field. Uses dpkg-deb when it is there, otherwise assembles the ar archive itself.
+# field. NURVOICE_OUT_DIR is where the .deb files go (default target/packages). Uses dpkg-deb when it is there, otherwise assembles the ar archive itself.
 #
 # nurvoice-server installs:
 #   /usr/lib/nurvoice/nurvoice-server        the program (the unit starts it there)
 #   /usr/bin/nurvoice-server                 symlink
 #   /usr/lib/systemd/system/nurvoice-server.service   deploy/server/nurvoice-server.service
-#   /usr/share/doc/nurvoice-server/server.example.toml       lean example (router, cache)
-#   /usr/share/doc/nurvoice-server/server.full.example.toml  every option, with the worker
+#   /usr/lib/sysusers.d/nurvoice-server.conf          the group nurvoice-config (reads /etc/nurvoice-server)
+#   /usr/share/nurvoice-server/server.example.toml       lean example (router, cache, socket)
+#   /usr/share/nurvoice-server/server.full.example.toml  every option, with the worker
+#   (both also linked from /usr/share/doc/nurvoice-server)
 # nurvoice-cli installs /usr/lib/nurvoice/nurvoicectl and /usr/bin/nurvoicectl.
 # Nothing starts and no /etc/nurvoice-server/server.toml is written: the server
 # needs a configuration with tokens first (see the message after the install).
@@ -46,7 +48,7 @@ version=${version%%+*}
 name_version=$version
 case $version in *-*) version=${version/-/\~} ;; esac
 
-out=$root/target/packages
+out=$(realpath -m "${NURVOICE_OUT_DIR:-$root/target/packages}")
 mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -87,9 +89,14 @@ strip --strip-unneeded "$r/usr/lib/nurvoice/nurvoice-server"
 install -d "$r/usr/bin"
 ln -s ../lib/nurvoice/nurvoice-server "$r/usr/bin/nurvoice-server"
 install -Dm644 "$root/deploy/server/nurvoice-server.service" "$r/usr/lib/systemd/system/nurvoice-server.service"
+install -Dm644 "$root/packaging/server/nurvoice-server.sysusers" "$r/usr/lib/sysusers.d/nurvoice-server.conf"
 d=$r/usr/share/doc/nurvoice-server
-install -Dm644 "$root/deploy/server/server.lean.example.toml" "$d/server.example.toml"
-install -Dm644 "$root/deploy/server/server.example.toml" "$d/server.full.example.toml"
+# the examples live in /usr/share/nurvoice-server too: slim systems leave /usr/share/doc out
+install -Dm644 "$root/deploy/server/server.lean.example.toml" "$r/usr/share/nurvoice-server/server.example.toml"
+install -Dm644 "$root/deploy/server/server.example.toml" "$r/usr/share/nurvoice-server/server.full.example.toml"
+mkdir -p "$d"
+ln -s ../../nurvoice-server/server.example.toml "$d/server.example.toml"
+ln -s ../../nurvoice-server/server.full.example.toml "$d/server.full.example.toml"
 install -Dm644 "$root/LICENSE" "$d/copyright"
 install -Dm644 "$root/THIRD-PARTY-LICENSES.md" "$d/THIRD-PARTY-LICENSES.md"
 pack server "$r"

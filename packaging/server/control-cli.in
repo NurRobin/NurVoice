@@ -4,6 +4,8 @@ Architecture: @ARCH@
 Maintainer: @MAINTAINER@
 Installed-Size: @SIZE@
 Depends: libc6 (>= @GLIBC@), libgcc-s1
+Breaks: nurvoice (<< 0.2.0~)
+Replaces: nurvoice (<< 0.2.0~)
 Section: net
 Priority: optional
 Homepage: https://github.com/NurRobin/NurVoice
@@ -11,4 +13,6 @@ Description: nurvoicectl, the command line of a NurVoice node
  Talks to a running nurvoiced or nurvoice-server over its local socket:
  pairing (pair, join), status, jobs. The desktop package nurvoice carries
  the same program and provides this package, so a computer with the
- desktop app needs nothing more for nurvoice-server.
+ desktop app needs nothing more for nurvoice-server. A desktop package
+ older than 0.2.0 carries nurvoicectl without providing this package: it has
+ to be upgraded first, in the same command or before.

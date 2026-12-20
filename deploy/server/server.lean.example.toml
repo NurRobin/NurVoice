@@ -1,18 +1,31 @@
 # NurVoice headless server, lean build (.deb, image tag lean): router, cache
-# and collection, no worker: the role worker is refused at start. The full
-# reference of every option, with the worker, is server.example.toml next to
-# this file. Check this file with:
+# and collection, no worker: the role worker is refused at start. Every option,
+# the worker included, is documented in the full example: server.full.example.toml
+# in the package (next to this file), deploy/server/server.example.toml in the
+# repository. Check this file with:
 #   nurvoice-server --config server.toml --check
-# Print the pairing link (QR code) for a client of [[tokens]]:
-#   nurvoice-server --config server.toml --ticket phone
+#
+# A gateway for PCs, in short:
+#   1. on each PC with the node API on:   nurvoicectl pair gateway foreign
+#   2. on this machine, with the service running:   sudo nurvoicectl join -
+#      (one NV1 code on standard input; `sudo nurvoicectl join` asks for it hidden)
+# join writes the PC into joined.toml in data_dir, which holds its credentials:
+# no [[router.nodes]] entry is needed, and nothing below has to name a PC.
+# The command line talks to the Unix socket below. Its directory belongs to the
+# service and is closed to everyone else (mode 0700), so run nurvoicectl with sudo
+# (or as the container's user: docker exec NAME nurvoicectl ...).
 
 name = "server"
 data_dir = "/var/lib/nurvoice-server"
-# router: hands jobs to the nodes below, with failover;
+# router: hands jobs to the PCs paired with join, with failover;
 # cache: keeps sync data until every device of the swarm has it.
 roles = ["router", "cache"]
 
 [listen]
+# The local way in for nurvoicectl. The systemd unit creates /run/nurvoice-server
+# (RuntimeDirectory); in a container mount a private tmpfs there for the
+# container's user (docker-compose.yml shows it).
+unix = "/run/nurvoice-server/server.sock"
 # Plain HTTP for this machine only; the routes of the node API need a token.
 http = "127.0.0.1:7472"
 # HTTPS for the network, with a self-signed certificate the clients pin.
@@ -20,25 +33,18 @@ https = "0.0.0.0:7473"
 # iroh: reachable by key through NAT, via a relay if needed.
 iroh = false
 relays = "default"
-# What the pairing ticket tells a client to try, in this order.
+# What a pairing ticket tells a client to try, in this order: the address of
+# this machine as the clients reach it.
 public_urls = ["https://192.0.2.30:7473"]
 
-# One entry per client. Prefer token_sha256 (sha256sum of the token) so this
-# file holds no usable secret; --ticket needs the plain token, though.
-[[tokens]]
-client = "phone"
-token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-device = "00000000-0000-4000-8000-000000000001"
-
-# The nodes the router tries, in this order. A pairing ticket of the node is
-# the easiest way to fill one in:
-[[router.nodes]]
-name = "desk"
-# ticket = "NV1..."
-device = "00000000-0000-4000-8000-000000000002"
-urls = ["https://192.0.2.20:7473"]
-pin = "3333333333333333333333333333333333333333333333333333333333333333"
-token = "router-token-on-desk"
+# Clients with a token of their own (a script, an automation) can still be
+# listed by hand; token_sha256 is `sha256sum` of the token, so this file holds
+# no usable secret. Clients of the phone and PC kind are paired with
+# `nurvoicectl pair NAME --client` on this machine instead.
+# [[tokens]]
+# client = "n8n"
+# token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+# own = false
 
 [router]
 health_timeout_ms = 2000

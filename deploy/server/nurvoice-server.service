@@ -1,10 +1,22 @@
-# Example systemd unit for a NurVoice headless server on a VM.
+# Example systemd unit for a NurVoice headless server on a VM (the .deb installs it).
+#   groupadd --system nurvoice-config
+#   install -d -m 2750 -g nurvoice-config /etc/nurvoice-server
 #   install -m755 nurvoice-server nurvoice-asr-cpu /usr/lib/nurvoice/
-#   install -Dm640 server.toml /etc/nurvoice-server/server.toml
+#   install -m640 server.toml /etc/nurvoice-server/server.toml
 #   cp nurvoice-server.service /etc/systemd/system/ && systemctl enable --now nurvoice-server
-# Pairing link for a client:
-#   sudo -u nurvoice-server /usr/lib/nurvoice/nurvoice-server --config /etc/nurvoice-server/server.toml --ticket phone
-# (with DynamicUser: systemd-run -p DynamicUser=yes -p StateDirectory=nurvoice-server ...)
+#
+# The service runs as a DynamicUser that nobody can log in as. It reads its
+# configuration through the group nurvoice-config (SupplementaryGroups=; not
+# nurvoice-server: DynamicUser makes a user and a group of the unit's name, and a
+# static one of that name makes the service fail with 217/USER): the
+# directory /etc/nurvoice-server is root:nurvoice-config, mode 2750 (setgid, so a
+# file put there with `install -m640` gets the group), the configuration
+# root:nurvoice-config 0640. It may hold router tokens, so it is not world-readable;
+# whoever is in the group can read it. The same goes for other files the configuration
+# names (processor api_key_file, the APNs .p8 key): put them in that directory.
+# The command line talks to /run/nurvoice-server/server.sock (RuntimeDirectory,
+# mode 0700, the dynamic user's): run nurvoicectl with sudo.
+# Pairing: nurvoicectl pair NAME --client, or join (see server.lean.example.toml).
 
 [Unit]
 Description=NurVoice headless server (worker, router, cache)
@@ -21,10 +33,11 @@ DynamicUser=yes
 # data_dir = "/var/lib/nurvoice-server" in server.toml
 StateDirectory=nurvoice-server
 StateDirectoryMode=0700
-# Optional [listen] unix = "/run/nurvoice-server/server.sock"
+# [listen] unix = "/run/nurvoice-server/server.sock" (the .deb's example turns it on)
 RuntimeDirectory=nurvoice-server
 RuntimeDirectoryMode=0700
-ConfigurationDirectory=nurvoice-server
+# reads /etc/nurvoice-server/server.toml (group-readable, see above)
+SupplementaryGroups=nurvoice-config
 Restart=on-failure
 RestartSec=5
 

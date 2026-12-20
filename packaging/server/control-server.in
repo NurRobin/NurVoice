@@ -14,4 +14,4 @@ Description: NurVoice headless server: router and swarm cache
  collection of a full archive replica. This lean build has no worker
  role (no speech recognition); the worker runs from the container image
  or on a desktop node. Start it with a server.toml (see the example in
- /usr/share/doc/nurvoice-server).
+ /usr/share/nurvoice-server).

@@ -5,7 +5,7 @@
 # Needs neither a bind mount nor a published port, so it also runs in a job
 # container that talks to the host's Docker daemon (act, docker-in-docker).
 #
-#   packaging/server/smoke-image.sh nurvoice-server:lean
+#   [EXPECT_VERSION=0.2.0-dev.5+abc1234] packaging/server/smoke-image.sh nurvoice-server:lean
 set -euo pipefail
 image=${1:?usage: smoke-image.sh IMAGE}
 work=$(mktemp -d)
@@ -22,6 +22,7 @@ name = "smoke"
 data_dir = "/var/lib/nurvoice-server"
 roles = ["router"]
 [listen]
+unix = "/run/nurvoice-server/server.sock"
 http = "127.0.0.1:7472"
 https = "0.0.0.0:7473"
 [[tokens]]
@@ -43,7 +44,14 @@ for f in server.example.toml server.lean.example.toml; do
 done
 docker run --rm "$name-cfg" --config /etc/nurvoice-server/server.toml --check
 docker run --rm --entrypoint nurvoicectl "$image" --version
+# control: without the socket directory a read-only container cannot start (nobody creates it)
+if timeout 30 docker run --rm --read-only --cap-drop ALL -v "$name:/var/lib/nurvoice-server" "$name-cfg" >"$work/control" 2>&1; then
+  echo "smoke: the server started without /run/nurvoice-server, the socket test would prove nothing" >&2; exit 1
+fi
+grep -q "No such file" "$work/control" || { echo "smoke: the control run failed for another reason:" >&2; cat "$work/control" >&2; exit 1; }
+# the private socket directory the compose file mounts, for the container's user
 docker run -d --name "$name" --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --tmpfs /run/nurvoice-server:uid=10001,gid=10001,mode=0700 \
   -v "$name:/var/lib/nurvoice-server" "$name-cfg" >/dev/null
 # the image has bash but no curl: HTTP by hand on the loopback listener
 ask='exec 3<>/dev/tcp/127.0.0.1/7472 && printf "GET /health HTTP/1.0\r\n\r\n" >&3 && cat <&3'
@@ -54,8 +62,13 @@ for _ in $(seq 1 60); do
 done
 [ -n "${reply:-}" ] || { echo "smoke: no answer from /health:" >&2; docker logs "$name" >&2; exit 1; }
 echo "$reply" | tail -1
+docker exec "$name" test -S /run/nurvoice-server/server.sock || { echo "smoke: no Unix socket in /run/nurvoice-server" >&2; docker logs "$name" >&2; exit 1; }
 case $reply in
   *' 200 '*'"roles":["router"]'*) ;;
   *) echo "smoke: /health is not 200 with the role router" >&2; exit 1 ;;
 esac
+if [ -n "${EXPECT_VERSION:-}" ]; then
+  case $reply in *"\"version\":\"$EXPECT_VERSION\""*) ;; *) echo "smoke: /health does not report version $EXPECT_VERSION" >&2; exit 1 ;; esac
+  docker run --rm --entrypoint nurvoicectl "$image" --version | grep -q "$EXPECT_VERSION" || { echo "smoke: nurvoicectl --version is not $EXPECT_VERSION" >&2; exit 1; }
+fi
 echo "smoke: $image ($(docker image inspect -f '{{.Architecture}}' "$image")): /health ok"

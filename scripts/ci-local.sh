@@ -105,7 +105,9 @@ import sys, yaml
 w = yaml.safe_load(open(sys.argv[1]))
 # yaml reads the key "on" as True
 w["on"] = w.pop(True)
-for j in ("windows", "draft"):
+# server: the nurvoice-server packages and images (ARM, full, compat) are not a
+# job for this machine; `linux server` runs the amd64 part
+for j in ("windows", "draft", "server"):
     del w["jobs"][j]
 w["jobs"]["arch"]["container"] = "nurvoice-ci-local/archlinux-node"
 # the run is started by workflow_dispatch on HEAD, not on the tag: drop the
