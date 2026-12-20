@@ -255,3 +255,115 @@ async fn a_client_ticket_needs_a_usable_client_route() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_fallback_is_a_route_even_with_no_configured_or_joined_nodes() {
+    use nurvoice_server::router::FALLBACK_HEADER;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg: Config =
+        toml::from_str("roles = ['router']\n[router]\nallow_fallback = true").unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    assert!(cfg.router.nodes.is_empty() && cfg.listen.unix_path().is_none());
+    cfg.check().unwrap();
+    let s = build(&cfg, None).unwrap();
+    let own = FakeNode::start(Fake::new("own"), 12).await;
+    let (ct, body) = common::multipart(&[("response_format", "text")], b"file");
+    let req = Request::post("/v1/audio/transcriptions")
+        .extension(Peer::local())
+        .header("content-type", ct)
+        .header(FALLBACK_HEADER, format!("http://{}", own.addr))
+        .body(Body::from(body))
+        .unwrap();
+    let res = s.app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(
+        to_bytes(res.into_body(), 65536).await.unwrap(),
+        "own: file\n"
+    );
+}
+
+#[cfg(feature = "worker")]
+#[tokio::test]
+async fn a_local_router_enforces_limits_and_cannot_acquire_a_remote_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg: Config = toml::from_str(
+        r#"
+        roles = ["worker", "router"]
+        [listen]
+        unix = true
+        [worker]
+        asr = "unused"
+        model = "unused"
+        [[router.nodes]]
+        name = "here"
+        local = true
+        [[tokens]]
+        client = "limited"
+        token = "test"
+        max_upload_mb = 1
+    "#,
+    )
+    .unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    cfg.check().unwrap();
+    let s = build(&cfg, None).unwrap();
+    let err = post(
+        &s,
+        "/local/v1/join",
+        Peer::local(),
+        None,
+        json!({"ticket":"not redeemed"}),
+        403,
+    )
+    .await;
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("client limits")
+    );
+    let path = dir.path().join("joined.toml");
+    assert!(!path.exists());
+    let other = format!(
+        "name = 'pc'\ndevice = '00000000-0000-4000-8000-000000000001'\n\
+                         urls = ['https://127.0.0.1:7473']\ntoken = 'test'\npin = '{}'",
+        "33".repeat(32)
+    );
+    cfg.router.nodes.push(toml::from_str(&other).unwrap());
+    assert!(
+        cfg.check()
+            .unwrap_err()
+            .to_string()
+            .contains("client limits")
+    );
+    cfg.router.nodes.pop();
+    cfg.router.allow_fallback = Some(true);
+    assert!(
+        cfg.check()
+            .unwrap_err()
+            .to_string()
+            .contains("client limits")
+    );
+    cfg.router.allow_fallback = None;
+    write_private(&path, format!("[[nodes]]\n{other}").as_bytes()).unwrap();
+    assert!(
+        cfg.check()
+            .unwrap_err()
+            .to_string()
+            .contains("client limits")
+    );
+    assert_eq!(
+        s.router.as_ref().unwrap().hosts().await.len(),
+        1,
+        "no hot reload of remote targets"
+    );
+
+    let (ct, body) = common::multipart(&[], &vec![0; (1 << 20) + 1]);
+    let req = common::request("POST", "/v1/audio/transcriptions", Some("test"))
+        .extension(Peer::network())
+        .header("content-type", ct)
+        .body(Body::from(body))
+        .unwrap();
+    let res = s.app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 413);
+}

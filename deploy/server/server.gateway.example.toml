@@ -7,6 +7,9 @@ profile = "gateway"
 [listen]
 # Only the socket owner can join a PC or issue client codes. The systemd
 # service provides the directory. For a custom path use NURVOICE_SERVER_SOCKET.
+# In a container mount a private writable tmpfs at /run/nurvoice-server.
+# For a gateway without local management set unix = false instead. Enable
+# a network listener and configure a static node, joined PC or allow_fallback.
 unix = "/run/nurvoice-server/server.sock"
 # Optional LAN access: enable both lines, using the gateway's actual address.
 # https = "0.0.0.0:7473"

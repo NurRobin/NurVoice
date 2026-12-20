@@ -123,6 +123,8 @@ Alles, womit das Handy spricht, kann auf deinen eigenen Maschinen laufen. Beide 
 - **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Das Profil in `server.toml` legt fest, was er tut: `gateway` verteilt nur, `gpu` schreibt ab und verteilt auf Wunsch, `home` ergänzt einen Zwischenspeicher oder ein Archiv, `cloud` nimmt Zusagen von Connect an. Mit `[processor]` geht Audio an einen externen Dienst. Das meldet `/health` als `external_processor: true`. Docker- und systemd-Dateien: [deploy/server](deploy/server). Die Releases enthalten ein schlankes `.deb` (Router und Cache, x86-64 und arm64) und die Container-Images (`docker load < DATEI`).
 - **NurVoice Connect** (`nurvoice-connect`): Weck-Pushes ohne Inhalt, ein iroh-Relay und ein verschlüsseltes Postfach, über das das Handy im Hintergrund hochladen kann. Es hat keine Konten und kann nicht lesen, was es speichert. Docker-Dateien und eine VPS-Einrichtung: [deploy/connect](deploy/connect).
 
+Bewahre beim Wechsel von `roles` zu `profile` die alte `server.toml` auf. Ältere Versionen lehnen `profile` ab. Prüfe vor einem Rollback die gesicherte Datei mit dem alten Binary und `--config server.toml --check`.
+
 Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch). NurVoice steht unter der AGPL: Wer ein verändertes NurVoice anderen über ein Netzwerk anbietet, muss ihnen dessen Quelltext anbieten.
 
 ### Ein Gateway auf dem Raspberry Pi

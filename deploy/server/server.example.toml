@@ -1,6 +1,8 @@
 # NurVoice headless server, example configuration (no secrets in here).
 # Copy to server.toml and adjust. Check it with:
 #   nurvoice-server --config server.toml --check
+# Keep the old server.toml when migrating from roles. Older binaries reject
+# profile. Before a rollback, run the old binary with --check on the saved file.
 # Legacy pairing link for a [[tokens]] entry with a plaintext token:
 #   nurvoice-server --config server.toml --ticket phone
 
@@ -51,8 +53,8 @@ own = false
 # A client that is not own may still register push targets with the app
 # (a guest using the iPhone app); own clients always may.
 # register_push = true
-# Only with profile gpu without [router]: optional limits per client.
-# A router cannot enforce them on forwarded jobs and refuses to start.
+# Optional limits per client, only for local processing. They also work
+# with a local-only router, but rule out remote nodes, join and allow_fallback.
 # max_active_jobs = 2              # queued or running at once
 # max_upload_mb = 50
 # max_audio_minutes_per_day = 60   # per day (UTC)

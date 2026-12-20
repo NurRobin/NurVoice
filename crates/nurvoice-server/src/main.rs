@@ -135,6 +135,15 @@ fn main() -> Result<()> {
     }
     let cfg = Config::load_with_roles(&config_path, roles)?;
     if check {
+        if !cfg!(feature = "worker") && cfg.has(Role::Worker) {
+            let what = match cfg.profile {
+                Some(Profile::Gpu) => "profile gpu",
+                Some(Profile::Home) => "profile home",
+                Some(Profile::Cloud) => "profile cloud",
+                _ => "the worker role",
+            };
+            bail!("this binary cannot run {what}: it lacks the worker feature; use the full server build");
+        }
         println!("configuration ok: roles {:?}", cfg.roles);
         return Ok(());
     }
@@ -439,7 +448,7 @@ async fn run(cfg: Config) -> Result<()> {
     if let Some(p) = p2p {
         p.close().await;
     }
-    if let Some(path) = &cfg.listen.unix {
+    if let Some(path) = cfg.listen.unix_path() {
         let _ = std::fs::remove_file(path);
     }
     Ok(())

@@ -62,8 +62,7 @@ struct ConfigFile {
     device: Option<String>,
     #[serde(default = "default_data_dir")]
     data_dir: PathBuf,
-    #[serde(default = "yes")]
-    local_without_token: bool,
+    local_without_token: Option<bool>,
     listen: Option<Listen>,
     #[serde(default)]
     tokens: Vec<TokenConfig>,
@@ -88,7 +87,7 @@ pub struct Config {
     pub device: Option<String>,
     pub data_dir: PathBuf,
     pub roles: Vec<Role>,
-    /// Callers on the Unix socket need no token; loopback TCP always does.
+    /// Allow the local socket owner without a token. Never enabled on the cloud profile.
     pub local_without_token: bool,
     pub listen: Listen,
     pub tokens: Vec<TokenConfig>,
@@ -137,7 +136,11 @@ impl TryFrom<ConfigFile> for Config {
                 file.roles.unwrap_or_else(|| vec![Worker])
             }
         };
+        let local_without_token = file.local_without_token.unwrap_or(profile != Some(Cloud));
         if let Some(profile) = profile {
+            if profile == Cloud && local_without_token {
+                bail!("profile cloud requires grants even on the Unix socket; remove local_without_token = true");
+            }
             if file.cloud.is_some() != (profile == Cloud) {
                 bail!("profile = \"cloud\" requires [cloud]; no other profile accepts it");
             }
@@ -180,9 +183,7 @@ impl TryFrom<ConfigFile> for Config {
             defaults
         });
         if profile == Some(Gateway) {
-            listen
-                .unix
-                .get_or_insert_with(|| "/run/nurvoice-server/server.sock".into());
+            listen.unix.get_or_insert(UnixSocket::Enabled(true));
         }
         let mut router = file.router.unwrap_or_default();
         // Profile routers that compute always have a local candidate, even
@@ -206,7 +207,7 @@ impl TryFrom<ConfigFile> for Config {
             name: file.name,
             device: file.device,
             data_dir: file.data_dir,
-            local_without_token: file.local_without_token,
+            local_without_token,
             tokens: file.tokens,
             testers: file.testers.unwrap_or_default(),
             cloud: file.cloud,
@@ -277,7 +278,8 @@ pub struct Listen {
     pub http_on_network: bool,
     /// HTTPS with the self-signed certificate in `data_dir`.
     pub https: Option<SocketAddr>,
-    pub unix: Option<PathBuf>,
+    /// Path, true for the default socket, or false to disable it even on a gateway.
+    pub unix: Option<UnixSocket>,
     /// The iroh endpoint (key in `data_dir/iroh.key`).
     #[serde(default)]
     pub iroh: bool,
@@ -293,6 +295,23 @@ pub struct Listen {
     /// URLs a client should try, for the pairing ticket (`--ticket`).
     #[serde(default)]
     pub public_urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum UnixSocket {
+    Path(PathBuf),
+    Enabled(bool),
+}
+
+impl Listen {
+    pub fn unix_path(&self) -> Option<&Path> {
+        match &self.unix {
+            Some(UnixSocket::Path(path)) => Some(path),
+            Some(UnixSocket::Enabled(true)) => Some(Path::new("/run/nurvoice-server/server.sock")),
+            Some(UnixSocket::Enabled(false)) | None => None,
+        }
+    }
 }
 
 impl Default for Listen {
@@ -855,6 +874,10 @@ impl Config {
             .unwrap_or_else(|| self.data_dir.join("testers.toml"))
     }
 
+    pub(crate) fn limited_client(&self) -> Option<&TokenConfig> {
+        self.tokens.iter().find(|t| !t.limits().is_unlimited())
+    }
+
     pub(crate) fn check_roles(&self) -> Result<()> {
         if self.roles.is_empty() {
             bail!("roles: at least one of worker, router, cache, collection");
@@ -865,25 +888,31 @@ impl Config {
             );
         }
         if self.has(Role::Router) {
-            if let Some(t) = self.tokens.iter().find(|t| !t.limits().is_unlimited()) {
-                bail!(
-                    "client {:?}: the router cannot enforce client limits on forwarded jobs; \
-                       use profile gpu without [router] or enforce limits on every destination instead",
-                    t.client
-                );
-            }
-            // A fresh gateway must be able to accept its first join. Only
-            // the owner socket can do this, never a network listener.
-            let can_join = cfg!(unix) && self.local_without_token && self.listen.unix.is_some();
-            if self.router.nodes.is_empty()
-                && !can_join
-                && crate::pairing::entries(&self.data_dir.join(crate::pairing::JOINED))
-                    .context("reading joined.toml for router targets")?
-                    .is_empty()
+            let fallback = self.router.allow_fallback.unwrap_or(false);
+            let remote = self.router.nodes.iter().any(|n| !n.local);
+            let has_joined = || -> Result<bool> {
+                let nodes = crate::pairing::entries(&self.data_dir.join(crate::pairing::JOINED))
+                    .context("reading joined.toml for router targets")?;
+                Ok(!nodes.is_empty())
+            };
+            if let Some(t) = self.limited_client() {
+                // Only Link::Local forwards the original Authorization header.
+                // Do not allow a limited router to acquire a remote path later.
+                if remote || fallback || self.router.nodes.is_empty() || has_joined()? {
+                    bail!(
+                        "client {:?}: client limits require a local-only router; use a local worker \
+                         without remote nodes, joined PCs or allow_fallback, or enforce limits at every destination instead",
+                        t.client
+                    );
+                }
+            } else if self.router.nodes.is_empty()
+                && !fallback
+                && !(cfg!(unix) && self.local_without_token && self.listen.unix_path().is_some())
+                && !has_joined()?
             {
                 bail!(
-                    "router has no [[router.nodes]] or usable PC in joined.toml; \
-                       enable listen.unix and local_without_token for `nurvoicectl join`, or add a static node"
+                    "router has no [[router.nodes]], usable PC in joined.toml or allow_fallback; \
+                     enable listen.unix and local_without_token for `nurvoicectl join`, or add a static node"
                 );
             }
         }
@@ -892,9 +921,16 @@ impl Config {
 
     pub fn check(&self) -> Result<()> {
         self.check_roles()?;
+        if self
+            .listen
+            .unix_path()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            bail!("listen.unix needs a socket path or false");
+        }
         if self.listen.http.is_none()
             && self.listen.https.is_none()
-            && !(cfg!(unix) && self.listen.unix.is_some())
+            && !(cfg!(unix) && self.listen.unix_path().is_some())
             && !self.listen.iroh
         {
             bail!("no listener configured ([listen] http, https, unix or iroh)");
@@ -923,12 +959,7 @@ impl Config {
             nurvoice_net::client::parse_node_uri(url).context("listen.public_urls")?;
         }
         for n in self.router.nodes.iter().filter(|n| !n.local) {
-            let ticket = n.ticket.as_deref().map(str::parse::<nurvoice_proto::pairing::PairingTicket>)
-                .transpose().with_context(|| format!("ticket of node {:?}", n.name))?;
-            for url in ticket.as_ref().map_or(&n.urls, |t| &t.addrs) {
-                nurvoice_net::client::parse_node_uri(url)
-                    .with_context(|| format!("URL of router node {:?}", n.name))?;
-            }
+            crate::app::remote_target(n)?;
         }
         for t in &self.tokens {
             if t.token.is_none() == t.token_sha256.is_none() {
@@ -995,12 +1026,14 @@ mod tests {
     fn static_routes_and_public_urls_reject_invalid_ports() {
         let mut cfg = Config::minimal(vec![Role::Router]);
         let mut node: NodeConfigEntry = toml::from_str("name = 'desk'").unwrap();
+        node.device = Some("00000000-0000-4000-8000-000000000001".into());
+        node.token = Some("test".into());
         node.urls.push("http://[::1]:7473".into());
         cfg.router.nodes.push(node);
         cfg.check().unwrap();
         cfg.router.nodes[0].urls.push("http://127.0.0.1:hello".into());
         assert!(cfg.check().is_err());
-        cfg.router.nodes.clear();
+        cfg.router.nodes[0].urls.pop();
         cfg.listen.public_urls.push("https://pc.example:99999".into());
         assert!(cfg.check().is_err());
     }
@@ -1184,7 +1217,7 @@ mod tests {
                 "client limits",
             ),
             (
-                "profile = 'home'\n[worker]\nmodel = 'm'\n[[tokens]]\nclient = 'x'\ntoken = 't'\nkeep_finished_secs = 900",
+                "profile = 'home'\n[worker]\nmodel = 'm'\n[router]\nallow_fallback = true\n[[tokens]]\nclient = 'x'\ntoken = 't'\nkeep_finished_secs = 900",
                 "client limits",
             ),
         ] {
@@ -1203,7 +1236,7 @@ mod tests {
         cfg.data_dir = dir.path().to_owned();
         let path = dir.path().join("joined.toml");
         assert!(cfg.check().unwrap_err().to_string().contains("joined.toml"));
-        cfg.listen.unix = Some(dir.path().join("s"));
+        cfg.listen.unix = Some(UnixSocket::Path(dir.path().join("s")));
         cfg.local_without_token = false;
         std::fs::write(&path, "nodes = []").unwrap();
         assert!(cfg.check().is_err());

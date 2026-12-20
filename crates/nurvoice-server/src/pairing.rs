@@ -301,7 +301,7 @@ struct Pairing {
     clients: Arc<Clients>,
     ticket: PairingTicket,
     https: Option<std::net::SocketAddr>,
-    joined: PathBuf,
+    joined: Option<PathBuf>,
     joining: tokio::sync::Mutex<()>,
 }
 
@@ -316,7 +316,7 @@ pub(crate) fn routes(
     clients: Arc<Clients>,
     ticket: PairingTicket,
     https: Option<std::net::SocketAddr>,
-    joined: PathBuf,
+    joined: Option<PathBuf>,
 ) -> axum::Router {
     axum::Router::new()
         .route("/local/v1/join", post(join))
@@ -360,9 +360,15 @@ async fn join(
     _: Local,
     Json(req): Json<Join>,
 ) -> Result<(), Failure> {
+    let path = s.joined.as_deref().ok_or_else(|| {
+        Failure::new(
+            ErrorCode::Forbidden,
+            "cannot join a PC while client limits require local routing; no ticket was redeemed",
+        )
+    })?;
     // Queue local commands without filling the blocking pool with file-lock waiters.
     let _joining = s.joining.lock().await;
-    join_node(&s.joined, s.ticket.device, &req.ticket)
+    join_node(path, s.ticket.device, &req.ticket)
         .await
         .map_err(|e| Failure::new(ErrorCode::BadRequest, e.to_string()))
 }

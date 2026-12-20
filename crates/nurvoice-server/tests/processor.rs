@@ -517,3 +517,25 @@ async fn health_reports_external_audio_without_breaking_v1_readers() {
         }
     }
 }
+
+#[tokio::test]
+async fn cloud_requires_a_grant_even_on_the_owner_socket() {
+    use nurvoice_server::{app, config::Config};
+    let dir = tempfile::tempdir().unwrap();
+    let text = include_str!("../../../deploy/server/server.cloud.example.toml")
+        .replace("[listen]", "[listen]\nunix = true");
+    let mut cfg: Config = toml::from_str(&text).unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    cfg.check().unwrap();
+    assert!(!cfg.local_without_token);
+    let server = app::build(&cfg, None).unwrap();
+    let (ct, body) = common::multipart(&[], &wav(1.0));
+    let req = Request::post("/v1/audio/transcriptions")
+        .extension(Peer::local())
+        .header("content-type", ct)
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(server.app.oneshot(req).await.unwrap().status(), 401);
+    let err = toml::from_str::<Config>(&format!("local_without_token = true\n{text}")).unwrap_err();
+    assert!(err.to_string().contains("requires grants"));
+}

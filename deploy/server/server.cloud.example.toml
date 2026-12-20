@@ -1,5 +1,6 @@
 # Dedicated worker for grants from NurVoice Connect. No routing, archive,
 # device tokens or testers. Set the gate key and processor key before use.
+# Grants are required even on a Unix socket. local_without_token must stay off.
 profile = "cloud"
 
 [listen]

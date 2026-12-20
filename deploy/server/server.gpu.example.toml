@@ -19,7 +19,8 @@ unload_after_secs = 120
 # api_key_file = "/run/secrets/processor-key"
 
 # To share the work with other PCs, enable [router] and the Unix socket
-# above, then use nurvoicectl join. This worker stays a candidate. Do not
-# combine routing with [testers] or client limits in [[tokens]].
+# above, then use nurvoicectl join. This worker stays a candidate. Routing
+# rules out [testers]. Client limits in [[tokens]] require local-only routing
+# and disable join.
 # [router]
 # max_queue = 4

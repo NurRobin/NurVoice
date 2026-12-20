@@ -4,7 +4,7 @@
 
 use std::process::Command;
 
-use nurvoice_server::config::{Config, Role};
+use nurvoice_server::config::{Config, Role, UnixSocket};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_nurvoice-server");
 
@@ -47,7 +47,7 @@ async fn the_unix_socket_is_the_owners_alone() {
     cfg.listen.http = None;
     cfg.listen.https = None;
     let path = dir.path().join("api.sock");
-    cfg.listen.unix = Some(path.clone());
+    cfg.listen.unix = Some(UnixSocket::Path(path.clone()));
 
     let first = nurvoice_server::app::listen(&cfg).await.unwrap();
     let meta = std::fs::symlink_metadata(&path).unwrap();
@@ -114,11 +114,13 @@ fn init_writes_the_checked_profile_examples_and_never_overwrites() {
             .arg("--check")
             .output()
             .unwrap();
-        assert!(
-            check.status.success(),
-            "{}",
-            String::from_utf8_lossy(&check.stderr)
-        );
+        let supported = cfg!(feature = "worker") || profile == "gateway";
+        assert_eq!(check.status.success(), supported, "{profile}: {check:?}");
+        if !supported {
+            let message = String::from_utf8_lossy(&check.stderr);
+            assert!(message.contains("worker feature") && message.contains(profile));
+            assert!(check.stdout.is_empty());
+        }
         std::fs::write(&path, "keep this").unwrap();
         assert!(!cmd.output().unwrap().status.success());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "keep this");
@@ -131,13 +133,13 @@ async fn gateway_needs_no_worker_or_paired_pc_to_accept_the_first_join() {
     let mut cfg: Config =
         toml::from_str("profile = 'gateway'\n[listen]\nhttps = '127.0.0.1:0'").unwrap();
     assert_eq!(
-        cfg.listen.unix.as_deref().unwrap(),
+        cfg.listen.unix_path().unwrap(),
         std::path::Path::new("/run/nurvoice-server/server.sock")
     );
     assert!(cfg.listen.http.is_none());
     let dir = tempfile::tempdir().unwrap();
     cfg.data_dir = dir.path().to_owned();
-    cfg.listen.unix = Some(dir.path().join("api.sock"));
+    cfg.listen.unix = Some(UnixSocket::Path(dir.path().join("api.sock")));
     cfg.check().unwrap();
     let server = nurvoice_server::app::build(&cfg, None).unwrap();
     assert_eq!(server.roles, nurvoice_proto::api::Roles::ROUTER);
@@ -166,11 +168,81 @@ fn legacy_roles_warn_and_cannot_override_a_profile() {
     ] {
         std::fs::write(&path, legacy).unwrap();
         let result = check(&[]);
-        assert!(result.status.success());
+        assert_eq!(result.status.success(), cfg!(feature = "worker"));
         assert!(String::from_utf8_lossy(&result.stderr).contains("roles is deprecated"));
     }
     std::fs::write(&path, "profile = 'gateway'").unwrap();
     let result = check(&["--roles", "cache"]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("not both"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_creates_a_private_file_and_refuses_even_a_dangling_symlink() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.toml");
+    let mut init = Command::new(SERVER);
+    init.args(["init", "gateway", "--out"]).arg(&path);
+    assert!(init.output().unwrap().status.success());
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::remove_file(&path).unwrap();
+    let target = dir.path().join("must-not-be-created");
+    symlink(&target, &path).unwrap();
+    assert!(!init.output().unwrap().status.success());
+    assert!(path.is_symlink() && !target.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gateway_can_explicitly_disable_local_management() {
+    let mut cfg: Config =
+        toml::from_str("profile = 'gateway'\n[listen]\nhttp = '127.0.0.1:0'\nunix = false")
+            .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    assert!(cfg.listen.unix_path().is_none());
+    assert!(
+        cfg.check()
+            .unwrap_err()
+            .to_string()
+            .contains("no [[router.nodes]]")
+    );
+    cfg.router.allow_fallback = Some(true);
+    cfg.check().unwrap();
+    let listeners = nurvoice_server::app::listen(&cfg).await.unwrap();
+    assert!(listeners.http.is_some() && listeners.unix.is_none());
+}
+
+#[test]
+fn static_router_targets_need_an_offline_usable_transport() {
+    let text = "roles = ['router']\n[[router.nodes]]\nname = 'pc'\n\
+                device = '00000000-0000-4000-8000-000000000001'\ntoken = 'test'";
+    let check = |extra: &str| {
+        toml::from_str::<Config>(&format!("{text}\n{extra}"))
+            .unwrap()
+            .check()
+    };
+    for invalid in [
+        "",
+        "urls = ['https://pc.example']",
+        "urls = ['http://192.0.2.1:7473']",
+    ] {
+        assert!(
+            check(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("transport")
+        );
+    }
+    check("urls = ['http://localhost:7473']").unwrap();
+    check(&format!(
+        "urls = ['https://pc.example']\npin = '{}'",
+        "33".repeat(32)
+    ))
+    .unwrap();
 }
