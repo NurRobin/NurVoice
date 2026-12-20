@@ -104,6 +104,7 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<Index> {
         bytes_left: data.len().saturating_mul(2),
         ..Default::default()
     };
+    let mut movie_seen = false;
     let mut pos = 0;
     while pos < data.len() {
         let Some(b) = box_at(data, pos, data.len()) else {
@@ -117,8 +118,11 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<Index> {
         pos = b.end;
         let valid = match &b.kind {
             b"moov" => {
-                limits.tracks.clear();
-                limits.index.tracks.clear();
+                // All readers and the edit list must refer to the same movie.
+                if movie_seen {
+                    return Err(super::Unsupported("multiple MP4 movie boxes".into()).into());
+                }
+                movie_seen = true;
                 check_tables(data, b, &TABLE_PATH, &mut limits, Track::default())
                     .and_then(|_| check_tables(data, b, &[*b"mvex"], &mut limits, Track::default()))
             }
@@ -736,6 +740,17 @@ mod tests {
         bytes.extend(mp4_box(b"free", &vec![0; 1 << 20]));
         bytes[stsz + 8..stsz + 12].copy_from_slice(&((1u32 << 20) + 1).to_be_bytes());
         assert!(check_index(&bytes).unwrap().needs_fallback);
+    }
+
+    #[test]
+    fn two_movie_headers_cannot_disagree_on_the_default_audio() {
+        let mut bytes = include_bytes!("../tests/data/default-second.mp4").to_vec();
+        let mut movie = child(&bytes, b"moov", 0).unwrap().to_vec();
+        let tkhd = movie.windows(4).rposition(|w| w == b"tkhd").unwrap();
+        movie[tkhd + 7] = 2;
+        bytes.extend(mp4_box(b"moov", &movie));
+        let err = crate::decode(&bytes, None).unwrap_err();
+        assert!(err.is::<crate::Unsupported>() && !err.is::<crate::OtherFormat>());
     }
 
     #[test]
