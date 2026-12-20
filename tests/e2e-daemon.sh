@@ -1033,7 +1033,9 @@ assert sorted(n) == sorted(r["id"] for r in rows), (sorted(n), [r["id"] for r in
 assert alle["notes"] == len(rows) and alle["audio"] == len(oggs(alle["path"])) >= len(rows), alle
 for r in rows:
     if r.get("text"):
-        assert "\n## Transcript\n\n" + r["text"].strip() + "\n" in n[r["id"]], (r["id"], n[r["id"]])
+        # Markdown escapes opening brackets, including meeting timestamps.
+        expected = r["text"].strip().replace("[", r"\[")
+        assert "\n## Transcript\n\n" + expected + "\n" in n[r["id"]], (r["id"], n[r["id"]])
     for line in n[r["id"]].splitlines():
         if line.startswith("![["):
             assert line[3:-2] in oggs(alle["path"]), line
@@ -1093,31 +1095,35 @@ rows | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin) if x["id"
 ctl2 delete-audio "$MEMO2" >/dev/null || fail "DeleteAudio a second time"
 pass "DeleteAudio: the memo's audio is gone in archive and note folder; note, transcript and row stay"
 
-# Delete: the gespräch's rows, both tracks, its note and its audio in the note folder
+# Delete moves the gespräch to the trash. Only its note-folder files go now.
 GNOTE=$(note_for "$WORK/vault2" "$GESP")
 GTRACKS=$(opus_of "$GESP" | wc -l)
 GOGG=$(find "$WORK/vault2/audio" -name "$(basename "$GNOTE" .md) *.ogg" | wc -l)
 [ "$GTRACKS" = 2 ] && [ "$GOGG" = 2 ] || fail "gespräch before Delete: $GTRACKS tracks, $GOGG audio files in the note folder"
 [ -n "$(find "$WORK/vault2/audio" -name "$(basename "$GNOTE" .md).ogg")" ] || fail "gespräch mix missing before Delete"
 ctl2 delete "$GESP" >/dev/null || fail "Delete"
-[ -z "$(opus_of "$GESP")" ] && [ ! -e "$GNOTE" ] && [ -z "$(find "$WORK/vault2/audio" -name "$(basename "$GNOTE" .md)*.ogg")" ] \
-  || fail "Delete left files: $(opus_of "$GESP") $GNOTE"
+[ "$(opus_of "$GESP" | wc -l)" = 2 ] && [ ! -e "$GNOTE" ] && [ -z "$(find "$WORK/vault2/audio" -name "$(basename "$GNOTE" .md)*.ogg")" ] \
+  || fail "wrong files after Delete: $(opus_of "$GESP") $GNOTE"
 rows | python3 -c 'import json,sys; assert all(x["id"]!=int(sys.argv[1]) for x in json.load(sys.stdin))' "$GESP" || fail "the gespräch is still listed"
-ctl2 transcripts "$GESP" | python3 -c 'import json,sys; assert json.load(sys.stdin)==[]' || fail "transcript versions of the deleted gespräch"
+ctl2 transcripts "$GESP" | python3 -c 'import json,sys; assert json.load(sys.stdin)' || fail "transcript versions missing in the trash"
 for _ in $(seq 30); do grep -q "\"Removed\",\"data\":{\"id\":$GESP}" "$WORK/events.log" && break; sleep 0.1; done
 grep -q "\"Removed\",\"data\":{\"id\":$GESP}" "$WORK/events.log" || fail "no Removed event: $(cat "$WORK/events.log")"
 ctl2 delete "$GESP" 2>/dev/null && fail "a second Delete of the same recording worked"
-pass "Delete: rows, versions, both tracks, the note and its audio gone; subscribers got Removed"
+pass "Delete: both tracks and versions in the trash, note files gone; subscribers got Removed"
+[ "$(ctl2 empty-trash)" = 1 ] || fail "EmptyTrash did not purge the gespräch"
+[ -z "$(opus_of "$GESP")" ] || fail "EmptyTrash left gespräch tracks"
+ctl2 transcripts "$GESP" | python3 -c 'import json,sys; assert json.load(sys.stdin)==[]' || fail "transcript versions after EmptyTrash"
 
 # DeleteAll
 n=$(rows | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')
 [ "$(ctl2 delete-all)" = "$n" ] || fail "DeleteAll did not delete all $n"
 [ "$(rows)" = "[]" ] || fail "rows after DeleteAll: $(rows)"
-[ -z "$(find "$WORK/data2/audio" -name '*.opus')" ] || fail "audio after DeleteAll"
+[ "$(ctl2 empty-trash)" = "$n" ] || fail "EmptyTrash did not purge all $n"
+[ -z "$(find "$WORK/data2/audio" -name '*.opus')" ] || fail "audio after EmptyTrash"
 [ -z "$(grep -rlx --include='*.md' 'id: [0-9]*' "$WORK/vault2" 2>/dev/null)" ] || fail "notes after DeleteAll"
 [ -d "$WORK/export" ] && [ -n "$(find "$WORK/export" -name '*.md')" ] || fail "DeleteAll touched the export"
 kill "$EV" 2>/dev/null || true
-pass "DeleteAll: no row, no audio, no note of NurVoice left; the export stays"
+pass "DeleteAll and EmptyTrash: no row, no audio, no note of NurVoice left; the export stays"
 
 # 8) sounds = false: a third daemon on its own archive plays nothing
 kill "$D"; wait "$D" 2>/dev/null || true
