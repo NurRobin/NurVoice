@@ -137,6 +137,27 @@ fn read_copy(good: &Path) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// An empty file is already a complete config. Exclusive creation publishes
+/// it atomically, before opening the archive, without replacing a racing edit.
+fn initial_text(path: &Path, root: &Path) -> std::io::Result<String> {
+    if let Some(text) = nurvoice_config::startup_text(path, root)? {
+        return Ok(text);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Ok(file) => file.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::read_to_string(path)
+}
+
 impl Loaded {
     /// Keep the validated source for the watcher and restrict only the
     /// effective settings that are handed to the platform and workers.
@@ -157,8 +178,8 @@ impl Loaded {
 
     fn from_paths(path: &Path, root: &Path) -> Self {
         let good = last_good_path(path);
-        let error = match nurvoice_config::startup_text(path, root) {
-            Ok(Some(text)) => match Config::parse(&text) {
+        let error = match initial_text(path, root) {
+            Ok(text) => match Config::parse(&text) {
                 Ok(config) => {
                     if !read_copy(&good).is_ok_and(|s| s == text) && let Err(e) = write_copy(&good, &text) {
                         log::warn!("last good copy {}: {e}", good.display());
@@ -167,9 +188,6 @@ impl Loaded {
                 }
                 Err(e) => format!("{}: {e}", path.display()),
             },
-            Ok(None) => {
-                return Self { config: Config::default(), error: None, fallback: Fallback::None };
-            }
             Err(e) => format!("read {}: {e}", path.display()),
         };
         match read_copy(&good).and_then(|s| Config::parse(&s).map_err(anyhow::Error::msg)) {
@@ -401,10 +419,10 @@ mod tests {
     fn a_typo_runs_the_last_good_copy_not_the_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        // a fresh install: no file, the defaults, nothing wrong, nothing kept
+        // The daemon creates the first config and keeps its snapshot.
         let l = Loaded::at(&path);
         assert!(l.error.is_none() && l.fallback == Fallback::None && l.config.notify);
-        assert!(!last_good_path(&path).exists());
+        assert_eq!(read_copy(&last_good_path(&path)).unwrap(), "");
         // a good file runs as it is and is kept as the last good copy
         std::fs::write(&path, MINE).unwrap();
         let l = Loaded::at(&path);
@@ -656,13 +674,25 @@ mod regression {
     use super::*;
 
     #[test]
+    fn a_fresh_start_creates_the_file_before_the_archive() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("new/config.toml");
+        let root = d.path().join("data");
+        assert_eq!(Loaded::from_paths(&p, &root).fallback, Fallback::None);
+        assert_eq!(std::fs::read(&p).unwrap(), b"");
+        assert!(!root.exists());
+        let _archive = crate::archive::Archive::open(&root).unwrap();
+        assert_eq!(Loaded::from_paths(&p, &root).fallback, Fallback::None);
+    }
+
+    #[test]
     fn an_existing_archive_never_gets_a_fresh_installs_defaults() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("config.toml");
-        assert_eq!(Loaded::at(&p).fallback, Fallback::None);
         let archive = crate::archive::Archive::open(d.path()).unwrap();
         let l = Loaded::at(&p);
         assert_eq!(l.fallback, Fallback::Defaults);
+        assert!(!p.exists());
         let (cfg, access) = l.runtime();
         assert_eq!(access.retention(&cfg, &archive).unwrap(), None);
         assert!(!access.hotkeys);

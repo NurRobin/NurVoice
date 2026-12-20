@@ -497,6 +497,33 @@ pub fn read_text(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// Replace an existing config atomically, never recreate one lost after the
+/// last read. The caller must drop its temporary path after the exchange.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn replace_existing(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, tmp, CWD, path, RenameFlags::EXCHANGE)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn replace_existing(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let (to, from) = (wide(path), wide(tmp));
+    // SAFETY: both UTF-16 paths are terminated and live through the call.
+    let result = unsafe {
+        windows_sys::Win32::Storage::FileSystem::ReplaceFileW(to.as_ptr(), from.as_ptr(), null(), 0, null(), null())
+    };
+    if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn replace_existing(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 fn absent(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }

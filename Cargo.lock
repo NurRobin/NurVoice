@@ -5682,8 +5682,10 @@ dependencies = [
  "nurvoice-gpu",
  "nurvoice-proto",
  "regex",
+ "rustix 1.1.6",
  "serde",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5768,6 +5770,7 @@ dependencies = [
  "nurvoice-base",
  "qrcodegen",
  "serde_json",
+ "tempfile",
  "widestring",
  "windows-sys 0.61.2",
 ]

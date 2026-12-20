@@ -13,7 +13,7 @@ use nurvoice_base::ai::{AiConfig, DEFAULT_SUMMARY_PROMPT, DEFAULT_TITLE_PROMPT, 
 use nurvoice_base::chord::PRESET_STANDARD;
 use nurvoice_base::i18n::tr;
 use nurvoice_base::ports::{GpuVendor, ServiceControl};
-use nurvoice_config::read_text as read;
+use nurvoice_config::{read_text as read, replace_existing};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::dienst::DIENST;
@@ -144,36 +144,28 @@ fn merge(base: &DocumentMut, draft: &DocumentMut, file: &mut DocumentMut) -> io:
     Ok(())
 }
 
-fn write(p: &Path, expected: Option<&str>, text: &str) -> io::Result<()> {
+fn write(p: &Path, expected: &str, text: &str) -> io::Result<()> {
     nurvoice_config::Config::parse(text).map_err(io::Error::other)?;
     let dir = p.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
-    if read(p)?.as_deref() != expected {
+    if read(p)?.as_deref() != Some(expected) {
         return Err(conflict("config.toml"));
     }
-    tmp.persist(p)?;
-    Ok(())
+    replace_existing(&tmp.into_temp_path(), p)
 }
 
 /// A probe may temporarily change the active model. Undo only our own
 /// write, never a repair or another editor's subsequent changes.
 pub struct ProbeUndo {
-    before: Option<String>,
+    before: String,
     after: String,
 }
 
 impl ProbeUndo {
     pub fn restore(self, p: &Path) -> io::Result<()> {
-        if let Some(text) = self.before {
-            write(p, Some(&self.after), &text)
-        } else if read(p)?.as_deref() == Some(&self.after) {
-            std::fs::remove_file(p)
-        } else {
-            Err(conflict("config.toml"))
-        }
+        write(p, &self.after, &self.before)
     }
 }
 
@@ -223,11 +215,11 @@ impl Settings {
         if let Some(key) = &self.invalid_key {
             return Err(io::Error::other(format!("config.toml: unknown field `{key}`")));
         }
-        let current = read(p)?;
-        if previous.is_some_and(|undo| current.as_ref() != Some(&undo.after)) {
+        let current = std::fs::read_to_string(p)?;
+        if previous.is_some_and(|undo| current != undo.after) {
             return Err(conflict("config.toml"));
         }
-        let text = current.as_deref().unwrap_or_default();
+        let text = current.as_str();
         nurvoice_config::Config::parse(text).map_err(io::Error::other)?;
         let mut file = text.parse().map_err(|_| io::Error::other(tr("config.toml has an error. fix it first.")))?;
         merge(&self.base, &self.doc, &mut file)?;
@@ -235,7 +227,7 @@ impl Settings {
         if text.split_once('\n').is_some_and(|(first, _)| first.ends_with('\r')) {
             after = after.replace("\r\n", "\n").replace('\n', "\r\n");
         }
-        write(p, current.as_deref(), &after)?;
+        write(p, text, &after)?;
         *self = Self::new(file);
         let before = previous.map_or(current, |undo| undo.before.clone());
         Ok(ProbeUndo { before, after })
@@ -735,6 +727,25 @@ mod tests {
     }
 
     #[test]
+    fn neither_a_marker_nor_an_edit_can_recreate_a_lost_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "snippet_audio_days = 0").unwrap();
+        let mut s = Settings::load_from(&p);
+        std::fs::remove_file(&p).unwrap();
+        s.set_bool("gesture_demo_seen", true);
+        assert!(s.save_to(&p).is_err());
+        assert!(!p.exists());
+        let mut s = Settings::load_from(&p);
+        s.set_node_enabled(true);
+        assert!(s.commit(&p, None).is_err());
+        // Missing even at the last instant, after validation and staging.
+        let tmp = tempfile::NamedTempFile::new_in(d.path()).unwrap();
+        assert!(replace_existing(&tmp.into_temp_path(), &p).is_err());
+        assert!(!p.exists());
+    }
+
+    #[test]
     fn failed_retention_never_rides_along_on_a_later_marker() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
@@ -759,6 +770,7 @@ mod tests {
         s.set_bool("souunds", true);
         assert!(s.save_to(&p).unwrap_err().to_string().contains("souunds"));
         assert!(!p.exists());
+        std::fs::write(&p, "").unwrap();
         s.set_bool("sounds", false);
         s.save_to(&p).unwrap();
         assert_eq!(std::fs::read_to_string(p).unwrap(), "sounds = false\n");
@@ -948,12 +960,12 @@ mod tests {
         s.save_to(&p).unwrap();
         let now = std::fs::read_to_string(&p).unwrap();
         assert!(now.contains("model = \"x\" # mine") && now.contains("mic = \"m\"") && now.contains("setup_done = true"), "{now}");
-        // a missing file is simply made
+        // A missing file or directory is never created by an automatic save.
         let q = dir.path().join("new/config.toml");
         let mut s = Settings::load_from(&q);
         s.set_bool("setup_done", true);
-        s.save_to(&q).unwrap();
-        assert_eq!(std::fs::read_to_string(&q).unwrap(), "setup_done = true\n");
+        assert!(s.save_to(&q).is_err());
+        assert!(!q.parent().unwrap().exists());
     }
 
     /// What `set_ai` writes is read back by the strict reader of the service.

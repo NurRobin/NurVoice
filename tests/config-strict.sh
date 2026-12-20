@@ -71,6 +71,15 @@ with sqlite3.connect(sys.argv[1]) as db:
 PY
 }
 
+# No file and no archive: only the daemon initializes the configuration.
+for attempt in 1 2; do
+  test_daemon "$CFG"
+  [ -f "$CFG" ] && [ ! -s "$CFG" ] || fail "no empty configuration on start $attempt"
+  ctl status | python3 -c 'import json,sys; s=json.load(sys.stdin); assert not s.get("config_error") and not s.get("config_restricted")' || fail "restricted on start $attempt"
+  kill "$D"; wait "$D" 2>/dev/null || true
+done
+pass "first and second start use a real configuration"
+
 # 1) a good file, then a typo while it runs, then the fix
 save "$base"
 test_daemon "$CFG"
@@ -226,4 +235,19 @@ test_daemon "$CFG"
 err=$(status_error)
 [[ "$err" == *"only on loopback"* && "$err" == *"line "* ]] || fail "a non-loopback bind is not reported: '$err'"
 pass "a node address that cannot work shows up as a config error"
+
+# Recovery must also work when the service is down.
+kill "$D"; wait "$D" 2>/dev/null || true
+reset_config() { NURVOICE_CONFIG="$CFG" "$BIN/nurvoicectl" config reset "$@"; }
+cp "$CFG" "$WORK/before"
+printf 'n\n' | reset_config >/dev/null 2>&1 || true
+cmp "$CFG" "$WORK/before" || fail "reset without confirmation"
+if reset_config --yes extra >/dev/null 2>&1; then fail "ignored extra reset argument"; fi
+cmp "$CFG" "$WORK/before" || fail "reset after invalid arguments"
+printf 'y\n' | reset_config >"$WORK/reset" 2>&1 || fail "confirmed reset"
+[ -f "$CFG" ] && [ ! -s "$CFG" ] && grep -qi restart "$WORK/reset" || fail "reset result"
+rm "$CFG"
+reset_config --yes >"$WORK/reset" 2>&1 || fail "reset --yes"
+[ -f "$CFG" ] && [ ! -s "$CFG" ] && grep -qi restart "$WORK/reset" || fail "reset of missing file"
+pass "explicit reset requires confirmation or --yes and reports the restart"
 INNER

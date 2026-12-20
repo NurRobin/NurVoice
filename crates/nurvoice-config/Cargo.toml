@@ -14,3 +14,10 @@ anyhow = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
+
+# An editor save may replace an existing config, never create a missing one.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
