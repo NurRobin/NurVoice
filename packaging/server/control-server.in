@@ -1,0 +1,17 @@
+Package: nurvoice-server
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: @MAINTAINER@
+Installed-Size: @SIZE@
+Depends: libc6 (>= @GLIBC@), libgcc-s1, nurvoice-cli (>= @VERSION@)
+Recommends: ca-certificates
+Section: net
+Priority: optional
+Homepage: https://github.com/NurRobin/NurVoice
+Description: NurVoice headless server: router and swarm cache
+ The node API of NurVoice without a desktop: a router that hands jobs to
+ other nodes with failover, the swarm cache for sync data and the
+ collection of a full archive replica. This lean build has no worker
+ role (no speech recognition); the worker runs from the container image
+ or on a desktop node. Start it with a server.toml (see the example in
+ /usr/share/doc/nurvoice-server).

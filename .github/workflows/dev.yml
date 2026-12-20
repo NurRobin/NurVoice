@@ -9,6 +9,7 @@ name: dev
 # nurvoice-dev.key, without password). The app trusts it only for the release
 # dev with a -dev.N version; the release key of stable and beta never comes
 # into this workflow. Without the secret the job stops before uploading.
+# The server jobs (.deb and images of nurvoice-server) are server-packages.yml.
 # Every job runs for refs/heads/main only, also when started by hand.
 # Actions are pinned to a commit, with the tag it was at in a comment: a tag
 # can be moved to other code, a commit cannot. What these jobs build is
@@ -102,8 +103,17 @@ jobs:
           path: target/packages/*.AppImage
           if-no-files-found: error
 
+  server:
+    # nurvoice-server: lean .deb (amd64, arm64), lean images, full image
+    needs: version
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/server-packages.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      full-image: true
+
   publish:
-    needs: [version, windows, linux]
+    needs: [version, windows, linux, server]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: dev-release

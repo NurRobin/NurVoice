@@ -120,7 +120,7 @@ Push-Meldungen und Uploads im Hintergrund laufen über [NurVoice Connect](#selbs
 
 Alles, womit das Handy spricht, kann auf deinen eigenen Maschinen laufen. Beide Teile sind optional.
 
-- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server).
+- **Headless-Server** (`nurvoice-server`): der Transkriptionsdienst des PCs für eine Maschine ohne Desktop, etwa einen Heimserver oder einen Container. Rollen: *Worker* schreibt ab, *Router* ist eine Adresse für alle Clients und gibt jeden Auftrag an den Knoten, der gerade frei ist, *Cache* hält Sync-Daten, bis jedes Gerät sie hat. Docker- und systemd-Dateien: [deploy/server](deploy/server). Die Releases enthalten ein schlankes `.deb` (Router und Cache, x86-64 und arm64) und die Container-Images (`docker load < DATEI`).
 - **NurVoice Connect** (`nurvoice-connect`): Weck-Pushes ohne Inhalt, ein iroh-Relay und ein verschlüsseltes Postfach, über das das Handy im Hintergrund hochladen kann. Es hat keine Konten und kann nicht lesen, was es speichert. Docker-Dateien und eine VPS-Einrichtung: [deploy/connect](deploy/connect).
 
 Was jeder der beiden sehen kann: [docs/security.md](docs/security.md) (englisch). NurVoice steht unter der AGPL: Wer ein verändertes NurVoice anderen über ein Netzwerk anbietet, muss ihnen dessen Quelltext anbieten.

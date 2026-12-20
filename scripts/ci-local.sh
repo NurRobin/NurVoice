@@ -5,7 +5,9 @@
 #   scripts/ci-local.sh linux [JOB...]   .github/workflows/linux.yml, one job after
 #                                        the other (default: private licenses packages;
 #                                        act runs a job's `needs` first, so packages
-#                                        brings test along)
+#                                        brings test along). Job server (the nurvoice-server
+#                                        .deb and lean image, server-packages.yml) runs its
+#                                        amd64 leg only: act has no arm64 runner.
 #   scripts/ci-local.sh release          release.yml dry run: version, linux, arch
 #                                        for tag $CI_TAG (default v<Cargo version>-rc1)
 #
@@ -69,7 +71,20 @@ linux)
   for j in "${jobs[@]}"; do
     echo "=== linux.yml: $j"
     # -j runs this job alone; packages does not wait for test here
-    if (cd "$src" && act push -W .github/workflows/linux.yml -j "$j" "${common[@]}"); then
+    extra=()
+    if [ "$j" = server ]; then
+      extra=(--matrix arch:amd64)
+      # act copies the local clone only for a bare actions/checkout (as in the
+      # release dry run below): drop its `with` in the throwaway clone
+      python3 -I - "$src/.github/workflows/server-packages.yml" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s = re.sub(r"(uses: actions/checkout@[^\n]*\n)        with:\n          ref: [^\n]*\n          persist-credentials: false\n", r"\1", s)
+open(p, "w").write(s)
+PY
+    fi
+    if (cd "$src" && act push -W .github/workflows/linux.yml -j "$j" "${common[@]}" "${extra[@]}"); then
       echo "=== $j: green"
     else
       echo "=== $j: RED"; red+=("$j")

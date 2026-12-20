@@ -1,0 +1,51 @@
+# NurVoice headless server, lean build (.deb, image tag lean): router, cache
+# and collection, no worker: the role worker is refused at start. The full
+# reference of every option, with the worker, is server.example.toml next to
+# this file. Check this file with:
+#   nurvoice-server --config server.toml --check
+# Print the pairing link (QR code) for a client of [[tokens]]:
+#   nurvoice-server --config server.toml --ticket phone
+
+name = "server"
+data_dir = "/var/lib/nurvoice-server"
+# router: hands jobs to the nodes below, with failover;
+# cache: keeps sync data until every device of the swarm has it.
+roles = ["router", "cache"]
+
+[listen]
+# Plain HTTP for this machine only; the routes of the node API need a token.
+http = "127.0.0.1:7472"
+# HTTPS for the network, with a self-signed certificate the clients pin.
+https = "0.0.0.0:7473"
+# iroh: reachable by key through NAT, via a relay if needed.
+iroh = false
+relays = "default"
+# What the pairing ticket tells a client to try, in this order.
+public_urls = ["https://192.0.2.30:7473"]
+
+# One entry per client. Prefer token_sha256 (sha256sum of the token) so this
+# file holds no usable secret; --ticket needs the plain token, though.
+[[tokens]]
+client = "phone"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+device = "00000000-0000-4000-8000-000000000001"
+
+# The nodes the router tries, in this order. A pairing ticket of the node is
+# the easiest way to fill one in:
+[[router.nodes]]
+name = "desk"
+# ticket = "NV1..."
+device = "00000000-0000-4000-8000-000000000002"
+urls = ["https://192.0.2.20:7473"]
+pin = "3333333333333333333333333333333333333333333333333333333333333333"
+token = "router-token-on-desk"
+
+[router]
+health_timeout_ms = 2000
+max_queue = 4
+max_upload_mb = 256
+allow_fallback = false
+
+[cache]
+max_mb = 2048
+max_age_days = 30

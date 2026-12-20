@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Starts the lean nurvoice-server of a .deb with a minimal router configuration
+# and asks /health: the check that the program of this architecture runs at all
+# (CI runs it on an x86-64 and on an arm64 runner). Also checks the example
+# configuration the package ships.
+#
+#   packaging/server/smoke.sh target/packages/nurvoice-server_0.2.0_arm64.deb [target/packages/nurvoice-cli_0.2.0_arm64.deb]
+#   packaging/server/smoke.sh --binary path/to/nurvoice-server     (no .deb, e.g. under qemu)
+set -euo pipefail
+work=$(mktemp -d)
+pid=
+cleanup() { [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; rm -rf "$work"; }
+trap cleanup EXIT
+
+if [ "${1:-}" = --binary ]; then
+  bin=$(readlink -f "${2:?usage: smoke.sh --binary FILE}")
+  example=
+else
+  deb=$(readlink -f "${1:?usage: smoke.sh FILE.deb [CLI.deb] | --binary FILE}")
+  mkdir "$work/x"
+  unpack() {
+    if command -v dpkg-deb >/dev/null; then
+      dpkg-deb -x "$1" "$2"
+    else
+      mkdir -p "$2/ar"
+      (cd "$2/ar" && ar x "$1" data.tar.xz && tar -C "$2" -xJf data.tar.xz) && rm -rf "$2/ar"
+    fi
+  }
+  unpack "$deb" "$work/x"
+  if [ -n "${2:-}" ]; then
+    mkdir "$work/c"
+    unpack "$(readlink -f "$2")" "$work/c"
+    [ -L "$work/c/usr/bin/nurvoicectl" ] || { echo "smoke: no /usr/bin/nurvoicectl link in the cli package" >&2; exit 1; }
+    "$work/c/usr/lib/nurvoice/nurvoicectl" --version
+  fi
+  bin=$work/x/usr/lib/nurvoice/nurvoice-server
+  [ -L "$work/x/usr/bin/nurvoice-server" ] || { echo "smoke: no /usr/bin/nurvoice-server link" >&2; exit 1; }
+  for f in usr/lib/systemd/system/nurvoice-server.service usr/share/doc/nurvoice-server/server.example.toml usr/share/doc/nurvoice-server/server.full.example.toml; do
+    [ -f "$work/x/$f" ] || { echo "smoke: $f missing in the package" >&2; exit 1; }
+  done
+  grep -q '^ExecStart=/usr/lib/nurvoice/nurvoice-server ' "$work/x/usr/lib/systemd/system/nurvoice-server.service" \
+    || { echo "smoke: the unit does not start /usr/lib/nurvoice/nurvoice-server" >&2; exit 1; }
+  example=$work/x/usr/share/doc/nurvoice-server/server.example.toml
+fi
+file "$bin" || true
+"$bin" --help >/dev/null 2>&1 || true
+
+[ -z "$example" ] || "$bin" --config "$example" --check
+
+read -r http https < <(python3 -I - <<'PY'
+import socket
+s = [socket.socket() for _ in range(2)]
+for x in s:
+    x.bind(("127.0.0.1", 0))
+print(*[x.getsockname()[1] for x in s])
+PY
+)
+cat >"$work/server.toml" <<TOML
+name = "smoke"
+data_dir = "$work/data"
+roles = ["router"]
+[listen]
+http = "127.0.0.1:$http"
+https = "127.0.0.1:$https"
+[[tokens]]
+client = "probe"
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[[router.nodes]]
+name = "desk"
+device = "00000000-0000-4000-8000-000000000002"
+urls = ["https://192.0.2.20:7473"]
+pin = "3333333333333333333333333333333333333333333333333333333333333333"
+token = "router-token-on-desk"
+TOML
+"$bin" --config "$work/server.toml" --check
+"$bin" --config "$work/server.toml" >"$work/log" 2>&1 &
+pid=$!
+for _ in $(seq 1 60); do
+  if body=$(curl -fsS "http://127.0.0.1:$http/health" 2>/dev/null); then break; fi
+  kill -0 "$pid" 2>/dev/null || { echo "smoke: the server stopped:" >&2; cat "$work/log" >&2; exit 1; }
+  sleep 1
+done
+[ -n "${body:-}" ] || { echo "smoke: no answer from /health:" >&2; cat "$work/log" >&2; exit 1; }
+echo "$body"
+case $body in
+  *'"roles":["router"]'*) ;;
+  *) echo "smoke: /health does not name the role router" >&2; exit 1 ;;
+esac
+echo "smoke: $(uname -m): /health ok"
