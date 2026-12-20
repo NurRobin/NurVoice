@@ -216,6 +216,18 @@ The daemon processes one local file at a time. Dictations take priority. Longer 
 
 Nothing is archived by default. `--keep` saves the audio and transcript as a memo. If AI summaries are enabled, the configured provider also receives the transcript.
 
+### Use a gateway without a local model
+
+Run `nurvoice-server` with `roles = ["router"]` and the Unix socket from the [example configuration](deploy/server/server.example.toml). On each PC with the node API enabled, run `nurvoicectl pair gateway foreign`. Then run these commands as the gateway's socket owner:
+
+```sh
+nurvoicectl join NV1...                # paste the PC's one-time code
+nurvoicectl transcribe message.m4a
+nurvoicectl pair automation --client   # optional: give a LAN client its own code
+```
+
+The gateway sends audio to a paired PC at foreign priority. If that PC fails, another can take over. When `nurvoiced` is running locally, use `nurvoicectl --server transcribe message.m4a` to select the gateway. For a different socket, add its path after `--server`. `--keep` requires the desktop daemon.
+
 ## What leaves your computer
 
 | What | When |

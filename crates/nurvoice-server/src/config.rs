@@ -719,9 +719,6 @@ impl Config {
             }
             p.check()?;
         }
-        if self.has(Role::Router) && self.router.nodes.is_empty() {
-            log::warn!("role router without [[router.nodes]]: only client fallbacks are tried");
-        }
         if self.router.nodes.iter().any(|n| n.local) && !self.has(Role::Worker) {
             bail!("router node with local = true needs the worker role");
         }

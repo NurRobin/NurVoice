@@ -3,6 +3,7 @@
 # wakeups via context switches, VRAM via nvidia-smi. Runs without touching the
 # desktop: private D-Bus, virtual test keyboard, virtual mic, temp archive.
 # Usage: tests/idle-measure.sh [minutes]   (default 10)
+#        tests/idle-measure.sh --gateway PID   (running gateway, 30 seconds)
 #   NURVOICE_BIN=dir: measure the programs in dir instead of target/release
 #   NURVOICE_IDLE_CPU=1: disable GPU transcription and history collection.
 #   NURVOICE_IDLE_AI=1: with AI notes switched on (the ai-stub program as the
@@ -11,6 +12,22 @@
 #   (BIN/examples/sni-watcher); =0: tray = false. Unset: the symbol waits for
 #   a host that never comes. The "tray" thread must not wake in any case.
 set -euo pipefail
+if [ "${1:-}" = --gateway ]; then
+  [[ ${2:-} =~ ^[0-9]+$ ]]
+  pid=$2
+  snapshot() {
+    awk '/^Pid:/ {pid=$2} /ctxt_switches/ {print pid, $1, $2}' /proc/"$pid"/task/*/status
+  }
+  before=$(snapshot)
+  sleep 30
+  after=$(snapshot)
+  if [ "$before" != "$after" ]; then
+    diff -u <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true
+    exit 1
+  fi
+  echo "Gateway: 0 context switches over 30 s (all threads)"
+  exit 0
+fi
 cd "$(dirname "$0")/.."
 source tests/guard.sh
 drop_gpu_lock

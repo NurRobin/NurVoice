@@ -216,6 +216,18 @@ Der Dienst verarbeitet lokale Dateien einzeln. Diktate haben Vorrang. Ab welcher
 
 Nur mit `--keep` landen Ton und Transkript als Notiz im Archiv. Wenn du KI-Zusammenfassungen aktiviert hast, bekommt dann auch der eingestellte Anbieter das Transkript.
 
+### Gateway ohne eigenes Sprachmodell
+
+Starte `nurvoice-server` mit `roles = ["router"]` und dem Unix-Socket aus der [Beispielkonfiguration](deploy/server/server.example.toml). Führe auf jedem PC mit aktivierter Knoten-API `nurvoicectl pair gateway foreign` aus. Auf dem Gateway brauchst du das Benutzerkonto, dem der Socket gehört:
+
+```sh
+nurvoicectl join NV1...                # Einmalcode vom PC einsetzen
+nurvoicectl transcribe nachricht.m4a
+nurvoicectl pair automation --client   # optional: eigener Code für einen LAN-Client
+```
+
+Das Gateway schickt die Aufnahme als fremden Auftrag an einen gekoppelten PC. Fällt der aus, kann ein anderer übernehmen. Läuft lokal auch `nurvoiced`, wählst du mit `nurvoicectl --server transcribe nachricht.m4a` das Gateway. Einen abweichenden Socket-Pfad gibst du direkt nach `--server` an. `--keep` braucht den Desktop-Dienst.
+
 ## Was deinen Rechner verlässt
 
 | Was | Wann |

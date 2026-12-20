@@ -22,6 +22,7 @@ pub struct ConfigTokens {
     by_hash: HashMap<BlobHash, ClientInfo>,
     admins: HashSet<String>,
     testers: Option<Testers>,
+    pub(crate) paired: Option<std::sync::Arc<crate::pairing::Clients>>,
 }
 
 impl std::fmt::Debug for ConfigTokens {
@@ -36,9 +37,9 @@ impl std::fmt::Debug for ConfigTokens {
 /// What tells a changed file from the one read last: `None` while there is
 /// no file. The table is replaced by a rename, so the file's identity
 /// changes with every write, whatever the clock's resolution.
-type Stamp = Option<(SystemTime, u64, u64)>;
+pub(crate) type Stamp = Option<(SystemTime, u64, u64)>;
 
-fn stamp(path: &Path) -> Stamp {
+pub(crate) fn stamp(path: &Path) -> Stamp {
     let m = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     let id = std::os::unix::fs::MetadataExt::ino(&m);
@@ -230,6 +231,7 @@ impl TokenStore for ConfigTokens {
         self.by_hash
             .get(&hash)
             .cloned()
+            .or_else(|| self.paired.as_ref()?.find(&mut |h| h == &hash.0))
             .or_else(|| self.tester(&hash))
     }
 
@@ -237,6 +239,9 @@ impl TokenStore for ConfigTokens {
         self.refresh();
         if let Some((_, c)) = self.by_hash.iter().find(|(h, _)| proves(&h.0)) {
             return Some(c.clone());
+        }
+        if let Some(client) = self.paired.as_ref().and_then(|p| p.find(proves)) {
+            return Some(client);
         }
         let t = self.testers.as_ref()?;
         let st = t.state.lock().unwrap_or_else(|p| p.into_inner());

@@ -17,6 +17,7 @@
 //!   nurvoicectl meeting-defaults [desktop|app:ID] | forget-names [desktop|app:ID]
 //!   nurvoicectl speakers ID [me=NAME] [others=A,B] [voices=A,B,C]   (names of a finished
 //!                                                                  gespräch; "" the default)
+//!   nurvoicectl [--server [PATH]] join TICKET | pair NAME --client | transcribe FILE
 //!   nurvoicectl pair NAME [foreign] [--valid-for TIME]
 //!                      (pairs a phone or service with the node API: the ticket as a QR
 //!                       code in the terminal, its URI and code. It works once, for TIME:
@@ -34,10 +35,15 @@ use nurvoice_base::ipc::{Request, Response, decode_request};
 use nurvoice_base::meeting::MeetingSource;
 use nurvoice_ipc::{Client, default_addr};
 
+#[cfg(unix)]
+#[path = "nurvoicectl/server.rs"]
+mod server;
+
 fn usage() -> ExitCode {
     eprintln!(
         "usage: nurvoicectl --version | ping|status|mics|gpu|shutdown|level|stop|list [N]|brief [N]|transcripts ID|timeline ID|now [ID]|capture [SECS]\n\
          \x20      nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]\n\
+         \x20      nurvoicectl [--server [PATH]] join TICKET | pair NAME --client | transcribe FILE (Unix)\n\
          \x20      nurvoicectl events [levels]\n\
          \x20      nurvoicectl mictest MIC GAIN_DB DENOISE | retranscribe ID JSON | resummarize ID | ai-cancel ID | raw REQUEST_LINE\n\
          \x20      nurvoicectl ai-test CONFIG_JSON [KEY] | ai-models CONFIG_JSON [KEY] | accel-test VARIANT [MODEL] | diagnose [LOG_LINES]\n\
@@ -106,14 +112,14 @@ fn valid_for(arg: &str) -> Option<u64> {
     (60..=MAX_VALID_SECS).contains(&secs).then_some(secs)
 }
 
-/// `pair NAME [foreign] [--valid-for TIME]`.
+/// `pair NAME [foreign|--client] [--valid-for TIME]`.
 fn pair(args: &[String]) -> Option<Request> {
     let mut rest = args.iter().map(String::as_str);
-    let name = rest.next()?.to_string();
+    let name = rest.next().filter(|n| !n.starts_with("--"))?.to_string();
     let (mut own, mut valid_for_secs) = (true, None);
     while let Some(arg) = rest.next() {
         match arg {
-            "foreign" if own => own = false,
+            "foreign" | "--client" if own => own = false,
             "--valid-for" if valid_for_secs.is_none() => valid_for_secs = Some(valid_for(rest.next()?)?),
             _ => match arg.strip_prefix("--valid-for=") {
                 Some(v) if valid_for_secs.is_none() => valid_for_secs = Some(valid_for(v)?),
@@ -373,6 +379,17 @@ fn events(levels: bool) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    let args = {
+        let mut args = args;
+        if let Some(path) = server::option(&mut args) {
+            return server::run(&path, &args);
+        }
+        if args.first().is_some_and(|s| s == "join") {
+            return server::run(&server::socket(), &args);
+        }
+        args
+    };
     if args.first().map(String::as_str) == Some("--version") {
         println!("nurvoicectl {}", nurvoice_base::VERSION);
         return ExitCode::SUCCESS;
@@ -381,7 +398,17 @@ fn main() -> ExitCode {
         return events(args.get(1).map(String::as_str) == Some("levels"));
     }
     let Some(req) = parse(&args) else { return usage() };
-    let result = Client::connect().and_then(|mut c| c.call(&req));
+    let client = Client::connect();
+    // Never replay a request after sending it, or bypass a permission failure.
+    #[cfg(unix)]
+    if let Err(nurvoice_ipc::ClientError::Unreachable(e)) = &client
+        && matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
+        && (args[0] == "transcribe" || (args[0] == "pair" && args.iter().any(|a| a == "--client")))
+        && std::path::Path::new(&server::socket()).exists()
+    {
+        return server::run(&server::socket(), &args);
+    }
+    let result = client.and_then(|mut c| c.call(&req));
     match result {
         Ok(resp) => {
             let out = match resp {
@@ -441,6 +468,8 @@ mod tests {
         let pair = |name: &str, own: bool, valid_for_secs: Option<u64>| Some(Request::Pair { name: name.into(), own, valid_for_secs });
         assert_eq!(parse(&args("pair iphone")), pair("iphone", true, None));
         assert_eq!(parse(&args("pair n8n foreign")), pair("n8n", false, None));
+        assert_eq!(parse(&args("pair n8n --client")), pair("n8n", false, None));
+        assert_eq!(parse(&args("pair --client")), None);
         assert_eq!(parse(&args("pair n8n other")), None);
         assert_eq!(parse(&args("pair")), None);
         assert_eq!(parse(&args("pair iphone --valid-for 30")), pair("iphone", true, Some(1800)));

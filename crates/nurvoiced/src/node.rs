@@ -1892,21 +1892,7 @@ impl Drop for NodeHost {
 /// it names one.
 fn lan_addrs(tls: &[SocketAddr], s: &NodeSettings) -> Vec<String> {
     let filter = nurvoice_net::discovery::InterfaceFilter { only: s.bonjour_interfaces.clone(), ignore: s.bonjour_ignore.clone() };
-    let host = nurvoice_net::discovery::host_addrs();
-    let picked: Vec<std::net::IpAddr> = filter.select(&host).into_iter().map(|a| a.ip).filter(|ip| !ip.is_loopback() && !nurvoice_net::discovery::is_link_local(*ip)).collect();
-    let mut out = Vec::new();
-    for a in tls {
-        if a.ip().is_unspecified() {
-            for ip in picked.iter().filter(|ip| ip.is_ipv4() == a.is_ipv4() || a.is_ipv6()) {
-                out.push(SocketAddr::new(*ip, a.port()).to_string());
-            }
-        } else if !a.ip().is_loopback() {
-            out.push(a.to_string());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+    filter.lan_addrs(tls)
 }
 
 fn name_for_bonjour(s: &NodeSettings) -> String {
