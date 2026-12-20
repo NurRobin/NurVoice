@@ -26,6 +26,12 @@ pub(super) fn option(args: &mut Vec<String>) -> Option<String> {
         return None;
     };
     args.remove(i);
+    if i == 1 && args[0] == "join" && args.len() == 2 {
+        let value = args[1].to_ascii_lowercase();
+        if value == "-" || value.starts_with("nv1") || value.starts_with("nurvoice://pair/") {
+            return Some(socket());
+        }
+    }
     if args.get(i).is_some_and(|s| {
         !s.starts_with("--") && (i != 0 || !matches!(s.as_str(), "join" | "pair" | "transcribe"))
     }) {
@@ -297,7 +303,11 @@ pub(super) fn run(path: &str, args: &[String]) -> ExitCode {
     match call(path, args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("nurvoicectl: {e} ({path})");
+            if args.first().is_some_and(|s| s == "join") {
+                eprintln!("nurvoicectl: {e}");
+            } else {
+                eprintln!("nurvoicectl: {e} ({path})");
+            }
             ExitCode::FAILURE
         }
     }

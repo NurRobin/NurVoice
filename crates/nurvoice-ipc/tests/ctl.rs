@@ -145,3 +145,16 @@ fn transcribe_json_has_one_contract_on_the_daemon_and_server_sockets() {
     remove_socket(addr);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_join_error_never_prints_the_ticket_as_a_socket_path() {
+    let ticket = "NV1ABCDEFGHIJKLMNOP";
+    for args in [["join", "--server", ticket], ["--server", ticket, "join"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nurvoicectl"))
+            .args(args).env("NURVOICE_SERVER_SOCKET", "/dev/null/absent.sock")
+            .output().unwrap();
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(ticket));
+        assert!(out.stdout.is_empty());
+    }
+}

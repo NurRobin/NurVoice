@@ -47,6 +47,24 @@ struct Joined {
     pending: BTreeMap<BlobHash, Attempt>,
 }
 
+impl Joined {
+    fn preflight(&mut self, key: BlobHash, now: u64) -> Result<String> {
+        use std::collections::btree_map::Entry;
+        // The peer starts its window at redemption, not at the first dial.
+        self.pending
+            .retain(|k, a| *k == key || now.saturating_sub(a.started) <= REDEEM_REPEAT_SECS);
+        let attempt = match self.pending.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(Attempt {
+                secret: BlobHash::of(new_token()?.as_bytes()).to_string(),
+                started: now,
+            }),
+        };
+        attempt.started = now;
+        Ok(attempt.secret.clone())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Attempt {
     secret: String,
@@ -125,19 +143,7 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
     let (guard, mut joined, attempt, path) = tokio::task::spawn_blocking(move || {
         let guard = lock(&path)?;
         let mut joined: Joined = load(&path)?;
-        let now = unix_now();
-        joined
-            .pending
-            .retain(|_, a| now.saturating_sub(a.started) <= REDEEM_REPEAT_SECS);
-        let attempt = joined
-            .pending
-            .entry(key)
-            .or_insert(Attempt {
-                secret: BlobHash::of(new_token()?.as_bytes()).to_string(),
-                started: now,
-            })
-            .secret
-            .clone();
+        let attempt = joined.preflight(key, unix_now())?;
         // Preflight the actual atomic replacement and persist the retry secret
         // before spending the code. A successful save removes it atomically.
         write_private(&path, toml::to_string(&joined)?.as_bytes())
@@ -146,10 +152,16 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
     })
     .await??;
     let result = selector.redeem_as(&target, code, &attempt, &lan).await?;
-    ensure!(
-        result.own == Some(false),
-        "expected a foreign pairing; use pair NAME foreign on the PC"
-    );
+    if result.own != Some(false) {
+        let reason = if result.own == Some(true) {
+            "The PC replaced the pairing for NAME with an own pairing. Any previous token for NAME is now invalid."
+        } else {
+            "The PC did not confirm a foreign pairing. Any previous token for NAME may now be invalid."
+        };
+        anyhow::bail!(
+            "{reason} On the PC run `nurvoicectl unpair NAME`, then `nurvoicectl pair NAME foreign`. Replace NAME with the client name used to issue this ticket."
+        );
+    }
     let Route::Tcp(route) = result.route else {
         anyhow::bail!("a gateway needs a direct route")
     };
@@ -430,6 +442,20 @@ async fn redeem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_redemption_keeps_its_attempt_for_the_full_retry_window() {
+        let mut joined = Joined::default();
+        let key = BlobHash::of(b"ticket");
+        let other = BlobHash::of(b"other");
+        let first = joined.preflight(key, 0).unwrap();
+        assert_eq!(joined.preflight(key, 595).unwrap(), first);
+        assert_eq!(joined.pending[&key].started, 595);
+        // The last save failed. Another pairing triggers cleanup before retry.
+        joined.preflight(other, 601).unwrap();
+        let mut reloaded: Joined = toml::from_str(&toml::to_string(&joined).unwrap()).unwrap();
+        assert_eq!(reloaded.preflight(key, 602).unwrap(), first);
+    }
 
     #[tokio::test]
     async fn mixed_ticket_only_uses_tls_and_a_failed_save_can_be_retried() {

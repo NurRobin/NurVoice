@@ -110,6 +110,17 @@ PY
 gateway
 node first "$first"
 A=$D
+# A code for an own device replaces the client on the PC before join can
+# see its standing. Follow the recovery instructions and pair again.
+own=$(ctl pair gateway | awk '/^code: / {print $2}')
+if printf '%s\n' "$own" | "$cli" join - 2>"$ROOT/own"; then exit 1; fi
+grep -q 'replaced the pairing for NAME' "$ROOT/own"
+grep -q 'nurvoicectl unpair NAME' "$ROOT/own"
+grep -q 'nurvoicectl pair NAME foreign' "$ROOT/own"
+ctl paired | jq -e 'any(.[]; .name == "gateway" and .own)' >/dev/null
+ctl unpair gateway
+ticket=$(ctl pair gateway foreign | awk '/^code: / {print $2}')
+"$cli" join --server "$ticket"
 [ "$(stat -c %a "$ROOT/gateway/joined.toml")" = 600 ]
 "$cli" transcribe "$ROOT/audio.m4a" | grep -Eq '^stub: [0-9]+ samples$'
 node second "$second"
