@@ -57,12 +57,48 @@ const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
 pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
     let boxes = parse_boxes(data, 0, data.len())
         .ok_or_else(|| anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"))?;
-    for b in boxes.into_iter().filter(|b| &b.kind == b"moov") {
-        if check_tables(data, b, &TABLE_PATH).is_none() {
+    for b in boxes {
+        let valid = match &b.kind {
+            b"moov" => {
+                check_tables(data, b, &TABLE_PATH).and_then(|_| check_tables(data, b, &[*b"mvex"]))
+            }
+            b"moof" => check_tables(data, b, &[*b"traf"]),
+            _ => continue,
+        };
+        if valid.is_none() {
             return Err(super::Unsupported("invalid MP4 sample table".into()).into());
         }
     }
     Ok(())
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+// Symphonia allocates the packet before reading it. One MiB is far more
+// than an AAC access unit; even a default size must fit the upload.
+fn packet_size(size: usize, file_len: usize) -> Option<()> {
+    (size <= file_len.min(1 << 20)).then_some(())
+}
+
+fn check_run(body: &[u8], file_len: usize) -> Option<()> {
+    let flags = word(body, 0)?;
+    let count = word(body, 4)?;
+    // data_offset and first_sample_flags precede the per-sample records.
+    let start = 8 + 4 * (flags & 0x005).count_ones() as usize;
+    let stride = 4 * (flags & 0xf00).count_ones() as usize;
+    let entries = body.get(start..)?;
+    if count > file_len || count.checked_mul(stride)? > entries.len() {
+        return None;
+    }
+    if flags & 0x200 != 0 {
+        let offset = if flags & 0x100 != 0 { 4 } else { 0 };
+        for entry in entries.chunks_exact(stride).take(count) {
+            packet_size(word(entry, offset)?, file_len)?;
+        }
+    }
+    Some(())
 }
 
 fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
@@ -74,20 +110,41 @@ fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
             continue;
         }
         let body = &data[b.start + b.header..b.end];
-        let word =
-            |at: usize| Some(u32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?) as usize);
         let (count, available) = match &b.kind {
             b"stsz" => {
-                // Constant-size samples have no entries in the box. Their
-                // combined payload still has to fit in the upload.
-                let size = word(4)?;
-                let count = word(8)?;
-                let available = data.len().checked_div(size).unwrap_or((body.len() - 12) / 4);
-                (count, available)
+                let size = word(body, 4)?;
+                let count = word(body, 8)?;
+                if let Some(available) = data.len().checked_div(size) {
+                    packet_size(size, data.len())?;
+                    (count, available)
+                } else {
+                    let sizes = body.get(12..)?.get(..count.checked_mul(4)?)?;
+                    for entry in sizes.chunks_exact(4) {
+                        packet_size(word(entry, 0)?, data.len())?;
+                    }
+                    continue;
+                }
             }
-            b"stco" => (word(4)?, (body.len() - 8) / 4),
-            b"co64" | b"stts" | b"ctts" => (word(4)?, (body.len() - 8) / 8),
-            b"stsc" => (word(4)?, (body.len() - 8) / 12),
+            b"trun" => {
+                check_run(body, data.len())?;
+                continue;
+            }
+            b"trex" => {
+                packet_size(word(body, 16)?, data.len())?;
+                continue;
+            }
+            b"tfhd" => {
+                let flags = word(body, 0)?;
+                if flags & 0x10 != 0 {
+                    // Skip base_data_offset (64 bits), description and duration.
+                    let at = 8 + 8 * (flags & 1) + 4 * (flags & 0x0a).count_ones() as usize;
+                    packet_size(word(body, at)?, data.len())?;
+                }
+                continue;
+            }
+            b"stco" => (word(body, 4)?, (body.len() - 8) / 4),
+            b"co64" | b"stts" | b"ctts" => (word(body, 4)?, (body.len() - 8) / 8),
+            b"stsc" => (word(body, 4)?, (body.len() - 8) / 12),
             _ => continue,
         };
         if count > available {
@@ -285,6 +342,37 @@ mod tests {
             let err = check_index(&file(&body)).unwrap_err();
             assert!(err.is::<crate::Unsupported>());
             assert!(!err.is::<crate::OtherFormat>());
+        }
+    }
+
+    #[test]
+    fn reject_oversized_packets_in_index_and_fragment_defaults() {
+        let mut file = include_bytes!("../tests/data/tone-tail.m4a").to_vec();
+        let stsz = file.windows(4).position(|w| w == b"stsz").unwrap();
+        let second = stsz + 20;
+        file[second..second + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(check_index(&file).unwrap_err().is::<crate::Unsupported>());
+
+        for (outer, parent, kind, words) in [
+            (
+                b"moof",
+                b"traf",
+                b"trun",
+                vec![0x305u32, 2, 0, 0, 1024, 8, 1024, 8],
+            ),
+            (b"moof", b"traf", b"tfhd", vec![0x1b, 1, 0, 0, 1, 1024, 8]),
+            (b"moov", b"mvex", b"trex", vec![0, 1, 1, 1024, 8]),
+        ] {
+            let mut body: Vec<_> = words.into_iter().flat_map(u32::to_be_bytes).collect();
+            let fragment = |body: &[u8]| mp4_box(outer, &mp4_box(parent, &mp4_box(kind, body)));
+            check_index(&fragment(&body)).unwrap();
+            let last = body.len() - 4;
+            body[last..].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert!(
+                check_index(&fragment(&body))
+                    .unwrap_err()
+                    .is::<crate::Unsupported>()
+            );
         }
     }
 
