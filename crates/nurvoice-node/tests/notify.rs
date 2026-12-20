@@ -91,6 +91,27 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Seen>) -> Seen {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_token_cannot_suppress_an_operator_webhook() {
+    use nurvoice_proto::endpoints::DEFER_NOTIFY;
+    let (base, mut rx) = receiver().await;
+    let notifier = Notifier::new(NotifyConfig {
+        webhooks: vec![Webhook { url: format!("{base}/hook"), bearer: None }],
+        ..Default::default()
+    }, config().device).unwrap();
+    let n = Node::builder(config()).tokens(tokens())
+        .transcriber(Arc::new(Fake::default())).notifier(notifier).build();
+    let mut request = upload(&[("async", "true")], b"memo");
+    request.headers_mut().insert(DEFER_NOTIFY, "1".parse().unwrap());
+    let reply = call(&n, From::Net(Some(FOREIGN)), request).await;
+    assert_eq!(reply.status, 202);
+    assert!(!reply.headers.contains_key(DEFER_NOTIFY));
+    assert_eq!(next(&mut rx).await.path, "/hook");
+    let mut request = upload(&[("async", "true")], b"copy");
+    request.headers_mut().insert(DEFER_NOTIFY, "required".parse().unwrap());
+    assert_eq!(call(&n, From::Net(Some(FOREIGN)), request).await.status, 409);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn job_end_reaches_webhook_ntfy_and_connect() {
     let (base, mut rx) = receiver().await;
     let cfg = NotifyConfig {

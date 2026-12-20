@@ -27,7 +27,7 @@ use nurvoice_proto::api::{
 };
 use nurvoice_proto::endpoints::{
     BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
-    TRANSCRIPTIONS, PUSH, job_path,
+    DEFER_NOTIFY, TRANSCRIPTIONS, PUSH, job_path,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -209,6 +209,7 @@ impl Shared {
             queue_len: stats.queued,
             running: stats.running,
             gpu_wait_since_ms: stats.gpu_wait_since_ms,
+            gpu_waiting: None,
             dictation_active: stats.dictation_active,
             hosts: Vec::new(),
             speeds: if s.has_engine {
@@ -459,7 +460,7 @@ impl Node {
     /// Queues a job from inside the process (e.g. a dictation with
     /// [`Submission::dictation`]). Returns the job and whether it is new.
     pub fn submit(&self, sub: Submission) -> Result<(Job, bool), ApiError> {
-        self.shared.queue.submit(sub)
+        self.shared.queue.submit(sub, false)
     }
 
     /// Waits until the job is final (as the local user).
@@ -719,6 +720,7 @@ fn router(shared: Arc<Shared>) -> Router {
             get(get_job).delete(cancel_job),
         )
         .route(&format!("{JOBS_PREFIX}{{id}}/result"), get(get_job))
+        .route(&format!("{JOBS_PREFIX}{{id}}/notify"), post(confirm_result))
         .route(SYNC, post(replica::post_sync).layer(sync_limit))
         .route(
             &format!("{BLOBS_PREFIX}{{hash}}"),
@@ -754,7 +756,9 @@ async fn health(State(s): State<Arc<Shared>>, parts: Parts) -> Result<Json<Healt
         Err(_) => (false, None),
     };
     let h = Health { own, ..s.health() };
-    Ok(Json(if full {
+    Ok(Json(if own == Some(false) {
+        h.for_shared_client()
+    } else if full {
         h
     } else {
         // no build to look up known flaws for; the protocol number is what
@@ -774,10 +778,16 @@ fn multipart_error(e: axum::extract::multipart::MultipartError) -> Failure {
     }
 }
 
+/// Trusted only inside this process. A network client cannot create an
+/// HTTP extension, and the original token still controls job permissions.
+#[derive(Clone, Copy)]
+pub struct LocalRouter;
+
 async fn transcriptions(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
     headers: HeaderMap,
+    local_router: Option<axum::Extension<LocalRouter>>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, Failure> {
     // everything that can turn the upload down without its body comes
@@ -853,7 +863,19 @@ async fn transcriptions(
     }
     caller.restrict(&mut req)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
-    let (job, new) = s.queue.submit(sub)?;
+    let deferred = headers.get(DEFER_NOTIFY);
+    let trusted = caller.own() || local_router.is_some();
+    let defer = req.r#async && trusted && s.queue.notifier().is_some()
+        && deferred.is_some_and(|v| v == "1" || v == "required");
+    // Do not accept a speculative second copy if it could publish an
+    // event without the router's approval. Never let a shared token
+    // suppress operator notifications by sending a header of its own.
+    if !trusted && deferred.is_some_and(|v| v == "required")
+        && s.queue.notifier().is_some_and(|n| n.has_destinations(caller.client()))
+    {
+        return Err(Failure::new(ErrorCode::Conflict, "cannot defer worker notifications"));
+    }
+    let (job, new) = s.queue.submit(sub, defer)?;
     // The upload took its time; the pairing may have been removed since
     // the token was looked at. Looked up once more with the job in the
     // queue: a removal before this moment is found here, one after it
@@ -867,6 +889,9 @@ async fn transcriptions(
     if req.r#async {
         let mut resp = (StatusCode::ACCEPTED, Json(&job)).into_response();
         let h = resp.headers_mut();
+        if defer {
+            h.insert(DEFER_NOTIFY, HeaderValue::from_static("1"));
+        }
         h.insert(
             LOCATION,
             HeaderValue::from_str(&job_path(&job.id)).expect("ascii"),
@@ -904,6 +929,7 @@ async fn list_jobs(State(s): State<Arc<Shared>>, Auth(caller): Auth) -> Json<Vec
 #[derive(Deserialize)]
 struct WaitQuery {
     wait: Option<u32>,
+    gpu: Option<bool>,
 }
 
 fn parse_job_id(s: &str) -> Result<JobId, Failure> {
@@ -918,14 +944,13 @@ async fn get_job(
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Result<Response, Failure> {
     let id = parse_job_id(&id)?;
-    let wait = query
-        .map_err(|_| bad_request("wait must be a number of seconds"))?
-        .wait
+    let query = query.map_err(|_| bad_request("invalid job query"))?;
+    let wait = query.wait
         .unwrap_or(0)
         .min(MAX_WAIT_SECS);
     let mut job = s
         .queue
-        .wait(&id, &caller, Some(Duration::from_secs(wait.into())))
+        .wait_for_change(&id, &caller, Some(Duration::from_secs(wait.into())), query.gpu)
         .await?;
     if wait > 0 && !job.state.is_final() {
         // the client just waited; it may ask again right away
@@ -937,6 +962,15 @@ async fn get_job(
         resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(r));
     }
     Ok(resp)
+}
+
+async fn confirm_result(
+    State(s): State<Arc<Shared>>,
+    Auth(caller): Auth,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Failure> {
+    s.queue.confirm_result(&parse_job_id(&id)?, &caller)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cancel_job(

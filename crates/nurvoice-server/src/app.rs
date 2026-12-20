@@ -614,7 +614,13 @@ async fn health(State(s): State<HealthState>, parts: Parts) -> Json<Health> {
             h.hosts = r.hosts().await;
         }
     }
-    Json(if full { h } else { h.public() })
+    Json(if !full {
+        h.public()
+    } else if own {
+        h
+    } else {
+        h.for_shared_client()
+    })
 }
 
 async fn swarm_status(

@@ -495,7 +495,11 @@ async fn long_poll_waits_for_the_result() {
     let health = call(&n, From::Net(Some(OWN)), get("/health")).await.json();
     let since = health["gpu_wait_since_ms"].as_u64().unwrap();
     assert!(since >= j.created_ms && since <= nurvoice_sync::now_ms());
+    let shared = call(&n, From::Net(Some(FOREIGN)), get("/health")).await.json();
+    assert_eq!(shared["gpu_waiting"], true);
+    assert!(shared.get("gpu_wait_since_ms").is_none());
     let public = call(&n, From::Net(None), get("/health")).await.json();
+    assert!(public.get("gpu_waiting").is_none());
     assert!(public.get("gpu_wait_since_ms").is_none());
 
     // the result arrives while the client waits

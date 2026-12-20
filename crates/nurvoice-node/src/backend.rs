@@ -12,7 +12,7 @@ use nurvoice_proto::api::{
     ApiError, JobClass, JobId, ModelStatus, TranscriptionRequest, TranscriptionVerbose, Vram,
 };
 use nurvoice_proto::sync::{BlobHash, Uid};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::auth::ClientInfo;
 
@@ -118,7 +118,7 @@ pub struct Progress {
     timeline: Arc<std::sync::Mutex<nurvoice_proto::timeline::Timeline>>,
     job: Option<JobId>,
     fraction: Arc<AtomicU32>,
-    gpu_wait: Arc<std::sync::Mutex<Option<GpuWait>>>,
+    gpu_wait: watch::Sender<Option<GpuWait>>,
 }
 
 impl Default for Progress {
@@ -131,28 +131,32 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: Arc::default(), timeline: Arc::default(), job: None }
+        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: watch::channel(None).0, timeline: Arc::default(), job: None }
     }
     pub fn set_gpu_wait(&self, reason: Option<String>) {
-        let mut wait = self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner());
         // A fresh utilization reading changes the message, not the deadline.
-        match (wait.as_mut(), reason) {
-            (Some(current), Some(reason)) => current.reason = reason,
-            (None, Some(reason)) => {
-                *wait = Some(GpuWait {
-                    reason,
-                    since_ms: crate::queue::now_ms(),
-                    start: std::time::Instant::now(),
-                });
+        self.gpu_wait.send_modify(|wait| {
+            match (wait.as_mut(), reason) {
+                (Some(current), Some(reason)) => current.reason = reason,
+                (None, Some(reason)) => {
+                    *wait = Some(GpuWait {
+                        reason,
+                        since_ms: crate::queue::now_ms(),
+                        start: std::time::Instant::now(),
+                    });
+                }
+                (_, None) => *wait = None,
             }
-            (_, None) => *wait = None,
-        }
+        });
+    }
+    pub(crate) fn watch_gpu(&self) -> watch::Receiver<Option<GpuWait>> {
+        self.gpu_wait.subscribe()
     }
     pub fn gpu_wait_reason(&self) -> Option<String> {
         self.gpu_wait().map(|w| w.reason)
     }
     pub(crate) fn gpu_wait(&self) -> Option<GpuWait> {
-        self.gpu_wait.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.gpu_wait.borrow().clone()
     }
     pub fn for_job(id: JobId) -> Self {
         let mut progress = Self::new();

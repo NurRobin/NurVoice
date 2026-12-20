@@ -30,6 +30,34 @@ async fn result(rs: &RouterServer, id: &JobId, token: &str) -> Job {
     }
 }
 
+#[tokio::test]
+async fn server_health_shares_gpu_load_but_not_another_clients_wait_start() {
+    use axum::body::{Body, to_bytes};
+    use nurvoice_node::{Audio, Caller, Peer, Submission};
+    use tower::ServiceExt;
+
+    let (engine, blocked) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, Ordering::SeqCst);
+    let gpu = FakeNode::start(engine, 10).await;
+    let (submitted, _) = gpu.node.submit(Submission::from_caller(
+        &Caller::Local, Default::default(), Audio::new("memo".into(), None, None),
+    )).unwrap();
+    until("GPU admission", || gpu.node.health().waiting_for_gpu()).await;
+    let tokens = Arc::new(client_tokens());
+    let app = nurvoice_server::app::compose(&gpu.node, None, None, gate(&tokens), tokens);
+    for (token, own) in [(PHONE, true), (FOREIGN, false)] {
+        let req = request("GET", "/health", Some(token)).extension(Peer::network()).body(Body::empty()).unwrap();
+        let reply = app.clone().oneshot(req).await.unwrap();
+        let body = to_bytes(reply.into_body(), 65536).await.unwrap();
+        let h: Health = serde_json::from_slice(&body).unwrap();
+        assert!(h.waiting_for_gpu());
+        assert_eq!(h.gpu_wait_since_ms.is_some(), own);
+        assert_eq!(h.gpu_waiting, (!own).then_some(true));
+    }
+    blocked.add_permits(1);
+    gpu.node.wait(&submitted.id).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gpu_limit_does_not_time_out_transcription() {
     let (engine, gate) = Fake::gated("busy");
@@ -39,7 +67,10 @@ async fn the_gpu_limit_does_not_time_out_transcription() {
     let rs = router_server(vec![first.entry(), other.entry()], cfg).await;
     let id = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"slow").await).id;
     let pending = job(&get(&rs.route, &job_result_path(&id, 2), Some(PHONE)).await);
-    assert_eq!(pending.state, JobState::Running);
+    // The full-length worker poll is still open; the router may still
+    // have the original queued snapshot until that poll answers.
+    assert!(!pending.state.is_final());
+    assert_eq!(first.node.job(&id).unwrap().state, JobState::Running);
     assert!(pending.gpu_wait_ms.is_none());
     gate.add_permits(1);
     assert_eq!(result(&rs, &id, PHONE).await.node, Some(first.device));

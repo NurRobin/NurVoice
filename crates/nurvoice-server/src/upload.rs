@@ -182,13 +182,27 @@ impl Upload {
     /// [`Self::body`], telling `sent` (one permit) once the reader took the
     /// last byte: from then on only the node's answer is missing.
     pub fn body_telling(self: &Arc<Self>, sent: Arc<Notify>) -> ReqBody {
+        self.reader(sent, None)
+    }
+
+    /// The HTTP connection runs independently of the placement future.
+    /// Dropping the attempt must stop it pulling more audio from the replay.
+    pub(crate) fn replay(self: &Arc<Self>, sent: Arc<Notify>, live: &Arc<()>) -> ReqBody {
+        self.reader(sent, Some(Arc::downgrade(live)))
+    }
+
+    fn reader(self: &Arc<Self>, sent: Arc<Notify>, live: Option<std::sync::Weak<()>>) -> ReqBody {
         let s = futures_util::stream::unfold(
             (self.clone(), 0usize, false),
             move |(up, i, stop)| {
                 let sent = sent.clone();
+                let live = live.clone();
                 async move {
                     if stop {
                         return None;
+                    }
+                    if live.is_some_and(|attempt| attempt.upgrade().is_none()) {
+                        return Some((Err(BodyError("transfer cancelled".into())), (up, i, true)));
                     }
                     match up.chunk(i).await {
                         Some(Ok(b)) => Some((Ok(Frame::data(b)), (up, i + 1, false))),
@@ -258,6 +272,19 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), sent.notified())
             .await
             .expect("told at the end");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_transfer_stops_its_reader_but_preserves_the_original() {
+        let up = Upload::new("b".into());
+        up.push_field("model", "x");
+        up.finish();
+        let live = Arc::new(());
+        let mut reader = up.replay(Arc::new(Notify::new()), &live);
+        assert!(reader.frame().await.unwrap().is_ok());
+        drop(live);
+        assert!(reader.frame().await.unwrap().is_err());
+        assert!(up.body().collect().await.is_ok());
     }
 
     #[tokio::test]

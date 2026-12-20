@@ -608,6 +608,10 @@ pub struct Health {
     /// Start of the oldest current wait for GPU admission (Unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_wait_since_ms: Option<u64>,
+    /// A shared client sees only whether admission is blocked, not when
+    /// another client's job entered that state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_waiting: Option<bool>,
     /// Class of the job running now, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<JobClass>,
@@ -650,6 +654,17 @@ impl Health {
 }
 
 impl Health {
+    pub fn waiting_for_gpu(&self) -> bool {
+        self.gpu_wait_since_ms.is_some() || self.gpu_waiting == Some(true)
+    }
+
+    pub fn for_shared_client(mut self) -> Self {
+        self.gpu_waiting = self.waiting_for_gpu().then_some(true);
+        self.gpu_wait_since_ms = None;
+        self.hosts.clear();
+        self
+    }
+
     /// The answer to a caller without a valid token over the network.
     pub fn public(&self) -> Health {
         Health {
@@ -666,6 +681,7 @@ impl Health {
             queue_len: 0,
             running: None,
             gpu_wait_since_ms: None,
+            gpu_waiting: None,
             dictation_active: false,
             hosts: Vec::new(),
             speeds: Vec::new(),
@@ -911,6 +927,7 @@ mod tests {
             queue_len: 2,
             running: Some(JobClass::Own),
             gpu_wait_since_ms: Some(123),
+            gpu_waiting: None,
             dictation_active: true,
             hosts: Vec::new(),
             speeds: Vec::new(),

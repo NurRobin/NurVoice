@@ -158,6 +158,12 @@ impl FakeNode {
 
     /// A node whose measured rate is `rate` audio seconds per second.
     pub async fn start_measured(engine: Arc<Fake>, device_byte: u8, rate: Option<f64>) -> Self {
+        Self::with_notifier(engine, device_byte, rate, None).await
+    }
+
+    pub async fn with_notifier(
+        engine: Arc<Fake>, device_byte: u8, rate: Option<f64>, notifier: Option<nurvoice_node::Notifier>,
+    ) -> Self {
         let speeds = Arc::new(nurvoice_node::SpeedBook::in_memory());
         if let Some(rate) = rate {
             speeds.record_benchmark("fake", rate * 10.0, 10.0, 1);
@@ -174,8 +180,11 @@ impl FakeNode {
                     .with(FOREIGN, ClientInfo::foreign("gateway")),
             ))
             .transcriber(engine.clone())
-            .speeds(speeds)
-            .build();
+            .speeds(speeds);
+        let node = match notifier {
+            Some(n) => node.notifier(n),
+            None => node,
+        }.build();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let server = tokio::spawn(serve_killable(l, node.net_handler()));

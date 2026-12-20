@@ -94,6 +94,7 @@ struct Entry {
     cancel: CancelToken,
     preempted: bool,
     user_cancelled: bool,
+    defer_notify: bool,
     tx: watch::Sender<JobState>,
     client: Option<ClientInfo>,
     /// Ended as failed when it arrived (the client's day was used up).
@@ -247,7 +248,11 @@ impl Queue {
     /// another client is a conflict. A job that failed or was cancelled
     /// does not answer a repeated submit: that is a retry, and the job
     /// runs again under its id.
-    pub(crate) fn submit(self: &Arc<Self>, mut sub: Submission) -> Result<(Job, bool), ApiError> {
+    pub(crate) fn submit(
+        self: &Arc<Self>,
+        mut sub: Submission,
+        defer_notify: bool,
+    ) -> Result<(Job, bool), ApiError> {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
         let own = sub.client.as_ref().is_none_or(|c| c.own);
@@ -397,6 +402,7 @@ impl Queue {
                 cancel: CancelToken::new(),
                 preempted: false,
                 user_cancelled: false,
+                defer_notify,
                 tx,
                 client: sub.client,
                 refused: used_up.is_some(),
@@ -640,20 +646,38 @@ impl Queue {
         caller: &Caller,
         wait: Option<Duration>,
     ) -> Result<Job, ApiError> {
-        let mut rx = {
+        self.wait_for_change(id, caller, wait, None).await
+    }
+
+    /// A router can also wait for admission to change. Ordinary clients
+    /// still get a final result or a timeout, never a progress update.
+    pub(crate) async fn wait_for_change(
+        &self,
+        id: &JobId,
+        caller: &Caller,
+        wait: Option<Duration>,
+        gpu: Option<bool>,
+    ) -> Result<Job, ApiError> {
+        let (mut rx, admission) = {
             let st = self.lock();
-            match st.jobs.get(id) {
-                Some(e) if caller.may_access(&e.owner) => e.tx.subscribe(),
-                _ => return Err(job_not_found()),
+            let e = st.jobs.get(id).filter(|e| caller.may_access(&e.owner)).ok_or_else(job_not_found)?;
+            let admission = gpu.zip(e.work.as_ref()).map(|(waiting, work)| (waiting, work.progress.watch_gpu()));
+            (e.tx.subscribe(), admission)
+        };
+        let changed = async {
+            let done = rx.wait_for(|s| s.is_final());
+            if let Some((waiting, mut admission)) = admission {
+                tokio::select! {
+                    _ = done => (),
+                    _ = admission.wait_for(|w| w.is_some() != waiting) => (),
+                }
+            } else {
+                let _ = done.await;
             }
         };
         match wait {
-            None => {
-                let _ = rx.wait_for(|s| s.is_final()).await;
-            }
-            Some(d) if !d.is_zero() => {
-                let _ = tokio::time::timeout(d, rx.wait_for(|s| s.is_final())).await;
-            }
+            None => changed.await,
+            Some(d) if !d.is_zero() => { let _ = tokio::time::timeout(d, changed).await; }
             Some(_) => {}
         }
         // The first successful result handoff (HTTP or the sealed reply).
@@ -691,6 +715,22 @@ impl Queue {
             e.mark(Reason::Delivered);
         }
         Ok(self.view(&st, &st.jobs[id], caller.own()))
+    }
+
+    /// Only the router that submitted the winning job releases its event.
+    /// Taking the flag under the queue lock makes repeated confirms harmless.
+    pub(crate) fn confirm_result(&self, id: &JobId, caller: &Caller) -> Result<(), ApiError> {
+        let mut st = self.lock();
+        let e = st.jobs.get_mut(id).filter(|e| caller.may_access(&e.owner)).ok_or_else(job_not_found)?;
+        if matches!(e.job.state, JobState::Done | JobState::Failed)
+            && std::mem::take(&mut e.defer_notify)
+            && let Some(n) = &self.notifier
+        {
+            let (job, client) = (e.job.clone(), e.client.clone());
+            drop(st);
+            n.job_finished(&job, client.as_ref());
+        }
+        Ok(())
     }
 
     /// Cancels a queued or running job; a final job is returned unchanged.
@@ -1101,8 +1141,8 @@ impl Queue {
             });
             e.work = None;
             e.tx.send_replace(e.job.state);
-            let ended =
-                (e.job.class != JobClass::Dictation).then(|| (e.job.clone(), e.client.clone()));
+            let ended = (!e.user_cancelled && !e.defer_notify && e.job.class != JobClass::Dictation)
+                .then(|| (e.job.clone(), e.client.clone()));
             self.keep_final(&mut st, id);
             ended
         };
