@@ -640,20 +640,20 @@ impl Archive {
     }
 
     fn reserve(&self, kind: Kind, project_id: i64, samples: usize) -> Result<Reserved> {
-        self.reserve_as(crate::sync::new_uid(), kind, project_id, samples, &[])
+        self.reserve_as(crate::sync::new_uid(), kind, project_id, samples, &[], true)
     }
 
     pub(crate) fn reserve_dictation(&self, samples: usize, stopped_ms: u64) -> Result<(Reserved, [Station; 3])> {
         let start = stopped_ms.saturating_sub(samples as u64 * 1000 / RATE as u64);
         let events = [Station::at(Reason::Held, start), Station::at(Reason::Stopped, stopped_ms), Station::now(Reason::Queued)];
-        Ok((self.reserve_as(crate::sync::new_uid(), Kind::Snippet, 1, samples, &events)?, events))
+        Ok((self.reserve_as(crate::sync::new_uid(), Kind::Snippet, 1, samples, &events, true)?, events))
     }
 
-    fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station]) -> Result<Reserved> {
+    fn reserve_as(&self, uid: Uid, kind: Kind, project_id: i64, samples: usize, events: &[Station], share_allowed: bool) -> Result<Reserved> {
         let created = now();
         let duration_ms = samples as i64 * 1000 / RATE as i64;
         // whether it leaves the device is known before its first op
-        let exposed = self.exposed_by_mode(None);
+        let exposed = share_allowed && self.exposed_by_mode(None);
         let id = self.synced_insert(uid, !exposed, |a| {
             a.db.execute(
                 "INSERT INTO recordings (kind, project_id, created_at, duration_ms, status, uid, synced, timeline, exposed)
@@ -738,7 +738,7 @@ impl Archive {
             return Ok((id, true));
         }
         let samples = tracks.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
-        let r = self.reserve_as(uid, kind, project_id, samples, &[])?;
+        let r = self.reserve_as(uid, kind, project_id, samples, &[], true)?;
         let uids: Vec<Uid> = (0..tracks.len()).map(|i| crate::sync::job_uid(job, &format!("{scope}track{i}"))).collect();
         self.add_tracks_as(&r, tracks, Some(&uids))?;
         Ok((r.id, false))
@@ -752,8 +752,8 @@ impl Archive {
     /// Store a recording whose Opus files were written while it ran
     /// (spool.rs): the files move into the archive's audio folder, status
     /// `queued`. `samples`: length of the longest track.
-    pub fn add_recording_files(&self, kind: Kind, project_id: i64, tracks: &[(Source, PathBuf)], samples: usize) -> Result<i64> {
-        let r = self.reserve(kind, project_id, samples)?;
+    pub fn add_recording_files(&self, kind: Kind, project_id: i64, tracks: &[(Source, PathBuf)], samples: usize, share_allowed: bool) -> Result<i64> {
+        let r = self.reserve_as(crate::sync::new_uid(), kind, project_id, samples, &[], share_allowed)?;
         let month = time::OffsetDateTime::from_unix_timestamp(r.created)?
             .format(time::macros::format_description!("[year]/[month]"))?;
         let mut rows = Vec::with_capacity(tracks.len());
@@ -2058,12 +2058,14 @@ mod tests {
             a.configure_sharing(access.share);
             let writer = a.another().unwrap();
             let fresh = writer.reserve_dictation(16000, 1000).unwrap().0.id;
-            let recovered = writer.add_recording_files(Kind::Memo, 1, &[], 16000).unwrap();
+            let recovered = writer.add_recording_files(Kind::Memo, 1, &[], 16000, true).unwrap();
             drop(writer);
             drop(a);
             let a = Archive::open(root.path()).unwrap();
             a.set_share_mode(ShareMode::Blacklist);
-            for id in [fresh, recovered] {
+            // The crash was under restrictions, but recovery itself is not.
+            let earlier = a.add_recording_files(Kind::Meeting, 1, &[], 16000, false).unwrap();
+            for id in [fresh, recovered, earlier] {
                 assert!(!a.share_of(id).unwrap().1);
                 assert!(!a.may_place(id));
             }

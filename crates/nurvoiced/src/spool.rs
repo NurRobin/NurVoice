@@ -37,6 +37,9 @@ const META: &str = "meta.json";
 struct Meta {
     #[serde(default)]
     started_ms: Option<u64>,
+    /// Absence in older spools is not permission to share.
+    #[serde(default)]
+    share_allowed: bool,
     kind: Kind,
     /// per track, in order
     sources: Vec<Source>,
@@ -49,6 +52,9 @@ pub struct Spooled {
     pub started_ms: u64,
     pub stopped_ms: u64,
     pub recovered: bool,
+    pub share_allowed: bool,
+    /// Keeps repaired tracks alive until filing succeeds or fails.
+    pub(crate) _repairs: Option<tempfile::TempDir>,
     pub kind: Kind,
     pub dir: PathBuf,
     pub tracks: Vec<(Source, PathBuf)>,
@@ -98,10 +104,10 @@ pub struct Spool {
 
 impl Spool {
     /// `root`: the archive's folder. `done` gets every finished recording.
-    pub fn spawn(root: &Path, done: impl FnMut(Spooled) + Send + 'static) -> Result<Self> {
+    pub fn spawn(root: &Path, share_allowed: bool, done: impl FnMut(Spooled) + Send + 'static) -> Result<Self> {
         let (tx, rx) = channel::<Cmd>();
         let dir = root.join(DIR);
-        let thread = thread::Builder::new().name("spool".into()).spawn(move || run(&dir, rx, done))?;
+        let thread = thread::Builder::new().name("spool".into()).spawn(move || run(&dir, share_allowed, rx, done))?;
         // folders of an earlier run are named lower; leftovers() files them
         let next = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         Ok(Self { root: root.to_path_buf(), tx: Some(tx), thread: Some(thread), next })
@@ -202,6 +208,7 @@ impl Track {
 }
 
 struct Running {
+    share_allowed: bool,
     started_ms: u64,
     kind: Kind,
     dir: PathBuf,
@@ -212,7 +219,10 @@ struct Running {
 
 impl Running {
     fn meta(&self) -> Meta {
-        Meta { started_ms: Some(self.started_ms), kind: self.kind, sources: self.tracks.iter().map(|t| t.source.clone()).collect(), meeting: self.meeting.clone() }
+        Meta {
+            share_allowed: self.share_allowed, started_ms: Some(self.started_ms), kind: self.kind,
+            sources: self.tracks.iter().map(|t| t.source.clone()).collect(), meeting: self.meeting.clone(),
+        }
     }
 
     fn write_meta(&self) {
@@ -250,7 +260,10 @@ impl Running {
             tracks.push((t.source.clone(), t.path.clone()));
             t.close()?;
         }
-        Ok(Spooled { started_ms: self.started_ms, stopped_ms, recovered: false, kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting })
+        Ok(Spooled {
+            started_ms: self.started_ms, stopped_ms, recovered: false, share_allowed: self.share_allowed,
+            _repairs: None, kind: self.kind, dir: self.dir, tracks, samples, meeting: self.meeting,
+        })
     }
 }
 
@@ -265,9 +278,9 @@ fn track_path(dir: &Path, i: usize) -> PathBuf {
     dir.join(format!("{i}.opus"))
 }
 
-fn begin(spool: &Path, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Running {
+fn begin(spool: &Path, share_allowed: bool, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Source, Recording, usize)>, meeting: Option<MeetingInfo>) -> Running {
     let dir = spool.join(key.0.to_string());
-    let mut run = Running { started_ms, kind, dir, tracks: Vec::new(), meeting, begun: Instant::now() };
+    let mut run = Running { share_allowed, started_ms, kind, dir, tracks: Vec::new(), meeting, begun: Instant::now() };
     let made = std::fs::create_dir_all(&run.dir);
     for (i, (source, rec, before)) in tracks.into_iter().enumerate() {
         let path = track_path(&run.dir, i);
@@ -288,7 +301,7 @@ fn begin(spool: &Path, key: Key, started_ms: u64, kind: Kind, tracks: Vec<(Sourc
     run
 }
 
-fn run(spool: &Path, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Spooled)) {
+fn run(spool: &Path, share_allowed: bool, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Spooled)) {
     let mut running: HashMap<Key, Running> = HashMap::new();
     loop {
         // nothing running: sleep until a recording starts
@@ -307,7 +320,7 @@ fn run(spool: &Path, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Sp
         };
         match cmd {
             Some(Cmd::Begin { key, started_ms, kind, tracks, meeting }) => {
-                running.insert(key, begin(spool, key, started_ms, kind, tracks, meeting));
+                running.insert(key, begin(spool, share_allowed, key, started_ms, kind, tracks, meeting));
             }
             Some(Cmd::Switch { key, track, source, rec, at }) => {
                 if let Some(r) = running.get_mut(&key)
@@ -367,44 +380,42 @@ pub fn leftover_dirs(root: &Path) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Makes a folder from [`leftover_dirs`] whole: the track files are closed
-/// where the recording stopped. None when there is nothing to keep (no
-/// meta, no audio). Only a normal start discards incomplete folders.
+/// Never modify a source track, even on a normal start. Only remove the
+/// original folder once every track has been recovered and archived.
 pub fn recover(dir: &Path, cleanup: bool) -> Option<Spooled> {
-    let incomplete = |reason: &str| {
-        log::warn!("spool {}: {reason}", dir.display());
-        if cleanup {
-            let _ = std::fs::remove_dir_all(dir);
+    match recover_tracks(dir) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::warn!("spool {}: {e:#}", dir.display());
+            if cleanup {
+                // Only an empty directory can be discarded safely.
+                let _ = std::fs::remove_dir(dir);
+            }
+            None
         }
-        None
-    };
-    let meta: Option<Meta> = std::fs::read(dir.join(META)).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    let Some(meta) = meta else {
-        return incomplete("no meta.json");
-    };
+    }
+}
+
+fn recover_tracks(dir: &Path) -> Result<Spooled> {
+    let meta: Meta = serde_json::from_slice(&std::fs::read(dir.join(META))?)?;
+    let repairs = tempfile::tempdir_in(dir)?;
     let mut tracks = Vec::new();
     let mut samples = 0;
-    for (i, source) in meta.sources.iter().enumerate() {
-        let path = track_path(dir, i);
-        match opusfile::repair(&path) {
-            Ok(n) => {
-                samples = samples.max(n);
-                tracks.push((source.clone(), path));
-            }
-            Err(e) => {
-                log::warn!("spool {}: {e:#}", path.display());
-                if !cleanup {
-                    return None;
-                }
-            }
-        }
+    for (i, source) in meta.sources.into_iter().enumerate() {
+        let output = track_path(repairs.path(), i);
+        let n = opusfile::repair_to(&track_path(dir, i), &output).with_context(|| format!("track {i}"))?;
+        anyhow::ensure!(n > 0, "empty track {i}");
+        samples = samples.max(n);
+        tracks.push((source, output));
     }
-    if tracks.is_empty() || samples == 0 {
-        return incomplete("no audio");
-    }
+    anyhow::ensure!(!tracks.is_empty(), "no tracks");
     let duration = samples as u64 * 1000 / RATE as u64;
     let started_ms = meta.started_ms.unwrap_or_else(|| nurvoice_sync::now_ms().saturating_sub(duration));
-    Some(Spooled { started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true, kind: meta.kind, dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting })
+    Ok(Spooled {
+        started_ms, stopped_ms: started_ms.saturating_add(duration), recovered: true,
+        share_allowed: meta.share_allowed, _repairs: Some(repairs), kind: meta.kind,
+        dir: dir.to_path_buf(), tracks, samples, meeting: meta.meeting,
+    })
 }
 
 #[cfg(test)]
@@ -431,7 +442,7 @@ mod tests {
 
     fn spool(root: &Path) -> (Spool, Receiver<Spooled>) {
         let (tx, rx) = channel();
-        let s = Spool::spawn(root, move |d| {
+        let s = Spool::spawn(root, false, move |d| {
             let _ = tx.send(d);
         })
         .unwrap();
@@ -493,6 +504,40 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_recovery_never_rewrites_the_only_audio() {
+        let d = tempfile::tempdir().unwrap();
+        let path = track_path(d.path(), 0);
+        let tone: Vec<_> = (0..5 * RATE).map(|i| (i as f32 * 0.1).sin() * 0.4).collect();
+        opusfile::write(&path, &tone).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        let middle = damaged.windows(4).enumerate().filter(|(_, b)| *b == b"OggS").nth(3).unwrap().0;
+        damaged[middle + 100] ^= 1;
+        for bytes in [&original, &damaged] {
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(d.path().join(META), r#"{"kind":"meeting","sources":[{"Mic":{"target":null}},{"Desktop":{"sink":null}}]}"#).unwrap();
+            for cleanup in [false, false, true] {
+                assert!(recover(d.path(), cleanup).is_none());
+                assert!(std::fs::read(&path).unwrap() == *bytes, "recovery modified the source");
+            }
+        }
+        std::fs::write(track_path(d.path(), 1), &original).unwrap();
+        assert!(recover(d.path(), true).is_none(), "a broken middle page is not EOF");
+        assert!(std::fs::read(&path).unwrap() == damaged);
+        let mut skipped = original.clone();
+        skipped[middle] = 0;
+        std::fs::write(&path, &skipped).unwrap();
+        assert!(recover(d.path(), false).is_none(), "a skipped page is not a complete recovery");
+        assert!(std::fs::read(&path).unwrap() == skipped);
+        std::fs::write(&path, &original).unwrap();
+        let ready = recover(d.path(), true).unwrap();
+        assert!(!ready.share_allowed, "legacy metadata never grants permission to share");
+        drop(ready); // simulate failure to file the recovered recording
+        assert!(std::fs::read(&path).unwrap() == original);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3, "no scratch files left");
+    }
+
+    #[test]
     fn what_a_crash_leaves_is_recovered() {
         let root = tmp("crash");
         let (mut s, _rx) = spool(&root);
@@ -509,6 +554,8 @@ mod tests {
         assert_eq!(dirs.len(), 1);
         let r = recover(&dirs[0], false).unwrap();
         assert_eq!(r.kind, Kind::Memo);
+        assert!(!r.share_allowed);
+        assert_ne!(r.tracks[0].1, track_path(&dirs[0], 0));
         assert!((4 * RATE as usize..=5 * RATE as usize).contains(&r.samples), "{}", r.samples);
         assert_eq!(opusfile::read(&r.tracks[0].1).unwrap().len(), r.samples);
         // a folder without meta.json is not a recording

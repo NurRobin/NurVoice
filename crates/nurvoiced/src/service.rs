@@ -368,7 +368,7 @@ fn file_spooled(archive: &Archive, events: &Sender<Ev>, s: Spooled) {
     }
     let (kind, secs, tracks) = (s.kind, s.secs(), s.tracks.len());
     let result = archive
-        .add_recording_files(kind, 1, &s.tracks, s.samples)
+        .add_recording_files(kind, 1, &s.tracks, s.samples, s.share_allowed)
         .and_then(|id| {
             if let Some(m) = &s.meeting {
                 archive.set_meeting(id, m)?;
@@ -1387,7 +1387,7 @@ impl Service {
         let store = Store::spawn(open()?, jobs_tx.clone(), events.clone())?;
         let spool = {
             let tx = store.sender();
-            Spool::spawn(&root, move |s| {
+            Spool::spawn(&root, archive.exposed_by_mode(None), move |s| {
                 if let Some(tx) = &tx {
                     let _ = tx.send(Save::Spooled(s));
                 }
@@ -2861,7 +2861,7 @@ mod tests {
                 (mic.clone(), p)
             })
             .collect();
-        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
+        let s = Spooled { started_ms: 0, stopped_ms: 2000, recovered: false, share_allowed: true, _repairs: None, kind: Kind::Meeting, dir: spooled.clone(), tracks, samples: RATE as usize * 2, meeting: Some(info.clone()) };
         store.save(Save::Spooled(s));
         store.save(Save::Snippet { stopped_ms: nurvoice_sync::now_ms(), source: mic, samples: vec![0.2; 800], params: AsrParams::default() });
         let mut names = NameMemory::default();
