@@ -271,6 +271,16 @@ mod tests {
     }
 
     #[test]
+    fn malformed_index_is_not_retried_with_ffmpeg() {
+        let mut bytes = include_bytes!("../../nurvoice-decode/tests/data/tone-tail.m4a").to_vec();
+        let count = bytes.windows(4).position(|b| b == b"stco").unwrap() + 8;
+        bytes[count..count + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let e = to_16k_mono(&bytes, Some(Path::new("no-such-ffmpeg"))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedMedia);
+        assert_eq!(e.param.as_deref(), Some("file"));
+    }
+
+    #[test]
     fn unknown_without_ffmpeg_is_unsupported() {
         let e = to_16k_mono(b"\x00\x00\x00\x20ftypM4A ", None).unwrap_err();
         assert_eq!(e.code, ErrorCode::UnsupportedMedia);

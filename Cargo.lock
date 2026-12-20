@@ -5715,6 +5715,7 @@ dependencies = [
  "log",
  "nurvoice-base",
  "symphonia",
+ "symphonia-metadata",
 ]
 
 [[package]]

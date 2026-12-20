@@ -1,5 +1,5 @@
-//! Prepare ISO-BMFF for a non-seekable fallback decoder. The built-in
-//! decoder uses a seekable cursor and needs no reordering.
+//! Check ISO-BMFF sample tables before opening the seekable reader and
+//! reorder the index only for a non-seekable fallback decoder.
 
 /// One box of an ISO-BMFF (MP4/M4A) file: where it lies and how long its
 /// header is.
@@ -18,7 +18,8 @@ fn parse_boxes(data: &[u8], mut pos: usize, end: usize) -> Option<Vec<BoxRef>> {
     let mut out = Vec::new();
     while pos < end {
         let left = end - pos;
-        if left < 8 {
+        // Bound the walk itself, even for an upload made of tiny boxes.
+        if left < 8 || out.len() >= 4096 {
             return None;
         }
         let size32 = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
@@ -50,6 +51,51 @@ fn parse_boxes(data: &[u8], mut pos: usize, end: usize) -> Option<Vec<BoxRef>> {
 
 /// Boxes that lead from `moov` to the chunk offset tables.
 const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
+
+/// Do not let a table reserve memory from an unchecked entry count before
+/// any audio packets have gone through the sample budget.
+pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
+    let boxes = parse_boxes(data, 0, data.len())
+        .ok_or_else(|| anyhow::anyhow!(super::OtherFormat).context("invalid MP4 container"))?;
+    for b in boxes.into_iter().filter(|b| &b.kind == b"moov") {
+        if check_tables(data, b, &TABLE_PATH).is_none() {
+            return Err(super::Unsupported("invalid MP4 sample table".into()).into());
+        }
+    }
+    Ok(())
+}
+
+fn check_tables(data: &[u8], parent: BoxRef, path: &[[u8; 4]]) -> Option<()> {
+    for b in parse_boxes(data, parent.start + parent.header, parent.end)? {
+        if let Some((next, rest)) = path.split_first() {
+            if b.kind == *next {
+                check_tables(data, b, rest)?;
+            }
+            continue;
+        }
+        let body = &data[b.start + b.header..b.end];
+        let word =
+            |at: usize| Some(u32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?) as usize);
+        let (count, available) = match &b.kind {
+            b"stsz" => {
+                // Constant-size samples have no entries in the box. Their
+                // combined payload still has to fit in the upload.
+                let size = word(4)?;
+                let count = word(8)?;
+                let available = data.len().checked_div(size).unwrap_or((body.len() - 12) / 4);
+                (count, available)
+            }
+            b"stco" => (word(4)?, (body.len() - 8) / 4),
+            b"co64" | b"stts" | b"ctts" => (word(4)?, (body.len() - 8) / 8),
+            b"stsc" => (word(4)?, (body.len() - 8) / 12),
+            _ => continue,
+        };
+        if count > available {
+            return None;
+        }
+    }
+    Some(())
+}
 
 /// Applies `map` to every entry of the `stco`/`co64` tables below
 /// `buf[start..end]`, which holds the children of the box at `depth`
@@ -213,6 +259,33 @@ mod tests {
         moov.extend(trak);
         file.extend(mp4_box(b"moov", &moov));
         file
+    }
+
+    #[test]
+    fn sample_table_counts_must_fit_the_box_before_decoding() {
+        for (kind, width) in [
+            (b"stsz", 4),
+            (b"stco", 4),
+            (b"co64", 8),
+            (b"stts", 8),
+            (b"stsc", 12),
+        ] {
+            let mut body = vec![0; if kind == b"stsz" { 8 } else { 4 }];
+            body.extend(1u32.to_be_bytes());
+            body.extend(vec![0; width]);
+            let file = |body: &[u8]| {
+                let mut index = mp4_box(kind, body);
+                for parent in TABLE_PATH.iter().rev() {
+                    index = mp4_box(parent, &index);
+                }
+                mp4_box(b"moov", &index)
+            };
+            assert!(check_index(&file(&body)).is_ok());
+            body.pop();
+            let err = check_index(&file(&body)).unwrap_err();
+            assert!(err.is::<crate::Unsupported>());
+            assert!(!err.is::<crate::OtherFormat>());
+        }
     }
 
     fn kinds(bytes: &[u8]) -> Vec<[u8; 4]> {

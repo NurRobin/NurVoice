@@ -7,8 +7,8 @@
 //! Every input is bounded before memory is taken for it: sample rates
 //! between [`MIN_RATE`] and [`MAX_RATE`], at most [`MAX_SECONDS`] of audio.
 
-mod faststart;
-pub use faststart::faststart;
+mod mp4;
+pub use mp4::faststart;
 
 use std::io::{BufRead, BufReader, Cursor, Read, Seek};
 use std::path::Path;
@@ -337,18 +337,30 @@ fn compressed_within(bytes: &[u8], ext: &str, max: usize) -> Result<Vec<f32>> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
     use symphonia::core::errors::Error;
-    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::formats::{FormatOptions, FormatReader};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
+    use symphonia::core::probe::{Hint, Probe};
+    use symphonia::default::formats::{AdtsReader, FlacReader, IsoMp4Reader, MpaReader};
 
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension(ext);
-    let mut format = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .map_err(|e| anyhow!(OtherFormat).context(format!("{ext}: {e}")))?
-        .format;
+    let open = || MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+    let unrecognized = |e: Error| anyhow!(OtherFormat).context(format!("{ext}: {e}"));
+    let mut format: Box<dyn FormatReader> = if ext == "m4a" {
+        mp4::check_index(bytes)?;
+        Box::new(IsoMp4Reader::try_new(open(), &FormatOptions::default()).map_err(unrecognized)?)
+    } else {
+        // Never let probing select the MP4 reader after skipping a prefix:
+        // only the checked container above may reach it.
+        let mut probe = Probe::default();
+        probe.register_all::<AdtsReader>();
+        probe.register_all::<FlacReader>();
+        probe.register_all::<MpaReader>();
+        probe.register_all::<symphonia_metadata::id3v2::Id3v2Reader>();
+        let mut hint = Hint::new();
+        hint.with_extension(ext);
+        probe.format(&hint, open(), &FormatOptions::default(), &MetadataOptions::default())
+            .map_err(unrecognized)?.format
+    };
     let track = format
         .tracks()
         .iter()
