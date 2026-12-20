@@ -58,7 +58,12 @@ const TABLE_PATH: [[u8; 4]; 4] = [*b"trak", *b"mdia", *b"minf", *b"stbl"];
 /// Do not let a table reserve memory from an unchecked entry count before
 /// any audio packets have gone through the sample budget.
 pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
-    let mut limits = PacketLimits::default();
+    // Allow two tracks to share media data, but do not let the tables
+    // repeatedly charge the same bytes to an unbounded number of packets.
+    let mut limits = PacketLimits {
+        bytes_left: data.len().saturating_mul(2),
+        ..Default::default()
+    };
     let mut pos = 0;
     while pos < data.len() {
         let Some(b) = box_at(data, pos, data.len()) else {
@@ -70,15 +75,15 @@ pub(super) fn check_index(data: &[u8]) -> anyhow::Result<()> {
         pos = b.end;
         let valid = match &b.kind {
             b"moov" => {
-                limits.video_ids.clear();
-                check_tables(data, b, &TABLE_PATH, &mut limits, false)
-                    .and_then(|_| check_tables(data, b, &[*b"mvex"], &mut limits, false))
+                limits.tracks.clear();
+                check_tables(data, b, &TABLE_PATH, &mut limits, Track::default())
+                    .and_then(|_| check_tables(data, b, &[*b"mvex"], &mut limits, Track::default()))
             }
             b"moof" => {
                 // The reader retains each fragment. Empty runs must not let
                 // it accumulate fragments without advancing the media.
                 limits.has_samples = false;
-                check_tables(data, b, &[*b"traf"], &mut limits, false)
+                check_tables(data, b, &[*b"traf"], &mut limits, Track::default())
                     .filter(|_| limits.has_samples)
             }
             _ => continue,
@@ -100,43 +105,97 @@ fn word(bytes: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
 }
 
+#[derive(Clone, Copy, Default)]
+struct Track {
+    video: bool,
+    default_size: Option<usize>,
+}
+
 #[derive(Default)]
 struct PacketLimits {
-    video_ids: std::collections::HashSet<usize>,
+    tracks: std::collections::HashMap<usize, Track>,
+    bytes_left: usize,
     needs_fallback: bool,
     has_samples: bool,
 }
 
 impl PacketLimits {
-    // Symphonia allocates even the video packets it later discards. Allow
-    // large keyframes, but keep a hard file bound and a per-packet cap.
-    fn check(&mut self, size: usize, file_len: usize, video: bool) -> Option<()> {
+    // Symphonia allocates even the video packets it later discards. Charge
+    // explicit sizes here and inherited defaults only when a run uses them.
+    fn check(&mut self, size: usize, count: usize, file_len: usize, track: Track) -> Option<()> {
         if size > file_len {
             return None;
         }
-        let cap = if video { 8 << 20 } else { 1 << 20 };
+        self.bytes_left = self.bytes_left.checked_sub(size.checked_mul(count)?)?;
+        let cap = if track.video { 8 << 20 } else { 1 << 20 };
         self.needs_fallback |= size > cap;
         Some(())
     }
 
-    fn video_track(&mut self, track: &[u8]) -> bool {
-        let handler = child(track, b"mdia", 0)
-            .and_then(|mdia| child(mdia, b"hdlr", 0))
-            .and_then(|hdlr| hdlr.get(8..12));
-        if handler != Some(b"vide") {
-            return false;
-        }
+    fn register(&mut self, body: &[u8]) -> Option<Track> {
+        let track = Track {
+            video: is_video(body),
+            default_size: None,
+        };
         // Fragments reference a track by tkhd ID, not by its position.
-        if let Some(header) = child(track, b"tkhd", 0)
-            && let Some(id) = word(header, if header.first() == Some(&1) { 20 } else { 12 })
-        {
-            self.video_ids.insert(id);
+        if let Some(header) = child(body, b"tkhd", 0) {
+            let id = word(header, if header.first() == Some(&1) { 20 } else { 12 })?;
+            if self.tracks.insert(id, track).is_some() {
+                return None;
+            }
         }
-        true
+        Some(track)
+    }
+
+    fn fragment(&mut self, body: &[u8], file_len: usize) -> Option<Track> {
+        let Some(header) = child(body, b"tfhd", 0) else {
+            return Some(Track::default());
+        };
+        if child(body, b"tfhd", 1).is_some() {
+            return None;
+        }
+        let mut track = self
+            .tracks
+            .get(&word(header, 4)?)
+            .copied()
+            .unwrap_or_default();
+        let flags = word(header, 0)?;
+        if flags & 0x10 != 0 {
+            // Skip base_data_offset (64 bits), description and duration.
+            let at = 8 + 8 * (flags & 1) + 4 * (flags & 0x0a).count_ones() as usize;
+            let size = word(header, at)?;
+            self.check(size, 0, file_len, track)?;
+            track.default_size = Some(size);
+        }
+        Some(track)
     }
 }
 
-fn check_run(body: &[u8], file_len: usize, limits: &mut PacketLimits, video: bool) -> Option<()> {
+// A handler label alone must not grant an audio track the larger cap.
+fn is_video(track: &[u8]) -> bool {
+    let Some(mdia) = child(track, b"mdia", 0) else {
+        return false;
+    };
+    if child(mdia, b"hdlr", 0).and_then(|h| h.get(8..12)) != Some(b"vide") {
+        return false;
+    }
+    let Some(stsd) = child(mdia, b"minf", 0)
+        .and_then(|m| child(m, b"stbl", 0))
+        .and_then(|t| child(t, b"stsd", 0))
+    else {
+        return false;
+    };
+    word(stsd, 4) == Some(1)
+        && box_at(stsd, 8, stsd.len()).is_some_and(|entry| {
+            entry.end == stsd.len()
+                && matches!(
+                    &entry.kind,
+                    b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09" | b"mp4v"
+                )
+        })
+}
+
+fn check_run(body: &[u8], file_len: usize, limits: &mut PacketLimits, track: Track) -> Option<()> {
     let flags = word(body, 0)?;
     let count = word(body, 4)?;
     // data_offset and first_sample_flags precede the per-sample records.
@@ -150,8 +209,11 @@ fn check_run(body: &[u8], file_len: usize, limits: &mut PacketLimits, video: boo
     if flags & 0x200 != 0 {
         let offset = if flags & 0x100 != 0 { 4 } else { 0 };
         for entry in entries.chunks_exact(stride).take(count) {
-            limits.check(word(entry, offset)?, file_len, video)?;
+            limits.check(word(entry, offset)?, 1, file_len, track)?;
         }
+    } else if count > 0 {
+        let size = track.default_size.filter(|&s| s != 0)?;
+        limits.check(size, count, file_len, track)?;
     }
     Some(())
 }
@@ -161,20 +223,18 @@ fn check_tables(
     parent: BoxRef,
     path: &[[u8; 4]],
     limits: &mut PacketLimits,
-    video: bool,
+    track: Track,
 ) -> Option<()> {
     for b in parse_boxes(data, parent.start + parent.header, parent.end)? {
         let body = &data[b.start + b.header..b.end];
         if let Some((next, rest)) = path.split_first() {
             if b.kind == *next {
-                let video = match &b.kind {
-                    b"trak" => limits.video_track(body),
-                    b"traf" => child(body, b"tfhd", 0)
-                        .and_then(|h| word(h, 4))
-                        .is_some_and(|id| limits.video_ids.contains(&id)),
-                    _ => video,
+                let track = match &b.kind {
+                    b"trak" => limits.register(body)?,
+                    b"traf" => limits.fragment(body, data.len())?,
+                    _ => track,
                 };
-                check_tables(data, b, rest, limits, video)?;
+                check_tables(data, b, rest, limits, track)?;
             }
             continue;
         }
@@ -183,32 +243,29 @@ fn check_tables(
                 let size = word(body, 4)?;
                 let count = word(body, 8)?;
                 if let Some(available) = data.len().checked_div(size) {
-                    limits.check(size, data.len(), video)?;
+                    limits.check(size, count, data.len(), track)?;
                     (count, available)
                 } else {
                     let sizes = body.get(12..)?.get(..count.checked_mul(4)?)?;
                     for &entry in sizes.as_chunks::<4>().0 {
-                        limits.check(u32::from_be_bytes(entry) as usize, data.len(), video)?;
+                        limits.check(u32::from_be_bytes(entry) as usize, 1, data.len(), track)?;
                     }
                     continue;
                 }
             }
             b"trun" => {
-                check_run(body, data.len(), limits, video)?;
+                check_run(body, data.len(), limits, track)?;
                 continue;
             }
             b"trex" => {
-                let video = limits.video_ids.contains(&word(body, 4)?);
-                limits.check(word(body, 16)?, data.len(), video)?;
-                continue;
-            }
-            b"tfhd" => {
-                let flags = word(body, 0)?;
-                if flags & 0x10 != 0 {
-                    // Skip base_data_offset (64 bits), description and duration.
-                    let at = 8 + 8 * (flags & 1) + 4 * (flags & 0x0a).count_ones() as usize;
-                    limits.check(word(body, at)?, data.len(), video)?;
+                let id = word(body, 4)?;
+                let size = word(body, 16)?;
+                let track = limits.tracks.entry(id).or_default();
+                if track.default_size.replace(size).is_some() {
+                    return None;
                 }
+                let track = *track;
+                limits.check(size, 0, data.len(), track)?;
                 continue;
             }
             b"stco" => (word(body, 4)?, (body.len() - 8) / 4),
@@ -552,6 +609,36 @@ mod tests {
     }
 
     #[test]
+    fn reject_ambiguous_tracks_and_reused_media_before_fallback() {
+        let file = include_bytes!("../tests/data/frame-1080p.mp4");
+        let mut duplicate = file.to_vec();
+        let second = file.windows(4).rposition(|w| w == b"tkhd").unwrap() + 16;
+        duplicate[second..second + 4].copy_from_slice(&1u32.to_be_bytes());
+        assert!(
+            check_index(&duplicate)
+                .unwrap_err()
+                .is::<crate::Unsupported>()
+        );
+        let mut reused = file.to_vec();
+        let stsz = file.windows(4).rposition(|w| w == b"stsz").unwrap();
+        for i in 0..3 {
+            let off = stsz + 16 + i * 4;
+            reused[off..off + 4].copy_from_slice(&(file.len() as u32).to_be_bytes());
+        }
+        assert!(check_index(&reused).unwrap_err().is::<crate::Unsupported>());
+        let mut inherited = include_bytes!("../tests/data/fragmented.mp4").to_vec();
+        let tfhd = inherited.windows(4).position(|w| w == b"tfhd").unwrap();
+        let trun = inherited.windows(4).position(|w| w == b"trun").unwrap();
+        inherited[tfhd + 16..tfhd + 20].copy_from_slice(&1000u32.to_be_bytes());
+        inherited[trun + 8..trun + 12].copy_from_slice(&3u32.to_be_bytes());
+        assert!(
+            check_index(&inherited)
+                .unwrap_err()
+                .is::<crate::Unsupported>()
+        );
+    }
+
+    #[test]
     fn empty_fragments_are_not_passed_to_the_reader() {
         let empty_run = mp4_box(b"trun", &[0; 8]);
         let empty = mp4_box(b"moof", &mp4_box(b"traf", &empty_run));
@@ -574,9 +661,14 @@ mod tests {
                 b"moof",
                 &mp4_box(b"traf", &[header, mp4_box(b"trun", &run)].concat()),
             );
-            let result = check_index(&[bytes.as_slice(), &fragment].concat());
+            let mut file = [bytes.as_slice(), &fragment].concat();
+            let result = check_index(&file);
             if id == 1 {
                 result.unwrap();
+                let stsd = file.windows(4).position(|w| w == b"stsd").unwrap();
+                assert_eq!(&file[stsd + 16..stsd + 20], b"avc1");
+                file[stsd + 16..stsd + 20].copy_from_slice(b"mp4a");
+                assert!(check_index(&file).unwrap_err().is::<crate::OtherFormat>());
             } else {
                 assert!(result.unwrap_err().is::<crate::OtherFormat>());
             }
