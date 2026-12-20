@@ -31,7 +31,7 @@ use nurvoice_proto::sync::{BlobHash, DeviceId, SwarmStatus};
 use crate::blobs::{FileBlobs, blocking};
 use crate::cache::{Cache, CacheConfig, CacheSync};
 use crate::collection::Collection;
-use crate::config::{Config, Role};
+use crate::config::{Config, NodeConfigEntry, Profile, Role};
 use crate::router::{Gate, Link, NodeEntry, Router, RouterConfig, Who};
 use crate::tokens::ConfigTokens;
 
@@ -94,14 +94,14 @@ fn host_name() -> String {
 /// nodes without the limits of this server's queue, and next to a
 /// collection or a cache a guest has no business at all.
 pub fn takes_testers(cfg: &Config) -> bool {
-    cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
+    cfg.profile != Some(Profile::Cloud) && takes_cloud(cfg)
 }
 
-/// A server takes cloud grants only under the same condition as testers:
+/// Like testers, cloud grants require a dedicated worker:
 /// a cloud client is foreign, and its limits hold in this server's own
 /// queue.
 pub fn takes_cloud(cfg: &Config) -> bool {
-    takes_testers(cfg)
+    cfg.has(Role::Worker) && cfg.roles.iter().all(|r| *r == Role::Worker)
 }
 
 /// The clients of `[[tokens]]`, and the testers table where the server
@@ -170,6 +170,79 @@ fn router_config(cfg: &Config) -> RouterConfig {
     }
 }
 
+/// Resolve static routes identically at --check and startup, without dialing.
+pub(crate) fn remote_target(n: &NodeConfigEntry) -> Result<NodeTarget> {
+    let target = match &n.ticket {
+        Some(t) => {
+            let ticket: PairingTicket = t
+                .parse()
+                .map_err(|e| anyhow::anyhow!("ticket of node {:?}: {e}", n.name))?;
+            anyhow::ensure!(
+                !ticket.token.is_empty(),
+                "ticket of node {:?} carries a one-time pairing code, not a token; \
+                     use nurvoicectl join instead",
+                n.name
+            );
+            NodeTarget::from_ticket(&ticket, &[])
+                .map_err(|e| anyhow::anyhow!("node {:?}: {e}", n.name))?
+        }
+        None => {
+            let device = n
+                .device
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("node {:?}: device or ticket needed", n.name))?;
+            let iroh = match &n.iroh {
+                Some(hex) => {
+                    let id = parse_hex32(hex).ok_or_else(|| {
+                        anyhow::anyhow!("node {:?}: iroh is 64 hex digits", n.name)
+                    })?;
+                    let addr = IrohAddr {
+                        endpoint_id: id,
+                        relays: n.iroh_relays.clone(),
+                    };
+                    Some(endpoint_addr(&addr, &[], &[])?)
+                }
+                None => None,
+            };
+            NodeTarget {
+                device: DeviceId::parse(device)
+                    .map_err(|e| anyhow::anyhow!("node {:?}: {e}", n.name))?,
+                token: n
+                    .token
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("node {:?}: token needed", n.name))?,
+                urls: n.urls.clone(),
+                tls_sha256: n
+                    .pin
+                    .as_deref()
+                    .map(|p| {
+                        parse_hex32(p).ok_or_else(|| {
+                            anyhow::anyhow!("node {:?}: pin is 64 hex digits", n.name)
+                        })
+                    })
+                    .transpose()?,
+                iroh,
+            }
+        }
+    };
+    for url in &target.urls {
+        nurvoice_net::client::parse_node_uri(url)
+            .with_context(|| format!("URL of router node {:?}", n.name))?;
+    }
+    if target.iroh.is_none()
+        && !target
+            .urls
+            .iter()
+            .any(|url| nurvoice_net::client::TcpRoute::parse(url, target.tls_sha256).is_ok())
+    {
+        bail!(
+            "router node {:?} needs a usable transport: pinned HTTPS, loopback HTTP or iroh",
+            n.name
+        );
+    }
+    Ok(target)
+}
+
 /// The router's nodes from the configuration.
 pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
     let mut out = Vec::new();
@@ -181,59 +254,7 @@ pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
             });
             continue;
         }
-        let target = match &n.ticket {
-            Some(t) => {
-                let ticket: PairingTicket = t
-                    .parse()
-                    .map_err(|e| anyhow::anyhow!("ticket of node {:?}: {e}", n.name))?;
-                anyhow::ensure!(
-                    !ticket.token.is_empty(),
-                    "ticket of node {:?} carries a one-time pairing code, not a token; \
-                     use nurvoicectl join instead",
-                    n.name
-                );
-                NodeTarget::from_ticket(&ticket, &[])
-                    .map_err(|e| anyhow::anyhow!("node {:?}: {e}", n.name))?
-            }
-            None => {
-                let device = n
-                    .device
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("node {:?}: device or ticket needed", n.name))?;
-                let iroh = match &n.iroh {
-                    Some(hex) => {
-                        let id = parse_hex32(hex).ok_or_else(|| {
-                            anyhow::anyhow!("node {:?}: iroh is 64 hex digits", n.name)
-                        })?;
-                        let addr = IrohAddr {
-                            endpoint_id: id,
-                            relays: n.iroh_relays.clone(),
-                        };
-                        Some(endpoint_addr(&addr, &[], &[])?)
-                    }
-                    None => None,
-                };
-                NodeTarget {
-                    device: DeviceId::parse(device)
-                        .map_err(|e| anyhow::anyhow!("node {:?}: {e}", n.name))?,
-                    token: n
-                        .token
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("node {:?}: token needed", n.name))?,
-                    urls: n.urls.clone(),
-                    tls_sha256: n
-                        .pin
-                        .as_deref()
-                        .map(|p| {
-                            parse_hex32(p).ok_or_else(|| {
-                                anyhow::anyhow!("node {:?}: pin is 64 hex digits", n.name)
-                            })
-                        })
-                        .transpose()?,
-                    iroh,
-                }
-            }
-        };
+        let target = remote_target(n)?;
         out.push(NodeEntry {
             name: n.name.clone(),
             link: Link::Remote {
@@ -280,6 +301,7 @@ fn notify_config(n: &crate::config::NotifySection) -> Result<nurvoice_node::Noti
 /// Builds the server from its configuration. `p2p` is the bound iroh
 /// endpoint, when there is one (routes to nodes over iroh need it).
 pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
+    cfg.check_roles()?;
     std::fs::create_dir_all(&cfg.data_dir)
         .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     let device = device_id(cfg)?;
@@ -290,6 +312,7 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let mut nc = NodeConfig::new(device, name.clone(), roles);
     nc.version = nurvoice_base::VERSION.into();
     nc.local_without_token = cfg.local_without_token;
+    nc.external_processor = cfg.processor.is_some();
     nc.concurrency = 1;
     if let Some(w) = &cfg.worker {
         nc.max_queued = w.max_queued;
@@ -347,11 +370,6 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let mut collection = None;
     let mut cache = None;
     if cfg.has(Role::Collection) {
-        if cfg.has(Role::Cache) {
-            log::warn!(
-                "roles collection and cache: the collection keeps everything, the cache is off"
-            );
-        }
         let blobs = blobs.clone().expect("blobs");
         let c = Arc::new(Collection::open(&cfg.data_dir, device, blobs.clone())?);
         b = b
@@ -401,12 +419,20 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         tokens: tokens.clone(),
         local_without_token: cfg.local_without_token,
     };
-    let joined = cfg.data_dir.join(crate::pairing::JOINED);
+    // Disable both join and dynamic reload when only the local queue can
+    // enforce the configured limits. A later file edit must not bypass them.
+    let joined = cfg
+        .limited_client()
+        .is_none()
+        .then(|| cfg.data_dir.join(crate::pairing::JOINED));
     let router = if cfg.has(Role::Router) {
         let entries = node_entries(cfg, &node)?;
         let selector = Selector::new(Client::new(p2p));
         let router = Router::new(router_config(cfg), entries, selector, gate.clone());
-        Some(router.with_joined(joined.clone()))
+        Some(match &joined {
+            Some(path) => router.with_joined(path.clone()),
+            None => router,
+        })
     } else {
         None
     };
@@ -908,7 +934,7 @@ pub async fn listen(cfg: &Config) -> Result<Listeners> {
         out.https = Some((l, cert));
     }
     #[cfg(unix)]
-    if let Some(path) = &cfg.listen.unix {
+    if let Some(path) = cfg.listen.unix_path() {
         let l = bind_unix(path).with_context(|| format!("listen.unix {}", path.display()))?;
         log::info!("Unix socket {}", path.display());
         out.unix = Some(l);

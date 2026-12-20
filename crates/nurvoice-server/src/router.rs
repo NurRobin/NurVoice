@@ -25,7 +25,7 @@
 //! background.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -266,6 +266,7 @@ enum Follow {
 
 struct RJob {
     owner: Owner,
+    retention: Option<(Duration, Weak<Inner>)>,
     job: Mutex<Job>,
     version: watch::Sender<u64>,
     cancel: CancelToken,
@@ -306,7 +307,7 @@ impl RJob {
 
     /// Makes the job final; only the first call counts.
     fn finish(
-        &self,
+        self: &Arc<Self>,
         state: JobState,
         result: Option<TranscriptionVerbose>,
         error: Option<ApiError>,
@@ -332,6 +333,27 @@ impl RJob {
             j.id
         };
         self.upload.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some((after, table)) = &self.retention {
+            // Start the one-shot at completion. Neither the router nor a pruned
+            // transcript should be kept alive by the timer.
+            let delay = tokio::time::sleep(*after);
+            let table = table.clone();
+            let submission = Arc::downgrade(self);
+            tokio::spawn(async move {
+                delay.await;
+                let (Some(inner), Some(job)) = (table.upgrade(), submission.upgrade()) else {
+                    return;
+                };
+                let mut jobs = inner.jobs.lock().unwrap_or_else(|p| p.into_inner());
+                // A failed or cancelled job can have been replaced under the same id.
+                if jobs
+                    .get(&id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &job))
+                {
+                    jobs.remove(&id);
+                }
+            });
+        }
         log::info!("job {id}: {state:?}");
         self.version.send_modify(|v| *v += 1);
     }
@@ -1184,6 +1206,10 @@ impl Router {
         };
         let j = Arc::new(RJob {
             owner: caller.owner(),
+            retention: caller
+                .client()
+                .and_then(|c| c.limits.keep_finished)
+                .map(|after| (after, Arc::downgrade(&self.inner))),
             job: Mutex::new(job),
             version: watch::channel(0).0,
             cancel: CancelToken::new(),

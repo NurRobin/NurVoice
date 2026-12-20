@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Runs a lean nurvoice-server image (deploy/server/Dockerfile, LEAN=1) as the
+# Checks the examples for the selected build and runs its gateway as the
 # compose file does it (read-only root, no capabilities, own data volume) with
-# a minimal router configuration and asks /health from inside the container.
+# packaged gateway configuration and asks /health from inside the container.
 # Needs neither a bind mount nor a published port, so it also runs in a job
 # container that talks to the host's Docker daemon (act, docker-in-docker).
 #
 #   [EXPECT_VERSION=0.2.0-dev.5+abc1234] packaging/server/smoke-image.sh nurvoice-server:lean
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-image=${1:?usage: smoke-image.sh IMAGE}
+image=${1:?usage: smoke-image.sh IMAGE [lean|full|full-compat]}
+variant=${2:-lean}
+case $variant in lean|full|full-compat) ;; *) echo "unknown variant: $variant" >&2; exit 2 ;; esac
 work=$(mktemp -d)
 name=nurvoice-smoke-$$
 cleanup() {
@@ -18,31 +20,30 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-cat >"$work/server.toml" <<TOML
-name = "smoke"
-data_dir = "/var/lib/nurvoice-server"
-roles = ["router"]
-[listen]
-unix = "/run/nurvoice-server/server.sock"
-http = "127.0.0.1:7472"
-https = "0.0.0.0:7473"
-public_urls = ["https://192.0.2.30:7473"]
-[[tokens]]
-client = "probe"
-token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-[[router.nodes]]
-name = "desk"
-device = "00000000-0000-4000-8000-000000000002"
-urls = ["https://192.0.2.20:7473"]
-pin = "3333333333333333333333333333333333333333333333333333333333333333"
-token = "router-token-on-desk"
-TOML
+# Start from the template inside the image. Enable the documented LAN
+# settings for pair --client and a loopback listener for the health probe.
+docker run --rm --entrypoint cat "$image" /etc/nurvoice-server/server.gateway.example.toml \
+  | sed -e 's/^# https =/https =/' -e 's/^# public_urls =/public_urls =/' >"$work/server.toml"
+printf '\nhttp = "127.0.0.1:7472"\n' >>"$work/server.toml"
 chmod 644 "$work/server.toml"
 printf 'FROM %s\nCOPY server.toml /etc/nurvoice-server/server.toml\n' "$image" >"$work/Dockerfile"
 docker build -q -t "$name-cfg" "$work" >/dev/null
 
-for f in server.example.toml server.lean.example.toml; do
-  docker run --rm --entrypoint /usr/lib/nurvoice/nurvoice-server "$image" --config "/etc/nurvoice-server/$f" --check
+check() {
+  docker run --rm "$image" --config "/etc/nurvoice-server/$1" --check
+}
+check server.lean.example.toml
+check server.gateway.example.toml
+for f in server{,.gpu,.home,.cloud}.example.toml; do
+  if [ "$variant" = lean ]; then
+    if check "$f" >"$work/check" 2>&1; then
+      echo "smoke: lean server accepted $f" >&2; exit 1
+    fi
+    grep -q 'lacks the worker feature' "$work/check" || { cat "$work/check" >&2; exit 1; }
+    echo "smoke: lean server refused $f (no worker)"
+  else
+    check "$f"
+  fi
 done
 docker run --rm "$name-cfg" --config /etc/nurvoice-server/server.toml --check
 docker run --rm --entrypoint nurvoicectl "$image" --version

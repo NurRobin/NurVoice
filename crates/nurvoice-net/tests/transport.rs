@@ -65,6 +65,7 @@ impl Node {
                 let h = Health {
                     protocol: 1,
                     version: "test".into(),
+                    external_processor: None,
                     roles: Roles::COMPUTE,
                     device: Some(self.device),
                     own: None,

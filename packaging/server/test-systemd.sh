@@ -39,7 +39,7 @@ installed() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true; }
 apt_install() { apt-get install -y -qq --allow-downgrades -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold "$@"; }
 wait_health() {
   for _ in $(seq 1 40); do
-    if curl -fsS http://127.0.0.1:7472/health >"$work/health" 2>/dev/null; then return 0; fi
+    if curl -fsS --unix-socket /run/nurvoice-server/server.sock http://localhost/health >"$work/health" 2>/dev/null; then return 0; fi
     sleep 0.5
   done
   return 1
@@ -138,8 +138,8 @@ apt_install "$server" "$cli" >/dev/null
 [ "$(systemctl is-active nurvoice-server || true)" = inactive ] || fail "the service is $(systemctl is-active nurvoice-server) after a first install"
 [ "$(systemctl is-enabled nurvoice-server 2>&1 || true)" = disabled ] || fail "the service is enabled by the install"
 [ -f /usr/lib/sysusers.d/nurvoice-server.conf ] || fail "no sysusers file"
-for f in /usr/share/nurvoice-server/server.example.toml /usr/share/nurvoice-server/server.full.example.toml /usr/share/doc/nurvoice-server/server.example.toml; do
-  [ -f "$f" ] || fail "$f missing"
+for f in server{,.full,.gateway,.gpu,.home,.cloud}.example.toml; do
+  [ -f "/usr/share/nurvoice-server/$f" ] || fail "$f missing"
 done
 
 step "the group and the directory the package makes"
@@ -147,8 +147,13 @@ getent group nurvoice-config
 stat -c '%U:%G %a %n' /etc/nurvoice-server
 [ "$(stat -c '%U:%G %a' /etc/nurvoice-server)" = 'root:nurvoice-config 2750' ] || fail "/etc/nurvoice-server is not root:nurvoice-config 2750"
 
-step "the instructions: install -m640 as root, enable --now"
-install -m640 /usr/share/nurvoice-server/server.example.toml /etc/nurvoice-server/server.toml
+step "the instructions: init gateway, install -m640 as root, enable --now"
+nurvoice-server init gateway --out "$work/server.toml"
+# The service needs group read access, unlike the private file written by init.
+install -m640 "$work/server.toml" /etc/nurvoice-server/server.toml
+# Enable the LAN example for pair --client without opening a public port on a CI runner.
+sed -i -e 's/^# https = "0.0.0.0:/https = "127.0.0.1:/' -e 's/^# public_urls =/public_urls =/' /etc/nurvoice-server/server.toml
+nurvoice-server --config /etc/nurvoice-server/server.toml --check
 stat -c '%U:%G %a %n' /etc/nurvoice-server/server.toml
 [ "$(stat -c '%U:%G %a' /etc/nurvoice-server/server.toml)" = 'root:nurvoice-config 640' ] || fail "the file install -m640 makes is not root:nurvoice-config 0640"
 systemctl enable --now nurvoice-server
@@ -160,7 +165,6 @@ echo "runs as: $user"
 [ "$user" != root ] || fail "the service runs as root"
 [ -S /run/nurvoice-server/server.sock ] || fail "no socket in /run/nurvoice-server"
 [ "$(stat -c %a /run/nurvoice-server)" = 700 ] || fail "/run/nurvoice-server is not mode 0700"
-curl -fsS --unix-socket /run/nurvoice-server/server.sock http://localhost/health | grep -q '"roles"' || fail "root gets no answer on the socket"
 echo "nurvoicectl as root, over /run/nurvoice-server/server.sock:"
 "$here/make-wav.sh" "$work/a.wav"
 "$here/cli-smoke.sh" "$work/a.wav" nurvoicectl || fail "nurvoicectl does not work against the service"
@@ -182,7 +186,7 @@ chgrp root /etc/nurvoice-server/server.toml
 chmod 600 /etc/nurvoice-server/server.toml
 systemctl restart nurvoice-server || true
 sleep 3
-if curl -fsS http://127.0.0.1:7472/health >/dev/null 2>&1; then fail "the service reads a root-only file: this test would not have caught the bug"; fi
+if curl -fsS --unix-socket /run/nurvoice-server/server.sock http://localhost/health >/dev/null 2>&1; then fail "the service reads a root-only file: this test would not have caught the bug"; fi
 journalctl -u nurvoice-server --no-pager -n 3 | tail -3
 chgrp nurvoice-config /etc/nurvoice-server/server.toml
 chmod 640 /etc/nurvoice-server/server.toml

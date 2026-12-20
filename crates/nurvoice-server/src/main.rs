@@ -1,3 +1,4 @@
+//! `nurvoice-server init <gateway|gpu|home|cloud> [--out <file>]`
 //! `nurvoice-server [--config <file>] [--roles worker,router,cache,collection] [--check] [--ticket <client>]`
 //! `nurvoice-server [--config <file>] tester add <name> [--qr <file>|-] | revoke <name> | list`
 //!
@@ -21,10 +22,44 @@ use nurvoice_net::p2p::{P2p, P2pConfig};
 use nurvoice_net::relay::RelayPolicy;
 use nurvoice_proto::pairing::IrohAddr;
 use nurvoice_server::app;
-use nurvoice_server::config::{Config, Relays, Role};
+use nurvoice_server::config::{Config, Profile, Relays, Role};
 use nurvoice_server::testers::{self, TesterTable};
 
-const USAGE: &str = "usage: nurvoice-server [--config <file>] [--roles worker,router,cache,collection] [--check] [--ticket <client>]\n       nurvoice-server [--config <file>] tester add <name> [--qr <file>|-] | revoke <name> | list";
+const USAGE: &str = "usage: nurvoice-server init <gateway|gpu|home|cloud> [--out <file>]\n       nurvoice-server [--config <file>] [--roles worker,router,cache,collection] [--check] [--ticket <client>]\n       nurvoice-server [--config <file>] tester add <name> [--qr <file>|-] | revoke <name> | list";
+
+/// Use the shipped examples verbatim. Never truncate an existing config
+/// or follow a symlink: the operator may later add credentials to it.
+fn init(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let text = match args.next().context(USAGE)?.as_str() {
+        "gateway" => include_str!("../../../deploy/server/server.gateway.example.toml"),
+        "gpu" => include_str!("../../../deploy/server/server.gpu.example.toml"),
+        "home" => include_str!("../../../deploy/server/server.home.example.toml"),
+        "cloud" => include_str!("../../../deploy/server/server.cloud.example.toml"),
+        other => bail!("unknown profile {other:?}\n{USAGE}"),
+    };
+    let path = match args.next().as_deref() {
+        None => PathBuf::from("server.toml"),
+        Some("--out") => PathBuf::from(args.next().context(USAGE)?),
+        Some(a) => bail!("unexpected argument {a:?}\n{USAGE}"),
+    };
+    if let Some(a) = args.next() {
+        bail!("unexpected argument {a:?}\n{USAGE}");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
+    println!("wrote {}", path.display());
+    Ok(())
+}
 
 enum TesterCmd {
     Add { name: String, qr: Option<PathBuf> },
@@ -67,7 +102,10 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/etc/nurvoice-server/server.toml"));
     let (mut roles, mut check, mut ticket, mut tester) = (None, false, None, None);
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|a| a == "init").is_some() {
+        return init(args);
+    }
     while let Some(a) = args.next() {
         match a.as_str() {
             "tester" => {
@@ -95,12 +133,17 @@ fn main() -> Result<()> {
             _ => bail!("unexpected argument {a:?}\n{USAGE}"),
         }
     }
-    let mut cfg = Config::load(&config_path)?;
-    if let Some(r) = roles {
-        cfg.roles = r;
-        cfg.check()?;
-    }
+    let cfg = Config::load_with_roles(&config_path, roles)?;
     if check {
+        if !cfg!(feature = "worker") && cfg.has(Role::Worker) {
+            let what = match cfg.profile {
+                Some(Profile::Gpu) => "profile gpu",
+                Some(Profile::Home) => "profile home",
+                Some(Profile::Cloud) => "profile cloud",
+                _ => "the worker role",
+            };
+            bail!("this binary cannot run {what}: it lacks the worker feature; use the full server build");
+        }
         println!("configuration ok: roles {:?}", cfg.roles);
         return Ok(());
     }
@@ -226,6 +269,9 @@ fn warn_if_not_the_servers(table: &Path) {
 }
 
 fn run_tester(cfg: &Config, cmd: TesterCmd) -> Result<()> {
+    if cfg.profile == Some(Profile::Cloud) {
+        bail!("profile cloud accepts grants, not testers; use profile gpu for testers");
+    }
     if !app::takes_testers(cfg) {
         bail!(
             "testers need a server whose one role is worker: a router would hand their jobs \
@@ -402,7 +448,7 @@ async fn run(cfg: Config) -> Result<()> {
     if let Some(p) = p2p {
         p.close().await;
     }
-    if let Some(path) = &cfg.listen.unix {
+    if let Some(path) = cfg.listen.unix_path() {
         let _ = std::fs::remove_file(path);
     }
     Ok(())

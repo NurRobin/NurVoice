@@ -928,7 +928,7 @@ mod tests {
         // no file: a new ledger
         assert!(AudioUsage::open_checked(&path).is_ok());
         std::fs::write(&path, "{ \"alex\": { \"day\": ").unwrap();
-        let err = AudioUsage::open_checked(&path).err().expect("must not start empty");
+        let err = AudioUsage::open_checked(&path).expect_err("must not start empty");
         assert!(err.contains("usage.json") && err.contains(".broken-"), "{err}");
         assert!(!path.exists(), "the broken file is set aside");
         let aside: Vec<_> = std::fs::read_dir(&dir)
@@ -982,9 +982,9 @@ mod tests {
         let day = |y: i64, m: u32, d: u32| days_from_civil(y, m, d) as u64 * DAY_MS;
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(days_from_civil(2028, 2, 29)), (2028, 2, 29));
-        let jan = day(2027, 1, 15) + 12 * 3600_000;
+        let jan = day(2027, 1, 15) + 12 * 3_600_000;
         assert_eq!(Period::Month.secs_until_next(jan), Some((day(2027, 2, 1) - jan) / 1000));
-        let dec = day(2026, 12, 31) + 23 * 3600_000;
+        let dec = day(2026, 12, 31) + 23 * 3_600_000;
         assert_eq!(Period::Month.secs_until_next(dec), Some(3600));
         assert_eq!(Period::Month.index(day(2027, 1, 1)), Period::Month.index(day(2027, 1, 31)));
         assert_eq!(Period::Month.index(day(2027, 2, 1)), Period::Month.index(day(2027, 1, 1)) + 1);

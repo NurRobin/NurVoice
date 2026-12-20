@@ -321,6 +321,83 @@ async fn the_node_in_the_process_sees_the_client_not_the_local_user() {
     assert_ne!(engine.classes()[1], JobClass::Foreign);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_worker_and_local_router_expire_each_submission_without_another_upload() {
+    use axum::body::{Body, to_bytes};
+    use nurvoice_net::{client::Client, route::Selector};
+    use nurvoice_node::{ClientInfo, Peer};
+    use nurvoice_proto::endpoints::{JOBS, TRANSCRIPTIONS, job_path};
+    use nurvoice_server::router::Router;
+    use tower::ServiceExt;
+
+    let mut guest = ClientInfo::foreign("guest");
+    guest.limits.keep_finished = Some(Duration::from_secs(60));
+    let tokens = Arc::new(client_tokens().with(FOREIGN, guest));
+    let engine = Fake::new("here");
+    let node = Node::builder(NodeConfig::new(DeviceId::new(), "here", Roles::COMPUTE))
+        .tokens(tokens.clone())
+        .transcriber(engine.clone())
+        .build();
+    let router = Router::new(
+        RouterConfig {
+            down_for: Duration::ZERO,
+            ..quick()
+        },
+        vec![NodeEntry {
+            name: "here".into(),
+            link: Link::Local(node.clone()),
+        }],
+        Selector::new(Client::default()),
+        gate(&tokens),
+    )
+    .routes();
+    let id = JobId::new();
+    let submit = || {
+        let (ct, body) = multipart(&[("job_id", &id.to_string())], b"words");
+        let req = request("POST", TRANSCRIPTIONS, Some(FOREIGN))
+            .extension(Peer::network())
+            .header("content-type", ct)
+            .body(Body::from(body))
+            .unwrap();
+        router.clone().oneshot(req)
+    };
+    // The failed submission's deadline passes while its replacement is still fresh.
+    engine.fail.store(true, Ordering::SeqCst);
+    assert_eq!(submit().await.unwrap().status(), 503);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    engine.fail.store(false, Ordering::SeqCst);
+    assert_eq!(submit().await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    let get_as_guest = |api: axum::Router, path: &str| {
+        let req = request("GET", path, Some(FOREIGN))
+            .extension(Peer::network())
+            .body(Body::empty())
+            .unwrap();
+        api.oneshot(req)
+    };
+    let result = job_result_path(&id, 0);
+    for api in [node.router(), router.clone()] {
+        let res = get_as_guest(api, &result).await.unwrap();
+        assert_eq!(res.status(), 200);
+        let job: Job =
+            serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(job.result.unwrap().text, "here: words");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (name, api) in [("worker", node.router()), ("router", router)] {
+        for path in [&result, &job_path(&id)] {
+            let res = get_as_guest(api.clone(), path).await.unwrap();
+            assert_eq!(res.status(), 404, "{name} retained {path}");
+        }
+        let list = get_as_guest(api, JOBS).await.unwrap();
+        assert_eq!(
+            to_bytes(list.into_body(), 65536).await.unwrap(),
+            "[]",
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_node_in_the_process_keeps_taking_jobs_past_max_queue() {
     let engine = Fake::new("here");

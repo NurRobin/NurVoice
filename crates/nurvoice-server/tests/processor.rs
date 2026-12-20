@@ -24,10 +24,12 @@ use nurvoice_proto::sync::DeviceId;
 use nurvoice_server::processor::{ProcessorConfig, ProcessorWorker};
 use tower::ServiceExt;
 
+type CapturedRequest = (String, Vec<u8>);
+
 /// What the fake answers, in order; the last one repeats.
 struct Fake {
     url: String,
-    seen: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    seen: Arc<Mutex<Vec<CapturedRequest>>>,
 }
 
 fn fake(replies: Vec<(u16, Option<&'static str>, &'static str, u64)>) -> Fake {
@@ -443,4 +445,97 @@ fn the_server_config_reads_the_processor_section() {
     let c = parse(cloud("processor = \"x\"\nmin_billed_secs = 3\ntrial_minutes_total = 30\nsubscription_minutes_per_month = 100")).unwrap();
     let cc = c.cloud.as_ref().unwrap().to_config_for(c.processor.as_ref()).unwrap();
     assert_eq!((cc.processor.as_str(), cc.min_billed_secs, cc.trial.secs, cc.subscription.secs), ("x", 3, 1800, 6000));
+}
+
+#[tokio::test]
+async fn health_reports_external_audio_without_breaking_v1_readers() {
+    use nurvoice_proto::api::{Health, Host, JobClass, ModelStatus, Vram};
+    use nurvoice_proto::placement::NodeSpeed;
+    use nurvoice_server::{app, config::Config};
+
+    // Freeze the pre-capability api::Health reader used by the iOS core.
+    // In particular, keep the actual wire types for roles and closed enums.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct LegacyHealth {
+        protocol: u32,
+        version: String,
+        roles: Roles,
+        device: Option<DeviceId>,
+        own: Option<bool>,
+        #[serde(default)]
+        former_devices: Vec<DeviceId>,
+        name: Option<String>,
+        model: Option<ModelStatus>,
+        vram: Option<Vram>,
+        #[serde(default)]
+        queue_len: u32,
+        running: Option<JobClass>,
+        #[serde(default)]
+        dictation_active: bool,
+        #[serde(default)]
+        hosts: Vec<Host>,
+        #[serde(default)]
+        speeds: Vec<NodeSpeed>,
+    }
+
+    for text in [
+        "profile = 'gpu'\n[processor]\napi_key_file = 'unused'",
+        include_str!("../../../deploy/server/server.cloud.example.toml"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str(text).unwrap();
+        cfg.data_dir = dir.path().to_owned();
+        cfg.check().unwrap();
+        let server = app::build(&cfg, None).unwrap();
+        for peer in [Peer::local(), Peer::network()] {
+            let request = Request::get("/health")
+                .extension(peer)
+                .body(Body::empty())
+                .unwrap();
+            let response = server.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let current: Health = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(current.external_processor, Some(true));
+            assert_eq!(current.roles, Roles::COMPUTE);
+            let old: LegacyHealth = serde_json::from_slice(&bytes).unwrap();
+            let mut original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                original
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("external_processor"),
+                Some(true.into())
+            );
+            assert_eq!(old, serde_json::from_value(original.clone()).unwrap());
+            assert_eq!(
+                serde_json::from_value::<Health>(original)
+                    .unwrap()
+                    .external_processor,
+                None
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cloud_requires_a_grant_even_on_the_owner_socket() {
+    use nurvoice_server::{app, config::Config};
+    let dir = tempfile::tempdir().unwrap();
+    let text = include_str!("../../../deploy/server/server.cloud.example.toml")
+        .replace("[listen]", "[listen]\nunix = true");
+    let mut cfg: Config = toml::from_str(&text).unwrap();
+    cfg.data_dir = dir.path().to_owned();
+    cfg.check().unwrap();
+    assert!(!cfg.local_without_token);
+    let server = app::build(&cfg, None).unwrap();
+    let (ct, body) = common::multipart(&[], &wav(1.0));
+    let req = Request::post("/v1/audio/transcriptions")
+        .extension(Peer::local())
+        .header("content-type", ct)
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(server.app.oneshot(req).await.unwrap().status(), 401);
+    let err = toml::from_str::<Config>(&format!("local_without_token = true\n{text}")).unwrap_err();
+    assert!(err.to_string().contains("requires grants"));
 }

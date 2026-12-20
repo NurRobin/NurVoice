@@ -1,32 +1,20 @@
 # NurVoice headless server, example configuration (no secrets in here).
 # Copy to server.toml and adjust. Check it with:
 #   nurvoice-server --config server.toml --check
+# Keep the old server.toml when migrating from roles. Older binaries reject
+# profile. Before a rollback, run the old binary with --check on the saved file.
 # Legacy pairing link for a [[tokens]] entry with a plaintext token:
 #   nurvoice-server --config server.toml --ticket phone
 
-# For a gateway without a local model, start with just these settings:
-#   roles = ["router"]
-#   [listen]
-#   unix = "/run/nurvoice-server/server.sock"
-#   https = "0.0.0.0:7473"
-#   public_urls = ["https://192.0.2.30:7473"]  # use your gateway's address
-# The service creates the socket directory. Run the CLI as the socket owner.
-# On each PC with the node API enabled: nurvoicectl pair gateway foreign
-# On the gateway: nurvoicectl join - < ticket.txt  (one NV1 code on stdin)
-# Or run nurvoicectl join for hidden input. join NV1... exposes the code in argv.
-# Only pinned HTTPS routes are used for PCs added with join.
-# For a LAN client: nurvoicectl pair automation --client
-# Locally: nurvoicectl transcribe message.m4a
-# Keep data_dir private: joined.toml contains the credentials for the PCs.
-# clients.toml holds only hashes. Remove a row to revoke access. The router
-# reads changes on demand. No [[tokens]] or [[router.nodes]] needed.
-
+# Start smaller with: nurvoice-server init gateway|gpu|home|cloud
+# gateway: route only, including in the lean build (see server.gateway.example.toml).
+# gpu: worker; add [router] to distribute jobs as well.
+# home: worker and router, plus a temporary cache or a full archive replica.
+# cloud: dedicated worker with [cloud] grants, no pairing or forwarding.
+profile = "home"
+storage = "cache"  # for a full replica use "collection" and remove [cache]
 name = "server"
 data_dir = "/var/lib/nurvoice-server"
-# worker: transcribes; router: hands jobs to the nodes below;
-# cache: keeps sync data until every device of the swarm has it;
-# collection: a full replica of the archive (off by default).
-roles = ["worker", "router", "cache"]
 
 [listen]
 # Plain HTTP for this machine only; every request needs a token here too
@@ -65,8 +53,8 @@ own = false
 # A client that is not own may still register push targets with the app
 # (a guest using the iPhone app); own clients always may.
 # register_push = true
-# Limits of one client, all optional. They hold in this server's own queue
-# (role worker), not for jobs a router hands to other nodes.
+# Optional limits per client, only for local processing. They also work
+# with a local-only router, but rule out remote nodes, join and allow_fallback.
 # max_active_jobs = 2              # queued or running at once
 # max_upload_mb = 50
 # max_audio_minutes_per_day = 60   # per day (UTC)
@@ -74,7 +62,7 @@ own = false
 
 # Testers: guests with a token of their own each, added and revoked while
 # the server runs. A tester is a foreign client that may register push
-# targets. Only for a server whose one role is worker.
+# targets. Only for profile gpu without [router].
 #   nurvoice-server --config server.toml tester add alex --qr alex.png
 #   nurvoice-server --config server.toml tester revoke alex
 #   nurvoice-server --config server.toml tester list
@@ -89,9 +77,11 @@ own = false
 # keep_finished_secs = 900
 
 # The cloud entrance: grants signed by NurVoice Connect's gate instead of
-# tokens (`Authorization: Grant <token>`). Off without this section. Only for
-# a server whose one role is worker. A grant makes a foreign client (like a
-# tester) owned by its device key and counted per bucket (Apple account).
+# tokens (`Authorization: Grant <token>`). Start with `nurvoice-server init cloud`.
+# To convert this example, set profile = "cloud", replace [worker] with
+# [processor] and remove [[tokens]], storage, [router] and [cache].
+# A grant makes a foreign client (like a tester) owned by its device key
+# and counted per bucket (Apple account).
 # Free audio of all buckets (beta, review and the free sample) counts
 # against `free_minutes_per_day`; beyond it, or beyond a bucket's allowance
 # (a day, a month, the sample), a job waits instead of failing and is not
@@ -165,6 +155,8 @@ max_upload_mb = 256
 allow_fallback = false
 
 # Optional static nodes, in addition to the PCs paired with join.
+# Profiles home and gpu with [router] include this worker automatically;
+# an explicit local entry below gives it a name.
 [[router.nodes]]
 name = "desk"
 # Only legacy tickets with a token work here. Use join for one-time codes.

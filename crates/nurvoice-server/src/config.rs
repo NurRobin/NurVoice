@@ -1,4 +1,4 @@
-//! `server.toml`: roles, listeners, clients and the settings of each role.
+//! `server.toml`: profiles, listeners, clients and the settings of each role.
 //! See `deploy/server/server.example.toml` for a commented example.
 
 use std::net::SocketAddr;
@@ -13,6 +13,7 @@ use serde::Deserialize;
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// Transcribes (the proto role `compute`).
+    #[serde(alias = "compute")]
     Worker,
     /// Hands jobs to the configured nodes.
     Router,
@@ -34,42 +35,188 @@ impl Role {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    Gateway,
+    Gpu,
+    Home,
+    Cloud,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Storage {
+    Cache,
+    Collection,
+}
+
+/// Keep absent sections distinct from empty ones until the profile is resolved.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ConfigFile {
+    profile: Option<Profile>,
+    storage: Option<Storage>,
+    roles: Option<Vec<Role>>,
+    name: Option<String>,
+    device: Option<String>,
+    #[serde(default = "default_data_dir")]
+    data_dir: PathBuf,
+    local_without_token: Option<bool>,
+    listen: Option<Listen>,
+    #[serde(default)]
+    tokens: Vec<TokenConfig>,
+    testers: Option<TestersSection>,
+    cloud: Option<CloudSection>,
+    worker: Option<WorkerSection>,
+    processor: Option<ProcessorSection>,
+    router: Option<RouterSection>,
+    cache: Option<CacheSection>,
+    #[serde(default)]
+    notify: NotifySection,
+}
+
+/// The effective configuration shared by the CLI and the server.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "ConfigFile")]
 pub struct Config {
+    pub profile: Option<Profile>,
     /// Shown name; default: the host name.
     pub name: Option<String>,
     /// Device id (UUID); default: created once and kept in `data_dir/device-id`.
     pub device: Option<String>,
-    #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
-    #[serde(default = "default_roles")]
     pub roles: Vec<Role>,
-    /// Callers on the Unix socket need no token; loopback TCP always does
-    /// (any process, a browser page or a proxy on this host reaches it).
-    #[serde(default = "yes")]
+    /// Allow the local socket owner without a token. Never enabled on the cloud profile.
     pub local_without_token: bool,
-    #[serde(default)]
     pub listen: Listen,
-    #[serde(default)]
     pub tokens: Vec<TokenConfig>,
-    #[serde(default)]
     pub testers: TestersSection,
-    /// The cloud entrance (grants instead of tokens). Absent: off. A
-    /// release that does not know this section does not start with it
-    /// (`deny_unknown_fields`): take it out of the file before a rollback.
     pub cloud: Option<CloudSection>,
     pub worker: Option<WorkerSection>,
-    /// The worker role without a local model: the audio goes to a
-    /// processor (an OpenAI-compatible `/v1/audio/transcriptions`). Instead
-    /// of `[worker]`, never next to it.
+    /// Instead of `[worker]`, never next to it.
     pub processor: Option<ProcessorSection>,
-    #[serde(default)]
     pub router: RouterSection,
-    #[serde(default)]
     pub cache: CacheSection,
-    #[serde(default)]
     pub notify: NotifySection,
+}
+
+impl TryFrom<ConfigFile> for Config {
+    type Error = anyhow::Error;
+
+    fn try_from(file: ConfigFile) -> Result<Self> {
+        use Profile::*;
+        use Role::*;
+
+        let profile = file.profile;
+        if profile.is_some() && file.roles.is_some() {
+            bail!("choose profile or legacy roles, not both (including --roles)");
+        }
+        if file.storage.is_some() && profile != Some(Home) {
+            bail!("storage is only for profile = \"home\"");
+        }
+        let roles = match profile {
+            Some(Gateway) => vec![Router],
+            Some(Gpu) if file.router.is_some() => vec![Worker, Router],
+            Some(Gpu | Cloud) => vec![Worker],
+            Some(Home) => vec![
+                Worker,
+                Router,
+                match file.storage {
+                    Some(Storage::Collection) => Collection,
+                    Some(Storage::Cache) | None => Cache,
+                },
+            ],
+            None => {
+                if file.roles.is_some() {
+                    log::warn!(
+                        "roles is deprecated; use profile = \"gateway\", \"gpu\", \"home\" or \"cloud\" instead"
+                    );
+                }
+                file.roles.unwrap_or_else(|| vec![Worker])
+            }
+        };
+        let local_without_token = file.local_without_token.unwrap_or(profile != Some(Cloud));
+        if let Some(profile) = profile {
+            if profile == Cloud && local_without_token {
+                bail!("profile cloud requires grants even on the Unix socket; remove local_without_token = true");
+            }
+            if file.cloud.is_some() != (profile == Cloud) {
+                bail!("profile = \"cloud\" requires [cloud]; no other profile accepts it");
+            }
+            if profile == Cloud && file.processor.is_none() {
+                bail!(
+                    "profile cloud requires [processor]; keep legacy roles for a local [worker] with [cloud]"
+                );
+            }
+            if profile == Cloud && !file.tokens.is_empty() {
+                bail!(
+                    "profile cloud accepts grants, not [[tokens]]; for token clients use profile gpu without [cloud]"
+                );
+            }
+            if file.router.is_some() && !roles.contains(&Router) {
+                bail!("profile cloud cannot forward jobs; remove [router]");
+            }
+            if !roles.contains(&Worker) && (file.worker.is_some() || file.processor.is_some()) {
+                bail!(
+                    "profile gateway cannot transcribe; remove [worker] or [processor], or use profile gpu"
+                );
+            }
+            if file.cache.is_some() && !roles.contains(&Cache) {
+                bail!(
+                    "[cache] needs profile home with storage = \"cache\"; remove it for collection"
+                );
+            }
+            if file.testers.is_some() && (profile != Gpu || roles.contains(&Router)) {
+                bail!("[testers] needs profile gpu without [router] so guest limits apply");
+            }
+        }
+        let mut listen = file.listen.unwrap_or_else(|| {
+            let mut defaults = Listen::default();
+            // Keep the legacy loopback address, but never default a profile
+            // to plaintext. A gateway needs only the owner socket.
+            match profile {
+                Some(Gateway) => defaults.http = None,
+                Some(_) => defaults.https = defaults.http.take(),
+                None => {}
+            }
+            defaults
+        });
+        if profile == Some(Gateway) {
+            listen.unix.get_or_insert(UnixSocket::Enabled(true));
+        }
+        let mut router = file.router.unwrap_or_default();
+        // Profile routers that compute always have a local candidate, even
+        // before the first join. Legacy lists keep their exact membership.
+        if profile.is_some()
+            && roles.contains(&Worker)
+            && roles.contains(&Router)
+            && !router.nodes.iter().any(|n| n.local)
+        {
+            router.nodes.push(NodeConfigEntry {
+                name: file.name.clone().unwrap_or_else(|| "this server".into()),
+                local: true,
+                ..Default::default()
+            });
+        }
+        Ok(Self {
+            profile,
+            roles,
+            listen,
+            router,
+            name: file.name,
+            device: file.device,
+            data_dir: file.data_dir,
+            local_without_token,
+            tokens: file.tokens,
+            testers: file.testers.unwrap_or_default(),
+            cloud: file.cloud,
+            worker: file.worker,
+            processor: file.processor,
+            cache: file.cache.unwrap_or_default(),
+            notify: file.notify,
+        })
+    }
 }
 
 /// `[notify]`: who hears that a job ended, besides the push targets the
@@ -114,10 +261,6 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from("/var/lib/nurvoice-server")
 }
 
-fn default_roles() -> Vec<Role> {
-    vec![Role::Worker]
-}
-
 fn yes() -> bool {
     true
 }
@@ -135,7 +278,8 @@ pub struct Listen {
     pub http_on_network: bool,
     /// HTTPS with the self-signed certificate in `data_dir`.
     pub https: Option<SocketAddr>,
-    pub unix: Option<PathBuf>,
+    /// Path, true for the default socket, or false to disable it even on a gateway.
+    pub unix: Option<UnixSocket>,
     /// The iroh endpoint (key in `data_dir/iroh.key`).
     #[serde(default)]
     pub iroh: bool,
@@ -151,6 +295,23 @@ pub struct Listen {
     /// URLs a client should try, for the pairing ticket (`--ticket`).
     #[serde(default)]
     pub public_urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum UnixSocket {
+    Path(PathBuf),
+    Enabled(bool),
+}
+
+impl Listen {
+    pub fn unix_path(&self) -> Option<&Path> {
+        match &self.unix {
+            Some(UnixSocket::Path(path)) => Some(path),
+            Some(UnixSocket::Enabled(true)) => Some(Path::new("/run/nurvoice-server/server.sock")),
+            Some(UnixSocket::Enabled(false)) | None => None,
+        }
+    }
 }
 
 impl Default for Listen {
@@ -611,7 +772,7 @@ pub struct RouterSection {
     pub nodes: Vec<NodeConfigEntry>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfigEntry {
     pub name: String,
@@ -648,9 +809,18 @@ pub struct CacheSection {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_roles(path, None)
+    }
+
+    pub fn load_with_roles(path: &Path, roles: Option<Vec<Role>>) -> Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text).with_context(|| format!("{}", path.display()))?;
+        let mut file: ConfigFile =
+            toml::from_str(&text).with_context(|| format!("{}", path.display()))?;
+        if roles.is_some() {
+            file.roles = roles;
+        }
+        let cfg = Self::try_from(file)?;
         cfg.check()?;
         Ok(cfg)
     }
@@ -658,6 +828,7 @@ impl Config {
     /// A configuration with defaults only (worker role needs `[worker]`).
     pub fn minimal(roles: Vec<Role>) -> Self {
         Config {
+            profile: None,
             name: None,
             device: None,
             data_dir: default_data_dir(),
@@ -703,9 +874,71 @@ impl Config {
             .unwrap_or_else(|| self.data_dir.join("testers.toml"))
     }
 
-    pub fn check(&self) -> Result<()> {
+    pub(crate) fn limited_client(&self) -> Option<&TokenConfig> {
+        self.tokens.iter().find(|t| !t.limits().is_unlimited())
+    }
+
+    pub(crate) fn check_roles(&self) -> Result<()> {
         if self.roles.is_empty() {
             bail!("roles: at least one of worker, router, cache, collection");
+        }
+        if self.has(Role::Collection) && self.has(Role::Cache) {
+            bail!(
+                "collection and cache are mutually exclusive; remove cache to keep the full archive"
+            );
+        }
+        if self.has(Role::Router) {
+            let fallback = self.router.allow_fallback.unwrap_or(false);
+            let remote = self.router.nodes.iter().any(|n| !n.local);
+            let has_joined = || -> Result<bool> {
+                let nodes = crate::pairing::entries(&self.data_dir.join(crate::pairing::JOINED))
+                    .context("reading joined.toml for router targets")?;
+                Ok(!nodes.is_empty())
+            };
+            if let Some(t) = self.limited_client() {
+                // Only Link::Local forwards the original Authorization header.
+                // Do not allow a limited router to acquire a remote path later.
+                if remote || fallback || self.router.nodes.is_empty() || has_joined()? {
+                    bail!(
+                        "client {:?}: client limits require a local-only router; use a local worker \
+                         without remote nodes, joined PCs or allow_fallback, or enforce limits at every destination instead",
+                        t.client
+                    );
+                }
+            } else if self.router.nodes.is_empty()
+                && !fallback
+                && !(cfg!(unix) && self.local_without_token && self.listen.unix_path().is_some())
+                && !has_joined()?
+            {
+                bail!(
+                    "router has no [[router.nodes]], usable PC in joined.toml or allow_fallback; \
+                     enable listen.unix and local_without_token for `nurvoicectl join`, or add a static node"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.check_roles()?;
+        if self
+            .listen
+            .unix_path()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            bail!("listen.unix needs a socket path or false");
+        }
+        if self.listen.http.is_none()
+            && self.listen.https.is_none()
+            && !(cfg!(unix) && self.listen.unix_path().is_some())
+            && !self.listen.iroh
+        {
+            bail!("no listener configured ([listen] http, https, unix or iroh)");
+        }
+        if self.notify.bridge == Some(true) && self.bridge_url().is_none() {
+            bail!(
+                "notify.bridge needs a worker and notify.connect_url; remove bridge on a gateway"
+            );
         }
         if self.has(Role::Worker) && self.worker.is_none() && self.processor.is_none() {
             bail!("role worker needs a [worker] section with the model, or a [processor] section");
@@ -726,12 +959,7 @@ impl Config {
             nurvoice_net::client::parse_node_uri(url).context("listen.public_urls")?;
         }
         for n in self.router.nodes.iter().filter(|n| !n.local) {
-            let ticket = n.ticket.as_deref().map(str::parse::<nurvoice_proto::pairing::PairingTicket>)
-                .transpose().with_context(|| format!("ticket of node {:?}", n.name))?;
-            for url in ticket.as_ref().map_or(&n.urls, |t| &t.addrs) {
-                nurvoice_net::client::parse_node_uri(url)
-                    .with_context(|| format!("URL of router node {:?}", n.name))?;
-            }
+            crate::app::remote_target(n)?;
         }
         for t in &self.tokens {
             if t.token.is_none() == t.token_sha256.is_none() {
@@ -751,11 +979,6 @@ impl Config {
                      cloud jobs to other nodes without their limits"
                 );
             }
-        }
-        if self.has(Role::Router) && self.tokens.iter().any(|t| !t.limits().is_unlimited()) {
-            log::warn!(
-                "client limits hold in this server's own queue (role worker);                  the router does not apply them to jobs it hands to other nodes"
-            );
         }
         if let Relays::Word(w) = &self.listen.relays
             && w != "default"
@@ -803,12 +1026,14 @@ mod tests {
     fn static_routes_and_public_urls_reject_invalid_ports() {
         let mut cfg = Config::minimal(vec![Role::Router]);
         let mut node: NodeConfigEntry = toml::from_str("name = 'desk'").unwrap();
+        node.device = Some("00000000-0000-4000-8000-000000000001".into());
+        node.token = Some("test".into());
         node.urls.push("http://[::1]:7473".into());
         cfg.router.nodes.push(node);
         cfg.check().unwrap();
         cfg.router.nodes[0].urls.push("http://127.0.0.1:hello".into());
         assert!(cfg.check().is_err());
-        cfg.router.nodes.clear();
+        cfg.router.nodes[0].urls.pop();
         cfg.listen.public_urls.push("https://pc.example:99999".into());
         assert!(cfg.check().is_err());
     }
@@ -929,6 +1154,98 @@ mod tests {
         assert!(parse("\"worker\", \"router\"", &format!("[cloud]\ngate_keys = [\"{key}\"]")).check().is_err());
         // a typo is no setting
         assert!(toml::from_str::<Config>(&format!("[cloud]\ngate_keys = [\"{key}\"]\nfree_minutes = 1")).is_err());
+    }
+
+    #[test]
+    fn only_routing_profiles_add_a_local_candidate() {
+        let parse = |settings: &str, router: &str| {
+            let text = format!("{settings}\n[worker]\nmodel = 'm.bin'\n{router}");
+            let cfg: Config = toml::from_str(&text).unwrap();
+            cfg.check().unwrap();
+            cfg
+        };
+        let gpu = parse("profile = 'gpu'", "");
+        assert_eq!(gpu.roles, [Role::Worker]);
+        assert!(gpu.router.nodes.is_empty());
+        let gpu = parse("profile = 'gpu'", "[router]");
+        assert_eq!(gpu.roles, [Role::Worker, Role::Router]);
+        assert_eq!(gpu.router.nodes.len(), 1);
+        assert!(gpu.router.nodes[0].local);
+        let home = parse("profile = 'home'", "");
+        assert!(home.has(Role::Cache) && !home.has(Role::Collection));
+        let archive = parse(
+            "profile = 'home'\nstorage = 'collection'",
+            "[[router.nodes]]\nname = 'me'\nlocal = true",
+        );
+        assert!(archive.has(Role::Collection) && !archive.has(Role::Cache));
+        assert_eq!(archive.router.nodes.len(), 1);
+        assert_eq!(archive.router.nodes[0].name, "me");
+    }
+
+    #[test]
+    fn profiles_reject_ineffective_or_unsafe_settings() {
+        let cloud = include_str!("../../../deploy/server/server.cloud.example.toml");
+        for (text, expected) in [
+            ("profile = 'gpu'\nroles = ['worker']", "not both"),
+            (
+                "profile = 'gateway'\n[worker]\nmodel = 'm'",
+                "cannot transcribe",
+            ),
+            (
+                "profile = 'gateway'\n[processor]\napi_key_file = 'k'",
+                "cannot transcribe",
+            ),
+            ("profile = 'gpu'\n[cloud]\ngate_keys = []", "[cloud]"),
+            (
+                "profile = 'cloud'\n[processor]\napi_key_file = 'k'",
+                "[cloud]",
+            ),
+            ("profile = 'cloud'\n[cloud]\ngate_keys = []", "[processor]"),
+            (&format!("{cloud}\n[router]"), "cannot forward"),
+            (
+                &format!("{cloud}\n[[tokens]]\nclient = 'x'\ntoken = 't'"),
+                "grants",
+            ),
+            ("profile = 'gpu'\n[router]\n[testers]", "[testers]"),
+            (
+                "profile = 'home'\nstorage = 'collection'\n[cache]",
+                "[cache]",
+            ),
+            ("roles = ['collection', 'cache']", "mutually exclusive"),
+            (
+                "roles = ['router']\n[[tokens]]\nclient = 'x'\ntoken = 't'\nmax_active_jobs = 1",
+                "client limits",
+            ),
+            (
+                "profile = 'home'\n[worker]\nmodel = 'm'\n[router]\nallow_fallback = true\n[[tokens]]\nclient = 'x'\ntoken = 't'\nkeep_finished_secs = 900",
+                "client limits",
+            ),
+        ] {
+            let err = toml::from_str::<Config>(text)
+                .map_err(anyhow::Error::from)
+                .and_then(|cfg| cfg.check())
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn router_without_owner_access_needs_an_actual_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::minimal(vec![Role::Router]);
+        cfg.data_dir = dir.path().to_owned();
+        let path = dir.path().join("joined.toml");
+        assert!(cfg.check().unwrap_err().to_string().contains("joined.toml"));
+        cfg.listen.unix = Some(UnixSocket::Path(dir.path().join("s")));
+        cfg.local_without_token = false;
+        std::fs::write(&path, "nodes = []").unwrap();
+        assert!(cfg.check().is_err());
+        let node = "[[nodes]]\nname = 'pc'\ndevice = '00000000-0000-4000-8000-000000000001'\n\
+                    urls = ['https://192.0.2.1:7473']\ntoken = 'test'";
+        std::fs::write(&path, node).unwrap();
+        assert!(cfg.check().is_err(), "unpinned entries are not usable");
+        std::fs::write(&path, format!("{node}\npin = '{}'", "33".repeat(32))).unwrap();
+        cfg.check().unwrap();
     }
 
     #[test]

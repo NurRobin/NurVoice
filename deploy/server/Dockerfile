@@ -111,7 +111,9 @@ RUN apt-get update \
  && ln -s /usr/lib/nurvoice/nurvoicectl /usr/bin/nurvoicectl
 COPY --from=build /out/bin/ /usr/lib/nurvoice/
 COPY --from=build --chown=10001:10001 /out/data /var/lib/nurvoice-server
-COPY deploy/server/server.example.toml deploy/server/server.lean.example.toml /etc/nurvoice-server/
+COPY deploy/server/server.example.toml deploy/server/server.lean.example.toml \
+     deploy/server/server.gateway.example.toml deploy/server/server.gpu.example.toml \
+     deploy/server/server.home.example.toml deploy/server/server.cloud.example.toml /etc/nurvoice-server/
 USER 10001:10001
 # HTTPS (network) and HTTP (loopback inside the container); iroh uses UDP
 EXPOSE 7473

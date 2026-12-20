@@ -1,0 +1,26 @@
+# Transcribe on this machine. Install the ASR binary next to nurvoice-server
+# and put the model at the path below. Set gpu = false for a CPU worker.
+profile = "gpu"
+
+[listen]
+https = "0.0.0.0:7473"
+# Set this for tester tickets. Use the actual address clients can reach.
+# public_urls = ["https://192.0.2.30:7473"]
+# unix = "/run/nurvoice-server/server.sock"
+
+[worker]
+model = "/var/lib/nurvoice-server/models/ggml-large-v3-turbo-q5_0.bin"
+gpu = true
+unload_after_secs = 120
+
+# Alternatively replace the entire [worker] section with [processor].
+# Audio then goes to the service, even without [cloud].
+# [processor]
+# api_key_file = "/run/secrets/processor-key"
+
+# To share the work with other PCs, enable [router] and the Unix socket
+# above, then use nurvoicectl join. This worker stays a candidate. Routing
+# rules out [testers]. Client limits in [[tokens]] require local-only routing
+# and disable join.
+# [router]
+# max_queue = 4

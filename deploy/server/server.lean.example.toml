@@ -5,6 +5,10 @@
 # repository. Check this file with:
 #   nurvoice-server --config server.toml --check
 #
+# This example deliberately uses legacy roles: it keeps a sync cache as well
+# as routing jobs. For routing alone use server.gateway.example.toml or
+# `nurvoice-server init gateway`. The gateway profile does not run a cache.
+#
 # A gateway for PCs, in short:
 #   1. on each PC with the node API on:   nurvoicectl pair gateway foreign
 #   2. on this machine, with the service running:   sudo nurvoicectl join -
