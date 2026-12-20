@@ -178,15 +178,64 @@ async fn joined_nodes_reload_beside_static_nodes_and_disappear_on_removal_or_dam
     let router = build(&cfg, None).unwrap().router.unwrap();
     assert_eq!(router.hosts().await.len(), 1);
     let path = dir.path().join("joined.toml");
-    let data = format!("[[nodes]]\n{}", node(&other));
+    let plain = format!("[[nodes]]\n{}", node(&other));
+    write_private(&path, plain.as_bytes()).unwrap();
+    let hosts = router.hosts().await;
+    assert_eq!(hosts.len(), 1, "HTTP is only for static nodes");
+    assert_eq!(hosts[0].health.as_ref().unwrap().device, Some(fixed.device));
+    let tls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", tls.local_addr().unwrap());
+    let cert = nurvoice_net::tls::NodeCert::generate(&[]).unwrap();
+    let pin = nurvoice_proto::pairing::fingerprint_hex(&cert.fingerprint());
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(
+        tls,
+        cert.acceptor().unwrap(),
+        other.node.net_handler(),
+    ));
+    let data = plain.replace("urls = [", &format!("urls = [\"{url}\", "));
+    write_private(&path, data.as_bytes()).unwrap();
+    assert_eq!(router.hosts().await.len(), 1, "HTTPS needs a pin");
+    let data = format!("{data}\npin = \"{pin}\"");
     write_private(&path, data.as_bytes()).unwrap();
     let hosts = router.hosts().await;
     assert_eq!(hosts.len(), 2);
     assert_eq!(hosts[1].health.as_ref().unwrap().device, Some(other.device));
+    task.abort();
+    write_private(&path, format!("{plain}\npin = \"{pin}\"").as_bytes()).unwrap();
+    assert_eq!(router.hosts().await.len(), 1, "a pin does not secure HTTP");
     write_private(&path, b"broken").unwrap();
     assert_eq!(router.hosts().await.len(), 1);
     write_private(&path, data.as_bytes()).unwrap();
     assert_eq!(router.hosts().await.len(), 2);
     std::fs::remove_file(path).unwrap();
     assert_eq!(router.hosts().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_client_ticket_needs_a_usable_client_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.listen.https = None;
+    for urls in [
+        vec![],
+        vec!["https://192.0.2.1:7473".into()],
+        vec!["bad".into()],
+    ] {
+        cfg.listen.public_urls = urls;
+        let error = post(
+            &build(&cfg, None).unwrap(),
+            "/local/v1/pair",
+            Peer::local(),
+            None,
+            json!({"name":"test"}),
+            400,
+        )
+        .await;
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("public_urls")
+        );
+    }
 }

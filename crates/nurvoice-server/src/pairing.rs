@@ -12,7 +12,7 @@ use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Request, State}
 use axum::http::request::Parts;
 use axum::routing::post;
 use nurvoice_base::ipc::PairingInfo;
-use nurvoice_net::client::{Client, Route};
+use nurvoice_net::client::{Client, Route, TcpRoute};
 use nurvoice_net::keys::write_private;
 use nurvoice_net::route::{NodeTarget, Selector};
 use nurvoice_node::{Caller, ClientInfo, Failure, redeem::RedeemGate};
@@ -43,6 +43,14 @@ fn load<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
 #[serde(deny_unknown_fields)]
 struct Joined {
     nodes: Vec<Destination>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<BlobHash, Attempt>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Attempt {
+    secret: String,
+    started: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,23 +63,34 @@ struct Destination {
     token: String,
 }
 
+fn retain_pinned(urls: &mut Vec<String>, pin: Option<[u8; 32]>) {
+    urls.retain(|url| TcpRoute::parse(url, pin).is_ok_and(|r| r.tls && r.pin.is_some()));
+}
+
 pub(crate) fn entries(path: &Path) -> Result<Vec<NodeEntry>> {
     let joined: Joined = load(path)?;
     Ok(joined
         .nodes
         .into_iter()
-        .map(|n| NodeEntry {
-            name: n.name,
-            link: Link::Remote {
-                target: NodeTarget {
-                    device: n.device,
-                    token: n.token,
-                    urls: n.urls,
-                    tls_sha256: n.pin.map(|p| p.0),
-                    iroh: None,
+        .filter_map(|mut n| {
+            let pin = n.pin?.0;
+            retain_pinned(&mut n.urls, Some(pin));
+            if n.urls.is_empty() {
+                return None;
+            }
+            Some(NodeEntry {
+                name: n.name,
+                link: Link::Remote {
+                    target: NodeTarget {
+                        device: n.device,
+                        token: n.token,
+                        urls: n.urls,
+                        tls_sha256: Some(pin),
+                        iroh: None,
+                    },
+                    foreign_token: None,
                 },
-                foreign_token: None,
-            },
+            })
         })
         .collect())
 }
@@ -86,19 +105,47 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
         .pairing_code
         .as_deref()
         .context("expected a one-time pairing code")?;
-    // Check the existing table before spending the one-time code.
-    load::<Joined>(path)?;
+    ensure!(
+        ticket.tls_sha256.is_some(),
+        "join needs a pinned HTTPS ticket"
+    );
     ticket.iroh = None;
     let mut target = NodeTarget::from_ticket(&ticket, &[])?;
+    retain_pinned(&mut target.urls, target.tls_sha256);
     let selector = Selector::new(Client::new(None));
-    let lan = if ticket.tls_sha256.is_some() {
-        nurvoice_net::discovery::browse_async(Duration::from_secs(3), Some(ticket.device))
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let result = selector.redeem(&target, code, &lan).await?;
+    let lan = nurvoice_net::discovery::browse_async(Duration::from_secs(3), Some(ticket.device))
+        .await
+        .unwrap_or_default();
+    ensure!(
+        !selector.candidates(&target, &lan).0.is_empty(),
+        "no pinned HTTPS route to this PC"
+    );
+    let key = BlobHash::of(ticket.encode().as_bytes());
+    let path = path.to_owned();
+    let (guard, mut joined, attempt, path) = tokio::task::spawn_blocking(move || {
+        let guard = lock(&path)?;
+        let mut joined: Joined = load(&path)?;
+        let now = unix_now();
+        joined
+            .pending
+            .retain(|_, a| now.saturating_sub(a.started) <= REDEEM_REPEAT_SECS);
+        let attempt = joined
+            .pending
+            .entry(key)
+            .or_insert(Attempt {
+                secret: BlobHash::of(new_token()?.as_bytes()).to_string(),
+                started: now,
+            })
+            .secret
+            .clone();
+        // Preflight the actual atomic replacement and persist the retry secret
+        // before spending the code. A successful save removes it atomically.
+        write_private(&path, toml::to_string(&joined)?.as_bytes())
+            .context("cannot write joined.toml; pairing code not sent")?;
+        Ok::<_, anyhow::Error>((guard, joined, attempt, path))
+    })
+    .await??;
+    let result = selector.redeem_as(&target, code, &attempt, &lan).await?;
     ensure!(
         result.own == Some(false),
         "expected a foreign pairing; use pair NAME foreign on the PC"
@@ -106,6 +153,7 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
     let Route::Tcp(route) = result.route else {
         anyhow::bail!("a gateway needs a direct route")
     };
+    ensure!(route.tls && route.pin.is_some(), "join needs pinned HTTPS");
     let url = route.url();
     target.urls.retain(|u| u != &url);
     target.urls.insert(0, url);
@@ -116,17 +164,14 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
         pin: target.tls_sha256.map(BlobHash),
         token: result.token,
     };
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || save_destination(&path, dest)).await?
-}
-
-fn save_destination(path: &Path, dest: Destination) -> Result<()> {
-    let _guard = lock(path)?;
-    let mut joined: Joined = load(path)?;
-    joined.nodes.retain(|n| n.device != dest.device);
-    joined.nodes.push(dest);
-    write_private(path, toml::to_string(&joined)?.as_bytes())?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        joined.pending.remove(&key);
+        joined.nodes.retain(|n| n.device != dest.device);
+        joined.nodes.push(dest);
+        write_private(&path, toml::to_string(&joined)?.as_bytes())?;
+        Ok::<_, anyhow::Error>(())
+    }).await?.context("could not save the pairing; retry the same ticket within 10 minutes, otherwise request a new code")
 }
 
 struct Offer {
@@ -245,6 +290,7 @@ struct Pairing {
     ticket: PairingTicket,
     https: Option<std::net::SocketAddr>,
     joined: PathBuf,
+    joining: tokio::sync::Mutex<()>,
 }
 
 impl FromRef<Arc<Pairing>> for Gate {
@@ -272,6 +318,7 @@ pub(crate) fn routes(
             https,
             joined,
             guard: RedeemGate::default(),
+            joining: tokio::sync::Mutex::new(()),
         }))
 }
 
@@ -301,6 +348,8 @@ async fn join(
     _: Local,
     Json(req): Json<Join>,
 ) -> Result<(), Failure> {
+    // Queue local commands without filling the blocking pool with file-lock waiters.
+    let _joining = s.joining.lock().await;
     join_node(&s.joined, s.ticket.device, &req.ticket)
         .await
         .map_err(|e| Failure::new(ErrorCode::BadRequest, e.to_string()))
@@ -329,10 +378,7 @@ async fn pair(
             "invalid client name or ticket lifetime",
         ));
     }
-    let expires_at = unix_now() + valid_for_secs;
-    let code = s.clients.offer(name, expires_at).map_err(internal)?;
     let mut ticket = s.ticket.clone();
-    ticket.pairing_code = Some(code);
     if ticket.addrs.is_empty()
         && let Some(addr) = s.https
     {
@@ -342,6 +388,17 @@ async fn pair(
             .map(|a| format!("https://{a}"))
             .collect();
     }
+    ticket
+        .addrs
+        .retain(|url| TcpRoute::parse(url, ticket.tls_sha256).is_ok());
+    if ticket.addrs.is_empty() {
+        return Err(Failure::new(
+            ErrorCode::BadRequest,
+            "no usable client route; configure [listen] https or public_urls",
+        ));
+    }
+    let expires_at = unix_now() + valid_for_secs;
+    ticket.pairing_code = Some(s.clients.offer(name, expires_at).map_err(internal)?);
     Ok(Json(PairingInfo {
         uri: ticket.to_uri(),
         code: ticket.encode(),
@@ -373,6 +430,105 @@ async fn redeem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mixed_ticket_only_uses_tls_and_a_failed_save_can_be_retried() {
+        use http_body_util::BodyExt;
+        use nurvoice_net::server::{serve_tcp, serve_tls};
+        use nurvoice_net::tls::NodeCert;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(JOINED);
+        let temp = dir.path().join("joined.toml.tmp");
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cert = NodeCert::generate(&[]).unwrap();
+        let url = format!("https://{}", tls.local_addr().unwrap());
+        let plain = format!("http://{}", http.local_addr().unwrap());
+        let ticket = PairingTicket {
+            name: "PC".into(),
+            device: DeviceId::new(),
+            roles: Roles::COMPUTE,
+            addrs: vec![plain.clone(), url.clone()],
+            tls_sha256: Some(cert.fingerprint()),
+            pairing_code: Some("one-time-code".into()),
+            token: String::new(),
+            bridge_key: None,
+            connect_url: None,
+            iroh: None,
+        };
+        let me = DeviceId::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let trap = tokio::spawn(serve_tcp(http, move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { hyper::Response::new(nurvoice_net::empty()) }
+        }));
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen = attempts.clone();
+        let lockfile = dir.path().join("joined.toml.lock");
+        let block_save = temp.clone();
+        let server = tokio::spawn(serve_tls(
+            tls,
+            cert.acceptor().unwrap(),
+            move |r: hyper::Request<hyper::body::Incoming>| {
+                let (seen, lockfile, block_save) =
+                    (seen.clone(), lockfile.clone(), block_save.clone());
+                async move {
+                    let request: RedeemRequest =
+                        serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes())
+                            .unwrap();
+                    let guard = std::fs::File::open(lockfile).unwrap();
+                    assert!(matches!(
+                        guard.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                    let mut attempts = seen.lock().unwrap();
+                    attempts.push(request.attempt.unwrap());
+                    if attempts.len() == 1 {
+                        std::fs::create_dir(block_save).unwrap();
+                    }
+                    hyper::Response::new(nurvoice_net::full(r#"{"own":false,"token":"paired"}"#))
+                }
+            },
+        ));
+        let mut unpinned = ticket.clone();
+        unpinned.tls_sha256 = None;
+        assert!(join_node(&path, me, &unpinned.encode()).await.is_err());
+        std::fs::create_dir(&temp).unwrap();
+        let err = join_node(&path, me, &ticket.encode()).await.unwrap_err();
+        assert!(err.to_string().contains("not sent"), "{err:#}");
+        assert!(attempts.lock().unwrap().is_empty());
+        std::fs::remove_dir(&temp).unwrap();
+        let err = join_node(&path, me, &ticket.encode()).await.unwrap_err();
+        assert!(err.to_string().contains("retry the same ticket"), "{err:#}");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("one-time-code")
+        );
+        std::fs::remove_dir(&temp).unwrap();
+        join_node(&path, me, &ticket.encode()).await.unwrap();
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut table: Joined = load(&path).unwrap();
+        assert!(table.pending.is_empty());
+        assert_eq!(table.nodes[0].urls, std::slice::from_ref(&url));
+        table.nodes[0].urls.insert(0, plain);
+        write_private(&path, toml::to_string(&table).unwrap().as_bytes()).unwrap();
+        let nodes = entries(&path).unwrap();
+        let Link::Remote { target, .. } = &nodes[0].link else {
+            panic!()
+        };
+        assert_eq!(target.urls, [url]);
+        assert_eq!(target.tls_sha256, ticket.tls_sha256);
+        trap.abort();
+        server.abort();
+    }
 
     #[test]
     fn expiry_and_retry_do_not_need_a_timer_or_extend_the_window() {
