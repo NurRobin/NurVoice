@@ -291,6 +291,9 @@ impl Swarm {
         // Statische Cache-Mitglieder wurden beim Start aus der Konfiguration
         // ergänzt. Ein gespeicherter Widerruf hat auch hier Vorrang.
         if let Some(cache) = &cache {
+            for r in state.records.iter().filter(|r| state.tokens.contains_key(&r.id)) {
+                cache.add_member(r.id, &r.body.name).map_err(|e| anyhow!(e.message))?;
+            }
             for r in state.records.iter().filter(|r| !r.is_live()) {
                 cache
                     .remove_member(&r.id, now_ms())
@@ -414,32 +417,19 @@ impl Swarm {
         {
             return Ok(false);
         }
-        self.book
-            .adopt(
-                NewDevice {
-                    id,
-                    key: proof.key,
-                    name: name.into(),
-                    role: DeviceRole::Full,
-                    ticket: String::new(),
-                },
-                now_ms(),
-            )
-            .map_err(|e| anyhow!(e.message))?;
-        self.store.update(|s| {
-            // Ein gleichzeitig eingetroffener Grabstein gewinnt auch nach adopt.
-            ensure!(
-                s.live(s.device)
-                    && s.records
-                        .iter()
-                        .any(|r| r.id == id && r.key == proof.key && r.is_live()),
-                "device removed"
-            );
-            if let Some(cache) = &self.store.cache {
-                cache.add_member(id, name).map_err(|e| anyhow!(e.message))?;
+        self.book.enroll(|change| {
+            change.adopt(NewDevice {
+                id, key: proof.key, name: name.into(), role: DeviceRole::Full, ticket: String::new(),
+            }, now_ms()).map_err(|e| anyhow!(e.message))?;
+            let persist = || self.store.update(|state| {
+                state.records = change.records();
+                state.tokens.insert(id, token);
+                Ok(())
+            });
+            match &self.store.cache {
+                Some(cache) => cache.with_new_member(id, name, persist),
+                None => persist(),
             }
-            s.tokens.insert(id, token);
-            Ok(())
         })?;
         Ok(true)
     }

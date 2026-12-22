@@ -145,6 +145,44 @@ pub fn introduced_name(rec: &DeviceRecord) -> String {
     format!("{} {}", rec.body.name, short(&rec.id))
 }
 
+/// Eine noch nicht sichtbare Kopplung. Der Aufrufer speichert die Zeilen
+/// in derselben Transaktion wie das Token bzw. den Zugang zum Aussteller.
+pub struct Enrollment<'a> {
+    book: &'a DeviceBook,
+    next: DeviceList,
+}
+
+impl Enrollment<'_> {
+    pub fn active(&self) -> bool { self.next.live(&self.book.me).is_some() }
+
+    pub fn records(&self) -> Vec<DeviceRecord> { self.next.records().cloned().collect() }
+
+    pub fn adopt(&mut self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
+        let me = self.book.me;
+        let l = &mut self.next;
+        if l.live(&me).is_none() || d.id == me || l.records().any(|r| r.id != d.id && r.key == d.key) {
+            return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key already registered"));
+        }
+        if let Some(record) = l.get(&d.id) {
+            if !record.is_live() || record.key != d.key {
+                return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key changed"));
+            }
+            l.countersign(d.id, me, &self.book.key).map_err(write_error)?;
+        } else {
+            l.announce(d, me, &self.book.key, now_ms).map_err(write_error)?;
+        }
+        Ok(())
+    }
+
+    pub fn accept(&mut self, issuer: DeviceId, client: &nurvoice_proto::devices::RedeemProof,
+        proof: &nurvoice_proto::devices::IssuerProof) -> Result<(), ApiError> {
+        if !self.active() || client.device != self.book.me || !proof.verify(issuer, client) {
+            return Err(ApiError::new(ErrorCode::Forbidden, "invalid device proof"));
+        }
+        self.next.accept_issuer(self.book.me, &self.book.key, &proof.record).map_err(write_error)
+    }
+}
+
 impl DeviceBook {
     pub fn open(
         me: DeviceId,
@@ -236,7 +274,7 @@ impl DeviceBook {
     /// A code bound to a removed device is worth nothing (rule c).
     pub fn may_redeem(&self, id: &DeviceId) -> bool {
         let l = self.lock();
-        l.is_listed(id) && l.role_of(id) == Some(DeviceRole::Full)
+        l.live(&self.me).is_some() && l.is_listed(id) && l.role_of(id) == Some(DeviceRole::Full)
     }
 
     /// Whether the device `id` with key `key` may take a token bound to its
@@ -244,32 +282,26 @@ impl DeviceBook {
     /// with that key. Never a removed device or another key.
     pub fn may_bind(&self, id: &DeviceId, key: &[u8; 32]) -> bool {
         let l = self.lock();
-        if *id == self.me { return false; }
+        if *id == self.me || l.live(&self.me).is_none() { return false; }
         match l.get(id) {
             None => l.records().count() < nurvoice_proto::devices::MAX_DEVICES && !l.records().any(|r| r.key == *key),
             Some(r) => r.is_live() && r.key == *key,
         }
     }
 
-    /// Lists a device this node paired (a phone that proved its key when it
-    /// redeemed a code) as this node's own write, countersigned and unsigned
-    /// by the device until it signs its entry. An entry that is there stays
-    /// as it is, but gets the countersignature it lacks.
-    pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
+    pub fn enroll<T, E>(&self, persist: impl FnOnce(&mut Enrollment<'_>) -> Result<T,E>) -> Result<T,E> {
         let mut current = self.lock();
-        let mut l = current.clone();
-        if l.records().any(|r| r.id != d.id && r.key == d.key) {
-            return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key already registered"));
-        }
-        if let Some(record) = l.get(&d.id) {
-            if !record.is_live() || record.key != d.key {
-                return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key changed"));
-            }
-            l.countersign(d.id, self.me, &self.key).map_err(write_error)?;
-        } else {
-            l.announce(d, self.me, &self.key, now_ms).map_err(write_error)?;
-        }
-        self.commit(&mut current, l)
+        let mut candidate = Enrollment { book: self, next: current.clone() };
+        let value = persist(&mut candidate)?;
+        *current = candidate.next;
+        Ok(value)
+    }
+
+    pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
+        self.enroll(|change| {
+            change.adopt(d, now_ms)?;
+            self.rows.save(&change.records()).map_err(internal)
+        })
     }
 
     /// Solange das Speichern fehlschlägt, sehen auch Wiederholungen noch
@@ -390,6 +422,7 @@ impl DeviceBook {
     /// is turned away once a list exists.
     pub fn may_sync(&self, client: &ClientInfo) -> bool {
         let l = self.lock();
+        if l.get(&self.me).is_some_and(|r| !r.is_live()) { return false; }
         match client.device {
             Some(d) => l.get(&d).is_none() || l.role_of(&d) == Some(DeviceRole::Full),
             None => l.is_empty() || client.kind == PairKind::App,
@@ -497,13 +530,10 @@ impl DeviceBook {
         client: &nurvoice_proto::devices::RedeemProof,
         proof: &nurvoice_proto::devices::IssuerProof,
     ) -> Result<(), ApiError> {
-        let mut l = self.lock();
-        if client.device != self.me || !proof.verify(issuer, client) {
-            return Err(ApiError::new(ErrorCode::Forbidden, "invalid device proof"));
-        }
-        let mut next = l.clone();
-        next.accept_issuer(self.me, &self.key, &proof.record).map_err(write_error)?;
-        self.commit(&mut l, next)
+        self.enroll(|change| {
+            change.accept(issuer, client, proof)?;
+            self.rows.save(&change.records()).map_err(internal)
+        })
     }
 
     pub fn issuer_proof(&self, client: &nurvoice_proto::devices::RedeemProof) -> Option<Box<nurvoice_proto::devices::IssuerProof>> {

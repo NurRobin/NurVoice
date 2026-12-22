@@ -332,6 +332,25 @@ impl Cache {
         Ok(())
     }
 
+    /// Die Gerätedatei ist maßgeblich. Den Cache-Eintrag vorbereiten,
+    /// aber vor dem atomaren Dateitausch weder veröffentlichen noch committen.
+    pub(crate) fn with_new_member(&self, device: DeviceId, name: &str,
+        persist: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut st = self.lock();
+        if st.members.contains_key(&device) { return persist(); }
+        let member = Member::new(name, 0);
+        let tx = st.db.transaction()?;
+        save_member(&tx, &device, &member)?;
+        persist()?;
+        if let Err(e) = tx.commit() {
+            // Die Kopplung ist bereits gespeichert. Beim Start stellt die
+            // Gerätedatei diese abgeleitete Cache-Zeile wieder her.
+            log::warn!("cache membership not persisted: {e}");
+        }
+        st.members.insert(device, member);
+        Ok(())
+    }
+
     /// Takes a device out of the swarm; what only it still lacked can go.
     pub fn remove_member(&self, device: &DeviceId, now_ms: u64) -> Result<bool, ApiError> {
         let mut st = self.lock();
