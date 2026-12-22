@@ -23,8 +23,7 @@ trap cleanup EXIT
 # Start from the template inside the image. Enable the documented LAN
 # settings for pair --client and a loopback listener for the health probe.
 docker run --rm --entrypoint cat "$image" /etc/nurvoice-server/server.gateway.example.toml \
-  | sed -e 's/^# https =/https =/' -e 's/^# public_urls =/public_urls =/' >"$work/server.toml"
-printf '\nhttp = "127.0.0.1:7472"\n' >>"$work/server.toml"
+  | sed -f "$here/gateway-smoke.sed" >"$work/server.toml"
 chmod 644 "$work/server.toml"
 printf 'FROM %s\nCOPY server.toml /etc/nurvoice-server/server.toml\n' "$image" >"$work/Dockerfile"
 docker build -q -t "$name-cfg" "$work" >/dev/null

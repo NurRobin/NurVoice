@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::Frame;
+use nurvoice_proto::api::JobId;
 use tokio::sync::Notify;
 
 /// A request body the router sends to a node. Its error is a concrete
@@ -39,6 +40,7 @@ pub fn empty_body() -> ReqBody {
 #[derive(Default)]
 struct State {
     chunks: Vec<Bytes>,
+    job_id: Option<JobId>,
     bytes: usize,
     /// `Some(Ok)`: complete; `Some(Err)`: abandoned, readers fail.
     end: Option<Result<(), String>>,
@@ -125,6 +127,17 @@ impl Upload {
         self.push(&b"\r\n"[..]);
     }
 
+    /// The ID can arrive after the file. Publish it before any reader
+    /// can take the closing boundary, so even the first POST can be revoked.
+    pub(crate) fn finish_job(&self, id: JobId) {
+        self.lock().job_id = Some(id);
+        self.finish();
+    }
+
+    pub(crate) fn job_id(&self) -> Option<JobId> {
+        self.lock().job_id
+    }
+
     /// Writes the closing boundary; readers reach the end.
     pub fn finish(&self) {
         self.push(format!("--{}--\r\n", self.boundary));
@@ -182,13 +195,27 @@ impl Upload {
     /// [`Self::body`], telling `sent` (one permit) once the reader took the
     /// last byte: from then on only the node's answer is missing.
     pub fn body_telling(self: &Arc<Self>, sent: Arc<Notify>) -> ReqBody {
+        self.reader(sent, None)
+    }
+
+    /// The HTTP connection runs independently of the placement future.
+    /// Dropping the attempt must stop it pulling more audio from the replay.
+    pub(crate) fn replay(self: &Arc<Self>, sent: Arc<Notify>, live: &Arc<()>) -> ReqBody {
+        self.reader(sent, Some(Arc::downgrade(live)))
+    }
+
+    fn reader(self: &Arc<Self>, sent: Arc<Notify>, live: Option<std::sync::Weak<()>>) -> ReqBody {
         let s = futures_util::stream::unfold(
             (self.clone(), 0usize, false),
             move |(up, i, stop)| {
                 let sent = sent.clone();
+                let live = live.clone();
                 async move {
                     if stop {
                         return None;
+                    }
+                    if live.is_some_and(|attempt| attempt.upgrade().is_none()) {
+                        return Some((Err(BodyError("transfer cancelled".into())), (up, i, true)));
                     }
                     match up.chunk(i).await {
                         Some(Ok(b)) => Some((Ok(Frame::data(b)), (up, i + 1, false))),
@@ -258,6 +285,19 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), sent.notified())
             .await
             .expect("told at the end");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_transfer_stops_its_reader_but_preserves_the_original() {
+        let up = Upload::new("b".into());
+        up.push_field("model", "x");
+        up.finish();
+        let live = Arc::new(());
+        let mut reader = up.replay(Arc::new(Notify::new()), &live);
+        assert!(reader.frame().await.unwrap().is_ok());
+        drop(live);
+        assert!(reader.frame().await.unwrap().is_err());
+        assert!(up.body().collect().await.is_ok());
     }
 
     #[tokio::test]

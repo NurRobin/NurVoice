@@ -279,16 +279,17 @@ impl AsrWorker {
             );
         }
         let duration = samples.len() as f64 / decode::RATE as f64;
-        // a client's daily audio is counted before the model sees any of it
-        job.charge_audio(duration)?;
         let params = self.params(job);
         let language = params.language.clone();
 
         self.wait_for_gpu(job, &cancel).await?;
+        let mut slot = self.proc.lock().await;
         if cancel.is_cancelled() {
             return Err(ApiError::new(ErrorCode::Cancelled, "cancelled"));
         }
-        let mut slot = self.proc.lock().await;
+        // Waiting for admission costs no quota. Once computation starts,
+        // even a late cancellation must count against the daily allowance.
+        job.charge_audio(duration)?;
         self.generation.fetch_add(1, Ordering::SeqCst);
         let background = job.class != JobClass::Dictation;
         if slot.as_ref().is_some_and(|p| p.background != background) {
@@ -498,6 +499,56 @@ mod tests {
         }
     }
 
+    fn wav(frames: u32) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: decode::RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
+        for _ in 0..frames {
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+        out.into_inner()
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_gpu_admission_spends_no_audio_quota() {
+        use nurvoice_node::{Audio, AudioUsage, Caller, ClientInfo, Node, NodeConfig, Submission};
+        use nurvoice_proto::api::{JobState, Roles};
+        use nurvoice_proto::sync::DeviceId;
+
+        let mut busy = admission(4096);
+        busy.probe = Box::new(Probe { total: 4096, calls: 1 });
+        let mut worker = AsrWorker::new(WorkerConfig {
+            asr_exe: "unused".into(), model: "unused".into(), engine: None, gpu: false,
+            gpu_wait: GpuWait::Idle, gpu_min_free_vram_mb: 2560, model_name: "test".into(),
+            unload_after: Duration::ZERO, ffmpeg: None, beam_size: 1, threads: 0,
+            vad_model: None, language: None,
+        });
+        worker.admission = Some(Arc::new(Mutex::new(busy)));
+        let usage = Arc::new(AudioUsage::in_memory());
+        let node = Node::builder(NodeConfig::new(DeviceId::new(), "worker", Roles::COMPUTE))
+            .usage(usage.clone()).transcriber(Arc::new(worker)).build();
+        let mut client = ClientInfo::foreign("gateway");
+        client.limits.max_audio_secs_per_day = Some(10);
+        let key = client.quota_key();
+        let (job, _) = node.submit(Submission::from_caller(
+            &Caller::Client(client), Default::default(), Audio::new(wav(16_000).into(), None, None),
+        )).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while node.health().gpu_wait_since_ms.is_none() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        node.cancel(&job.id).unwrap();
+        assert_eq!(node.wait(&job.id).await.unwrap().state, JobState::Cancelled);
+        assert_eq!(usage.used_ms(&key, nurvoice_sync::now_ms()), 0);
+    }
+
     #[test]
     fn a_daily_limit_bounds_what_is_decoded() {
         // no daily limit, or more left than any upload may hold
@@ -509,21 +560,6 @@ mod tests {
         assert_eq!(sample_budget(Some(1)), (16, true));
         assert_eq!(sample_budget(Some(0)), (0, true));
         // audio that is exactly what is left passes, a sample more does not
-        let wav = |frames: u32| {
-            let mut out = std::io::Cursor::new(Vec::new());
-            let spec = hound::WavSpec {
-                channels: 1,
-                sample_rate: decode::RATE,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            };
-            let mut w = hound::WavWriter::new(&mut out, spec).unwrap();
-            for _ in 0..frames {
-                w.write_sample(0i16).unwrap();
-            }
-            w.finalize().unwrap();
-            out.into_inner()
-        };
         let (max, daily) = sample_budget(Some(1000));
         assert!(daily);
         assert_eq!(decode::to_16k_mono_within(&wav(16_000), None, max).unwrap().len(), 16_000);

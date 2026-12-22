@@ -24,3 +24,4 @@ unload_after_secs = 120
 # and disable join.
 # [router]
 # max_queue = 4
+# gpu_wait_max_secs = 60

@@ -4,6 +4,11 @@ profile = "gateway"
 # stores client token hashes. Both tables reload without a restart.
 # data_dir = "/var/lib/nurvoice-server"
 
+[router]
+# After this many seconds waiting for GPU admission, try another node.
+# Without an alternative the job stays where it is.
+gpu_wait_max_secs = 60
+
 [listen]
 # Only the socket owner can join a PC or issue client codes. The systemd
 # service provides the directory. For a custom path set listen.unix below

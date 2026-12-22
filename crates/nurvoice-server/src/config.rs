@@ -763,6 +763,7 @@ pub struct RouterSection {
     pub iroh_health_timeout_ms: Option<u64>,
     pub health_ttl_ms: Option<u64>,
     pub down_for_secs: Option<u64>,
+    pub gpu_wait_max_secs: Option<u64>,
     pub max_queue: Option<u32>,
     pub max_upload_mb: Option<usize>,
     pub upload_timeout_secs: Option<u64>,

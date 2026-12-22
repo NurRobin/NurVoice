@@ -75,6 +75,8 @@ impl Node {
                     vram: None,
                     queue_len: 0,
                     running: None,
+                    gpu_wait_since_ms: None,
+                    gpu_waiting: None,
                     dictation_active: false,
                     hosts: Vec::new(),
                     speeds: Vec::new(),

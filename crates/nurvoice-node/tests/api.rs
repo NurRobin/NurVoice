@@ -491,6 +491,17 @@ async fn long_poll_waits_for_the_result() {
     assert_eq!(job(&r).retry_after_s, Some(0));
     assert_eq!(job(&r).gpu_wait_reason.as_deref(), Some("GPU busy: 72 % in the last 60 s"));
 
+    assert!(job(&r).gpu_wait_ms.is_some());
+    let health = call(&n, From::Net(Some(OWN)), get("/health")).await.json();
+    let since = health["gpu_wait_since_ms"].as_u64().unwrap();
+    assert!(since >= j.created_ms && since <= nurvoice_sync::now_ms());
+    let shared = call(&n, From::Net(Some(FOREIGN)), get("/health")).await.json();
+    assert_eq!(shared["gpu_waiting"], true);
+    assert!(shared.get("gpu_wait_since_ms").is_none());
+    let public = call(&n, From::Net(None), get("/health")).await.json();
+    assert!(public.get("gpu_waiting").is_none());
+    assert!(public.get("gpu_wait_since_ms").is_none());
+
     // the result arrives while the client waits
     let g = gate.clone();
     tokio::spawn(async move {
@@ -503,6 +514,8 @@ async fn long_poll_waits_for_the_result() {
     let done = job(&r);
     assert_eq!(done.state, JobState::Done);
     assert!(done.gpu_wait_reason.is_none());
+    assert!(done.gpu_wait_ms.is_none());
+    assert!(n.health().gpu_wait_since_ms.is_none());
     assert_eq!(done.result.unwrap().text, "lang");
     assert!(done.retry_after_s.is_none());
     assert!(r.headers.get("retry-after").is_none());
@@ -523,6 +536,67 @@ async fn long_poll_waits_for_the_result() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = call(&n, From::Net(Some(OWN)), get("/v1/jobs/not-a-uuid")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_delete_is_authenticated_owner_scoped_and_expires() {
+    let fake = Arc::new(Fake::default());
+    let n = node(fake.clone());
+    let del = |id: JobId, token| {
+        call(&n, From::Net(token), Request::delete(format!("/v1/jobs/{id}"))
+            .body(Body::empty()).unwrap())
+    };
+    let post = |id: JobId, token| {
+        call(&n, From::Net(Some(token)), upload(&[("job_id", &id.to_string())], b"memo"))
+    };
+    let other = JobId::new();
+    assert_eq!(del(other, Some(FOREIGN)).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(post(other, OWN).await.status, StatusCode::OK);
+    let id = JobId::new();
+    assert_eq!(del(id, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(del(id, Some(FOREIGN)).await.status, StatusCode::NOT_FOUND);
+    let rejected = post(id, FOREIGN).await;
+    assert_eq!(rejected.status, StatusCode::CONFLICT);
+    assert_eq!(rejected.json()["error"]["code"], "cancelled");
+    assert_eq!(post(id, FOREIGN).await.status, StatusCode::CONFLICT);
+    assert_eq!(fake.started().len(), 1);
+    tokio::time::advance(Duration::from_secs(601)).await;
+    assert_eq!(post(id, FOREIGN).await.status, StatusCode::OK);
+    assert_eq!(fake.started().len(), 2);
+}
+
+#[tokio::test]
+async fn a_late_delete_or_post_cannot_interfere_with_a_fresh_attempt() {
+    use nurvoice_proto::{api::AttemptId, endpoints::ATTEMPT_HEADER};
+
+    let (fake, gate) = Fake::gated();
+    let n = node(fake.clone());
+    let id = JobId::new();
+    let post = |attempt: AttemptId| {
+        let mut req = upload(&[("job_id", &id.to_string()), ("async", "true")], b"memo");
+        req.headers_mut().insert(ATTEMPT_HEADER, attempt.to_string().parse().unwrap());
+        call(&n, From::Net(Some(OWN)), req)
+    };
+    let del = |attempt: AttemptId| {
+        let req = Request::delete(format!("/v1/jobs/{id}"))
+            .header(ATTEMPT_HEADER, attempt.to_string()).body(Body::empty()).unwrap();
+        call(&n, From::Net(Some(OWN)), req)
+    };
+    let (first, late, current) = (AttemptId::new(), AttemptId::new(), AttemptId::new());
+    assert_eq!(post(first).await.status, 202);
+    wait_until(|| fake.started().len() == 1).await;
+    assert_eq!(del(first).await.status, 200);
+    assert_eq!(n.wait(&id).await.unwrap().state, JobState::Cancelled);
+    assert_eq!(del(late).await.status, 200);
+    assert_eq!(post(late).await.status, 409);
+    assert_eq!(post(current).await.status, 202);
+    wait_until(|| fake.started().len() == 2).await;
+    assert_eq!(del(first).await.status, 404);
+    assert_eq!(post(first).await.status, 409);
+    assert_eq!(post(late).await.status, 409);
+    gate.add_permits(1);
+    assert_eq!(n.wait(&id).await.unwrap().state, JobState::Done);
+    assert_eq!(fake.started().len(), 2);
 }
 
 #[tokio::test]
@@ -860,6 +934,12 @@ async fn engine_errors_reach_the_client() {
     let jobs: Vec<Job> =
         serde_json::from_slice(&call(&n, From::Local, get("/v1/jobs")).await.body).unwrap();
     assert_eq!(jobs[0].state, JobState::Failed);
+    // DELETE can precede a second submission under a failed job's ID.
+    let id = jobs[0].id;
+    assert_eq!(n.cancel(&id).unwrap().state, JobState::Failed);
+    let retry = call(&n, From::Local, upload(&[("job_id", &id.to_string())], b"kaputt")).await;
+    assert_eq!(retry.status, StatusCode::CONFLICT);
+    assert_eq!(retry.json()["error"]["code"], "cancelled");
 }
 
 #[tokio::test]

@@ -22,11 +22,11 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use nurvoice_proto::PROTOCOL_VERSION;
 use nurvoice_proto::api::{
-    ApiError, ErrorCode, Health, Job, JobId, JobState, Roles, TranscriptionRequest,
+    ApiError, AttemptId, ErrorCode, Health, Job, JobId, JobState, Roles, TranscriptionRequest,
     TranscriptionVerbose, form,
 };
 use nurvoice_proto::endpoints::{
-    BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
+    ATTEMPT_HEADER, BLOBS_PREFIX, DEVICES, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, PAIR_INTRODUCE, RETRY_AFTER, SYNC,
     TRANSCRIPTIONS, PUSH, job_path,
 };
 use serde::Deserialize;
@@ -208,6 +208,8 @@ impl Shared {
             vram: backend.vram,
             queue_len: stats.queued,
             running: stats.running,
+            gpu_wait_since_ms: stats.gpu_wait_since_ms,
+            gpu_waiting: None,
             dictation_active: stats.dictation_active,
             hosts: Vec::new(),
             speeds: if s.has_engine {
@@ -458,7 +460,7 @@ impl Node {
     /// Queues a job from inside the process (e.g. a dictation with
     /// [`Submission::dictation`]). Returns the job and whether it is new.
     pub fn submit(&self, sub: Submission) -> Result<(Job, bool), ApiError> {
-        self.shared.queue.submit(sub)
+        self.shared.queue.submit(sub, None)
     }
 
     /// Waits until the job is final (as the local user).
@@ -506,7 +508,7 @@ impl Node {
     }
 
     pub fn cancel(&self, id: &JobId) -> Result<Job, ApiError> {
-        self.shared.queue.cancel(id, &Caller::Local)
+        self.shared.queue.cancel(id, &Caller::Local, None)
     }
 
     /// Takes a job out as if it had never been queued.
@@ -753,7 +755,9 @@ async fn health(State(s): State<Arc<Shared>>, parts: Parts) -> Result<Json<Healt
         Err(_) => (false, None),
     };
     let h = Health { own, ..s.health() };
-    Ok(Json(if full {
+    Ok(Json(if own == Some(false) {
+        h.for_shared_client()
+    } else if full {
         h
     } else {
         // no build to look up known flaws for; the protocol number is what
@@ -773,6 +777,13 @@ fn multipart_error(e: axum::extract::multipart::MultipartError) -> Failure {
     }
 }
 
+fn attempt_id(headers: &HeaderMap) -> Result<Option<AttemptId>, Failure> {
+    headers.get(ATTEMPT_HEADER).map(|value| {
+        value.to_str().ok().and_then(|v| AttemptId::parse(v).ok())
+            .ok_or_else(|| bad_request("NurVoice-Attempt must be a UUID"))
+    }).transpose()
+}
+
 async fn transcriptions(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
@@ -787,6 +798,7 @@ async fn transcriptions(
             "this node does not transcribe",
         ));
     }
+    let attempt = attempt_id(&headers)?;
     let (limit, own_limit) = s.upload_limit(&caller);
     let too_large = || Failure(crate::queue::too_large(own_limit));
     let declared = headers
@@ -852,7 +864,7 @@ async fn transcriptions(
     }
     caller.restrict(&mut req)?;
     let sub = Submission::from_caller(&caller, req.clone(), audio);
-    let (job, new) = s.queue.submit(sub)?;
+    let (job, new) = s.queue.submit(sub, attempt)?;
     // The upload took its time; the pairing may have been removed since
     // the token was looked at. Looked up once more with the job in the
     // queue: a removal before this moment is found here, one after it
@@ -903,6 +915,7 @@ async fn list_jobs(State(s): State<Arc<Shared>>, Auth(caller): Auth) -> Json<Vec
 #[derive(Deserialize)]
 struct WaitQuery {
     wait: Option<u32>,
+    gpu: Option<bool>,
 }
 
 fn parse_job_id(s: &str) -> Result<JobId, Failure> {
@@ -917,14 +930,13 @@ async fn get_job(
     query: Result<Query<WaitQuery>, QueryRejection>,
 ) -> Result<Response, Failure> {
     let id = parse_job_id(&id)?;
-    let wait = query
-        .map_err(|_| bad_request("wait must be a number of seconds"))?
-        .wait
+    let query = query.map_err(|_| bad_request("invalid job query"))?;
+    let wait = query.wait
         .unwrap_or(0)
         .min(MAX_WAIT_SECS);
     let mut job = s
         .queue
-        .wait(&id, &caller, Some(Duration::from_secs(wait.into())))
+        .wait_for_change(&id, &caller, Some(Duration::from_secs(wait.into())), query.gpu)
         .await?;
     if wait > 0 && !job.state.is_final() {
         // the client just waited; it may ask again right away
@@ -942,7 +954,11 @@ async fn cancel_job(
     State(s): State<Arc<Shared>>,
     Auth(caller): Auth,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Job>, Failure> {
     let id = parse_job_id(&id)?;
-    Ok(Json(s.queue.cancel(&id, &caller)?))
+    if !s.has_engine {
+        return Err(crate::error::not_found("job"));
+    }
+    Ok(Json(s.queue.cancel(&id, &caller, attempt_id(&headers)?)?))
 }

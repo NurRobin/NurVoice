@@ -508,6 +508,8 @@ async fn health_reports_external_audio_without_breaking_v1_readers() {
                 Some(true.into())
             );
             assert_eq!(old, serde_json::from_value(original.clone()).unwrap());
+            original["gpu_wait_since_ms"] = 123.into();
+            assert_eq!(old, serde_json::from_value(original.clone()).unwrap());
             assert_eq!(
                 serde_json::from_value::<Health>(original)
                     .unwrap()

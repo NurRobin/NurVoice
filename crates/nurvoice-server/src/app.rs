@@ -157,6 +157,7 @@ fn router_config(cfg: &Config) -> RouterConfig {
             .map_or(d.iroh_health_timeout, Duration::from_millis),
         health_ttl: s.health_ttl_ms.map_or(d.health_ttl, Duration::from_millis),
         down_for: s.down_for_secs.map_or(d.down_for, Duration::from_secs),
+        gpu_wait_max: s.gpu_wait_max_secs.map_or(d.gpu_wait_max, Duration::from_secs),
         max_queue: s.max_queue.unwrap_or(d.max_queue),
         max_upload_bytes: s.max_upload_mb.map_or(d.max_upload_bytes, |m| m << 20),
         upload_timeout: s
@@ -613,7 +614,13 @@ async fn health(State(s): State<HealthState>, parts: Parts) -> Json<Health> {
             h.hosts = r.hosts().await;
         }
     }
-    Json(if full { h } else { h.public() })
+    Json(if !full {
+        h.public()
+    } else if own {
+        h
+    } else {
+        h.for_shared_client()
+    })
 }
 
 async fn swarm_status(

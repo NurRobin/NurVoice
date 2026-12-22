@@ -30,6 +30,84 @@ async fn result(rs: &RouterServer, id: &JobId, token: &str) -> Job {
     }
 }
 
+#[tokio::test]
+async fn server_health_shares_gpu_load_but_not_another_clients_wait_start() {
+    use axum::body::{Body, to_bytes};
+    use nurvoice_node::{Audio, Caller, Peer, Submission};
+    use tower::ServiceExt;
+
+    let (engine, blocked) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, Ordering::SeqCst);
+    let gpu = FakeNode::start(engine, 10).await;
+    let (submitted, _) = gpu.node.submit(Submission::from_caller(
+        &Caller::Local, Default::default(), Audio::new("memo".into(), None, None),
+    )).unwrap();
+    until("GPU admission", || gpu.node.health().waiting_for_gpu()).await;
+    let tokens = Arc::new(client_tokens());
+    let app = nurvoice_server::app::compose(&gpu.node, None, None, gate(&tokens), tokens);
+    for (token, own) in [(PHONE, true), (FOREIGN, false)] {
+        let req = request("GET", "/health", Some(token)).extension(Peer::network()).body(Body::empty()).unwrap();
+        let reply = app.clone().oneshot(req).await.unwrap();
+        let body = to_bytes(reply.into_body(), 65536).await.unwrap();
+        let h: Health = serde_json::from_slice(&body).unwrap();
+        assert!(h.waiting_for_gpu());
+        assert_eq!(h.gpu_wait_since_ms.is_some(), own);
+        assert_eq!(h.gpu_waiting, (!own).then_some(true));
+    }
+    blocked.add_permits(1);
+    gpu.node.wait(&submitted.id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gpu_limit_does_not_time_out_transcription() {
+    let (engine, gate) = Fake::gated("busy");
+    let first = FakeNode::start(engine, 10).await;
+    let other = FakeNode::start(Fake::new("other"), 11).await;
+    let cfg = RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() };
+    let rs = router_server(vec![first.entry(), other.entry()], cfg).await;
+    let id = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"slow").await).id;
+    let pending = job(&get(&rs.route, &job_result_path(&id, 2), Some(PHONE)).await);
+    // The full-length worker poll is still open; the router may still
+    // have the original queued snapshot until that poll answers.
+    assert!(!pending.state.is_final());
+    assert_eq!(first.node.job(&id).unwrap().state, JobState::Running);
+    assert!(pending.gpu_wait_ms.is_none());
+    gate.add_permits(1);
+    assert_eq!(result(&rs, &id, PHONE).await.node, Some(first.device));
+    assert!(other.engine.started().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_gpu_yields_to_local_but_keeps_its_job_without_an_alternative() {
+    let (engine, gate) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, Ordering::SeqCst);
+    let gpu = FakeNode::start_measured(engine, 10, Some(70.0)).await;
+    let cfg = RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() };
+    let only = router_server(vec![gpu.entry()], cfg).await;
+    let first = job(&upload(&only.route, Some(PHONE), &[("async", "true")], b"first").await);
+    until("GPU wait", || gpu.node.health().gpu_wait_since_ms.is_some()).await;
+
+    let cpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([20; 16]), "cpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(Fake::new("cpu"))
+        .build();
+    let local = NodeEntry { name: "cpu".into(), link: Link::Local(cpu) };
+    let both = router_server(vec![gpu.entry(), local], quick()).await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        upload(&both.route, Some(PHONE), &[("response_format", "text")], b"second"),
+    ).await.unwrap();
+    assert_eq!(response.text(), "cpu: second\n");
+    // Past the limit the first router must still follow the original job.
+    let pending = job(&get(&only.route, &job_result_path(&first.id, 2), Some(PHONE)).await);
+    assert_eq!(pending.state, JobState::Running);
+    assert!(pending.gpu_wait_ms.unwrap() >= 1000);
+    gate.add_permits(1);
+    let done = result(&only, &first.id, PHONE).await;
+    assert_eq!(done.result.unwrap().text, "gpu: first");
+    assert_eq!(gpu.engine.started(), ["first"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nodes_are_tried_in_order() {
     let a = FakeNode::start(Fake::new("A"), 10).await;
@@ -567,7 +645,7 @@ async fn a_retry_after_failure_or_cancel_runs_again() {
 }
 
 /// The node behind a front that holds every upload back for `delay`.
-async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
+async fn slow_to_accept(node: &FakeNode, delay: Duration, drain_only: bool) -> NodeEntry {
     use nurvoice_net::server::Handler;
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front = l.local_addr().unwrap();
@@ -579,6 +657,17 @@ async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
             async move {
                 if req.method() == hyper::Method::POST {
                     tokio::time::sleep(delay).await;
+                    if drain_only {
+                        // Answer only after EOF. Hashing and decoding a large
+                        // file are not part of this transport timing test.
+                        use http_body_util::BodyExt;
+                        let mut body = req.into_body();
+                        while let Some(frame) = body.frame().await {
+                            frame.unwrap();
+                        }
+                        return hyper::Response::builder().status(415)
+                            .body(nurvoice_net::empty()).unwrap();
+                    }
                 }
                 h.call(req).await
             }
@@ -599,7 +688,7 @@ async fn slow_to_accept(node: &FakeNode, delay: Duration) -> NodeEntry {
 async fn a_cancel_while_placing_reaches_the_node() {
     let (fa, _gate) = Fake::gated("A");
     let a = FakeNode::start(fa, 10).await;
-    let entry = slow_to_accept(&a, Duration::from_millis(700)).await;
+    let entry = slow_to_accept(&a, Duration::from_millis(700), false).await;
     let rs = router_server(vec![entry], quick()).await;
     let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], b"weg").await);
     // the node has not answered the upload yet
@@ -673,13 +762,13 @@ async fn the_answer_limit_starts_once_the_node_has_the_whole_upload() {
     // the node reads nothing for a while: with an upload larger than the
     // socket buffers the router is still sending long after the client
     // finished
-    let entry = slow_to_accept(&a, Duration::from_millis(1200)).await;
+    let entry = slow_to_accept(&a, Duration::from_millis(1200), true).await;
     let cfg = RouterConfig {
         answer_timeout: Duration::from_millis(400),
         ..quick()
     };
     let rs = router_server(vec![entry], cfg).await;
     let audio = vec![b'x'; 48 << 20];
-    let j = job(&upload(&rs.route, Some(PHONE), &[("async", "true")], &audio).await);
-    until("A has the job", || a.node.job(&j.id).is_ok()).await;
+    let reply = upload(&rs.route, Some(PHONE), &[], &audio).await;
+    assert_eq!(reply.status, 415, "expected the worker response, not a timeout");
 }

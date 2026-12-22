@@ -34,15 +34,8 @@ fn wav(seconds: f32) -> Vec<u8> {
     out.into_inner()
 }
 
-async fn worker_node(
-    unload_after: Duration,
-) -> (
-    Node,
-    Arc<AsrWorker>,
-    TcpRoute,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let w = Arc::new(AsrWorker::new(WorkerConfig {
+fn stub_worker(unload_after: Duration) -> Arc<AsrWorker> {
+    Arc::new(AsrWorker::new(WorkerConfig {
         asr_exe: env!("CARGO_BIN_EXE_server-asr-stub").into(),
         model: "/nowhere/model.bin".into(),
         engine: None,
@@ -56,7 +49,18 @@ async fn worker_node(
         threads: 0,
         vad_model: None,
         language: None,
-    }));
+    }))
+}
+
+async fn worker_node(
+    unload_after: Duration,
+) -> (
+    Node,
+    Arc<AsrWorker>,
+    TcpRoute,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let w = stub_worker(unload_after);
     let mut cfg = NodeConfig::new(DeviceId::from_bytes([4; 16]), "worker", Roles::COMPUTE);
     cfg.concurrency = 1;
     // the tests talk to the worker over loopback TCP without a token
@@ -71,6 +75,63 @@ async fn worker_node(
         TcpRoute::parse(&format!("http://{addr}"), None).unwrap(),
         server,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpu_wait_moves_a_foreign_job_once_to_the_local_asr_stub() {
+    use nurvoice_proto::endpoints::job_result_path;
+    use nurvoice_server::router::{Link, NodeEntry, RouterConfig};
+
+    let (engine, _blocked) = Fake::gated("fast");
+    engine.gpu_wait.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gpu = FakeNode::start_measured(engine, 10, Some(70.0)).await;
+    // A gateway paired as foreign sees no timeline or GPU diagnostics.
+    let mut target = gpu.target();
+    target.token = FOREIGN.into();
+    let remote = NodeEntry {
+        name: "fast".into(),
+        link: Link::Remote { target, foreign_token: None },
+    };
+    let local = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(stub_worker(Duration::from_secs(60)))
+        .build();
+    let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()) };
+    let limit = Duration::from_secs(1);
+    let cfg = RouterConfig { gpu_wait_max: limit, ..quick() };
+    let rs = router_server(vec![remote, cpu], cfg).await;
+    let audio = wav(0.5);
+    let start = std::time::Instant::now();
+    let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], &audio).await;
+    assert_eq!(r.status, 202, "{}", r.text());
+    let submitted: Job = serde_json::from_slice(&r.body).unwrap();
+    let id = submitted.id;
+    until("waiting for admission", || gpu.node.health().gpu_wait_since_ms.is_some()).await;
+    assert!(gpu.node.job(&id).unwrap().gpu_wait_ms.is_some());
+    assert!(local.job(&id).is_err());
+
+    let path = job_result_path(&id, 8);
+    let reply = get(&rs.route, &path, Some(FOREIGN)).await;
+    let done: Job = serde_json::from_slice(&reply.body).unwrap();
+    assert!(start.elapsed() >= limit);
+    assert_eq!(done.state, JobState::Done, "{}", reply.text());
+    assert_eq!(done.node, Some(local.config().device));
+    assert_eq!(done.id, id);
+    assert_eq!(done.gpu_wait_ms, None);
+    let result = done.result.as_ref().unwrap();
+    assert_eq!(result.job_id, Some(id));
+    assert_eq!(result.text, "stub: 8000 samples");
+    assert_eq!(local.job(&id).unwrap().state, JobState::Done);
+    until("old job cancelled", || gpu.node.job(&id).unwrap().state == JobState::Cancelled).await;
+    assert!(gpu.node.health().gpu_wait_since_ms.is_none());
+    let replay = upload_with(
+        &rs.route, Some(FOREIGN), &[("response_format", "text")], &audio,
+        &[("Idempotency-Key", id.to_string())],
+    ).await;
+    assert_eq!(replay.text(), "stub: 8000 samples\n");
+    let list = get(&rs.route, "/v1/jobs", Some(FOREIGN)).await;
+    assert_eq!(serde_json::from_slice::<Vec<Job>>(&list.body).unwrap(), [done]);
+    assert_eq!(gpu.engine.started().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

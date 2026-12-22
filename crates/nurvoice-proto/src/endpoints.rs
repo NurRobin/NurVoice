@@ -98,6 +98,9 @@ pub const AUTHORIZATION: &str = "Authorization";
 /// key a second time returns the existing job, never a second one. The form
 /// field `job_id` means the same.
 pub const IDEMPOTENCY_KEY: &str = "Idempotency-Key";
+/// Optional on POST and its matching DELETE. Scopes a router cancellation
+/// to one upload, never changes job identity or grants access.
+pub const ATTEMPT_HEADER: &str = "NurVoice-Attempt";
 /// Resumable blob upload. HEAD answers with the bytes stored so far; PUT
 /// carries the offset its body starts at and must match it (409 otherwise).
 pub const UPLOAD_OFFSET: &str = "Upload-Offset";

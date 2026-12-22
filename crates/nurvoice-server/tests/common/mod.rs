@@ -50,6 +50,7 @@ pub struct Fake {
     pub class: Mutex<Vec<JobClass>>,
     pub gate: Option<Arc<Semaphore>>,
     pub fail: AtomicBool,
+    pub gpu_wait: AtomicBool,
     /// Reports speaker separation in `/health`.
     pub speakers: AtomicBool,
 }
@@ -61,6 +62,7 @@ impl Fake {
             started: Mutex::default(),
             class: Mutex::default(),
             gate: None,
+            gpu_wait: AtomicBool::new(false),
             fail: AtomicBool::new(false),
             speakers: AtomicBool::new(false),
         })
@@ -73,6 +75,7 @@ impl Fake {
                 started: Mutex::default(),
                 class: Mutex::default(),
                 gate: Some(gate.clone()),
+                gpu_wait: AtomicBool::new(false),
                 fail: AtomicBool::new(false),
                 speakers: AtomicBool::new(false),
             }),
@@ -113,6 +116,10 @@ impl Transcriber for Fake {
                 return Err(ApiError::new(ErrorCode::ModelUnavailable, "model crashed"));
             }
             if let Some(gate) = &self.gate {
+                if self.gpu_wait.load(Ordering::SeqCst) {
+                    job.progress.set_gpu_wait(Some("busy".into()));
+                    job.progress.mark(nurvoice_proto::timeline::Reason::WaitingGpu);
+                }
                 tokio::select! {
                     p = gate.acquire() => p.unwrap().forget(),
                     _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled, "cancelled")),
@@ -151,6 +158,12 @@ impl FakeNode {
 
     /// A node whose measured rate is `rate` audio seconds per second.
     pub async fn start_measured(engine: Arc<Fake>, device_byte: u8, rate: Option<f64>) -> Self {
+        Self::with_notifier(engine, device_byte, rate, None).await
+    }
+
+    pub async fn with_notifier(
+        engine: Arc<Fake>, device_byte: u8, rate: Option<f64>, notifier: Option<nurvoice_node::Notifier>,
+    ) -> Self {
         let speeds = Arc::new(nurvoice_node::SpeedBook::in_memory());
         if let Some(rate) = rate {
             speeds.record_benchmark("fake", rate * 10.0, 10.0, 1);
@@ -162,11 +175,16 @@ impl FakeNode {
         cfg.loopback_without_token = true;
         let node = Node::builder(cfg)
             .tokens(Arc::new(
-                StaticTokens::new().with(ROUTER_TOKEN, ClientInfo::own("router")),
+                StaticTokens::new()
+                    .with(ROUTER_TOKEN, ClientInfo::own("router"))
+                    .with(FOREIGN, ClientInfo::foreign("gateway")),
             ))
             .transcriber(engine.clone())
-            .speeds(speeds)
-            .build();
+            .speeds(speeds);
+        let node = match notifier {
+            Some(n) => node.notifier(n),
+            None => node,
+        }.build();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let server = tokio::spawn(serve_killable(l, node.net_handler()));

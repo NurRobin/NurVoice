@@ -627,10 +627,11 @@ mod tests {
                     }
                     match decode_request(line.trim()) {
                         Ok(Request::Subscribe { .. }) if mit_ereignissen => {
+                            // A restart as soon as the status arrives must see this stream.
+                            z.lock().unwrap().push(s.try_clone().unwrap());
                             v.fetch_add(1, Ordering::SeqCst);
                             let _ = writeln!(s, "{}", encode_response(Ok(Response::Done)));
                             let _ = writeln!(s, "{}", encode_event(&Event::Status(StatusInfo { mic_test: true, ..Default::default() })));
-                            z.lock().unwrap().push(s);
                         }
                         Ok(_) => {
                             let _ = writeln!(s, "{}", encode_response(Err(nurvoice_base::ipc::Error::invalid("unknown variant `Subscribe`"))));
