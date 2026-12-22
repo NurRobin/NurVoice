@@ -45,7 +45,7 @@ pub mod upload;
 
 pub use crate::app::{NurVoiceCore, PREVIEW_MODEL, preview_pairing};
 pub use crate::cloud::*;
-pub use crate::devices::{DeviceInfo, DevicesReport, IntroduceReport, RemoveReport};
+pub use crate::devices::{DeviceInfo, DevicesReport, IntroduceReport, RemoveReport, SwarmDevice};
 pub use crate::place::{DeviceRoleKind, PlaceCandidate, PlaceKind};
 pub use crate::secrets::{SecretError, SecretStore};
 pub use crate::transfer::{AUDIO_FETCH_LIMIT, FetchProgress};

@@ -133,6 +133,11 @@ pub(crate) struct NodeStat {
     pub health_ms: u64,
     /// Last time the node answered, and last time it failed.
     pub ok_ms: u64,
+    // Der Listenabgleich darf die Bewertung für Aufträge nicht verändern.
+    #[serde(default)]
+    pub list_ok_ms: u64,
+    #[serde(default)]
+    pub list_down_ms: u64,
     pub down_ms: u64,
     pub paths: BTreeMap<String, Path>,
     pub last_kind: Option<String>,

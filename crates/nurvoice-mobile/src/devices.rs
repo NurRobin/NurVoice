@@ -42,12 +42,20 @@ const DEFAULT_NAME: &str = "iphone";
 
 /// The phone's copy of the list.
 pub(crate) fn list_in(r: &Replica<SqliteStore>) -> DeviceList {
-    let records: Vec<DeviceRecord> = store::kv_get(conn(r), KV_LIST)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    DeviceList::from_records(records)
+    checked_list(r).unwrap_or_default()
+}
+
+/// Für Freigaben und Listenänderungen ist ein Lesefehler keine leere Liste.
+fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, MobileError> {
+    let Some(json) = store::kv_get(conn(r), KV_LIST).map_err(storage)? else {
+        return Ok(DeviceList::new());
+    };
+    let records: Vec<DeviceRecord> = serde_json::from_str(&json).map_err(storage)?;
+    let list = DeviceList::from_records(records.clone());
+    if list.records().ne(&records) {
+        return Err(storage("inconsistent device list"));
+    }
+    Ok(list)
 }
 
 fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
@@ -65,8 +73,8 @@ pub(crate) fn role_in(r: &Replica<SqliteStore>, id: DeviceId) -> Option<DeviceRo
 /// the user said is their own, and not when the list marks it removed or
 /// compute-only. A node the list does not know is paired only, and takes it.
 pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
-    let list = list_in(r);
-    is_own_node(r, &id.to_string()) && (list.get(&id).is_none() || list.role_of(&id) == Some(DeviceRole::Full))
+    let Ok(list) = checked_list(r) else { return false };
+    is_own_node(r, &id.to_string()) && list.get(&id).is_none_or(DeviceRecord::has_archive)
 }
 
 /// Whether the phone may talk to `node` about the device list: a paired
@@ -90,6 +98,21 @@ pub(crate) fn is_own_node(r: &Replica<SqliteStore>, node: &str) -> bool {
         .ok()
         .flatten()
         == Some(true)
+}
+
+/// Nur eigene Geräte. Unbekannte Werte sind keine Erlaubnis.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct SwarmDevice {
+    pub id: String,
+    pub name: String,
+    pub local: bool,
+    pub profile: Option<String>,
+    pub tasks: Vec<String>,
+    pub reachable: Option<bool>,
+    pub last_seen_ms: Option<u64>,
+    pub share_new: Option<bool>,
+    pub receive: Option<bool>,
+    pub editable: bool,
 }
 
 /// A device of the list as the app shows it.
@@ -247,6 +270,7 @@ impl NurVoiceCore {
             };
             list.announce_self(d, &key, now_ms()).map_err(|e| invalid(format!("device list: {e:?}")))?;
         }
+        list.describe(me, &key, "mobile", &["record", "collection"]).map_err(|e| invalid(format!("device profile: {e:?}")))?;
         Ok((me, key))
     }
 
@@ -269,7 +293,7 @@ impl NurVoiceCore {
             rounds -= 1;
             let (me, body) = {
                 let r = self.lock();
-                let mut list = list_in(&r);
+                let Ok(mut list) = checked_list(&r) else { return Contact::Unreachable };
                 let Ok((me, key)) = self.me_in(&r, &mut list) else {
                     return Contact::Unreachable;
                 };
@@ -309,9 +333,10 @@ impl NurVoiceCore {
             let Ok(answer) = a.json::<DevicesMessage>() else {
                 return Contact::Unreachable;
             };
-            if answer.device == node_id {
-                dead = answer.records.iter().filter(|r| !r.is_live()).map(|r| r.id).collect();
+            if answer.device != node_id {
+                return Contact::Refused;
             }
+            dead = answer.records.iter().filter(|r| !r.is_live()).map(|r| r.id).collect();
             let ended = {
                 let r = self.lock();
                 // only the answer of the node this phone is bound to joins the
@@ -320,9 +345,12 @@ impl NurVoiceCore {
                 // compute-only; a node the list has not seen yet brings its
                 // own entry
                 let mut ended = Vec::new();
-                let mut list = list_in(&r);
+                let Ok(mut list) = checked_list(&r) else { return Contact::Unreachable };
                 let takes_part = list.get(&node_id).is_none() || list.role_of(&node_id) == Some(DeviceRole::Full);
-                if answer.device == node_id && takes_part {
+                if !Self::is_own_node(&r, node) {
+                    return Contact::Refused;
+                }
+                if takes_part {
                     // the phone paired with this node, so it takes the node in itself, before
                     // and after the merge (the node's entry may only arrive with it): with
                     // that, what the node vouched for (this phone's entry) and signed counts
@@ -337,7 +365,9 @@ impl NurVoiceCore {
                         let again = list.merge_from(Some(node_id), answer.records);
                         report.removed.extend(again.removed);
                     }
-                    let _ = save_list(&r, &list);
+                    if save_list(&r, &list).is_err() {
+                        return Contact::Unreachable;
+                    }
                     // a device the list removed gets no more data from this
                     // phone: its pairing ends here, token and link
                     ended = report.removed;
@@ -372,7 +402,21 @@ impl NurVoiceCore {
         let mut set = tokio::task::JoinSet::new();
         for node in nodes {
             let this = self.clone();
-            set.spawn(async move { this.exchange_node(&node).await });
+            set.spawn(async move {
+                let result = this.exchange_node(&node).await;
+                let r = this.lock();
+                if Self::is_own_node(&r, &node) {
+                    place::with_stats(&r, |s| {
+                        let st = s.nodes.entry(node).or_default();
+                        match result {
+                            Contact::Reached(_) => st.list_ok_ms = now_ms(),
+                            Contact::Unreachable => st.list_down_ms = now_ms(),
+                            _ => {}
+                        }
+                    });
+                }
+                result
+            });
         }
         let mut report = DevicesReport::default();
         let mut seen = Vec::new();
@@ -471,6 +515,42 @@ impl NurVoiceCore {
 
 #[uniffi::export]
 impl NurVoiceCore {
+    /// Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
+    /// weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
+    pub fn swarm_devices(&self) -> Result<Vec<SwarmDevice>, MobileError> {
+        let r = self.lock();
+        let list = checked_list(&r)?;
+        let stats = place::stats_in(&r);
+        let mut devices = vec![SwarmDevice {
+            id: r.device().to_string(), name: Self::device_name_in(&r), local: true,
+            profile: Some("mobile".into()), tasks: vec!["record".into(), "collection".into()],
+            reachable: Some(true), last_seen_ms: None, share_new: None, receive: None, editable: false,
+        }];
+        for rec in list.live_records().filter(|rec| rec.id != r.device() && list.is_listed(&rec.id)) {
+            let id = rec.id.to_string();
+            if !may_address(&r, &id) {
+                continue;
+            }
+            let stat = stats.nodes.get(&id);
+            let seen = stat.map_or(0, |s| s.ok_ms.max(s.list_ok_ms));
+            let failed = stat.map_or(0, |s| s.down_ms.max(s.list_down_ms));
+            devices.push(SwarmDevice {
+                id, name: rec.body.name.clone(), local: false,
+                profile: rec.profile.as_ref().map(|p| p.profile.clone()),
+                tasks: rec.profile.as_ref().map(|p| p.tasks.clone()).unwrap_or_default(),
+                reachable: (seen != 0 || failed != 0).then_some(seen >= failed),
+                last_seen_ms: (seen != 0).then_some(seen), share_new: None, receive: None, editable: false,
+            });
+        }
+        Ok(devices)
+    }
+
+    /// Ein Abgleich auf Anforderung, ohne periodische Abfragen.
+    pub async fn refresh_swarm_devices(self: Arc<Self>) -> Result<Vec<SwarmDevice>, MobileError> {
+        self.clone().sync_devices().await?;
+        self.swarm_devices()
+    }
+
     /// The name this phone has on the list; `iphone` until the app sets one.
     pub fn device_name(&self) -> String {
         Self::device_name_in(&self.lock())
@@ -635,12 +715,23 @@ impl NurVoiceCore {
         runtime()
             .spawn(async move {
                 this.learn_unknown_owners().await;
-                let nodes = Self::own_paired_devices(&this.lock());
+                let mut nodes = Self::own_paired_devices(&this.lock());
+                // Zuerst das neue Gerät aufnehmen. So bekommen die bisherigen
+                // Knoten seinen Eintrag noch in derselben Benutzeraktion.
+                if let Some(i) = nodes.iter().position(|n| n == &device) {
+                    this.exchange_nodes(vec![nodes.swap_remove(i)]).await;
+                }
                 this.exchange_nodes(nodes).await;
                 let (list, me) = {
                     let r = this.lock();
                     (list_in(&r), r.device())
                 };
+                if list.live(&new).and_then(|r| r.profile.as_ref())
+                    .is_some_and(|p| matches!(p.profile.as_str(), "gateway" | "gpu" | "home"))
+                {
+                    // Ein Server übernimmt keine Auftragsziele per Fernzugriff.
+                    return IntroduceReport::default();
+                }
                 let name_of = |id: DeviceId| {
                     list.get(&id).map_or_else(|| id.to_string(), |rec| rec.body.name.clone())
                 };
@@ -677,7 +768,7 @@ impl NurVoiceCore {
                     if r.device() == id {
                         return Err(invalid("this phone is not removed from its own list"));
                     }
-                    let mut list = list_in(&r);
+                    let mut list = checked_list(&r)?;
                     let (me, key) = this.me_in(&r, &mut list)?;
                     let listed = list.get(&id).is_some();
                     if listed {
@@ -747,6 +838,8 @@ mod tests {
         let r = core.lock();
         assert_eq!(NurVoiceCore::compute_nodes_in(&r).len(), 1);
         assert!(takes_archive_in(&r, NODE), "paired only: no list entry yet");
+        store::kv_set(conn(&r), KV_LIST, Some("invalid")).unwrap();
+        assert!(!takes_archive_in(&r, NODE));
 
         // the node's entry, then its role changes
         let key = SigningKey::from_bytes(&[9; 32]);
@@ -755,6 +848,10 @@ mod tests {
         list.announce_self(new(DeviceRole::Full), &key, 10).unwrap();
         save_list(&r, &list).unwrap();
         assert!(takes_archive_in(&r, NODE));
+        list.describe(NODE, &key, "gateway", &["router"]).unwrap();
+        save_list(&r, &list).unwrap();
+        assert!(!takes_archive_in(&r, NODE));
+        list.describe(NODE, &key, "desktop", &["collection"]).unwrap();
         list.announce_self(new(DeviceRole::ComputeOnly), &key, 11).unwrap();
         save_list(&r, &list).unwrap();
         assert!(!takes_archive_in(&r, NODE), "compute-only: no sync, no blobs");

@@ -1195,6 +1195,11 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func introduceNew(device: String) async throws  -> IntroduceReport
     
     /**
+     * Ein Abgleich auf Anforderung, ohne periodische Abfragen.
+     */
+    func refreshSwarmDevices() async throws  -> [SwarmDevice]
+    
+    /**
      * Removes a device of the user: a tombstone signed with the phone's
      * key goes to every other node, which end the device's pairing; the
      * phone forgets its token for the device too. Removing is final: the
@@ -1211,6 +1216,7 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     /**
      * The switch of a machine that is not the user's own (off until the
      * user turns it on). Off: jobs not sent yet go to another place.
+     * Only for a node the user answered with "not my PC" (`own == false`).
      */
     func setNodeEnabled(device: String, enabled: Bool) throws 
     
@@ -1224,6 +1230,12 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * call `sync_devices`.
      */
     func setNodeOwn(device: String, own: Bool) throws 
+    
+    /**
+     * Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
+     * weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
+     */
+    func swarmDevices() throws  -> [SwarmDevice]
     
     /**
      * Brings the phone's device list level with every paired node (each
@@ -2293,6 +2305,25 @@ open func introduceNew(device: String)async throws  -> IntroduceReport  {
 }
     
     /**
+     * Ein Abgleich auf Anforderung, ohne periodische Abfragen.
+     */
+open func refreshSwarmDevices()async throws  -> [SwarmDevice]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_refresh_swarm_devices(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeSwarmDevice.lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
      * Removes a device of the user: a tombstone signed with the phone's
      * key goes to every other node, which end the device's pairing; the
      * phone forgets its token for the device too. Removing is final: the
@@ -2330,6 +2361,7 @@ open func setDeviceName(name: String)throws   {try rustCallWithError(FfiConverte
     /**
      * The switch of a machine that is not the user's own (off until the
      * user turns it on). Off: jobs not sent yet go to another place.
+     * Only for a node the user answered with "not my PC" (`own == false`).
      */
 open func setNodeEnabled(device: String, enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -2358,6 +2390,19 @@ open func setNodeOwn(device: String, own: Bool)throws   {try rustCallWithError(F
         FfiConverterBool.lower(own),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
+     * weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
+     */
+open func swarmDevices()throws  -> [SwarmDevice]  {
+    return try  FfiConverterSequenceTypeSwarmDevice.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_swarm_devices(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -5763,6 +5808,95 @@ public func FfiConverterTypeSummaryView_lift(_ buf: RustBuffer) throws -> Summar
 #endif
 public func FfiConverterTypeSummaryView_lower(_ value: SummaryView) -> RustBuffer {
     return FfiConverterTypeSummaryView.lower(value)
+}
+
+
+/**
+ * Nur eigene Geräte. Unbekannte Werte sind keine Erlaubnis.
+ */
+public struct SwarmDevice: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var local: Bool
+    public var profile: String?
+    public var tasks: [String]
+    public var reachable: Bool?
+    public var lastSeenMs: UInt64?
+    public var shareNew: Bool?
+    public var receive: Bool?
+    public var editable: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, local: Bool, profile: String?, tasks: [String], reachable: Bool?, lastSeenMs: UInt64?, shareNew: Bool?, receive: Bool?, editable: Bool) {
+        self.id = id
+        self.name = name
+        self.local = local
+        self.profile = profile
+        self.tasks = tasks
+        self.reachable = reachable
+        self.lastSeenMs = lastSeenMs
+        self.shareNew = shareNew
+        self.receive = receive
+        self.editable = editable
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SwarmDevice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwarmDevice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwarmDevice {
+        return
+            try SwarmDevice(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                local: FfiConverterBool.read(from: &buf), 
+                profile: FfiConverterOptionString.read(from: &buf), 
+                tasks: FfiConverterSequenceString.read(from: &buf), 
+                reachable: FfiConverterOptionBool.read(from: &buf), 
+                lastSeenMs: FfiConverterOptionUInt64.read(from: &buf), 
+                shareNew: FfiConverterOptionBool.read(from: &buf), 
+                receive: FfiConverterOptionBool.read(from: &buf), 
+                editable: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SwarmDevice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterBool.write(value.local, into: &buf)
+        FfiConverterOptionString.write(value.profile, into: &buf)
+        FfiConverterSequenceString.write(value.tasks, into: &buf)
+        FfiConverterOptionBool.write(value.reachable, into: &buf)
+        FfiConverterOptionUInt64.write(value.lastSeenMs, into: &buf)
+        FfiConverterOptionBool.write(value.shareNew, into: &buf)
+        FfiConverterOptionBool.write(value.receive, into: &buf)
+        FfiConverterBool.write(value.editable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmDevice_lift(_ buf: RustBuffer) throws -> SwarmDevice {
+    return try FfiConverterTypeSwarmDevice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmDevice_lower(_ value: SwarmDevice) -> RustBuffer {
+    return FfiConverterTypeSwarmDevice.lower(value)
 }
 
 
@@ -9355,6 +9489,31 @@ fileprivate struct FfiConverterSequenceTypeSegmentView: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeSwarmDevice: FfiConverterRustBuffer {
+    typealias SwiftType = [SwarmDevice]
+
+    public static func write(_ value: [SwarmDevice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSwarmDevice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SwarmDevice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SwarmDevice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSwarmDevice.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTimedSegment: FfiConverterRustBuffer {
     typealias SwiftType = [TimedSegment]
 
@@ -9812,16 +9971,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_introduce_new() != 283) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_refresh_swarm_devices() != 57293) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 47350) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_name() != 54673) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_enabled() != 34854) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_enabled() != 34028) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_own() != 44251) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_swarm_devices() != 43356) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_sync_devices() != 43901) {
