@@ -315,6 +315,40 @@ async fn long_server_name_is_shortened_only_for_the_device_list() {
     assert_eq!(list["devices"][0]["name"], format!("a{}", "ä".repeat(49)));
 }
 
+#[tokio::test]
+async fn removal_is_not_acknowledged_until_the_tombstone_is_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let s = build(&cfg, None).unwrap();
+    let id = nurvoice_proto::sync::DeviceId::new();
+    let token = pair_device(&s, id, 11).await;
+    let path = format!("/local/v1/devices/{id}");
+    let tmp = dir.path().join("devices.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    for _ in 0..3 {
+        local_request(&s, "DELETE", &path, None, 500).await;
+        assert!(s.tokens.authenticate(&token).is_none());
+        let rows = local_request(&s, "GET", "/local/v1/devices", None, 200).await;
+        assert!(
+            rows["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == id.to_string())
+        );
+    }
+    std::fs::remove_dir(tmp).unwrap();
+    local_request(&s, "DELETE", &path, None, 200).await;
+    drop(s);
+    assert!(
+        build(&cfg, None)
+            .unwrap()
+            .tokens
+            .authenticate(&token)
+            .is_none()
+    );
+}
+
 async fn offer(s: &Server) -> String {
     let out = post(
         s,

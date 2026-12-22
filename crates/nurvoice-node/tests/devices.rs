@@ -86,6 +86,46 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
+#[test]
+fn failed_storage_keeps_the_old_list_until_a_local_or_remote_retry_succeeds() {
+    use nurvoice_node::DeviceRows;
+    #[derive(Default)]
+    struct Rows(Mutex<bool>);
+    impl DeviceRows for Rows {
+        fn load(&self) -> Result<Vec<DeviceRecord>,String> { Ok(vec![]) }
+        fn save(&self, _: &[DeviceRecord]) -> Result<(),String> {
+            if *self.0.lock().unwrap() { Err("disk full".into()) } else { Ok(()) }
+        }
+    }
+    let rows = Arc::new(Rows::default());
+    let toks = Arc::new(Tokens::default());
+    let me = DeviceId::from_bytes(PC);
+    let book = DeviceBook::open(me,Arc::new(key(9)),rows.clone(),toks.clone()).unwrap();
+    book.announce_self(new_device(9, DeviceRole::Full),&key(9),1).unwrap();
+    for seed in [1,2,3] {
+        let d = new_device(seed,DeviceRole::Full);
+        book.announce(d.clone(),2).unwrap();
+        book.announce_self(d,&key(seed),3).unwrap();
+    }
+    let mut watch = book.revocations();
+    for seed in [2,3] {
+        let id = DeviceId::from_bytes([seed;16]);
+        let phone = DeviceId::from_bytes(PHONE);
+        let mut peer = book.snapshot();
+        peer.remove(id,&key(1),phone,4).unwrap();
+        let remove = || if seed == 2 { book.remove(id,&key(9),4) } else { book.absorb(ListPeer::Device(phone),peer.message(phone)) };
+        *rows.0.lock().unwrap() = true;
+        assert!(remove().is_err() && remove().is_err());
+        assert!(book.live_record(&id).is_some() && !watch.has_changed().unwrap());
+        assert!(!toks.revoked.lock().unwrap().contains(&id));
+        *rows.0.lock().unwrap() = false;
+        remove().unwrap();
+        assert!(book.is_removed(&id) && watch.has_changed().unwrap());
+        watch.mark_unchanged();
+        assert!(toks.revoked.lock().unwrap().contains(&id));
+    }
+}
+
 fn setup() -> (Node, Arc<DeviceBook>, Arc<Tokens>) {
     let toks = Arc::new(Tokens::default());
     let book = Arc::new(DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(key(9)), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
