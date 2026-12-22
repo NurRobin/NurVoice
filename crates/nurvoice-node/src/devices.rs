@@ -194,6 +194,14 @@ impl DeviceBook {
         l.get(&self.me).is_some() && l.live(&self.me).is_none()
     }
 
+    pub fn is_removed(&self, id: &DeviceId) -> bool {
+        self.lock().get(id).is_some_and(|r| !r.is_live())
+    }
+
+    pub fn has_removals(&self) -> bool {
+        self.lock().records().any(|r| !r.is_live())
+    }
+
     /// Whether the device `id` may take a token now: listed and not removed.
     /// A code bound to a removed device is worth nothing (rule c).
     pub fn may_redeem(&self, id: &DeviceId) -> bool {

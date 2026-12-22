@@ -137,6 +137,111 @@ async fn gateway_owner_can_remove_a_device_without_a_cache() {
     );
 }
 
+async fn pair_device(s: &Server, id: nurvoice_proto::sync::DeviceId, seed: u8) -> String {
+    let code = device_code(s).await;
+    let key = nurvoice_proto::grant::SigningKey::from_bytes(&[seed; 32]);
+    let proof = nurvoice_proto::devices::RedeemProof::sign(&key, id, s.device, &code);
+    post(
+        s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":code,"proof":proof}),
+        200,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn removal_also_revokes_explicitly_bound_client_tokens() {
+    use nurvoice_proto::sync::DeviceId;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let id = DeviceId::new();
+    cfg.tokens[0].device = Some(id.to_string());
+    cfg.tokens[0].admin = false;
+    cfg.tokens[0].own = false;
+    cfg.tokens
+        .push(toml::from_str("client = 'unbound'\ntoken = 'unbound'\nown = false").unwrap());
+    let s = build(&cfg, None).unwrap();
+    pair_device(&s, id, 11).await;
+    local_request(&s, "DELETE", &format!("/local/v1/devices/{id}"), None, 200).await;
+    assert!(s.tokens.authenticate("unbound").is_some());
+    assert!(
+        s.tokens.authenticate("static").is_none(),
+        "Explizit gebundener Altzugang weiterhin gültig"
+    );
+}
+
+#[tokio::test]
+async fn removed_joined_and_static_targets_get_no_new_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let dest = FakeNode::start(Fake::new("desk"), 23).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let cert = nurvoice_net::tls::NodeCert::generate(&[]).unwrap();
+    let pin = nurvoice_proto::pairing::fingerprint_hex(&cert.fingerprint());
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(
+        listener,
+        cert.acceptor().unwrap(),
+        dest.node.net_handler(),
+    ));
+    let data = format!(
+        "[[nodes]]\nname = 'desk'\ndevice = '{}'\nurls = ['{url}']\ntoken = '{}'\npin = '{pin}'",
+        dest.device, ROUTER_TOKEN
+    );
+    write_private(&dir.path().join("joined.toml"), data.as_bytes()).unwrap();
+    let fixed = FakeNode::start(Fake::new("fixed"), 24).await;
+    cfg.router.nodes.push(
+        toml::from_str(&format!(
+            "name = 'fixed'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{}'",
+            fixed.device, fixed.addr, ROUTER_TOKEN
+        ))
+        .unwrap(),
+    );
+    let s = build(&cfg, None).unwrap();
+    assert_eq!(s.router.as_ref().unwrap().hosts().await.len(), 2);
+    pair_device(&s, fixed.device, 24).await;
+    local_request(
+        &s,
+        "DELETE",
+        &format!("/local/v1/devices/{}", fixed.device),
+        None,
+        200,
+    )
+    .await;
+    let token = pair_device(&s, dest.device, 23).await;
+    local_request(
+        &s,
+        "DELETE",
+        &format!("/local/v1/devices/{}", dest.device),
+        None,
+        200,
+    )
+    .await;
+    assert!(s.tokens.authenticate(&token).is_none());
+    assert!(s.router.as_ref().unwrap().hosts().await.is_empty());
+    let (ct, body) = common::multipart(&[], b"synthetic");
+    let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+        .extension(Peer::network())
+        .header("content-type", ct)
+        .body(Body::from(body))
+        .unwrap();
+    let res = s.app.oneshot(req).await.unwrap();
+    task.abort();
+    assert!(!res.status().is_success());
+    assert!(fixed.engine.started().is_empty());
+    assert!(
+        dest.engine.started().is_empty(),
+        "Entfernter Rechner bearbeitet neuen Auftrag: {}",
+        res.status()
+    );
+}
+
 async fn offer(s: &Server) -> String {
     let out = post(
         s,

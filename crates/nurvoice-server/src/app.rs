@@ -435,7 +435,10 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let router = if cfg.has(Role::Router) {
         let entries = node_entries(cfg, &node)?;
         let selector = Selector::new(Client::new(p2p));
-        let router = Router::new(router_config(cfg), entries, selector, gate.clone());
+        let mut router = Router::new(router_config(cfg), entries, selector, gate.clone());
+        if let Some(swarm) = tokens.paired.as_ref().and_then(|clients| clients.swarm.get()) {
+            router = router.with_devices(swarm.book.clone());
+        }
         Some(match &joined {
             Some(path) => router.with_joined(path.clone()),
             None => router,

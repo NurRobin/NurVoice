@@ -216,8 +216,7 @@ impl ConfigTokens {
     /// Ein altes Token mit expliziter Gerätebindung darf einen späteren
     /// Widerruf weder über HTTP noch über den Brückennachweis umgehen.
     fn configured(&self, client: &ClientInfo) -> Option<ClientInfo> {
-        if client.own
-            && let Some(id) = client.device
+        if let Some(id) = client.device
             && let Some(swarm) = self.paired.as_ref().and_then(|p| p.swarm.get())
             && !swarm.permits_existing(id)
         {

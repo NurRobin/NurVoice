@@ -442,6 +442,7 @@ impl Drop for Arriving {
 /// The router role. Cheap to clone.
 #[derive(Clone)]
 pub struct Router {
+    devices: Option<Arc<nurvoice_node::DeviceBook>>,
     inner: Arc<Inner>,
     slots: Slots,
     joined: Option<Arc<Joined>>,
@@ -498,6 +499,7 @@ impl Router {
         selector.url_timeout = cfg.health_timeout;
         selector.iroh_timeout = cfg.iroh_health_timeout;
         Router {
+            devices: None,
             slots: nodes.into_iter().map(slot).collect(),
             joined: None,
             inner: Arc::new(Inner {
@@ -507,6 +509,22 @@ impl Router {
                 jobs: Mutex::default(),
                 arriving: Mutex::default(),
             }),
+        }
+    }
+
+    pub(crate) fn with_devices(mut self, book: Arc<nurvoice_node::DeviceBook>) -> Self {
+        self.devices = Some(book);
+        self
+    }
+
+    fn permitted(&self, id: DeviceId) -> bool {
+        self.devices.as_ref().is_none_or(|book| !book.is_removed(&id))
+    }
+
+    fn permitted_slot(&self, i: usize) -> bool {
+        match &self.slots[i].entry.link {
+            Link::Local(_) => true,
+            Link::Remote { target, .. } => self.permitted(target.device),
         }
     }
 
@@ -544,6 +562,7 @@ impl Router {
         };
         Self {
             inner: self.inner.clone(),
+            devices: self.devices.clone(),
             slots,
             joined: None,
         }
@@ -630,6 +649,7 @@ impl Router {
     /// The node's `/health` and the route that answered; `None` when it
     /// cannot be reached. `fresh` skips the reuse window.
     async fn health_of(&self, i: usize, fresh: bool) -> Option<(Health, Option<Route>)> {
+        if !self.permitted_slot(i) { return None; }
         let slot = &self.slots[i];
         let target = match &slot.entry.link {
             Link::Local(node) => return Some((node.health(), None)),
@@ -695,6 +715,7 @@ impl Router {
         self.slots
             .iter()
             .enumerate()
+            .filter(|(i, _)| self.permitted_slot(*i))
             .map(|(i, slot)| {
                 let (health, seen_ms) = match &slot.entry.link {
                     Link::Local(node) => (Some(node.health()), Some(nurvoice_sync::now_ms())),
@@ -827,6 +848,7 @@ impl Router {
         let mut seen = Vec::new();
         for (i, got) in join_all(probes).await {
             let Some((h, route)) = got else { continue };
+            if !self.permitted_slot(i) || h.device.is_some_and(|id| !self.permitted(id)) { continue; }
             let pick = Pick::Slot(i);
             if let Some((rank, candidate)) = self.assess(pick, &h, sender, attempts, replacing) {
                 let node = match &self.slots[i].entry.link {
@@ -834,7 +856,7 @@ impl Router {
                     Link::Remote { target, .. } => target.device,
                 };
                 seen.push((rank, candidate, Placement {
-                    attempt: AttemptId::new(), pick, route, node: Some(node), speakers: h.speakers(),
+                    attempt: AttemptId::new(), pick, route, node: Some(h.device.unwrap_or(node)), speakers: h.speakers(),
                 }));
             }
         }
@@ -937,6 +959,14 @@ impl Router {
         // a slow client is no reason to give up on the node. The node's
         // limit starts once it has the whole body, not when the client is
         // done: after a failover the router sends the upload anew.
+        // Vor jedem Upload, auch nach einem Wechsel des Rechenknotens,
+        // zählt die aktuelle Liste statt des Stands bei der Auswahl.
+        if matches!(target.pick, Pick::Slot(i) if !self.permitted_slot(i))
+            || target.node.is_some_and(|id| !self.permitted(id))
+            || (target.node.is_none() && self.devices.as_ref().is_some_and(|b| b.has_removals()))
+        {
+            return Err(PostErr::Skip("destination removed or not identified".to_owned()));
+        }
         let sending = async {
             let response = self.send(target.pick, target.route.as_ref(), fallback, sender, req, None).await?;
             // Early headers also start the answer deadline, even when the
@@ -1019,7 +1049,7 @@ impl Router {
             return None;
         }
         let mut pl = Placement { attempt: AttemptId::new(), pick, route: None, node: None, speakers: false };
-        if replacing.is_some() || attempts.left.contains(&pick) {
+        if replacing.is_some() || attempts.left.contains(&pick) || self.devices.as_ref().is_some_and(|b| b.has_removals()) {
             // Use the already vetted, pinned route and only the fallback's token.
             let probe = async {
                 let req = Request::get(HEALTH).body(empty_body()).ok()?;
@@ -1032,6 +1062,7 @@ impl Router {
                 serde_json::from_slice::<Health>(&bytes).ok()
             };
             let h = tokio::time::timeout(self.inner.cfg.health_timeout, probe).await.ok()??;
+            if h.device.is_some_and(|id| !self.permitted(id)) { return None; }
             self.assess(pick, &h, sender, attempts, replacing)?;
             pl.node = h.device;
             pl.speakers = h.speakers();
