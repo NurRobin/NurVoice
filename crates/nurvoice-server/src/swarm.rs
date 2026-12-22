@@ -88,6 +88,7 @@ type Forget = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 struct Store {
     forget: OnceLock<Forget>,
+    forget_device: OnceLock<Arc<dyn Fn(DeviceId) + Send + Sync>>,
     path: PathBuf,
     state: Mutex<State>,
     introductions: Mutex<BTreeMap<DeviceId, Introduction>>,
@@ -178,6 +179,7 @@ impl Introductions for Store {
 
     fn revoke(&self, device: DeviceId) -> Result<usize, String> {
         self.introductions.lock().unwrap().remove(&device);
+        if let Some(forget) = self.forget_device.get() { forget(device); }
         if !self.state.lock().unwrap().live(device)
             && let Some(cache) = &self.cache
         {
@@ -298,6 +300,7 @@ impl Swarm {
         let store = Arc::new(Store {
             path,
             forget: OnceLock::new(),
+            forget_device: OnceLock::new(),
             state: Mutex::new(state),
             introductions: Mutex::default(),
             cache,
@@ -353,7 +356,8 @@ impl Swarm {
         Ok(())
     }
 
-    pub fn on_revoke(&self, forget: Forget) {
+    pub fn on_revoke(&self, forget: Forget, bound: impl Fn(DeviceId) + Send + Sync + 'static) {
+        let _ = self.store.forget_device.set(Arc::new(bound));
         let _ = self.store.forget.set(forget);
     }
 

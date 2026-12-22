@@ -181,6 +181,26 @@ impl DeviceBook {
         self.revocations.subscribe()
     }
 
+    /// Abonnieren vor dem ersten Lesen: ein Widerruf zwischen Anmeldung
+    /// und Upload darf nicht verloren gehen. Ungebundene Clients warten nie.
+    pub async fn wait_removed(book: Option<&Self>, device: Option<DeviceId>) {
+        let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
+        let mut changes = book.revocations();
+        while !book.is_removed(&id) && changes.changed().await.is_ok() {}
+    }
+
+    pub async fn while_authorized<T>(book: Option<&Self>, caller: &crate::Caller,
+        work: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+        let Some(id) = caller.client().and_then(|c| c.device) else { return work.await };
+        let Some(book) = book else { return work.await };
+        let denied = || Failure::new(ErrorCode::InvalidToken, "device removed");
+        tokio::select! {
+            biased;
+            _ = Self::wait_removed(Some(book), Some(id)) => Err(denied()),
+            result = work => if book.is_removed(&id) { Err(denied()) } else { result },
+        }
+    }
+
     pub fn device(&self) -> DeviceId {
         self.me
     }

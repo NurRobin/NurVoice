@@ -190,6 +190,7 @@ pub struct Fallback {
 /// For whom the router sends a job on.
 #[derive(Clone, Debug)]
 struct Sender {
+    device: Option<DeviceId>,
     foreign: bool,
     /// The client's own `Authorization`, for the node in this process: it
     /// shares the token table, so the job runs as that client there and
@@ -223,6 +224,7 @@ impl Sender {
             .and_then(|v| v.parse::<f64>().ok())
             .map_or(placement::UNKNOWN_AUDIO_S, |n| (n / placement::BYTES_PER_AUDIO_S).max(1.0));
         Sender {
+            device: caller.client().and_then(|c| c.device),
             foreign: !caller.own(),
             auth,
             speakers,
@@ -964,6 +966,11 @@ impl Router {
         let initial = target.clone();
         tokio::select! {
             biased;
+            _ = nurvoice_node::DeviceBook::wait_removed(self.devices.as_deref(), sender.device) => {
+                upload.fail("sender removed");
+                if let Some(id) = upload.job_id() { self.delete_on(&initial, id, fallback, sender).await; }
+                Err(PostErr::Aborted)
+            }
             _ = self.revoked(&initial) => Err(PostErr::Skip("destination removed".into())),
             result = self.post_active(target, upload, fallback, sender, speculative) => result,
         }
@@ -996,6 +1003,7 @@ impl Router {
         // done: after a failover the router sends the upload anew.
         // Vor jedem Upload, auch nach einem Wechsel des Rechenknotens,
         // zählt die aktuelle Liste statt des Stands bei der Auswahl.
+        if sender.device.is_some_and(|id| !self.permitted(id)) { return Err(PostErr::Aborted); }
         if !self.still_permitted(target) {
             return Err(PostErr::Skip("destination removed or not identified".to_owned()));
         }
@@ -1110,7 +1118,15 @@ impl Router {
         sender: &Sender,
         attempts: &mut Attempts,
     ) -> Result<Placement, Fail> {
-        while let Some(mut target) = self.target(sender, fallback, attempts, None).await {
+        loop {
+            let mut target = tokio::select! {
+                biased;
+                _ = nurvoice_node::DeviceBook::wait_removed(self.devices.as_deref(), sender.device) => return Err(Fail::Aborted),
+                target = self.target(sender, fallback, attempts, None) => match target {
+                    Some(t) => t,
+                    None => return Err(Fail::NoNode),
+                },
+            };
             match self.post(&mut target, upload, fallback, sender, false).await {
                 Ok(_) => return Ok(target),
                 Err(PostErr::Aborted) => return Err(Fail::Aborted),
@@ -1127,7 +1143,6 @@ impl Router {
             }
             attempts.failed.insert(target.pick);
         }
-        Err(Fail::NoNode)
     }
 
     fn name(&self, pick: Pick) -> &str {
@@ -1138,10 +1153,16 @@ impl Router {
     }
 
     async fn follow(
-        &self, job: &RJob, id: JobId, pl: &Placement, upload: &Arc<Upload>, attempts: &mut Attempts,
+        &self, job: &Arc<RJob>, id: JobId, pl: &Placement, upload: &Arc<Upload>, attempts: &mut Attempts,
     ) -> Follow {
         tokio::select! {
             biased;
+            _ = nurvoice_node::DeviceBook::wait_removed(self.devices.as_deref(), job.sender.device) => {
+                job.cancel.cancel();
+                job.finish(JobState::Cancelled, None, None);
+                self.cancel_on(pl, id, job).await;
+                Follow::Cancelled
+            }
             _ = self.revoked(pl) => Follow::Retry("destination removed".into()),
             result = self.follow_active(job, id, pl, upload, attempts) => result,
         }
@@ -1448,6 +1469,12 @@ impl Router {
         };
         let mut moves = 0;
         loop {
+            if job.sender.device.is_some_and(|device| !self.permitted(device)) {
+                job.cancel.cancel();
+                job.finish(JobState::Cancelled, None, None);
+                if let Ok(pl) = &res { self.cancel_on(pl, id, &job).await; }
+                return;
+            }
             match res {
                 Err(Fail::NoNode) => {
                     job.finish(
@@ -1957,6 +1984,14 @@ async fn post_transcriptions(
     headers: HeaderMap,
     mp: Result<Multipart, MultipartRejection>,
 ) -> Result<axum::response::Response, Failure> {
+    let devices = r.devices.clone();
+    nurvoice_node::DeviceBook::while_authorized(devices.as_deref(), &caller,
+        post_authorized(r, &caller, headers, mp)).await
+}
+
+async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
+    mp: Result<Multipart, MultipartRejection>,
+) -> Result<axum::response::Response, Failure> {
     let mut mp = mp.map_err(|e| bad_request(e.body_text()))?;
     let max = r.inner.cfg.max_upload_bytes;
     let header_key = idempotency_key(&headers)?;
@@ -1966,7 +2001,7 @@ async fn post_transcriptions(
     } else {
         None
     };
-    let mut sender = Sender::of(&caller, &headers);
+    let mut sender = Sender::of(caller, &headers);
     // a repeated upload: answer from the job there is, send nothing on;
     // after a failure or a cancel it is a retry and goes out again
     if let Some(j) = header_key
@@ -1977,9 +2012,9 @@ async fn post_transcriptions(
             return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
         }
         let (req, _) = ingest(&mut mp, None, max, header_key).await?;
-        return r.answer(j, &req, &caller).await;
+        return r.answer(j, &req, caller).await;
     }
-    let arriving = r.admit(&caller)?;
+    let arriving = r.admit(caller)?;
     let r = r.snapshot();
     let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
     let mut guard = FailOnDrop(Some(upload.clone()));
@@ -1997,9 +2032,12 @@ async fn post_transcriptions(
     if let Some(seconds) = duration {
         sender.audio_s = seconds;
     }
+    if sender.device.is_some_and(|id| !r.permitted(id)) {
+        return Err(Failure::new(ErrorCode::InvalidToken,"device removed"));
+    }
     caller.restrict(&mut req)?;
     let id = req.job_id.expect("ingest sets the job id");
-    let (job, new) = r.register(id, &caller, &req, &upload, fallback, sender);
+    let (job, new) = r.register(id, caller, &req, &upload, fallback, sender);
     // from here on the job itself counts
     drop(arriving);
     if !new {
@@ -2008,15 +2046,15 @@ async fn post_transcriptions(
         if !caller.may_access(&job.owner) {
             return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
         }
-        return r.answer(job, &req, &caller).await;
+        return r.answer(job, &req, caller).await;
     }
-    for (k, v) in forward_fields(&req, &caller).to_form_fields() {
+    for (k, v) in forward_fields(&req, caller).to_form_fields() {
         upload.push_field(k, &v);
     }
     upload.finish_job(id);
     guard.0 = None;
     tokio::spawn(r.clone().drive(job.clone(), first));
-    r.answer(job, &req, &caller).await
+    r.answer(job, &req, caller).await
 }
 
 async fn list_jobs(State(r): State<Router>, Who(caller): Who) -> Json<Vec<Job>> {
@@ -2048,7 +2086,9 @@ async fn get_job(
         .unwrap_or(0)
         .min(MAX_WAIT_SECS);
     let j = r.visible(&id, &caller)?;
-    let mut job = r.wait(&j, Some(Duration::from_secs(wait.into()))).await;
+    let mut job = nurvoice_node::DeviceBook::while_authorized(r.devices.as_deref(), &caller, async {
+        Ok(r.wait(&j, Some(Duration::from_secs(wait.into()))).await)
+    }).await?;
     if !caller.own() { job.timeline = Default::default(); job.gpu_wait_reason = None; }
     let retry = job.retry_after_s;
     let mut resp = Json(job).into_response();

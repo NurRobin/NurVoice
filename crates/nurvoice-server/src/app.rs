@@ -495,7 +495,13 @@ pub fn build_locked(cfg: &Config, p2p: Option<P2p>, lock: DataLock) -> Result<Se
     let mut app = compose(&node, router.as_ref(), cache.as_ref(), gate.clone(), tokens.clone());
     if let Some(clients) = &tokens.paired {
         if let Some(swarm) = clients.swarm.get() {
-            swarm.on_revoke(node.client_forgetter());
+            let forget = node.client_forgetter();
+            let bound: Vec<_> = cfg.tokens.iter().filter_map(|t| {
+                Some((DeviceId::parse(t.device.as_deref()?).ok()?, t.client.clone()))
+            }).collect();
+            swarm.on_revoke(forget.clone(), move |id| {
+                for (_, client) in bound.iter().filter(|(d, _)| *d == id) { forget(client, true); }
+            });
         }
         let mut ticket = ticket_for_token(cfg, String::new(), None)?;
         ticket.bridge_key = None;
