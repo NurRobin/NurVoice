@@ -145,6 +145,93 @@ async fn the_benchmark_runs_once_after_the_first_job_and_gives_a_start_value() {
     assert_eq!(engine.calls.load(Ordering::SeqCst), 3);
 }
 
+/// A long admission wait, even for the benchmark. The first job and the
+/// benchmark both reload (e.g. the child changed priority while waiting).
+#[derive(Default)]
+struct WaitingGpu(AtomicU32);
+
+impl Transcriber for WaitingGpu {
+    fn status(&self) -> BackendStatus {
+        let mut status = Timed::default().status();
+        let model = status.model.as_mut().unwrap();
+        model.loaded = self.0.load(Ordering::SeqCst) != 0;
+        model.backend = Some("cuda".into());
+        status
+    }
+
+    fn transcribe<'a>(
+        &'a self, job: &'a TranscribeJob, _: CancelToken,
+    ) -> BoxFuture<'a, Result<nurvoice_proto::api::TranscriptionVerbose, ApiError>> {
+        use nurvoice_proto::timeline::Reason;
+        Box::pin(async move {
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            let p = &job.progress;
+            p.set_gpu_wait(Some("busy".into()));
+            p.mark(Reason::WaitingGpu);
+            tokio::time::sleep(Duration::from_secs(254)).await;
+            p.set_gpu_wait(None);
+            if call <= 1 {
+                p.mark(Reason::Loading);
+                p.model_loaded(Duration::from_millis(500 + 100 * call as u64));
+            }
+            if call == 2 {
+                // A failed attempt yielded to dictation. Its load must not
+                // turn the successful warm retry into a cold sample.
+                p.mark(Reason::Loading);
+                p.model_loaded(Duration::from_secs(12));
+                p.mark(Reason::Transcribing);
+                p.mark(Reason::Retry);
+                p.mark(Reason::Queued);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            p.mark(Reason::Transcribing);
+            let mut r = heard("x");
+            r.duration = job.audio.bytes.len() as f64 / 32_000.0;
+            let millis = match call { 1 => 772, 3 => 1000, _ => 670 };
+            p.computed(Duration::from_millis(millis));
+            Ok(r)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_and_dictation_never_teach_the_benchmark_rate_fixed_or_load_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    std::fs::write(&path, serde_json::json!({"whisper-turbo-q8": {
+        "model": "whisper-turbo-q8", "rate": 37.9, "fixed_s": 58.45,
+        "cold_load_s": 256.59, "samples": 6
+    }}).to_string()).unwrap();
+    let n = Node::builder(config()).transcriber(Arc::new(WaitingGpu::default()))
+        .speeds(Arc::new(SpeedBook::open(&path))).benchmark(true).build();
+    n.prepare_gpu_model("whisper-turbo-q8");
+    assert_eq!(n.health().speeds[0].samples, 0);
+    async fn run(n: &Node, seconds: usize) {
+        let (job, _) = n.submit(Submission {
+            request: TranscriptionRequest::default(),
+            audio: nurvoice_node::Audio::new(vec![0; seconds * 32_000].into(), None, None),
+            class: JobClass::Own, owner: Owner::Local, client: None,
+        }).unwrap();
+        assert_eq!(n.wait(&job.id).await.unwrap().state, JobState::Done);
+    }
+    run(&n, 16).await;
+    assert_eq!(n.health().speeds[0].cold_load_s, 0.5);
+    tokio::time::sleep(Duration::from_secs(255)).await;
+    let benchmark = n.health().speeds.remove(0);
+    let rate = nurvoice_node::speed::BENCH_SECONDS / 0.772;
+    assert_eq!(benchmark.rate, rate);
+    assert_eq!(benchmark.cold_load_s, 0.6);
+    run(&n, 16).await;
+    let short = n.health().speeds.remove(0);
+    let fixed = 0.670 - 16.0 / rate;
+    assert_eq!(short.fixed_s, fixed);
+    assert_eq!(short.cold_load_s, 0.6);
+    run(&n, 30).await;
+    let long = n.health().speeds.remove(0);
+    assert_eq!(long.samples, 3);
+    assert!((long.rate - (0.7 * rate + 0.3 * 30.0 / (1.0 - fixed))).abs() < 1e-9);
+}
+
 #[tokio::test]
 async fn the_benchmark_is_off_unless_asked_for() {
     let engine = Arc::new(Timed::default());

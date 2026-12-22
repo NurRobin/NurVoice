@@ -321,14 +321,14 @@ impl AsrWorker {
         let stdin = proc.stdin.clone();
         let talk = tokio::task::spawn_blocking(move || {
             let mut proc = proc;
-            let r = (|| {
+            let r = (|| -> anyhow::Result<Response> {
                 if cold {
                     let mut w = proc.stdin.lock().unwrap_or_else(|p| p.into_inner());
                     asr_proto::write_msg(&mut *w, &Request::Preload)?;
                     w.flush()?;
                     drop(w);
                     match read_response(&mut proc)? {
-                        Response::Loaded { .. } => (),
+                        Response::Loaded { load_ms, .. } => progress.model_loaded(Duration::from_millis(load_ms)),
                         other => return Ok(other),
                     }
                 }
@@ -336,7 +336,11 @@ impl AsrWorker {
                     return Ok(Response::Aborted);
                 }
                 progress.mark(nurvoice_proto::timeline::Reason::Transcribing);
-                converse(&mut proc, params, samples)
+                let response = converse(&mut proc, params, samples)?;
+                if let Response::Done { elapsed_ms, .. } = &response {
+                    progress.computed(Duration::from_millis(*elapsed_ms));
+                }
+                Ok(response)
             })();
             (proc, r)
         });
@@ -454,6 +458,11 @@ impl Transcriber for AsrWorker {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
         Box::pin(self.run(job, cancel))
+    }
+
+    fn gpu_model(&self) -> Option<&str> {
+        (self.cfg.gpu && !nurvoice_gpu::cpu_only(&self.cfg.asr_exe))
+            .then_some(self.cfg.model_name.as_str())
     }
 
     fn status(&self) -> BackendStatus {

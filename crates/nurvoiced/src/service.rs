@@ -596,6 +596,11 @@ impl Worker {
     /// The child for `spec`; a child holding another model is ended first,
     /// since one process holds one model.
     fn asr_for(&mut self, spec: &ChildSpec) -> Result<&mut AsrProcess> {
+        self.asr_with_load(spec).map(|(child, _)| child)
+    }
+
+    fn asr_with_load(&mut self, spec: &ChildSpec) -> Result<(&mut AsrProcess, Option<Duration>)> {
+        let mut load = None;
         // Change priority only after the cancellation and dictation checks.
         // An unprivileged process cannot undo nice(10) on a cached child.
         if self.asr.as_ref().is_some_and(|(s, background, _)| s != spec || *background != self.background) {
@@ -607,6 +612,10 @@ impl Worker {
             self.hub.status_changed();
             let loaded = AsrProcess::spawn_for(spec, self.background).and_then(|mut p| {
                 if let Some(t) = p.preload()? {
+                    load = Some(t);
+                    if let Some(ActiveJob::Node(progress)) = &self.active {
+                        progress.model_loaded(t);
+                    }
                     log::info!("model {} loaded in {t:.2?} (worker pid {}, {:?})", spec.model_name(), p.pid(), p.caps());
                 }
                 Ok(p)
@@ -630,7 +639,7 @@ impl Worker {
             self.mark(Reason::Transcribing);
             self.transcribing = true;
         }
-        Ok(&mut self.asr.as_mut().unwrap().2)
+        Ok((&mut self.asr.as_mut().unwrap().2, load))
     }
 
     /// Ends the child (frees its memory); `why` goes to the log.
@@ -788,6 +797,7 @@ impl Worker {
                     abort.end();
                     let result = match result {
                         Ok(mut raw) => {
+                            work.progress.computed(raw.elapsed);
                             drop_unheard(&mut raw, &work.samples);
                             raw.text = self.replacer.apply(&raw.text);
                             for s in &mut raw.segments {
@@ -941,10 +951,10 @@ impl Worker {
     /// The transcription on this PC, which also teaches the placement how
     /// fast it is.
     fn run_local(&mut self, spec: &ChildSpec, samples: &[f32], params: &AsrParams, abort: Option<&AbortSignal>) -> Result<nurvoice_base::asr_proto::Transcript> {
-        let cold = self.asr.as_ref().is_none_or(|(s, ..)| s != spec);
-        let raw = self.asr_for(spec)?.transcribe(samples, params, abort)?;
+        let (child, load) = self.asr_with_load(spec)?;
+        let raw = child.transcribe(samples, params, abort)?;
         if let Some(book) = crate::place::local_speeds() {
-            book.record_own(&spec.model_name(), samples.len() as f64 / RATE as f64, raw.elapsed.as_secs_f64(), cold, nurvoice_sync::now_ms());
+            book.record_own(&spec.model_name(), samples.len() as f64 / RATE as f64, raw.elapsed, load, nurvoice_sync::now_ms());
         }
         Ok(raw)
     }
@@ -1496,6 +1506,9 @@ impl Service {
 
     /// The running node API, told about dictations from now on.
     pub fn with_node(mut self, node: Option<nurvoice_node::Node>) -> Self {
+        if self.asr_uses_gpu && let Some(n) = &node {
+            n.prepare_gpu_model(&self.cfg.model_name());
+        }
         self.node = node;
         self
     }

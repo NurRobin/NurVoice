@@ -4,8 +4,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use nurvoice_proto::api::{
@@ -111,6 +112,15 @@ pub(crate) struct GpuWait {
     pub start: std::time::Instant,
 }
 
+/// Local to one attempt. Wall-clock timeline entries can be truncated,
+/// reordered by clock corrections or inherited from a previous attempt.
+#[derive(Debug, Default)]
+struct Timing {
+    load: Option<Duration>,
+    compute: Option<Duration>,
+    waited: bool,
+}
+
 /// Where an engine reports how far it is (0.0..=1.0); shown as
 /// [`nurvoice_proto::api::Job::progress`].
 #[derive(Clone, Debug)]
@@ -119,6 +129,7 @@ pub struct Progress {
     job: Option<JobId>,
     fraction: Arc<AtomicU32>,
     gpu_wait: watch::Sender<Option<GpuWait>>,
+    timing: Arc<Mutex<Timing>>,
 }
 
 impl Default for Progress {
@@ -131,9 +142,38 @@ impl Progress {
     const UNSET: u32 = u32::MAX;
 
     pub fn new() -> Self {
-        Self { fraction: Arc::new(AtomicU32::new(Self::UNSET)), gpu_wait: watch::channel(None).0, timeline: Arc::default(), job: None }
+        Self {
+            fraction: Arc::new(AtomicU32::new(Self::UNSET)),
+            gpu_wait: watch::channel(None).0,
+            timeline: Arc::default(),
+            job: None,
+            timing: Arc::default(),
+        }
     }
+
+    /// Times reported by the child itself, not the time spent waiting for it.
+    pub fn model_loaded(&self, load: Duration) {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).load = Some(load);
+    }
+
+    pub fn computed(&self, compute: Duration) {
+        self.timing.lock().unwrap_or_else(|e| e.into_inner()).compute = Some(compute);
+    }
+
+    /// Only engines without separate phases can use the whole call as a sample.
+    pub(crate) fn engine_times(&self, fallback: Option<Duration>) -> Option<(Duration, Option<Duration>)> {
+        let t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
+        match t.compute {
+            Some(compute) => Some((compute, t.load)),
+            None if !t.waited && t.load.is_none() => Some((fallback?, None)),
+            None => None,
+        }
+    }
+
     pub fn set_gpu_wait(&self, reason: Option<String>) {
+        if reason.is_some() {
+            self.timing.lock().unwrap_or_else(|e| e.into_inner()).waited = true;
+        }
         // A fresh utilization reading changes the message, not the deadline.
         self.gpu_wait.send_modify(|wait| {
             match (wait.as_mut(), reason) {
@@ -167,6 +207,16 @@ impl Progress {
         self.timeline.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn station(&self, station: nurvoice_proto::timeline::Station) {
+        use nurvoice_proto::timeline::Reason;
+        match station.reason {
+            Reason::Retry => *self.timing.lock().unwrap_or_else(|e| e.into_inner()) = Timing {
+                waited: true, ..Timing::default()
+            },
+            Reason::WaitingGpu | Reason::Loading => {
+                self.timing.lock().unwrap_or_else(|e| e.into_inner()).waited = true;
+            }
+            _ => {}
+        }
         let mut timeline = self.timeline.lock().unwrap_or_else(|e| e.into_inner());
         let refresh = station.reason == nurvoice_proto::timeline::Reason::WaitingGpu
             && timeline
@@ -317,6 +367,11 @@ pub trait Transcriber: Send + Sync + 'static {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>>;
 
+    /// The model subject to GPU admission, if known at construction time.
+    fn gpu_model(&self) -> Option<&str> {
+        None
+    }
+
     /// Model and VRAM for `/health`; cheap, called per health request.
     fn status(&self) -> BackendStatus {
         BackendStatus::default()
@@ -382,6 +437,19 @@ mod tests {
         assert_eq!(current.reason, "still busy");
         progress.set_gpu_wait(None);
         assert!(progress.gpu_wait().is_none());
+        assert_eq!(progress.engine_times(Some(Duration::from_secs(254))), None);
+    }
+
+    #[test]
+    fn retry_discards_the_interrupted_attempt_even_if_it_reported_times() {
+        let progress = Progress::new();
+        progress.model_loaded(Duration::from_secs(5));
+        progress.computed(Duration::from_secs(10));
+        progress.mark(nurvoice_proto::timeline::Reason::Retry);
+        assert_eq!(progress.engine_times(Some(Duration::from_secs(120))), None);
+        let compute = Duration::from_millis(670);
+        progress.computed(compute);
+        assert_eq!(progress.engine_times(None), Some((compute, None)));
     }
 
     #[test]

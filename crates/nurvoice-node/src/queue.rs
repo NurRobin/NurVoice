@@ -1062,11 +1062,13 @@ impl Queue {
         let res = AssertUnwindSafe(self.transcriber.transcribe(&job, cancel))
             .catch_unwind()
             .await;
-        let compute_s = t0.elapsed().as_secs_f64();
         match res {
             Ok(Ok(_)) => {
+                let Some((compute, load)) = job.progress.engine_times(Some(t0.elapsed())) else { return false };
+                if compute.is_zero() { return false; }
+                let compute_s = compute.as_secs_f64();
                 log::info!("speed benchmark {model}: {BENCH_SECONDS:.0} s of audio in {compute_s:.2} s");
-                self.speeds.record_benchmark(model, BENCH_SECONDS, compute_s, now_ms());
+                self.speeds.benchmark(model, BENCH_SECONDS, compute_s, load, now_ms());
                 true
             }
             Ok(Err(e)) => {
@@ -1088,7 +1090,7 @@ impl Queue {
         let loaded_before = self.transcriber.status().model.map(|m| m.loaded);
         let started = Instant::now();
         let mut r = self.transcriber.transcribe(work, cancel).await?;
-        self.learn(work, r.duration, started.elapsed().as_secs_f64(), loaded_before);
+        self.learn(work, r.duration, started.elapsed(), loaded_before);
         r.job_id = Some(work.id);
         if work.request.archive || work.request.recording.is_some() {
             match &self.archive {
@@ -1113,24 +1115,14 @@ impl Queue {
 
     /// Counts the engine's time of one finished job (not the wait, not the
     /// archive) into the measured speed of the model that did it.
-    fn learn(&self, work: &TranscribeJob, audio_s: f64, compute_s: f64, loaded_before: Option<bool>) {
+    fn learn(&self, work: &TranscribeJob, audio_s: f64, elapsed: Duration, loaded_before: Option<bool>) {
         let Some(model) = self.transcriber.status().model else { return };
         self.speeds.note_size(work.audio.bytes.len(), audio_s);
-        // without a status before the job, assume a warm model
-        let cold = loaded_before == Some(false);
-        // For short recordings the remainder above the linear estimate also
-        // holds compute time. Where the CPU worker reports the load on its
-        // own, that measurement replaces the estimate.
-        if cold && model.backend.as_deref() == Some("cpu")
-            && let [.., load, start] = work.progress.timeline().events()
-            && (load.reason, start.reason) == (Reason::Loading, Reason::Transcribing)
-            && let Some(ms) = start.at_ms.checked_sub(load.at_ms)
-            && ms as f64 <= compute_s * 1000.0 + 1.0
-        {
-            self.speeds.record_load(&model.name, ms as f64 / 1000.0);
-            return;
-        }
-        self.speeds.record(&model.name, audio_s, compute_s, cold, now_ms());
+        // A cold model may have been loaded by another job while we waited.
+        // Its status before dispatch only matters for untimed backends.
+        let fallback = (loaded_before != Some(false)).then_some(elapsed);
+        let Some((compute, load)) = work.progress.engine_times(fallback) else { return };
+        self.speeds.record_own(&model.name, audio_s, compute, load, now_ms());
     }
 
     fn finish(

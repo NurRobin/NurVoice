@@ -373,6 +373,10 @@ impl NodeBuilder {
         let notifier = self
             .notifier
             .map(|n| Arc::new(n.with_identity(identity.clone()).with_book(self.push.clone())));
+        let speeds = self.speeds.unwrap_or_default();
+        if let Some(model) = transcriber.gpu_model() {
+            speeds.prepare_gpu(model);
+        }
         let queue = Arc::new(Queue::new(
             &self.cfg,
             identity.clone(),
@@ -381,7 +385,7 @@ impl NodeBuilder {
             notifier,
             self.usage.unwrap_or_default(),
             self.cloud.clone(),
-            self.speeds.unwrap_or_default(),
+            speeds,
             self.benchmark,
             rt,
         ));
@@ -529,6 +533,11 @@ impl Node {
     /// that model yet and the queue is empty, instead of after the next job.
     pub fn model_ready(&self) {
         self.shared.queue.model_ready();
+    }
+
+    /// For hosts which select the actual GPU child outside the transcriber.
+    pub fn prepare_gpu_model(&self, model: &str) {
+        self.shared.queue.speeds().prepare_gpu(model);
     }
 
     /// The full health report (what an authorized caller gets).

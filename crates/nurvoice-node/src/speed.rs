@@ -9,9 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use nurvoice_proto::api::ModelStatus;
 use nurvoice_proto::placement::{self, NodeSpeed};
+use serde::{Deserialize, Serialize};
 
 /// About thirty seconds of synthetic English speech (the first five clips of
 /// `tests/voice`, Kokoro-82M, Apache-2.0; see `tests/voice/SOURCE.txt`),
@@ -24,9 +26,25 @@ pub const BENCH_SECONDS: f64 = (BENCH_WAV.len() - 44) as f64 / 32_000.0;
 /// this many bytes per audio second.
 const DEFAULT_BYTES_PER_S: f64 = placement::BYTES_PER_AUDIO_S;
 
+/// The marker is local to the file. Older readers ignore it, and an older
+/// writer drops it when it may have mixed waits back into the numbers.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredSpeed {
+    #[serde(flatten)]
+    speed: NodeSpeed,
+    #[serde(default)]
+    engine_timed: bool,
+}
+
+impl StoredSpeed {
+    fn new(model: &str) -> Self {
+        Self { speed: NodeSpeed::new(model), engine_timed: true }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Book {
-    speeds: BTreeMap<String, NodeSpeed>,
+    speeds: BTreeMap<String, StoredSpeed>,
     version: u64,
     bytes_per_s: f64,
 }
@@ -72,12 +90,23 @@ impl SpeedBook {
 
     /// The stored numbers of `model`.
     pub fn get(&self, model: &str) -> Option<NodeSpeed> {
-        self.lock().speeds.get(model).cloned()
+        self.lock().speeds.get(model).map(|s| s.speed.clone())
+    }
+
+    /// Only invalidate the configured GPU model. Legacy rates (including
+    /// the benchmark) can contain admission waits of arbitrary length;
+    /// magnitudes alone cannot distinguish them from slow CPUs.
+    pub(crate) fn prepare_gpu(&self, model: &str) {
+        let mut b = self.lock();
+        if b.speeds.get(model).is_some_and(|s| !s.engine_timed) {
+            b.speeds.remove(model);
+            self.save(&mut b);
+        }
     }
 
     /// No usable rate for `model` yet: the benchmark is due.
     pub(crate) fn needs_benchmark(&self, model: &str) -> bool {
-        self.lock().speeds.get(model).is_none_or(|s| !(s.rate.is_finite() && s.rate > 0.0))
+        self.lock().speeds.get(model).is_none_or(|s| !(s.speed.rate.is_finite() && s.speed.rate > 0.0))
     }
 
     /// Audio seconds the upload of `bytes` probably holds.
@@ -99,45 +128,31 @@ impl SpeedBook {
         b.bytes_per_s = if b.bytes_per_s > 0.0 { b.bytes_per_s + 0.2 * (now - b.bytes_per_s) } else { now };
     }
 
-    /// One finished job of `model`: `compute_s` is the engine's time alone.
-    /// With `cold` the model had to be loaded for it, so the time says
-    /// something about the load, not about the speed.
-    pub(crate) fn record(&self, model: &str, audio_s: f64, compute_s: f64, cold: bool, now_ms: u64) {
+    /// A cold run teaches only the measured preload. Never infer a load
+    /// from the difference between a job's duration and its prediction.
+    pub fn record_own(&self, model: &str, audio_s: f64, compute: Duration, load: Option<Duration>, now_ms: u64) {
         let mut b = self.lock();
-        let s = b.speeds.entry(model.to_string()).or_insert_with(|| NodeSpeed::new(model));
-        if cold {
-            if s.rate > 0.0 {
-                let load = compute_s - audio_s / s.rate - s.fixed_s;
-                if load > 0.0 {
-                    placement::update_cold_load(s, load);
-                }
-            }
+        let s = &mut b.speeds.entry(model.to_string()).or_insert_with(|| StoredSpeed::new(model)).speed;
+        if let Some(load) = load {
+            s.cold_load_s = load.as_secs_f64();
         } else {
-            placement::update(s, audio_s, compute_s, now_ms);
+            placement::update(s, audio_s, compute.as_secs_f64(), now_ms);
         }
         self.save(&mut b);
-    }
-
-    pub(crate) fn record_load(&self, model: &str, load_s: f64) {
-        let mut b = self.lock();
-        let s = b.speeds.entry(model.to_string()).or_insert_with(|| NodeSpeed::new(model));
-        s.cold_load_s = load_s;
-        self.save(&mut b);
-    }
-
-    /// A finished job of this device's own, with `compute_s` the engine's
-    /// time alone; `cold`: the model had to be loaded for it.
-    pub fn record_own(&self, model: &str, audio_s: f64, compute_s: f64, cold: bool, now_ms: u64) {
-        self.record(model, audio_s, compute_s, cold, now_ms);
     }
 
     /// The benchmark's result (also for a known start value): replaces what
     /// was there with a fresh start value; the smoothing goes on from it.
     pub fn record_benchmark(&self, model: &str, audio_s: f64, compute_s: f64, now_ms: u64) {
+        self.benchmark(model, audio_s, compute_s, None, now_ms);
+    }
+
+    pub(crate) fn benchmark(&self, model: &str, audio_s: f64, compute_s: f64, load: Option<Duration>, now_ms: u64) {
         let mut b = self.lock();
-        let cold_load_s = b.speeds.get(model).map_or(0.0, |s| s.cold_load_s);
-        let mut s = NodeSpeed { cold_load_s, ..NodeSpeed::new(model) };
-        placement::update(&mut s, audio_s, compute_s, now_ms);
+        let mut s = StoredSpeed::new(model);
+        s.speed.cold_load_s = load.map(|t| t.as_secs_f64())
+            .or_else(|| b.speeds.get(model).map(|s| s.speed.cold_load_s)).unwrap_or_default();
+        placement::update(&mut s.speed, audio_s, compute_s, now_ms);
         b.speeds.insert(model.to_string(), s);
         self.save(&mut b);
     }
@@ -146,7 +161,8 @@ impl SpeedBook {
     /// memory now, audio waiting) filled in. The model that runs now is
     /// always in the list, measured or not.
     pub fn report(&self, current: Option<&ModelStatus>, queued_audio_s: f64) -> Vec<NodeSpeed> {
-        let mut speeds = self.lock().speeds.clone();
+        let mut speeds: BTreeMap<_, _> = self.lock().speeds.iter()
+            .map(|(name, entry)| (name.clone(), entry.speed.clone())).collect();
         if let Some(m) = current {
             speeds.entry(m.name.clone()).or_insert_with(|| NodeSpeed::new(&m.name));
         }
@@ -208,7 +224,7 @@ mod tests {
         assert!(book.needs_benchmark("whisper-turbo"));
         book.record_benchmark("whisper-turbo", 30.0, 0.5, 1000);
         assert!(!book.needs_benchmark("whisper-turbo"));
-        book.record("whisper-turbo", 60.0, 1.0, false, 2000);
+        book.record_own("whisper-turbo", 60.0, Duration::from_secs(1), None, 2000);
         let before = book.get("whisper-turbo").unwrap();
         assert_eq!(before.samples, 2);
         let again = SpeedBook::open(&path);
@@ -220,12 +236,45 @@ mod tests {
         let book = SpeedBook::in_memory();
         book.record_benchmark("m", 30.0, 1.0, 1);
         let rate = book.get("m").unwrap().rate;
-        // 10 s audio at 30x is 0.33 s; the rest of the 5 s is the load
-        book.record("m", 10.0, 5.0, true, 2);
+        // A slow transcript is not evidence of a slow preload.
+        book.record_own("m", 10.0, Duration::from_secs(5), Some(Duration::from_millis(500)), 2);
         let s = book.get("m").unwrap();
         assert_eq!(s.rate, rate);
-        assert!((s.cold_load_s - (5.0 - 10.0 / 30.0)).abs() < 1e-9);
+        assert_eq!(s.cold_load_s, 0.5);
         assert_eq!(s.samples, 1);
+    }
+
+    #[test]
+    fn old_gpu_samples_are_retired_once_without_invalidating_cpu_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speeds.json");
+        let gpu = NodeSpeed {
+            rate: 37.9, fixed_s: 58.45, cold_load_s: 256.59, samples: 6, ..NodeSpeed::new("gpu")
+        };
+        let cpu = NodeSpeed {
+            rate: 0.167, fixed_s: 58.29, cold_load_s: 82.42, samples: 2, ..NodeSpeed::new("cpu")
+        };
+        std::fs::write(&path, serde_json::to_vec(&BTreeMap::from([
+            ("gpu", gpu), ("cpu", cpu.clone()),
+        ])).unwrap()).unwrap();
+        let book = SpeedBook::open(&path);
+        book.prepare_gpu("gpu");
+        assert!(book.needs_benchmark("gpu"));
+        assert_eq!(book.get("cpu"), Some(cpu.clone()));
+        book.record_own("gpu", 15.8, Duration::from_millis(670), Some(Duration::from_millis(500)), 1);
+        book.record_benchmark("gpu", 37.9, 1.0, 2);
+        book.record_own("gpu", 15.8, Duration::from_millis(670), None, 3);
+        let updated = book.get("gpu").unwrap();
+        assert_eq!(updated.cold_load_s, 0.5);
+        assert!((updated.fixed_s - (0.67 - 15.8 / 37.9)).abs() < 1e-9);
+        let old_reader: BTreeMap<String, NodeSpeed> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(old_reader["cpu"], cpu);
+        let again = SpeedBook::open(&path);
+        again.prepare_gpu("gpu");
+        assert_eq!(again.get("gpu"), Some(old_reader["gpu"].clone()));
+        assert!(!again.needs_benchmark("gpu"));
+        assert!(!serde_json::to_string(&again.report(None, 0.0)).unwrap().contains("engine_timed"));
     }
 
     #[test]
