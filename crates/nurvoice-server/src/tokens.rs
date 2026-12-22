@@ -19,6 +19,7 @@ use crate::testers::TesterTable;
 
 #[derive(Default)]
 pub struct ConfigTokens {
+    pub(crate) revoked: std::sync::Arc<HashSet<DeviceId>>,
     // Auch geklonte HTTP-Handler und Router können weiter schreiben.
     pub(crate) data_lock: Option<crate::app::DataLock>,
     by_hash: HashMap<BlobHash, ClientInfo>,
@@ -219,8 +220,7 @@ impl ConfigTokens {
     /// Widerruf weder über HTTP noch über den Brückennachweis umgehen.
     fn configured(&self, client: &ClientInfo) -> Option<ClientInfo> {
         if let Some(id) = client.device
-            && let Some(swarm) = self.paired.as_ref().and_then(|p| p.swarm.get())
-            && !swarm.permits_existing(id)
+            && (self.revoked.contains(&id) || self.paired.as_ref().and_then(|p| p.swarm.get()).is_some_and(|s| !s.permits_existing(id)))
         {
             return None;
         }
@@ -232,7 +232,7 @@ impl ConfigTokens {
     pub fn own_devices(&self) -> BTreeMap<DeviceId, String> {
         self.by_hash
             .values()
-            .filter(|c| c.own)
+            .filter(|c| c.own && self.configured(c).is_some())
             .filter_map(|c| c.device.map(|d| (d, c.id.clone())))
             .collect()
     }

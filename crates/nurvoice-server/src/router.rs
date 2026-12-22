@@ -442,6 +442,7 @@ impl Drop for Arriving {
 /// The router role. Cheap to clone.
 #[derive(Clone)]
 pub struct Router {
+    revoked_ids: Arc<HashSet<DeviceId>>,
     devices: Option<Arc<nurvoice_node::DeviceBook>>,
     inner: Arc<Inner>,
     slots: Slots,
@@ -499,6 +500,7 @@ impl Router {
         selector.url_timeout = cfg.health_timeout;
         selector.iroh_timeout = cfg.iroh_health_timeout;
         Router {
+            revoked_ids: Default::default(),
             devices: None,
             slots: nodes.into_iter().map(slot).collect(),
             joined: None,
@@ -517,8 +519,17 @@ impl Router {
         self
     }
 
+    pub(crate) fn with_revoked(mut self, ids: Arc<HashSet<DeviceId>>) -> Self {
+        self.revoked_ids = ids;
+        self
+    }
+
+    fn restricted(&self) -> bool {
+        !self.revoked_ids.is_empty() || self.devices.as_ref().is_some_and(|b| b.has_removals())
+    }
+
     fn permitted(&self, id: DeviceId) -> bool {
-        self.devices.as_ref().is_none_or(|book| !book.is_removed(&id))
+        !self.revoked_ids.contains(&id) && self.devices.as_ref().is_none_or(|book| !book.is_removed(&id))
     }
 
     fn permitted_slot(&self, i: usize) -> bool {
@@ -563,6 +574,7 @@ impl Router {
         Self {
             inner: self.inner.clone(),
             devices: self.devices.clone(),
+            revoked_ids: self.revoked_ids.clone(),
             slots,
             joined: None,
         }
@@ -936,7 +948,7 @@ impl Router {
 
     fn still_permitted(&self, pl: &Placement) -> bool {
         !matches!(pl.pick, Pick::Slot(i) if !self.permitted_slot(i))
-            && pl.node.map_or_else(|| !self.devices.as_ref().is_some_and(|b| b.has_removals()), |id| self.permitted(id))
+            && pl.node.map_or_else(|| !self.restricted(), |id| self.permitted(id))
     }
 
     async fn revoked(&self, pl: &Placement) {
@@ -1069,7 +1081,7 @@ impl Router {
             return None;
         }
         let mut pl = Placement { attempt: AttemptId::new(), pick, route: None, node: None, speakers: false };
-        if replacing.is_some() || attempts.left.contains(&pick) || self.devices.as_ref().is_some_and(|b| b.has_removals()) {
+        if replacing.is_some() || attempts.left.contains(&pick) || self.restricted() {
             // Use the already vetted, pinned route and only the fallback's token.
             let probe = async {
                 let req = Request::get(HEALTH).body(empty_body()).ok()?;

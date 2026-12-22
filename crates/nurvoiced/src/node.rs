@@ -1922,7 +1922,8 @@ async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>,
                 None => selector.redeem(&target, code, &lan).await,
             }
             .map_err(|e| anyhow!("{e}"))?;
-            anyhow::ensure!(r.own != Some(false), "a client code cannot pair a sync peer");
+            // Ein Clientcode liefert nur den Zugang für das Programm.
+            // Ohne eigenen Ausstellernachweis wird kein Sync-Peer gespeichert.
             if let (Some(book), Some(client), Some(issuer)) = (book, proof, r.issuer)
                 && r.own == Some(true)
                 && matches!(&r.route, Route::Tcp(tcp) if tcp.tls && tcp.pin.is_some() && tcp.pin == t.tls_sha256)

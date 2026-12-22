@@ -113,9 +113,8 @@ impl DeviceRows for MemoryRows {
 /// The node's copy of the device list.
 pub struct DeviceBook {
     revocations: tokio::sync::watch::Sender<()>,
-    // Eine fehlgeschlagene Löschung ist noch nicht bestätigt, der Zugang
-    // bleibt aber bis zum erfolgreichen Wiederholen gesperrt.
-    pending: Mutex<std::collections::BTreeSet<DeviceId>>,
+    // Nur die Bereinigung bereits dauerhaft widerrufener Tokens ist wiederholbar.
+    cleanup: Mutex<std::collections::BTreeSet<DeviceId>>,
     me: DeviceId,
     /// This node's device key: it countersigns the devices it takes in.
     key: Arc<SigningKey>,
@@ -154,7 +153,7 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        let book = Self { me, key, list: Mutex::new(list), rows, tokens, pending: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
+        let book = Self { me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
         book.migrate()?;
         Ok(book)
     }
@@ -205,23 +204,19 @@ impl DeviceBook {
         l.get(&self.me).is_some() && l.live(&self.me).is_none()
     }
 
-    fn denied(&self, id: &DeviceId) -> bool {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
-    }
-
     pub fn is_removed(&self, id: &DeviceId) -> bool {
-        self.lock().get(id).is_some_and(|r| !r.is_live()) || self.denied(id)
+        self.lock().get(id).is_some_and(|r| !r.is_live())
     }
 
     pub fn has_removals(&self) -> bool {
-        self.lock().records().any(|r| !r.is_live()) || !self.pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.lock().records().any(|r| !r.is_live())
     }
 
     /// Whether the device `id` may take a token now: listed and not removed.
     /// A code bound to a removed device is worth nothing (rule c).
     pub fn may_redeem(&self, id: &DeviceId) -> bool {
         let l = self.lock();
-        !self.denied(id) && l.is_listed(id) && l.role_of(id) == Some(DeviceRole::Full)
+        l.is_listed(id) && l.role_of(id) == Some(DeviceRole::Full)
     }
 
     /// Whether the device `id` with key `key` may take a token bound to its
@@ -229,7 +224,7 @@ impl DeviceBook {
     /// with that key. Never a removed device or another key.
     pub fn may_bind(&self, id: &DeviceId, key: &[u8; 32]) -> bool {
         let l = self.lock();
-        if self.denied(id) || *id == self.me { return false; }
+        if *id == self.me { return false; }
         match l.get(id) {
             None => l.records().count() < nurvoice_proto::devices::MAX_DEVICES && !l.records().any(|r| r.key == *key),
             Some(r) => r.is_live() && r.key == *key,
@@ -243,7 +238,7 @@ impl DeviceBook {
     pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
         let mut current = self.lock();
         let mut l = current.clone();
-        if self.denied(&d.id) || l.records().any(|r| r.id != d.id && r.key == d.key) {
+        if l.records().any(|r| r.id != d.id && r.key == d.key) {
             return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key already registered"));
         }
         if let Some(record) = l.get(&d.id) {
@@ -260,21 +255,22 @@ impl DeviceBook {
     /// Solange das Speichern fehlschlägt, sehen auch Wiederholungen noch
     /// den unveränderten Stand. Die Sperre umfasst Lesen, Schreiben und Tausch.
     fn commit(&self, current: &mut DeviceList, next: DeviceList) -> Result<(), ApiError> {
-        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let count = pending.len();
-        pending.extend(next.records()
-            .filter(|r| !r.is_live() && current.get(&r.id).is_none_or(DeviceRecord::is_live))
-            .map(|r| r.id));
-        let saved = if *current == next { Ok(()) } else {
-            self.rows.save(&next.message(self.me).records).map(|()| *current = next)
-        };
-        if pending.len() != count { self.revocations.send_replace(()); }
-        let mut cleanup = Ok(());
-        pending.retain(|id| match self.tokens.revoke(*id) {
-            Ok(_) => current.get(id).is_none_or(DeviceRecord::is_live),
-            Err(e) => { cleanup = Err(e); true }
+        let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != next {
+            self.rows.save(&next.message(self.me).records).map_err(internal)?;
+            let count = cleanup.len();
+            cleanup.extend(next.records()
+                .filter(|r| !r.is_live() && current.get(&r.id).is_none_or(DeviceRecord::is_live))
+                .map(|r| r.id));
+            *current = next;
+            if cleanup.len() != count { self.revocations.send_replace(()); }
+        }
+        let mut result = Ok(());
+        cleanup.retain(|id| match self.tokens.revoke(*id) {
+            Ok(_) => false,
+            Err(e) => { result = Err(internal(e)); true }
         });
-        saved.and(cleanup).map_err(internal)
+        result
     }
 
     /// A member that took this node in countersigned a start of the entry
@@ -350,7 +346,7 @@ impl DeviceBook {
     }
 
     fn check_member_in(&self, l: &DeviceList, caller: &ClientInfo) -> Result<(), ApiError> {
-        if !caller.own || caller.device.is_some_and(|d| self.denied(&d)) || !self.tokens.allows_list(caller) {
+        if !caller.own || !self.tokens.allows_list(caller) {
             return Err(ApiError::new(ErrorCode::Forbidden, "this token may not use the device list"));
         }
         match caller.device {
@@ -375,7 +371,7 @@ impl DeviceBook {
     pub fn may_sync(&self, client: &ClientInfo) -> bool {
         let l = self.lock();
         match client.device {
-            Some(d) => !self.denied(&d) && (l.get(&d).is_none() || l.role_of(&d) == Some(DeviceRole::Full)),
+            Some(d) => l.get(&d).is_none() || l.role_of(&d) == Some(DeviceRole::Full),
             None => l.is_empty() || client.kind == PairKind::App,
         }
     }
@@ -388,7 +384,7 @@ impl DeviceBook {
     /// The device `peer` stands for, when this node syncs with it: on the
     /// list, live, with the full role.
     pub fn peer_device(&self, peer: ListPeer) -> Option<DeviceId> {
-        peer_device_in(&self.lock(), peer).filter(|id| !self.denied(id))
+        peer_device_in(&self.lock(), peer)
     }
 
     /// Whether this node may sync with `peer`. A peer made for a device needs
@@ -401,7 +397,6 @@ impl DeviceBook {
     /// this very sync.
     pub fn peer_syncs(&self, peer: ListPeer) -> bool {
         let l = self.lock();
-        if peer_device_in(&l, peer).is_some_and(|id| self.denied(&id)) { return false; }
         match peer {
             ListPeer::Device(d) => peer_device_in(&l, peer).is_some() || l.get(&d).is_none(),
             ListPeer::Key(k) => peer_device_in(&l, peer).is_some() || !l.records().any(|r| r.key == k),
@@ -417,7 +412,7 @@ impl DeviceBook {
             ListPeer::Device(d) => l.get(&d).is_some(),
             ListPeer::Key(k) => l.records().any(|r| r.key == k),
         };
-        !known || peer_device_in(&l, peer).is_some_and(|id| !self.denied(&id) && l.is_listed(&id))
+        !known || peer_device_in(&l, peer).is_some_and(|id| l.is_listed(&id))
     }
 
     /// `POST /v1/devices`: joins the caller's list, answers the joined one.
@@ -441,7 +436,7 @@ impl DeviceBook {
                     !l.records().any(|x| x.key == r.key) && msg.bind.as_ref().is_some_and(|b| b.verify(&r.key, claimed, self.me))
                 }),
             };
-            if !proved || self.denied(&claimed) {
+            if !proved {
                 return Err(ApiError::new(ErrorCode::Forbidden, "this token belongs to no device of the list"));
             }
             if l.get(&claimed).is_none() {
@@ -483,7 +478,7 @@ impl DeviceBook {
         proof: &nurvoice_proto::devices::IssuerProof,
     ) -> Result<(), ApiError> {
         let mut l = self.lock();
-        if client.device != self.me || !proof.verify(issuer, client) || self.denied(&issuer) || self.denied(&self.me) {
+        if client.device != self.me || !proof.verify(issuer, client) {
             return Err(ApiError::new(ErrorCode::Forbidden, "invalid device proof"));
         }
         let mut next = l.clone();
@@ -505,7 +500,7 @@ impl DeviceBook {
         if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
             return Err(ApiError::new(ErrorCode::Forbidden, "this device is removed"));
         }
-        if self.denied(&msg.device) || peer_device_in(&l, peer) != Some(msg.device) {
+        if peer_device_in(&l, peer) != Some(msg.device) {
             return Err(ApiError::new(ErrorCode::Forbidden, "the answer is not from a device of the list"));
         }
         l.merge_from(Some(msg.device), msg.records);
@@ -572,7 +567,7 @@ impl DeviceBook {
     /// the device a transport that proved the key is talking to.
     pub fn is_full_member_key(&self, key: &[u8; 32]) -> bool {
         let l = self.lock();
-        l.live_records().any(|r| r.key == *key && r.body.role == DeviceRole::Full && l.is_member(&r.id) && !self.denied(&r.id))
+        l.live_records().any(|r| r.key == *key && r.body.role == DeviceRole::Full && l.is_member(&r.id))
     }
 
     /// The message to send `peer` (the device it is on the list as): this
@@ -596,7 +591,7 @@ impl DeviceBook {
         }
         let rec = l
             .live(&target)
-            .filter(|r| r.body.role == DeviceRole::Full && !self.denied(&r.id))
+            .filter(|r| r.body.role == DeviceRole::Full)
             .ok_or_else(|| ApiError::new(ErrorCode::Forbidden, "that device is not on the list"))?;
         let code = self
             .tokens

@@ -291,7 +291,15 @@ impl NurVoiceCore {
     /// zwischen Listenwechsel und Schlüsselwechsel ist wiederholbar.
     pub(crate) fn finish_renewal(&self) -> Result<(), MobileError> {
         let Some(pending) = store::kv_get(conn(&self.lock()), "identity_change").map_err(storage)? else { return Ok(()) };
-        let nodes = Self::own_paired_devices(&self.lock());
+        // Die Bindung entsteht schon beim Einlösen, vor der UI-Antwort.
+        // Ein als fremd ausgestellter Clientzugang ist davon unabhängig.
+        let nodes = {
+            let r = self.lock();
+            let mut query = conn(&r).prepare("SELECT device FROM m_nodes WHERE claims_own = 1 OR (own = 1 AND claims_own IS NULL)
+                OR EXISTS (SELECT 1 FROM m_kv WHERE key = 'pair_issuer:' || m_nodes.device)").map_err(storage)?;
+            query.query_map([], |row| row.get::<_, String>(0)).map_err(storage)?
+                .collect::<rusqlite::Result<Vec<_>>>().map_err(storage)?
+        };
         for node in nodes { self.unpair(node)?; }
         let mut r = self.lock();
         let (old, new): (DeviceId, DeviceId) = serde_json::from_str(&pending).map_err(storage)?;

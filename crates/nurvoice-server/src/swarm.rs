@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -72,6 +71,13 @@ impl State {
     }
 }
 
+/// Ohne Profil keine neue Kopplungsfunktion aktivieren. Vorhandene
+/// Grabsteine gelten unabhängig davon, welche Rollen der Server jetzt hat.
+pub(crate) fn revoked(dir: &std::path::Path) -> Result<std::collections::HashSet<DeviceId>> {
+    Ok(State::read(&dir.join("devices.json"))?.into_iter().flat_map(|s| s.records)
+        .filter(|r| !r.is_live()).map(|r| r.id).collect())
+}
+
 struct Introduction {
     key: [u8; 32],
     code: BlobHash,
@@ -81,7 +87,6 @@ struct Introduction {
 type Forget = Arc<dyn Fn(&str, bool) + Send + Sync>;
 
 struct Store {
-    failed: AtomicBool,
     forget: OnceLock<Forget>,
     path: PathBuf,
     state: Mutex<State>,
@@ -95,18 +100,13 @@ impl Store {
         let mut next = current.clone();
         change(&mut next)?;
         let bytes = serde_json::to_vec(&next)?;
-        let save = write_private(&self.path, &bytes);
+        write_private(&self.path, &bytes)?;
+        // Nach dem atomaren Austausch ist der neue Stand sichtbar. Ein
+        // Verzeichnisfehler kann ihn nicht mehr zurücknehmen.
         #[cfg(unix)]
-        let save = save.and_then(|_| {
-            std::fs::File::open(self.path.parent().expect("data directory"))?.sync_all()
-        });
-        if let Err(e) = save {
-            // Insbesondere bei einem nicht speicherbaren Widerruf nicht mit
-            // den alten Berechtigungen weiterarbeiten.
-            self.failed.store(true, Ordering::Release);
-            return Err(e.into());
+        if let Err(e) = std::fs::File::open(self.path.parent().expect("data directory")).and_then(|d| d.sync_all()) {
+            log::error!("device directory sync failed after rename: {e}");
         }
-        self.failed.store(false, Ordering::Release);
         let old = std::mem::replace(&mut *current, next);
         let revoked: Vec<_> = old
             .tokens
@@ -297,7 +297,6 @@ impl Swarm {
         }
         let store = Arc::new(Store {
             path,
-            failed: AtomicBool::new(false),
             forget: OnceLock::new(),
             state: Mutex::new(state),
             introductions: Mutex::default(),
@@ -359,14 +358,11 @@ impl Swarm {
     }
 
     pub fn permits_existing(&self, id: DeviceId) -> bool {
-        !self.store.failed.load(Ordering::Acquire) && !self.book.is_removed(&id)
+        !self.book.is_removed(&id)
     }
 
     pub fn find(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
         let state = self.store.state.lock().unwrap();
-        if self.store.failed.load(Ordering::Acquire) {
-            return None;
-        }
         let (&id, hash) = state.tokens.iter().find(|(_, h)| proves(&h.0))?;
         let owner = client_id(hash);
         drop(state);
@@ -404,8 +400,7 @@ impl Swarm {
     ) -> Result<bool> {
         let id = proof.device;
         let list = self.book.snapshot();
-        if self.store.failed.load(Ordering::Acquire)
-            || !proof.verify(self.book.device(), code)
+        if !proof.verify(self.book.device(), code)
             || id == self.book.device()
             || self.book.removed_self()
             || !self.book.may_bind(&id, &proof.key)
