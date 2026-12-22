@@ -465,7 +465,7 @@ async fn pair(
 ) -> Result<Json<PairingInfo>, Failure> {
     let name = req.name.trim();
     if req.own
-        && (name.len() > 100
+        && (name.len() > nurvoice_proto::devices::MAX_NAME
             || s.clients
                 .swarm
                 .get()

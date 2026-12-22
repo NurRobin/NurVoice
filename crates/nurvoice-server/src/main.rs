@@ -346,8 +346,9 @@ fn run_tester(cfg: &Config, cmd: TesterCmd) -> Result<()> {
 }
 
 async fn run(cfg: Config) -> Result<()> {
+    let lock = app::lock_data_dir(&cfg)?;
     let p2p = bind_p2p(&cfg).await?;
-    let server = app::build(&cfg, p2p.clone())?;
+    let server = app::build_locked(&cfg, p2p.clone(), lock)?;
     log::info!(
         "nurvoice-server {} as {} ({}), roles {:?}",
         nurvoice_base::VERSION,

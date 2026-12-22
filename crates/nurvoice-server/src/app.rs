@@ -299,16 +299,47 @@ fn notify_config(n: &crate::config::NotifySection) -> Result<nurvoice_node::Noti
     })
 }
 
+/// Die Sperrdatei bleibt im Datenverzeichnis (auch auf einem Volume).
+/// Die Sperre gehört dem offenen Handle, nicht der Existenz der Datei.
+pub struct DataLock {
+    root: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+pub fn lock_data_dir(cfg: &Config) -> Result<DataLock> {
+    let root = cfg.data_dir.clone();
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(root.join("server.lock"))
+        .with_context(|| format!("opening server lock in {}", root.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(DataLock { root, _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => bail!("another nurvoice-server is already using {}", root.display()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", root.display())),
+    }
+}
+
 /// Builds the server from its configuration. `p2p` is the bound iroh
 /// endpoint, when there is one (routes to nodes over iroh need it).
 pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
+    build_locked(cfg, p2p, lock_data_dir(cfg)?)
+}
+
+pub fn build_locked(cfg: &Config, p2p: Option<P2p>, lock: DataLock) -> Result<Server> {
+    anyhow::ensure!(cfg.data_dir == lock.root, "wrong data directory lock");
     cfg.check_roles()?;
-    std::fs::create_dir_all(&cfg.data_dir)
-        .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     let device = device_id(cfg)?;
     let name = cfg.name.clone().unwrap_or_else(host_name);
     let roles = proto_roles(&cfg.roles);
-    let tokens = Arc::new(tokens_from(cfg)?);
+    let mut tokens = tokens_from(cfg)?;
+    tokens.data_lock = Some(lock);
+    let tokens = Arc::new(tokens);
 
     let mut nc = NodeConfig::new(device, name.clone(), roles);
     nc.version = nurvoice_base::VERSION.into();

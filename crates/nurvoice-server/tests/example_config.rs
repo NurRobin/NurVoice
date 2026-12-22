@@ -178,7 +178,8 @@ async fn gateway_needs_no_worker_or_paired_pc_to_accept_the_first_join() {
     cfg.check().unwrap();
     let server = nurvoice_server::app::build(&cfg, None).unwrap();
     assert_eq!(server.roles, nurvoice_proto::api::Roles::ROUTER);
-    assert_eq!(server.router.unwrap().config().gpu_wait_max.as_secs(), 60);
+    assert_eq!(server.router.as_ref().unwrap().config().gpu_wait_max.as_secs(), 60);
+    drop(server);
     cfg.router.gpu_wait_max_secs = Some(7);
     let custom = nurvoice_server::app::build(&cfg, None).unwrap();
     assert_eq!(custom.router.unwrap().config().gpu_wait_max.as_secs(), 7);

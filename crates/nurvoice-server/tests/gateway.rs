@@ -242,6 +242,79 @@ async fn removed_joined_and_static_targets_get_no_new_audio() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn existing_devices_file_is_private_and_an_aborted_write_is_ignored() {
+    use nurvoice_proto::sync::DeviceId;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let path = dir.path().join("devices.json");
+    let s = build(&cfg, None).unwrap();
+    let tok = pair_device(&s, DeviceId::new(), 34).await;
+    drop(s);
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+    std::fs::write(dir.path().join("devices.json.tmp"), b"half").unwrap();
+    let s = build(&cfg, None).unwrap();
+    assert!(s.tokens.authenticate(&tok).is_some());
+    pair_device(&s, DeviceId::new(), 35).await;
+    assert_eq!(mode(), 0o600);
+    drop(s);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(build(&cfg, None).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _server = build(&cfg, None).unwrap();
+    assert_eq!(mode(), 0o600);
+}
+
+#[tokio::test]
+async fn only_one_writer_per_data_directory_even_with_cloned_handlers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let first = build(&cfg, None).unwrap();
+    let id = nurvoice_proto::sync::DeviceId::new();
+    let token = pair_device(&first, id, 11).await;
+    assert!(
+        build(&cfg, None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("already using")
+    );
+    local_request(
+        &first,
+        "DELETE",
+        &format!("/local/v1/devices/{id}"),
+        None,
+        200,
+    )
+    .await;
+    let handler = first.app.clone();
+    drop(first);
+    assert!(build(&cfg, None).is_err());
+    drop(handler);
+    assert!(dir.path().join("server.lock").is_file());
+    assert!(
+        build(&cfg, None)
+            .unwrap()
+            .tokens
+            .authenticate(&token)
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn long_server_name_is_shortened_only_for_the_device_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.name = Some(format!("a{}", "ä".repeat(51)));
+    let s = build(&cfg, None).unwrap();
+    assert_eq!(s.name, cfg.name.unwrap());
+    let list = local_request(&s, "GET", "/local/v1/devices", None, 200).await;
+    assert_eq!(list["devices"][0]["name"], format!("a{}", "ä".repeat(49)));
+}
+
 async fn offer(s: &Server) -> String {
     let out = post(
         s,
@@ -453,6 +526,15 @@ async fn profiles_report_actual_tasks_and_only_routers_can_join() {
         assert_eq!(desc["profile"], profile);
         assert_eq!(desc["tasks"], json!(tasks));
         assert_eq!(s.cache.is_some(), tasks.contains(&"cache"));
+        post(
+            &s,
+            "/local/v1/join",
+            Peer::local(),
+            None,
+            json!({"ticket":"invalid"}),
+            if tasks.contains(&"router") { 400 } else { 403 },
+        )
+        .await;
         if let Some(cache) = &s.cache {
             assert_eq!(cache.status().devices[0].device, proof.device);
             let path = format!("/v1/swarm/{}", proof.device);
@@ -463,6 +545,7 @@ async fn profiles_report_actual_tasks_and_only_routers_can_join() {
             local_request(&s, "DELETE", &path, None, 200).await;
             assert!(cache.status().devices.is_empty());
             assert!(s.tokens.authenticate(token).is_none());
+            drop(s);
             assert!(
                 build(&cfg, None)
                     .unwrap()
@@ -471,15 +554,6 @@ async fn profiles_report_actual_tasks_and_only_routers_can_join() {
                     .is_none()
             );
         }
-        post(
-            &s,
-            "/local/v1/join",
-            Peer::local(),
-            None,
-            json!({"ticket":"invalid"}),
-            if tasks.contains(&"router") { 400 } else { 403 },
-        )
-        .await;
     }
 }
 
@@ -558,6 +632,7 @@ async fn only_the_socket_can_manage_pairings_and_clients_never_inherit_jobs() {
     write_private(&file, b"invalid").unwrap();
     assert!(s.tokens.authenticate(new).is_none());
     assert!(s.tokens.authenticate("static").unwrap().own);
+    drop(s);
     cfg.local_without_token = false;
     // Without owner access this gateway cannot bootstrap through join.
     cfg.router.nodes.push(

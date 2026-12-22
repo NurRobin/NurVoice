@@ -58,7 +58,7 @@ use crate::sync::DeviceId;
 
 /// Most records a list holds; a write beyond it is turned down.
 pub const MAX_DEVICES: usize = 64;
-const MAX_NAME: usize = 100;
+pub const MAX_NAME: usize = 100;
 const MAX_TICKET: usize = 2048;
 /// How far ahead of the local clock the `updated` of an arriving body may be.
 pub const FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;

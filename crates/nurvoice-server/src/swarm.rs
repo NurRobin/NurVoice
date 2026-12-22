@@ -165,9 +165,27 @@ impl Swarm {
             Some(Profile::Cloud) | None => return Ok(None),
         };
         let path = cfg.data_dir.join("devices.json");
-        let state: State = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let s: State = serde_json::from_slice(&bytes)?;
+        ensure!(!path.is_symlink(), "devices.json must not be a symlink");
+        let state: State = match std::fs::File::open(&path) {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                ensure!(metadata.is_file(), "devices.json must be a regular file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    ensure!(
+                        metadata.nlink() == 1,
+                        "devices.json must not have hard links"
+                    );
+                    ensure!(
+                        metadata.mode() & 0o400 != 0,
+                        "devices.json is not readable by its owner"
+                    );
+                    if metadata.mode() & 0o7777 != 0o600 {
+                        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    }
+                }
+                let s: State = serde_json::from_reader(std::io::BufReader::new(file))?;
                 let list = DeviceList::from_records(s.records.clone());
                 ensure!(
                     s.device == me && list.get(&me).is_some() && list.records().eq(&s.records),
@@ -225,7 +243,7 @@ impl Swarm {
             NewDevice {
                 id: me,
                 key: key.verifying_key().to_bytes(),
-                name: name.into(),
+                name: name[..name.floor_char_boundary(nurvoice_proto::devices::MAX_NAME)].into(),
                 role: DeviceRole::Full,
                 // Keine fremden Router-Zugänge oder Auftragsziele in der Liste.
                 ticket: String::new(),

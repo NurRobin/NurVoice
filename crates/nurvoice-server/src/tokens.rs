@@ -19,6 +19,8 @@ use crate::testers::TesterTable;
 
 #[derive(Default)]
 pub struct ConfigTokens {
+    // Auch geklonte HTTP-Handler und Router können weiter schreiben.
+    pub(crate) data_lock: Option<crate::app::DataLock>,
     by_hash: HashMap<BlobHash, ClientInfo>,
     admins: HashSet<String>,
     testers: Option<Testers>,
