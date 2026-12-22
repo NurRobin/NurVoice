@@ -189,7 +189,7 @@ impl Shared {
     fn health(&self) -> Health {
         let s = self;
         let stats = s.queue.stats();
-        let backend = s.queue.transcriber().status();
+        let backend = s.queue.status();
         let backend_model = backend.model.clone();
         let mut roles = s.cfg.roles;
         if !s.has_engine {
@@ -375,7 +375,7 @@ impl NodeBuilder {
             .map(|n| Arc::new(n.with_identity(identity.clone()).with_book(self.push.clone())));
         let speeds = self.speeds.unwrap_or_default();
         if let Some(model) = transcriber.gpu_model() {
-            speeds.prepare_gpu(model);
+            speeds.select_backend(model, true);
         }
         let queue = Arc::new(Queue::new(
             &self.cfg,
@@ -537,7 +537,7 @@ impl Node {
 
     /// For hosts which select the actual GPU child outside the transcriber.
     pub fn prepare_gpu_model(&self, model: &str) {
-        self.shared.queue.speeds().prepare_gpu(model);
+        self.shared.queue.speeds().select_backend(model, true);
     }
 
     /// The full health report (what an authorized caller gets).

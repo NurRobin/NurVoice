@@ -578,6 +578,10 @@ struct Worker {
     dictating: Arc<AtomicBool>,
 }
 
+fn uses_gpu(spec: &ChildSpec) -> bool {
+    spec.on_gpu() && AsrProcess::child_path(spec).is_ok_and(|path| !nurvoice_gpu::cpu_only(&path))
+}
+
 impl Worker {
     fn mark(&mut self, reason: Reason) {
         match &mut self.active {
@@ -787,9 +791,15 @@ impl Worker {
                     // Switching children is not interruptible. The key may have
                     // gone down since dispatch, or the caller may have left.
                     let dictating = self.dictating.load(Ordering::Relaxed);
+                    // A local retranscription can replace the warm child
+                    // between model_ready and dispatch. Never load a model
+                    // just to run the benchmark.
+                    let stale_benchmark = work.progress.benchmark_model().is_some_and(|name| {
+                        name != spec.model_name() || self.asr.as_ref().is_none_or(|(loaded, ..)| *loaded != spec)
+                    });
                     let result = match voiced {
                         Ok(Some(t)) => Ok(t),
-                        Ok(None) if work.reply.is_closed() || abort.requested() || dictating => Err(Aborted.into()),
+                        Ok(None) if stale_benchmark || work.reply.is_closed() || abort.requested() || dictating => Err(Aborted.into()),
                         Ok(None) => self.asr_for(&spec).and_then(|asr| asr.transcribe(&work.samples, &params, Some(&abort))),
                         Err(e) => Err(e),
                     };
@@ -866,6 +876,11 @@ impl Worker {
             Some(s) => s,
             None => self.archive.load_audio(id)?,
         };
+        if let Some(spec) = &child && spec.model_name() != self.cfg.model_name()
+            && let Some(book) = crate::place::local_speeds()
+        {
+            book.select_backend(&spec.model_name(), uses_gpu(spec));
+        }
         let spec = child.unwrap_or_else(|| self.cfg.asr_child());
         let params = &spec.fit_language(params);
         let model = spec.model_name();
@@ -1438,7 +1453,7 @@ impl Service {
             NameMemory::default()
         });
         let spec = cfg.asr_child();
-        let asr_uses_gpu = spec.on_gpu() && AsrProcess::child_path(&spec).is_ok_and(|path| !nurvoice_gpu::cpu_only(&path));
+        let asr_uses_gpu = uses_gpu(&spec);
         if cfg.gpu_wait == nurvoice_gpu::GpuWait::Idle && asr_uses_gpu {
             platform.gpu.start_history(cfg.gpu_policy().window);
         }

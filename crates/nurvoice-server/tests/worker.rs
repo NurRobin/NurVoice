@@ -141,8 +141,6 @@ async fn gpu_wait_moves_a_foreign_job_once_to_the_local_asr_stub() {
 #[tokio::test]
 async fn a_free_gpu_beats_the_slow_cpu_on_the_first_upload_after_upgrade() {
     use nurvoice_node::SpeedBook;
-    use nurvoice_proto::endpoints::job_result_path;
-    use nurvoice_server::router::{Link, NodeEntry};
 
     const MODEL: &str = "ggml-large-v3-turbo-q8_0";
     let dir = tempfile::tempdir().unwrap();
@@ -162,6 +160,12 @@ async fn a_free_gpu_beats_the_slow_cpu_on_the_first_upload_after_upgrade() {
     let slow = &cpu.health().speeds[0];
     assert_eq!((slow.rate, slow.fixed_s, slow.samples), (0.167, 58.29, 2));
     assert_eq!(gpu.health().speeds[0].samples, 0);
+    assert_gpu_wins(cpu, gpu).await;
+}
+
+async fn assert_gpu_wins(cpu: Node, gpu: Node) {
+    use nurvoice_proto::endpoints::job_result_path;
+    use nurvoice_server::router::{Link, NodeEntry};
     // Put the CPU first so that a tie would fail this test.
     let rs = router_server(vec![
         NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()) },
@@ -174,6 +178,82 @@ async fn a_free_gpu_beats_the_slow_cpu_on_the_first_upload_after_upgrade() {
     assert_eq!(done.state, JobState::Done);
     assert_eq!(done.node, Some(gpu.config().device));
     assert!(cpu.job(&id).is_err());
+}
+
+const TURBO: &str = "ggml-large-v3-turbo-q8_0";
+fn timed_worker(name: &str, device: u8, gpu: bool, book: Arc<nurvoice_node::SpeedBook>) -> Node {
+    Node::builder(NodeConfig::new(DeviceId::from_bytes([device; 16]), name, Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(named_stub(TURBO, Duration::from_secs(60), gpu))
+        .speeds(book)
+        .build()
+}
+
+#[test]
+fn cpu_to_gpu_after_clean_cpu_benchmark() {
+    use nurvoice_node::SpeedBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let old = Arc::new(SpeedBook::open(&path));
+    let previous = rt.block_on(async { timed_worker("formerly-cpu", 7, false, old.clone()) });
+    old.record_benchmark(TURBO, 30.0, 180.0, 1);
+    old.record_own(TURBO, 15.8, Duration::from_secs(153), None, 2);
+    assert!(previous.health().speeds[0].fixed_s > 58.0);
+    drop(previous);
+    drop(old);
+    rt.block_on(async {
+        let gpu = timed_worker("now-gpu", 7, true, Arc::new(SpeedBook::open(&path)));
+        let cpu_book = Arc::new(SpeedBook::in_memory());
+        cpu_book.record_benchmark(TURBO, 30.0, 175.5, 1);
+        cpu_book.record_own(TURBO, 15.8, Duration::from_secs(150), None, 2);
+        let cpu = timed_worker("cpu", 6, false, cpu_book);
+        assert_gpu_wins(cpu, gpu).await;
+    });
+}
+
+#[test]
+fn gpu_to_cpu_must_not_announce_gpu_rate() {
+    use nurvoice_node::SpeedBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let old = Arc::new(SpeedBook::open(&path));
+    let previous = rt.block_on(async { timed_worker("gpu", 7, true, old.clone()) });
+    old.record_benchmark(TURBO, 37.9, 1.0, 1);
+    assert_eq!(previous.health().speeds[0].rate, 37.9);
+    drop(previous);
+    drop(old);
+    let cpu = rt.block_on(async { timed_worker("cpu", 7, false, Arc::new(SpeedBook::open(&path))) });
+    assert_ne!(cpu.health().speeds[0].rate, 37.9);
+}
+
+#[tokio::test]
+async fn inactive_legacy_model_must_not_decide_a_new_models_route() {
+    use nurvoice_node::SpeedBook;
+    const CURRENT: &str = "whisper-medium";
+    let dir = tempfile::tempdir().unwrap();
+    let worker = |name: &str, device: u8, gpu: bool, rate: f64, fixed: f64, load: f64| {
+        let path = dir.path().join(format!("{name}.json"));
+        let old = serde_json::json!({
+            (TURBO): {"model": TURBO, "rate": rate, "fixed_s": fixed,
+                             "cold_load_s": load, "samples": 2},
+            (CURRENT): {"model": CURRENT, "rate": rate, "fixed_s": fixed,
+                        "cold_load_s": load, "samples": 2}
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        Node::builder(NodeConfig::new(DeviceId::from_bytes([device; 16]), name, Roles::COMPUTE))
+            .tokens(Arc::new(client_tokens()))
+            .transcriber(named_stub(CURRENT, Duration::from_secs(60), gpu))
+            .speeds(Arc::new(SpeedBook::open(&path)))
+            .build()
+    };
+    let cpu = worker("cpu", 6, false, 0.167, 58.29, 0.835);
+    let gpu = worker("gpu", 7, true, 37.9, 58.45, 256.59);
+    let snapshot = gpu.health().speeds;
+    assert_eq!(snapshot.iter().find(|s| s.model == CURRENT).unwrap().samples, 0);
+    assert_gpu_wins(cpu, gpu).await;
+    assert_eq!(snapshot.len(), 1);
 }
 
 #[tokio::test]

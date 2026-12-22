@@ -34,6 +34,7 @@ impl Transcriber for Timed {
             let audio_s = job.audio.bytes.len() as f64 / 32_000.0;
             tokio::time::sleep(Duration::from_secs_f64(audio_s / 100.0)).await;
             let mut r = heard("x");
+            r.model = Some("whisper-turbo-q8".into());
             r.duration = audio_s;
             Ok(r)
         })
@@ -186,6 +187,7 @@ impl Transcriber for WaitingGpu {
             }
             p.mark(Reason::Transcribing);
             let mut r = heard("x");
+            r.model = Some("whisper-turbo-q8".into());
             r.duration = job.audio.bytes.len() as f64 / 32_000.0;
             let millis = match call { 1 => 772, 3 => 1000, _ => 670 };
             p.computed(Duration::from_millis(millis));
@@ -271,4 +273,82 @@ async fn the_benchmark_runs_when_the_model_is_loaded_not_only_after_a_job() {
     n.model_ready();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+}
+
+struct UnusableBenchmark {
+    calls: AtomicU32,
+    elapsed: Option<Duration>,
+    model: &'static str,
+}
+
+impl Transcriber for UnusableBenchmark {
+    fn status(&self) -> BackendStatus {
+        BackendStatus {
+            model: Some(ModelStatus {
+                name: "gpu".into(),
+                loaded: true,
+                backend: None,
+                speakers: false,
+            }),
+            vram: None,
+        }
+    }
+    fn gpu_model(&self) -> Option<&str> {
+        Some("gpu")
+    }
+    fn transcribe<'a>(
+        &'a self,
+        work: &'a TranscribeJob,
+        _: CancelToken,
+    ) -> BoxFuture<'a, Result<nurvoice_proto::api::TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            use nurvoice_proto::timeline::Reason;
+            work.progress.mark(Reason::WaitingGpu);
+            work.progress.mark(Reason::Transcribing);
+            let mut r = heard("ok");
+            if work.progress.benchmark_model().is_some() {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(duration) = self.elapsed {
+                    work.progress.computed(duration);
+                }
+                r.model = Some(self.model.into());
+            }
+            r.duration = 60.0;
+            Ok(r)
+        })
+    }
+}
+
+#[tokio::test]
+async fn success_without_time_does_not_repeat_benchmark_after_each_job() {
+    assert_one_attempt(None, "gpu").await;
+    assert_one_attempt(Some(Duration::ZERO), "gpu").await;
+}
+
+#[tokio::test]
+async fn benchmark_of_another_model_does_not_teach_the_requested_one() {
+    assert_one_attempt(Some(Duration::from_secs(1)), "another").await;
+}
+
+async fn assert_one_attempt(elapsed: Option<Duration>, model: &'static str) {
+    let t = Arc::new(UnusableBenchmark { calls: AtomicU32::new(0), elapsed, model });
+    let n = Node::builder(config())
+        .transcriber(t.clone())
+        .benchmark(true)
+        .build();
+    for _ in 0..3 {
+        let (j, _) = n
+            .submit(Submission {
+                request: Default::default(),
+                class: JobClass::Own,
+                owner: Owner::Local,
+                client: None,
+                audio: nurvoice_node::Audio::new("abc".into(), None, None),
+            })
+            .unwrap();
+        assert_eq!(n.wait(&j.id).await.unwrap().state, JobState::Done);
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(n.health().speeds[0].samples, 0);
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
 }

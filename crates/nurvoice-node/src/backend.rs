@@ -130,6 +130,7 @@ pub struct Progress {
     fraction: Arc<AtomicU32>,
     gpu_wait: watch::Sender<Option<GpuWait>>,
     timing: Arc<Mutex<Timing>>,
+    benchmark: Option<Arc<str>>,
 }
 
 impl Default for Progress {
@@ -148,7 +149,17 @@ impl Progress {
             timeline: Arc::default(),
             job: None,
             timing: Arc::default(),
+            benchmark: None,
         }
+    }
+
+    pub(crate) fn for_benchmark(id: JobId, model: &str) -> Self {
+        Self { benchmark: Some(model.into()), ..Self::for_job(id) }
+    }
+
+    /// A benchmark may use this warm model, but must not switch models.
+    pub fn benchmark_model(&self) -> Option<&str> {
+        self.benchmark.as_deref()
     }
 
     /// Times reported by the child itself, not the time spent waiting for it.
