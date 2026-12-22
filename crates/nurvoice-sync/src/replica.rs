@@ -876,6 +876,12 @@ impl<S: Store> Replica<S> {
         })
     }
 
+    /// Anders als bei einer wiederhergestellten Sicherung ist das vorhandene
+    /// Log vollständig. Die alte Sequenz bleibt unverändert öffentlich.
+    pub fn renew_identity(&mut self, device: DeviceId) -> Result<(), S::Error> {
+        self.atomically(|r| { r.clock.device = device; Ok(()) })
+    }
+
     /// Compares incoming ops of the retired origin with the ones this
     /// replica made under it. At the first that differs, the log of that
     /// origin is cut there and what this replica made from there on is

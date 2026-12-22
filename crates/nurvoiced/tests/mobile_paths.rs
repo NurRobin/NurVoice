@@ -247,6 +247,20 @@ fn removed_desktop_cannot_redeem_as_an_unbound_app() {
     let error = second.redeem_peer(&ticket.to_uri()).unwrap_err();
     assert!(error.to_string().contains("new identity"), "{error}");
     assert!(first.tokens().list().unwrap().is_empty());
+    let old_key = second.devices().unwrap().live_record(&b_id).unwrap().key;
+    second.request_renewal().unwrap();
+    drop(second);
+    let fresh = start(b.path(), node("laptop"), None);
+    let new_id = fresh.devices().unwrap().device();
+    assert_ne!(new_id, b_id);
+    assert_ne!(fresh.devices().unwrap().live_record(&new_id).unwrap().key, old_key);
+    let peer = fresh.redeem_peer(&ticket.to_uri()).unwrap();
+    assert_eq!(first.tokens().authenticate(&peer.token).unwrap().device,Some(new_id));
+    assert!(first.devices().unwrap().is_removed(&b_id));
+    drop(fresh);
+    let reopened = start(b.path(), node("laptop"), None);
+    assert_eq!(reopened.devices().unwrap().device(), new_id);
+    assert_eq!(reopened.net().snapshot().peers.len(),1,"kein manueller Konfigurationseintrag nötig");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -278,6 +292,45 @@ async fn the_phone_knows_a_gateway_before_its_first_archive_sync() {
     assert_eq!(core.clone().sync_now().await.unwrap().rounds,0);
     task.abort();
     assert_eq!(first.unwrap().rounds,0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_phone_can_explicitly_return_with_a_new_identity_and_its_archive() {
+    use nurvoice_proto::sync::DeviceId;
+    nurvoice_connect::install_crypto();
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = nurvoice_mobile::secrets::MemorySecrets::new();
+    let open = || NurVoiceCore::open_with_secrets(CoreConfig {
+        data_dir: data.path().to_string_lossy().into_owned(), source: "ios".into(), connect_url: None,
+        relay_urls: vec![], iroh_enabled: false, bridge_enabled: false,
+    }, secrets.clone()).unwrap();
+    let core = open();
+    let recording = core.create_recording(RecordingKind::Memo, 100, 100, None).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let pc = start(dir.path(), NodeSettings {
+        tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk")
+    }, None);
+    let issue = || pc.pair("phone",true,PAIRING_VALID_DEFAULT).unwrap().0.to_uri();
+    let first = core.clone().pair(issue(),vec![]).await.unwrap();
+    core.set_node_own(first.device,true).unwrap();
+    let old = DeviceId::parse(&core.device_id()).unwrap();
+    let old_key = pc.devices().unwrap().live_record(&old).unwrap().key;
+    pc.remove_device(old).unwrap();
+    let code = issue();
+    assert!(core.clone().pair(code.clone(),vec![]).await.is_err());
+    assert!(core.clone().renew_device(false).await.is_err());
+    assert_eq!(core.device_id(),old.to_string());
+    let new = core.clone().renew_device(true).await.unwrap();
+    drop(core);
+    let core = open();
+    assert_eq!(new,core.device_id());
+    assert!(core.recording(recording).unwrap().is_some());
+    let second = core.clone().pair(code,vec![]).await.unwrap();
+    core.set_node_own(second.device,true).unwrap();
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached,1);
+    assert_ne!(old_key,pc.devices().unwrap().live_record(&DeviceId::parse(&new).unwrap()).unwrap().key);
+    assert!(pc.devices().unwrap().is_removed(&old));
 }
 
 /// Ein echter lokaler HTTP-Aufruf, ohne einen System-Socket anzufassen.

@@ -395,6 +395,73 @@ async fn removing_a_worker_interrupts_the_pending_result_poll() {
     assert!(!res.status().is_success());
 }
 
+#[tokio::test]
+async fn only_the_owner_can_prepare_a_fresh_identity_for_repairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    cfg.device = Some(nurvoice_proto::sync::DeviceId::new().to_string());
+    let server = build(&cfg, None).unwrap();
+    let old = server.device;
+    let key = std::fs::read(dir.path().join("iroh.key")).unwrap();
+    let token = pair_device(&server, nurvoice_proto::sync::DeviceId::new(), 8).await;
+    let renew = "/local/v1/devices/renew";
+    post(
+        &server,
+        renew,
+        Peer::network(),
+        Some(&token),
+        json!({"confirm":true}),
+        403,
+    )
+    .await;
+    post(&server, renew, Peer::local(), None, json!({}), 400).await;
+    assert!(!dir.path().join("pending-identity").exists());
+    post(
+        &server,
+        renew,
+        Peer::local(),
+        None,
+        json!({"confirm":true}),
+        200,
+    )
+    .await;
+    drop(server);
+    // Abbruch zwischen dem Austausch der Liste und dem der Kennung:
+    // dieselbe Anforderung muss beim nächsten Start fertig werden.
+    let interrupted = dir.path().join(format!("renewed-{}.tmp", cfg.device.as_ref().unwrap()));
+    std::fs::create_dir(&interrupted).unwrap();
+    assert!(build(&cfg, None).is_err());
+    std::fs::remove_dir(interrupted).unwrap();
+    let fresh = build(&cfg, None).unwrap();
+    assert_ne!(old, fresh.device);
+    assert_ne!(key, std::fs::read(dir.path().join("iroh.key")).unwrap());
+    assert!(fresh.tokens.authenticate(&token).is_none());
+    assert!(fresh.tokens.authenticate("static").is_some());
+    let new = fresh.device;
+    let code = device_code(&fresh).await;
+    let proof = nurvoice_proto::devices::RedeemProof::sign(
+        &nurvoice_proto::grant::SigningKey::from_bytes(&[8; 32]),
+        nurvoice_proto::sync::DeviceId::new(),
+        new,
+        &code,
+    );
+    let rejected = post(
+        &fresh,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":code,"proof":proof}),
+        403,
+    )
+    .await;
+    assert!(rejected.get("token").is_none());
+    let new_token = pair_device(&fresh, nurvoice_proto::sync::DeviceId::new(), 9).await;
+    drop(fresh);
+    let again = build(&cfg, None).unwrap();
+    assert_eq!(again.device, new);
+    assert!(again.tokens.authenticate(&new_token).is_some());
+}
+
 async fn offer(s: &Server) -> String {
     let out = post(
         s,

@@ -648,27 +648,21 @@ impl NurVoiceCore {
         let found: Vec<_> = lan.iter().filter_map(net::found).collect();
         // the same attempt each time this phone redeems this code: a code
         // whose answer got lost is recovered by scanning it again
-        let attempt = self.iroh_secret().ok().map(|k| {
-            let mut b = b"nurvoice pairing attempt\0".to_vec();
-            b.extend_from_slice(&k.to_bytes());
-            b.extend_from_slice(code.trim().as_bytes());
-            BlobHash::of(&b).to_string()
-        });
-        // the proof of this phone's device key: the node binds the token to
-        // the device and puts the phone on its list
-        let proof = self.device_signing_key().ok().map(|k| {
-            nurvoice_proto::devices::RedeemProof::sign(&k, self.lock().device(), t.device, code)
-        });
-        let redeemed = match (&attempt, proof.clone()) {
-            (Some(a), Some(p)) => selector.redeem_as_proved(&target, code, a, p, &found).await,
-            (Some(a), None) => selector.redeem_as(&target, code, a, &found).await,
-            (None, _) => selector.redeem(&target, code, &found).await,
-        };
+        let secret = self.iroh_secret()?;
+        let mut b = b"nurvoice pairing attempt\0".to_vec();
+        b.extend_from_slice(&secret.to_bytes());
+        b.extend_from_slice(code.trim().as_bytes());
+        let attempt = BlobHash::of(&b).to_string();
+        // Ein nicht lesbarer Schlüssel darf nicht wie ein Client ohne
+        // Unterstützung für Gerätenachweise erscheinen.
+        let key = nurvoice_net::keys::signing_key(&secret);
+        let proof = nurvoice_proto::devices::RedeemProof::sign(&key, self.lock().device(), t.device, code);
+        let redeemed = selector.redeem_as_proved(&target, code, &attempt, proof.clone(), &found).await;
         match redeemed {
             Ok(r) => {
-                let issuer = match (r.issuer, proof) {
-                    (Some(issuer), Some(client)) if r.own == Some(true) => {
-                        if !issuer.verify(t.device, &client) { return Err(invalid("invalid issuer proof")); }
+                let issuer = match r.issuer {
+                    Some(issuer) if r.own == Some(true) => {
+                        if !issuer.verify(t.device, &proof) { return Err(invalid("invalid issuer proof")); }
                         Some(issuer.record)
                     }
                     _ => None,
@@ -677,7 +671,7 @@ impl NurVoiceCore {
             }
             Err(RedeemError::Rejected(m)) => Err(MobileError::InvalidInput {
                 message: format!(
-                    "the pairing code was used already or has expired; show a new one on the PC ({m})"
+                    "pairing failed: {m}"
                 ),
             }),
             Err(RedeemError::Unreachable(u)) => Err(MobileError::Unreachable {
@@ -1382,6 +1376,7 @@ impl NurVoiceCore {
             conditions: Mutex::new(None),
         };
         core.move_secrets()?;
+        core.finish_renewal()?;
         Ok(Arc::new(core))
     }
 

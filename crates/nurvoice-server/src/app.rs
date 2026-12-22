@@ -66,7 +66,13 @@ pub fn proto_roles(roles: &[Role]) -> Roles {
 /// directory (created on first start).
 pub fn device_id(cfg: &Config) -> Result<DeviceId> {
     if let Some(d) = &cfg.device {
-        return DeviceId::parse(d).map_err(|e| anyhow::anyhow!("device: {e}"));
+        let configured = DeviceId::parse(d).map_err(|e| anyhow::anyhow!("device: {e}"))?;
+        let path = cfg.data_dir.join(format!("renewed-{configured}"));
+        return match std::fs::read_to_string(path) {
+            Ok(value) => Ok(DeviceId::parse(value.trim())?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(configured),
+            Err(e) => Err(e.into()),
+        };
     }
     let path = cfg.data_dir.join("device-id");
     match std::fs::read_to_string(&path) {
@@ -319,7 +325,10 @@ pub fn lock_data_dir(cfg: &Config) -> Result<DataLock> {
     let file = options.open(root.join("server.lock"))
         .with_context(|| format!("opening server lock in {}", root.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(DataLock { root, _file: file }),
+        Ok(()) => {
+            crate::swarm::finish_renewal(cfg)?;
+            Ok(DataLock { root, _file: file })
+        }
         Err(std::fs::TryLockError::WouldBlock) => bail!("another nurvoice-server is already using {}", root.display()),
         Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", root.display())),
     }

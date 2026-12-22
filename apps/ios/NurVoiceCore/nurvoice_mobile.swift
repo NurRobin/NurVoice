@@ -1208,6 +1208,12 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func removeDevice(device: String) async throws  -> RemoveReport
     
     /**
+     * Nur nach bewusster Bestätigung auf diesem Gerät. Die App hält
+     * währenddessen ihre Übertragungen an. Danach mit neuem Code koppeln.
+     */
+    func renewDevice(confirm: Bool) async throws  -> String
+    
+    /**
      * Sets the name this phone has on the list. It is written to the list
      * with the next exchange.
      */
@@ -2341,6 +2347,26 @@ open func removeDevice(device: String)async throws  -> RemoveReport  {
             completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeRemoveReport_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * Nur nach bewusster Bestätigung auf diesem Gerät. Die App hält
+     * währenddessen ihre Übertragungen an. Danach mit neuem Code koppeln.
+     */
+open func renewDevice(confirm: Bool)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_renew_device(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(confirm)
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeMobileError_lift
         )
 }
@@ -9975,6 +10001,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 47350) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_renew_device() != 14105) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_name() != 54673) {

@@ -27,6 +27,46 @@ struct State {
 }
 
 impl State {
+    fn read(path: &std::path::Path) -> Result<Option<Self>> {
+        ensure!(!path.is_symlink(), "devices.json must not be a symlink");
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                ensure!(metadata.is_file(), "devices.json must be a regular file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    ensure!(
+                        metadata.nlink() == 1,
+                        "devices.json must not have hard links"
+                    );
+                    ensure!(
+                        metadata.mode() & 0o400 != 0,
+                        "devices.json is not readable by its owner"
+                    );
+                    if metadata.mode() & 0o7777 != 0o600 {
+                        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    }
+                }
+                let s: State = serde_json::from_reader(std::io::BufReader::new(file))?;
+                let list = DeviceList::from_records(s.records.clone());
+                ensure!(
+                    list.get(&s.device).is_some() && list.records().eq(&s.records),
+                    "invalid device list"
+                );
+                ensure!(
+                    s.tokens
+                        .keys()
+                        .all(|d| s.live(*d) && s.live(s.device) && *d != s.device),
+                    "invalid device binding"
+                );
+                Ok(Some(s))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn live(&self, id: DeviceId) -> bool {
         self.records.iter().any(|r| r.id == id && r.is_live())
     }
@@ -55,12 +95,18 @@ impl Store {
         let mut next = current.clone();
         change(&mut next)?;
         let bytes = serde_json::to_vec(&next)?;
-        if let Err(e) = write_private(&self.path, &bytes) {
+        let save = write_private(&self.path, &bytes);
+        #[cfg(unix)]
+        let save = save.and_then(|_| {
+            std::fs::File::open(self.path.parent().expect("data directory"))?.sync_all()
+        });
+        if let Err(e) = save {
             // Insbesondere bei einem nicht speicherbaren Widerruf nicht mit
             // den alten Berechtigungen weiterarbeiten.
             self.failed.store(true, Ordering::Release);
             return Err(e.into());
         }
+        self.failed.store(false, Ordering::Release);
         let old = std::mem::replace(&mut *current, next);
         let revoked: Vec<_> = old
             .tokens
@@ -132,7 +178,9 @@ impl Introductions for Store {
 
     fn revoke(&self, device: DeviceId) -> Result<usize, String> {
         self.introductions.lock().unwrap().remove(&device);
-        if !self.state.lock().unwrap().live(device) && let Some(cache) = &self.cache {
+        if !self.state.lock().unwrap().live(device)
+            && let Some(cache) = &self.cache
+        {
             cache
                 .remove_member(&device, now_ms())
                 .map_err(|e| e.message)?;
@@ -144,6 +192,56 @@ impl Introductions for Store {
     fn bind_device(&self, _: &str, _: DeviceId) -> Result<(), String> {
         Err("a server requires proof when redeeming the code".into())
     }
+}
+
+/// Bei einem Abbruch nach einem der atomaren Dateitausche bleibt die
+/// Anforderung erhalten. Der nächste Start verwendet dieselbe neue Identität.
+pub(crate) fn finish_renewal(cfg: &Config) -> Result<()> {
+    use nurvoice_net::keys::Renewal;
+    let dir = &cfg.data_dir;
+    let Some(change) = Renewal::read(dir)? else {
+        return Ok(());
+    };
+    ensure!(
+        matches!(
+            cfg.profile,
+            Some(Profile::Gateway | Profile::Home | Profile::Gpu)
+        ),
+        "cannot renew this profile"
+    );
+    let path = dir.join("devices.json");
+    let mut state =
+        State::read(&path)?.ok_or_else(|| anyhow!("missing device list during renewal"))?;
+    ensure!(
+        [change.old, change.new].contains(&state.device),
+        "pending renewal belongs to another device"
+    );
+    let old_key = signing_key(&load_or_create_secret_key(&dir.join("iroh.key"))?);
+    let mut list = DeviceList::from_records(state.records.clone());
+    list.replace_self(
+        change.old,
+        &old_key,
+        change.new,
+        &signing_key(&change.key),
+        now_ms(),
+    )
+    .map_err(|e| anyhow!("could not renew device: {e:?}"))?;
+    state.device = change.new;
+    state.records = list.message(change.new).records;
+    state.tokens.clear();
+    write_private(&path, &serde_json::to_vec(&state)?)?;
+    let collection = dir.join("collection.db");
+    if collection.try_exists()? {
+        let store = nurvoice_sync::SqliteStore::open(&collection)?;
+        nurvoice_sync::Replica::open(store)?.renew_identity(change.new)?;
+    }
+    let id_file = match &cfg.device {
+        Some(configured) => dir.join(format!("renewed-{}", DeviceId::parse(configured)?)),
+        None => dir.join("device-id"),
+    };
+    write_private(&id_file, change.new.to_string().as_bytes())?;
+    change.finish(dir)?;
+    Ok(())
 }
 
 pub(crate) struct Swarm {
@@ -165,46 +263,16 @@ impl Swarm {
             Some(Profile::Cloud) | None => return Ok(None),
         };
         let path = cfg.data_dir.join("devices.json");
-        ensure!(!path.is_symlink(), "devices.json must not be a symlink");
-        let state: State = match std::fs::File::open(&path) {
-            Ok(file) => {
-                let metadata = file.metadata()?;
-                ensure!(metadata.is_file(), "devices.json must be a regular file");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    ensure!(
-                        metadata.nlink() == 1,
-                        "devices.json must not have hard links"
-                    );
-                    ensure!(
-                        metadata.mode() & 0o400 != 0,
-                        "devices.json is not readable by its owner"
-                    );
-                    if metadata.mode() & 0o7777 != 0o600 {
-                        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                    }
-                }
-                let s: State = serde_json::from_reader(std::io::BufReader::new(file))?;
-                let list = DeviceList::from_records(s.records.clone());
-                ensure!(
-                    s.device == me && list.get(&me).is_some() && list.records().eq(&s.records),
-                    "invalid device list"
-                );
-                ensure!(
-                    s.tokens
-                        .keys()
-                        .all(|d| s.live(*d) && s.live(me) && *d != me),
-                    "invalid device binding"
-                );
+        let state = match State::read(&path)? {
+            Some(s) => {
+                ensure!(s.device == me, "wrong device identity");
                 s
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => State {
+            None => State {
                 device: me,
                 records: Vec::new(),
                 tokens: BTreeMap::new(),
             },
-            Err(e) => return Err(e.into()),
         };
         let key_path = cfg.data_dir.join("iroh.key");
         ensure!(
@@ -274,14 +342,24 @@ impl Swarm {
         Ok(Some(Self { book, store }))
     }
 
+    pub fn request_renewal(&self) -> Result<()> {
+        ensure!(
+            self.book.snapshot().records().count() < nurvoice_proto::devices::MAX_DEVICES,
+            "device list full"
+        );
+        nurvoice_net::keys::Renewal::request(
+            self.store.path.parent().expect("data directory"),
+            self.book.device(),
+        )?;
+        Ok(())
+    }
+
     pub fn on_revoke(&self, forget: Forget) {
         let _ = self.store.forget.set(forget);
     }
 
     pub fn permits_existing(&self, id: DeviceId) -> bool {
-        let state = self.store.state.lock().unwrap();
-        !self.store.failed.load(Ordering::Acquire)
-            && !state.records.iter().any(|r| r.id == id && !r.is_live())
+        !self.store.failed.load(Ordering::Acquire) && !self.book.is_removed(&id)
     }
 
     pub fn find(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
@@ -290,10 +368,13 @@ impl Swarm {
             return None;
         }
         let (&id, hash) = state.tokens.iter().find(|(_, h)| proves(&h.0))?;
+        let owner = client_id(hash);
+        drop(state);
+        if !self.permits_existing(id) { return None; }
         Some(ClientInfo {
             device: Some(id),
             kind: PairKind::Desktop,
-            ..ClientInfo::own(client_id(hash))
+            ..ClientInfo::own(owner)
         })
     }
 

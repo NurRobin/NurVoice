@@ -54,6 +54,7 @@ fn usage() -> ExitCode {
          \x20      nurvoicectl speakers ID [me=NAME] [others=A,B] [voices=A,B,C]\n\
          \x20      nurvoicectl delete ID | delete-audio ID | delete-all | restore ID | empty-trash\n\
          \x20      nurvoicectl export DIR [ID]\n\
+         \x20      nurvoicectl [--server [PATH]] renew-device --yes (new device ID and key on next start)\n\
          \x20      nurvoicectl pair NAME [foreign] [--valid-for MINUTES|30s|2h] | pair-peer TICKET | unpair NAME | paired | sync-now\n\
          \x20      nurvoicectl tags ID [TAG ...] | show ID TRANSCRIPT_ID | vault on|off [DIR|-] [audio|no-audio]"
     );
@@ -335,11 +336,12 @@ fn toml_str(s: &str) -> String {
 
 /// The answer to `pair-peer`: the entry to add under `[node]`.
 fn print_peer(p: &nurvoice_base::ipc::PeerEntry) {
+    if p.device.is_some() {
+        println!("Paired with {}. Restart nurvoiced to connect.", toml_str(&p.node));
+        return;
+    }
     println!("# sync with {}: add to the config and restart nurvoiced", toml_str(&p.node));
     println!("[[node.peers]]");
-    if let Some(device) = &p.device {
-        println!("device = {}", toml_str(device));
-    }
     if !p.url.is_empty() {
         println!("url = {}", toml_str(&p.url));
     }
@@ -415,6 +417,13 @@ fn main() -> ExitCode {
         }
         args
     };
+    if args.first().is_some_and(|s| s == "renew-device") {
+        if args != ["renew-device", "--yes"] { return usage(); }
+        return match nurvoice_ipc::request_renewal(&default_addr()) {
+            Ok(()) => { println!("Restart nurvoiced, then pair again with a fresh code."); ExitCode::SUCCESS }
+            Err(e) => { eprintln!("nurvoicectl: {e}"); ExitCode::FAILURE }
+        };
+    }
     if args.first().map(String::as_str) == Some("config") {
         let yes = match &args[1..] {
             [cmd] if cmd == "reset" => false,

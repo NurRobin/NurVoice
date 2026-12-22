@@ -287,6 +287,29 @@ impl NurVoiceCore {
         store::kv_set(conn(r), &pending, None).map_err(storage)
     }
 
+    /// Die neue Schlüsselhälfte bleibt im Schlüsselbund. Ein Abbruch
+    /// zwischen Listenwechsel und Schlüsselwechsel ist wiederholbar.
+    pub(crate) fn finish_renewal(&self) -> Result<(), MobileError> {
+        let Some(pending) = store::kv_get(conn(&self.lock()), "identity_change").map_err(storage)? else { return Ok(()) };
+        let nodes = Self::own_paired_devices(&self.lock());
+        for node in nodes { self.unpair(node)?; }
+        let mut r = self.lock();
+        let (old, new): (DeviceId, DeviceId) = serde_json::from_str(&pending).map_err(storage)?;
+        if r.device() != old && r.device() != new { return Err(invalid("wrong pending device identity")); }
+        let slot = format!("new-device-key/{new}");
+        let bytes: [u8;32] = self.secrets.get(slot.clone())?.ok_or_else(|| storage("missing pending device key"))?
+            .try_into().map_err(|_| storage("invalid pending device key"))?;
+        let mut list = checked_list(&r)?;
+        list.replace_self(old, &self.device_signing_key()?, new, &SigningKey::from_bytes(&bytes), now_ms())
+            .map_err(|e| storage(format!("cannot renew device: {e:?}")))?;
+        save_list(&r, &list)?;
+        r.renew_identity(new).map_err(storage)?;
+        self.secrets.set(crate::secrets::IROH_KEY.into(), bytes.to_vec())?;
+        store::kv_set(conn(&r), "identity_change", None).map_err(storage)?;
+        self.secrets.delete(slot)?;
+        Ok(())
+    }
+
     /// One exchange with a node: the phone's list and the proof that binds
     /// its token; the node's answer joins the phone's list. Once the node
     /// let the phone in for the first time, a second exchange hands over
@@ -528,6 +551,31 @@ impl NurVoiceCore {
 
 #[uniffi::export]
 impl NurVoiceCore {
+    /// Nur nach bewusster Bestätigung auf diesem Gerät. Die App hält
+    /// währenddessen ihre Übertragungen an. Danach mit neuem Code koppeln.
+    pub async fn renew_device(self: Arc<Self>, confirm: bool) -> Result<String, MobileError> {
+        if !confirm { return Err(invalid("device renewal requires confirmation")); }
+        self.clone().suspend().await;
+        {
+            let r = self.lock();
+            if store::kv_get(conn(&r), "identity_change").map_err(storage)?.is_none() {
+                let mut list = checked_list(&r)?;
+                if list.get(&r.device()).is_none() {
+                    self.me_in(&r, &mut list)?;
+                    save_list(&r, &list)?;
+                }
+                if list.records().count() >= nurvoice_proto::devices::MAX_DEVICES { return Err(invalid("device list full")); }
+                let new = DeviceId::new();
+                let bytes = nurvoice_net::iroh::SecretKey::generate().to_bytes();
+                self.secrets.set(format!("new-device-key/{new}"),bytes.to_vec())?;
+                let pending = serde_json::to_string(&(r.device(),new)).map_err(storage)?;
+                store::kv_set(conn(&r), "identity_change",Some(&pending)).map_err(storage)?;
+            }
+        }
+        self.finish_renewal()?;
+        Ok(self.device_id())
+    }
+
     /// Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
     /// weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
     pub fn swarm_devices(&self) -> Result<Vec<SwarmDevice>, MobileError> {

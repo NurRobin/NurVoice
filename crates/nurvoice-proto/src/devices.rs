@@ -720,6 +720,24 @@ impl DeviceList {
         report
     }
 
+    /// Bewusster Neueintritt: Die alte Identität bleibt gesperrt. Weder
+    /// ihre Aufnahmebestätigung noch ihre Signatur geht auf die neue über.
+    pub fn replace_self(&mut self, old: DeviceId, previous: &SigningKey, new: DeviceId, key: &SigningKey, now: u64) -> Result<(), WriteError> {
+        if self.live(&new).is_some_and(|r| r.key == key.verifying_key().to_bytes()) && self.live(&old).is_none() {
+            return Ok(());
+        }
+        let r = self.get(&old).ok_or(WriteError::Unknown)?;
+        let profile = r.profile.clone();
+        let d = NewDevice { id: new, key: key.verifying_key().to_bytes(), name: r.body.name.clone(), role: r.body.role, ticket: String::new() };
+        if r.is_live() { self.remove(old, previous, old, now)?; }
+        self.announce_self(d, key, now)?;
+        if let Some(profile) = profile {
+            let tasks: Vec<_> = profile.tasks.iter().map(String::as_str).collect();
+            self.describe(new, key, &profile.profile, &tasks)?;
+        }
+        Ok(())
+    }
+
     /// Vor dem Verbrauch eines Einmalcodes: alles, was aus der lokalen
     /// Liste und dem gescannten Ticket bereits feststeht.
     pub fn check_pairing(&self, me: DeviceId, issuer: DeviceId, key: Option<[u8;32]>) -> Result<(), &'static str> {

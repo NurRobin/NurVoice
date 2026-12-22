@@ -601,10 +601,8 @@ impl nurvoice_node::DeviceRows for SqlRows {
         let mut out = Vec::new();
         for j in rows {
             // Ein unlesbarer Eintrag könnte ein Widerruf sein.
-            match j.map_err(|e| e.to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string())) {
-                Ok(rec) => out.push(rec),
-                Err(e) => return Err(e),
-            }
+            let json = j.map_err(|e| e.to_string())?;
+            out.push(serde_json::from_str(&json).map_err(|e| e.to_string())?);
         }
         Ok(out)
     }
@@ -1394,6 +1392,7 @@ impl nurvoice_node::Identity for ArchiveIdentity {
 
 /// The running node; dropping it stops the thread and closes every port.
 pub struct NodeHost {
+    root: PathBuf,
     node: Node,
     identity: Arc<ArchiveIdentity>,
     name: String,
@@ -1435,6 +1434,27 @@ fn host_name() -> String {
         .unwrap_or_else(|| "NurVoice".into())
 }
 
+fn finish_renewal(archive: &Archive, dir: &Path) -> Result<()> {
+    use nurvoice_net::keys::{Renewal, load_or_create_secret_key, signing_key};
+    use nurvoice_node::DeviceRows;
+    let Some(change) = Renewal::read(dir)? else { return Ok(()) };
+    anyhow::ensure!([change.old, change.new].contains(&archive.device()), "pending identity belongs to another archive");
+    let rows = SqlRows::open(archive.root())?;
+    let mut list = nurvoice_proto::devices::DeviceList::from_records(rows.load().map_err(anyhow::Error::msg)?);
+    let old_key = signing_key(&load_or_create_secret_key(&dir.join("iroh.key"))?);
+    list.replace_self(change.old, &old_key, change.new, &signing_key(&change.key), nurvoice_sync::now_ms())
+        .map_err(|e| anyhow!("could not renew device: {e:?}"))?;
+    rows.save(&list.message(change.new).records).map_err(anyhow::Error::msg)?;
+    rows.db.lock().unwrap().execute_batch("BEGIN IMMEDIATE;
+        DELETE FROM paired_clients WHERE device IS NOT NULL AND own = 1;
+        DELETE FROM pairing_codes WHERE own = 1;
+        DELETE FROM linked_peers;
+        COMMIT;")?;
+    crate::sync::lock(&archive.replica).renew_identity(change.new)?;
+    change.finish(dir)?;
+    Ok(())
+}
+
 impl NodeHost {
     pub fn start(opts: HostOptions) -> Result<Self> {
         let s = opts.settings.clone();
@@ -1453,9 +1473,10 @@ impl NodeHost {
             Ok(_) => {}
             Err(e) => log::warn!("sync: projecting earlier changes: {e:#}"),
         }
-        let device = archive.device();
         let key_dir = root.join("node");
         std::fs::create_dir_all(&key_dir)?;
+        finish_renewal(&archive, &key_dir)?;
+        let device = archive.device();
         let identity = Arc::new(ArchiveIdentity::open(&archive, key_dir.join("device-ids"))?);
         let name = s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(host_name);
         let compute_only = s.role == Some(DeviceRole::ComputeOnly);
@@ -1496,6 +1517,9 @@ impl NodeHost {
         let mut peer_settings = if compute_only { Vec::new() } else { s.peers.clone() };
         if !compute_only {
             for p in linked_peers(&root)? {
+                if p.device.is_some() && p.fingerprint.is_some() {
+                    peer_settings.retain(|old| old.device != p.device || old.fingerprint != p.fingerprint);
+                }
                 if !peer_settings.contains(&p) {
                     peer_settings.push(p);
                 }
@@ -1705,7 +1729,7 @@ impl NodeHost {
             if opts.settings.bonjour { ", announced" } else { "" },
             if reachable.iroh.is_some() { "on" } else { "off" }
         );
-        let host = Self { node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
+        let host = Self { root: opts.archive_root, node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
         if let Err(e) = host.announce_self() {
             log::warn!("node: writing the own entry of the device list: {e}");
         }
@@ -1801,7 +1825,7 @@ impl NodeHost {
                 ticket: t.encode(),
             },
             &self.signing,
-            unix_now() as u64 * 1000,
+            nurvoice_sync::now_ms().saturating_add(1),
         )
         .map_err(|e| anyhow!("{}", e.message))?;
         let mut tasks = vec!["collection"];
@@ -1809,6 +1833,14 @@ impl NodeHost {
             tasks.push("compute");
         }
         book.describe_self("desktop", &tasks).map_err(|e| anyhow!("{}", e.message))
+    }
+
+    /// Die neue Identität wird vor dem nächsten Öffnen der Listener aktiv.
+    pub fn request_renewal(&self) -> Result<()> {
+        let book = self.book.as_ref().ok_or_else(|| anyhow!("no device list"))?;
+        anyhow::ensure!(book.snapshot().records().count() < nurvoice_proto::devices::MAX_DEVICES, "device list full");
+        nurvoice_net::keys::Renewal::request(&self.root.join("node"), book.device())?;
+        Ok(())
     }
 
     /// Removes a device from the list: its tokens here end at once and the
@@ -1834,6 +1866,11 @@ impl NodeHost {
             anyhow::ensure!(list.live(&book.device()).is_some() && !book.is_removed(&t.device),
                 "a removed device needs a new identity before pairing again");
             list.check_pairing(book.device(), t.device, t.iroh.as_ref().map(|i| i.endpoint_id)).map_err(anyhow::Error::msg)?;
+            if t.pairing_code.is_some() {
+                let pin = t.tls_sha256.as_ref().map(nurvoice_proto::pairing::fingerprint_hex);
+                anyhow::ensure!(!linked_peers(&self.root)?.iter().any(|p| p.device == Some(t.device)
+                    && p.fingerprint.is_some() && p.fingerprint != pin), "device already paired with another certificate");
+            }
         }
         // the proof of this device's key binds the token the issuer hands out
         // to this device, so the issuer lists it and a removal reaches it
@@ -1850,7 +1887,12 @@ impl NodeHost {
                 .unwrap_or_else(|_| Err(anyhow!("no answer from the other node in time; the same ticket may be tried again")));
             let _ = tx.send(r);
         });
-        rx.recv_timeout(PEER_PAIRING_WAIT + Duration::from_secs(5)).map_err(|_| anyhow!("no answer from the other node in time"))?
+        let peer = rx.recv_timeout(PEER_PAIRING_WAIT + Duration::from_secs(5))
+            .map_err(|_| anyhow!("no answer from the other node in time"))??;
+        if let Some(id) = peer.device {
+            store_linked_peer(&self.root, id, &peer)?;
+        }
+        Ok(peer)
     }
 }
 

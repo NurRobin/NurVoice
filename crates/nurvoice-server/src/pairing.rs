@@ -257,7 +257,8 @@ impl Clients {
 
     fn redeem(&self, req: RedeemRequest, now: u64) -> Result<Option<RedeemAnswer>> {
         if let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref())
-            && swarm.book.is_removed(&proof.device) && proof.verify(swarm.book.device(), &req.code)
+            && swarm.book.is_removed(&proof.device)
+            && proof.verify(swarm.book.device(), &req.code)
         {
             return Ok(None);
         }
@@ -356,6 +357,7 @@ pub(crate) fn routes(
 ) -> axum::Router {
     axum::Router::new()
         .route("/local/v1/devices", get(devices))
+        .route("/local/v1/devices/renew", post(renew_device))
         .route("/local/v1/devices/{device}", delete(remove_device))
         .route("/local/v1/join", post(join))
         .route("/local/v1/pair", post(pair))
@@ -418,6 +420,26 @@ async fn devices(
         })
         .collect();
     Ok(Json(serde_json::json!({"devices": rows})))
+}
+
+async fn renew_device(
+    State(s): State<Arc<Pairing>>,
+    _: Local,
+    Json(request): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    if request != serde_json::json!({"confirm":true}) {
+        return Err(Failure::new(
+            ErrorCode::BadRequest,
+            "renewal requires explicit local confirmation",
+        ));
+    }
+    let swarm = s
+        .clients
+        .swarm
+        .get()
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no device list"))?;
+    crate::blobs::blocking(|| swarm.request_renewal()).map_err(internal)?;
+    Ok(Json(serde_json::json!({"restart_required":true})))
 }
 
 async fn remove_device(

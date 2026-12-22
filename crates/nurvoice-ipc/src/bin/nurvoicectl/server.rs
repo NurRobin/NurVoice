@@ -20,7 +20,7 @@ pub(super) fn socket() -> String {
 pub(super) fn option(args: &mut Vec<String>) -> Option<String> {
     let i = if args.first().is_some_and(|s| s == "--server") {
         0
-    } else if matches!(args.first()?.as_str(), "join" | "pair" | "transcribe") {
+    } else if matches!(args.first()?.as_str(), "join" | "pair" | "transcribe" | "renew-device") {
         args.iter().position(|s| s == "--server")?
     } else {
         return None;
@@ -33,7 +33,7 @@ pub(super) fn option(args: &mut Vec<String>) -> Option<String> {
         }
     }
     if args.get(i).is_some_and(|s| {
-        !s.starts_with("--") && (i != 0 || !matches!(s.as_str(), "join" | "pair" | "transcribe"))
+        !s.starts_with("--") && (i != 0 || !matches!(s.as_str(), "join" | "pair" | "transcribe" | "renew-device"))
     }) {
         Some(args.remove(i))
     } else {
@@ -254,6 +254,11 @@ fn read_ticket(interactive: bool) -> Result<String> {
 }
 
 fn call(path: &str, args: &[String]) -> Result<()> {
+    if args == ["renew-device", "--yes"] {
+        json_post(path, "/local/v1/devices/renew", json!({"confirm":true}))?;
+        println!("Restart nurvoice-server, then pair again with a fresh code.");
+        return Ok(());
+    }
     if args.first().is_some_and(|s| s == "join") {
         let ticket = match &args[1..] {
             [] => read_ticket(true)?,
