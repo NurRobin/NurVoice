@@ -349,6 +349,52 @@ async fn removal_is_not_acknowledged_until_the_tombstone_is_on_disk() {
     );
 }
 
+#[tokio::test]
+async fn removing_a_worker_interrupts_the_pending_result_poll() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let (engine, _gate) = Fake::gated("desk");
+    let fixed = FakeNode::start(engine, 25).await;
+    cfg.router.nodes.push(
+        toml::from_str(&format!(
+            "name = 'fixed'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{}'",
+            fixed.device, fixed.addr, ROUTER_TOKEN
+        ))
+        .unwrap(),
+    );
+    let s = build(&cfg, None).unwrap();
+    pair_device(&s, fixed.device, 25).await;
+    let (ct, body) = common::multipart(&[], b"synthetic");
+    let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+        .extension(Peer::network())
+        .header("content-type", ct)
+        .body(Body::from(body))
+        .unwrap();
+    let response = tokio::spawn(s.app.clone().oneshot(req));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixed.engine.started().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    local_request(
+        &s,
+        "DELETE",
+        &format!("/local/v1/devices/{}", fixed.device),
+        None,
+        200,
+    )
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!res.status().is_success());
+}
+
 async fn offer(s: &Server) -> String {
     let out = post(
         s,

@@ -934,8 +934,31 @@ impl Router {
             .map_err(|e| e.to_string())
     }
 
-    /// Sends the upload as an async job to one node.
+    fn still_permitted(&self, pl: &Placement) -> bool {
+        !matches!(pl.pick, Pick::Slot(i) if !self.permitted_slot(i))
+            && pl.node.map_or_else(|| !self.devices.as_ref().is_some_and(|b| b.has_removals()), |id| self.permitted(id))
+    }
+
+    async fn revoked(&self, pl: &Placement) {
+        let Some(book) = &self.devices else { return std::future::pending().await };
+        let mut changes = book.revocations();
+        while self.still_permitted(pl) && changes.changed().await.is_ok() {}
+    }
+
     async fn post(
+        &self, target: &mut Placement, upload: &Arc<Upload>, fallback: Option<&Fallback>,
+        sender: &Sender, speculative: bool,
+    ) -> Result<Job, PostErr> {
+        let initial = target.clone();
+        tokio::select! {
+            biased;
+            _ = self.revoked(&initial) => Err(PostErr::Skip("destination removed".into())),
+            result = self.post_active(target, upload, fallback, sender, speculative) => result,
+        }
+    }
+
+    /// Sends the upload as an async job to one node.
+    async fn post_active(
         &self,
         target: &mut Placement,
         upload: &Arc<Upload>,
@@ -945,7 +968,7 @@ impl Router {
     ) -> Result<Job, PostErr> {
         let body_sent = Arc::new(tokio::sync::Notify::new());
         let live = Arc::new(());
-        let body = if speculative {
+        let body = if speculative || self.devices.is_some() {
             upload.replay(body_sent.clone(), &live)
         } else {
             upload.body_telling(body_sent.clone())
@@ -961,10 +984,7 @@ impl Router {
         // done: after a failover the router sends the upload anew.
         // Vor jedem Upload, auch nach einem Wechsel des Rechenknotens,
         // zählt die aktuelle Liste statt des Stands bei der Auswahl.
-        if matches!(target.pick, Pick::Slot(i) if !self.permitted_slot(i))
-            || target.node.is_some_and(|id| !self.permitted(id))
-            || (target.node.is_none() && self.devices.as_ref().is_some_and(|b| b.has_removals()))
-        {
+        if !self.still_permitted(target) {
             return Err(PostErr::Skip("destination removed or not identified".to_owned()));
         }
         let sending = async {
@@ -1105,8 +1125,18 @@ impl Router {
         }
     }
 
-    /// Follows the job on its node with the long poll until it is final.
     async fn follow(
+        &self, job: &RJob, id: JobId, pl: &Placement, upload: &Arc<Upload>, attempts: &mut Attempts,
+    ) -> Follow {
+        tokio::select! {
+            biased;
+            _ = self.revoked(pl) => Follow::Retry("destination removed".into()),
+            result = self.follow_active(job, id, pl, upload, attempts) => result,
+        }
+    }
+
+    /// Follows the job on its node with the long poll until it is final.
+    async fn follow_active(
         &self,
         job: &RJob,
         id: JobId,
@@ -1119,6 +1149,7 @@ impl Router {
         let mut remaining: Option<Duration> = None;
         let mut observed = None;
         loop {
+            if !self.still_permitted(pl) { return Follow::Retry("destination removed".into()); }
             // The worker wakes this poll on admission changes. Keep the
             // full wait for queued and transcribing jobs, even at limit=1.
             let wait = remaining.map_or(MAX_WAIT_SECS, |d| {
@@ -1173,6 +1204,7 @@ impl Router {
                 Ok(j) => j,
                 Err(e) => return Follow::Retry(format!("node answered no job: {e}")),
             };
+            if !self.still_permitted(pl) { return Follow::Retry("destination removed".into()); }
             if !job.sender.foreign && !nj.timeline.is_empty() { job.update(|j| j.timeline.merge(&nj.timeline)); }
             match nj.state {
                 JobState::Done => {
@@ -1251,7 +1283,7 @@ impl Router {
                 return None;
             }
             let answer: Job = serde_json::from_slice(&read_all(resp.into_body()).await.ok()?).ok()?;
-            (answer.id == id).then_some(answer)
+            (answer.id == id && self.still_permitted(pl)).then_some(answer)
         }).await.ok().flatten()
     }
 

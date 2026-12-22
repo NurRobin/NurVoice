@@ -214,10 +214,12 @@ impl Upload {
                     if stop {
                         return None;
                     }
-                    if live.is_some_and(|attempt| attempt.upgrade().is_none()) {
+                    let cancelled = || live.as_ref().is_some_and(|attempt| attempt.upgrade().is_none());
+                    if cancelled() {
                         return Some((Err(BodyError("transfer cancelled".into())), (up, i, true)));
                     }
                     match up.chunk(i).await {
+                        Some(Ok(_)) if cancelled() => Some((Err(BodyError("transfer cancelled".into())), (up, i, true))),
                         Some(Ok(b)) => Some((Ok(Frame::data(b)), (up, i + 1, false))),
                         Some(Err(e)) => Some((Err(BodyError(e)), (up, i, true))),
                         None => {
