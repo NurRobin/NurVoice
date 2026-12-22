@@ -89,6 +89,7 @@ pub const PAIRING_VALID_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// itself runs byte by byte; with 244 random bits there is nothing to
 /// guess, and a code is gone after its first use or its expiry.
 pub struct PairedTokens {
+    devices: std::sync::OnceLock<std::sync::Weak<nurvoice_node::DeviceBook>>,
     db: Mutex<Connection>,
     /// Told the name of a pairing that was removed or replaced, see
     /// [`Self::on_client_gone`].
@@ -153,7 +154,13 @@ impl PairedTokens {
         let db = Connection::open(archive_root.join("nurvoice.db"))?;
         db.busy_timeout(Duration::from_secs(5))?;
         crate::netstate::SeenBook::create_table(&db)?;
-        Ok(Self { db: Mutex::new(db), gone: Mutex::new(None), seen: Default::default(), recent: Mutex::new(Vec::new()) })
+        Ok(Self { devices: Default::default(), db: Mutex::new(db), gone: Mutex::new(None), seen: Default::default(), recent: Mutex::new(Vec::new()) })
+    }
+
+    fn permitted(&self, device: &Option<String>) -> bool {
+        let Some(id) = device else { return true };
+        let Ok(id) = DeviceId::parse(id) else { return false };
+        self.devices.get().is_none_or(|weak| weak.upgrade().is_some_and(|book| !book.is_removed(&id)))
     }
 
     /// Calls `f` with the name of every pairing that ends from now on:
@@ -287,6 +294,9 @@ impl PairedTokens {
             match recent.iter().position(|r| r.code_sha256 == code_sha256 && r.attempt_sha256 == attempt_sha256) {
                 Some(i) => {
                     let r = &mut recent[i];
+                    if let Some(device) = r.device && !bind.is_some_and(|b| {
+                        b.proof.device == device && b.proof.verify(b.issuer, code) && (b.free)(&device, &b.proof.key)
+                    }) { return Ok(None); }
                     let mut db = self.db();
                     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     let same: bool = tx.query_row(
@@ -356,16 +366,12 @@ impl PairedTokens {
         // the token of a phone that proved its key: an app token with a device
         let mut phone = false;
         if let (Some((_, true, _, None, None)), Some(b)) = (&row, bind) {
-            // an ordinary own code with a proof: the proof must hold; the
-            // token takes the device id only when the list lets it, else
-            // it is the plain app token it always was
-            if !b.proof.verify(b.issuer, code.trim()) {
+            // Nur echte Altclients ohne Nachweis erhalten ein ungebundenes Token.
+            if !b.proof.verify(b.issuer, code.trim()) || !(b.free)(&b.proof.device, &b.proof.key) {
                 return Ok(None);
             }
-            if (b.free)(&b.proof.device, &b.proof.key) {
-                device = Some(b.proof.device);
-                phone = true;
-            }
+            device = Some(b.proof.device);
+            phone = true;
         }
         if let Some((.., Some(target), Some(key))) = &row {
             // bound to one device: only that device's proof opens it, and
@@ -502,6 +508,7 @@ impl TokenStore for PairedTokens {
             })
             .optional()
             .map_err(|e| e.to_string())?;
+        let row = row.filter(|(_, _, device, _)| self.permitted(device));
         if let Some((name, ..)) = &row {
             self.seen.seen(name, || self.db());
         }
@@ -530,6 +537,7 @@ impl TokenStore for PairedTokens {
                 })
         };
         let found = rows.into_iter().find(|(hash, ..)| BlobHash::parse(hash).is_ok_and(|h| proves(&h.0)));
+        let found = found.filter(|(_, _, _, device, _)| self.permitted(device));
         if let Some((_, name, ..)) = &found {
             self.seen.seen(name, || self.db());
         }
@@ -592,10 +600,10 @@ impl nurvoice_node::DeviceRows for SqlRows {
         let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for j in rows {
-            // a row that does not read is dropped, never silently
+            // Ein unlesbarer Eintrag könnte ein Widerruf sein.
             match j.map_err(|e| e.to_string()).and_then(|j| serde_json::from_str(&j).map_err(|e| e.to_string())) {
                 Ok(rec) => out.push(rec),
-                Err(e) => log::warn!("device list: a stored record was dropped: {e}"),
+                Err(e) => return Err(e),
             }
         }
         Ok(out)
@@ -1150,22 +1158,31 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<A
     let r = gate.read(req).await?;
     let got = tokio::task::spawn_blocking(move || match (&r.proof, &link) {
         (Some(proof), Some(link)) => {
-            let (book, book2) = (link.book.clone(), link.book.clone());
-            let live = move |d: &DeviceId| book.may_redeem(d);
-            let free = move |d: &DeviceId, k: &[u8; 32]| book2.may_bind(d, k);
+            // Keine Listensperre unter der SQLite-Transaktion: revoke nimmt
+            // die Sperren in umgekehrter Reihenfolge. adopt prüft nochmals.
+            let can_bind = link.book.may_bind(&proof.device, &proof.key);
+            let can_redeem = link.book.may_redeem(&proof.device);
+            if link.book.is_removed(&proof.device) && proof.verify(link.book.device(), &r.code) {
+                return Ok(None);
+            }
+            let live = |_: &DeviceId| can_redeem;
+            let free = |_: &DeviceId, _: &[u8; 32]| can_bind;
             let bind = Bind { proof, issuer: link.book.device(), live: &live, free: &free };
             let got = tokens.redeem_proved_at(&r.code, r.attempt.as_deref(), Some(&bind), unix_now())?;
-            if let Some((name, _, Some(device))) = &got {
+            if let Some((name, token, Some(device))) = &got {
                 // a phone listed by the node that paired it: the entry is
                 // the node's own write until the phone signs it
                 let d = NewDevice { id: *device, key: proof.key, name: name.clone(), role: DeviceRole::Full, ticket: String::new() };
                 if let Err(e) = link.book.adopt(d, nurvoice_sync::now_ms()) {
-                    log::warn!("the device list did not take {name:?}: {}", e.message);
+                    tokens.db().execute("DELETE FROM paired_clients WHERE name = ?1 AND token_sha256 = ?2",
+                        params![name, BlobHash::of(token.as_bytes()).to_string()])?;
+                    return Err(anyhow!("could not record pairing: {}", e.message));
                 }
             }
-            Ok(got.map(|(name, token, _)| {
-                let own = tokens.authenticate(&token).map(|c| c.own);
-                (name, token, own)
+            Ok(got.and_then(|(name, token, device)| {
+                let client = tokens.authenticate(&token)?;
+                let issuer = device.filter(|_| client.own).and_then(|_| link.book.issuer_proof(proof));
+                Some((name, token, Some(client.own), issuer))
             }))
         }
         // a proof with no device list here proves nothing: a code bound to
@@ -1173,7 +1190,7 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<A
         _ => tokens.redeem_attempt_at(&r.code, r.attempt.as_deref(), unix_now()).map(|got| {
             got.map(|(name, token)| {
                 let own = tokens.authenticate(&token).map(|c| c.own);
-                (name, token, own)
+                (name, token, own, None)
             })
         }),
     })
@@ -1181,13 +1198,13 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<A
         .map_err(|e| api_error(ErrorCode::Internal, e.to_string()))?
         .map_err(|e| api_error(ErrorCode::Internal, format!("{e:#}")))?;
     match got {
-        Some((name, token, own)) => {
+        Some((name, token, own, issuer)) => {
             log::info!("pairing of {name:?} redeemed");
-            Ok(json_response(StatusCode::OK, &RedeemAnswer { token, own, issuer: None }))
+            Ok(json_response(StatusCode::OK, &RedeemAnswer { token, own, issuer }))
         }
         None => {
             log::debug!("a pairing code was turned down");
-            Err(api_error(ErrorCode::Forbidden, "invalid or expired pairing code"))
+            Err(api_error(ErrorCode::Forbidden, "invalid or expired pairing code, or device removed; a removed device needs a new identity before pairing again"))
         }
     }
 }
@@ -1455,6 +1472,7 @@ impl NodeHost {
                 nurvoice_node::DeviceBook::open(device, signing.clone(), Arc::new(SqlRows::open(&root)?), tokens.clone()).map_err(|e| anyhow!("node: device list: {e}"))?,
             ))
         };
+        if let Some(book) = &book { let _ = tokens.devices.set(Arc::downgrade(book)); }
         let link = book.as_ref().map(|b| Arc::new(LinkCtx { book: b.clone(), key: signing.clone(), root: root.clone(), p2p: Default::default() }));
         // the same checks the strict config reader makes (`NodeSettings::check_addrs`)
         let local = crate::config::parse_addrs(&s.bind)?;
@@ -1811,6 +1829,12 @@ impl NodeHost {
         let t: PairingTicket = ticket.trim().parse().map_err(|e| anyhow!("{e}"))?;
         let p2p = self.p2p.clone();
         let book = self.book.clone();
+        if let Some(book) = &book {
+            let list = book.snapshot();
+            anyhow::ensure!(list.live(&book.device()).is_some() && !book.is_removed(&t.device),
+                "a removed device needs a new identity before pairing again");
+            list.check_pairing(book.device(), t.device, t.iroh.as_ref().map(|i| i.endpoint_id)).map_err(anyhow::Error::msg)?;
+        }
         // the proof of this device's key binds the token the issuer hands out
         // to this device, so the issuer lists it and a removal reaches it
         let proof = match (&self.book, t.pairing_code.as_deref()) {
@@ -2354,12 +2378,12 @@ mod tests {
         assert!(t.authenticate(&token).is_none());
         assert_eq!(t.authenticate(&again).unwrap().device, Some(phone));
 
-        // a device the list has with another key, or removed: the plain app token it always was
+        // Kein Rückfall auf ungebundenen Zugang bei falschem oder entferntem Schlüssel.
         let code = t.offer_until("ipad", true, now + 600).unwrap();
-        let (_, token, device) = proved(&t, (&code, None), 6, issuer, Some((true, phone_key)), now).expect("redeemed");
-        assert_eq!(device, None);
-        let c = t.authenticate(&token).unwrap();
-        assert_eq!((c.device, c.kind), (None, PairKind::App));
+        assert!(proved(&t, (&code, None), 6, issuer, Some((true, phone_key)), now).is_none());
+        assert!(proved(&t, (&code, None), 5, issuer, Some((false, phone_key)), now).is_none());
+        let (_, legacy) = t.redeem_at(&code, now).unwrap().unwrap();
+        assert_eq!(t.authenticate(&legacy).unwrap().device, None);
 
         // a foreign client (a tester) is never bound, whatever it proves
         let code = t.offer_until("tester", false, now + 600).unwrap();

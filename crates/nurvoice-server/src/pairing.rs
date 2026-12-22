@@ -256,6 +256,11 @@ impl Clients {
     }
 
     fn redeem(&self, req: RedeemRequest, now: u64) -> Result<Option<RedeemAnswer>> {
+        if let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref())
+            && swarm.book.is_removed(&proof.device) && proof.verify(swarm.book.device(), &req.code)
+        {
+            return Ok(None);
+        }
         let hash = BlobHash::of(req.code.trim().as_bytes());
         let attempt = req
             .attempt
@@ -541,7 +546,7 @@ async fn redeem(
         .map_err(internal)?
         .map_err(internal)?
         .map(Json)
-        .ok_or_else(|| Failure::new(ErrorCode::Forbidden, "invalid or expired pairing code"))
+        .ok_or_else(|| Failure::new(ErrorCode::Forbidden, "invalid or expired pairing code, or device removed; a removed device needs a new identity before pairing again"))
 }
 
 #[cfg(test)]

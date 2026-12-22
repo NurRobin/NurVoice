@@ -203,6 +203,83 @@ fn show(paths: &[PathSeen]) -> String {
     paths.iter().map(|p| format!("{:?}{}", p.addr, if p.selected { " (selected)" } else { "" })).collect::<Vec<_>>().join(", ")
 }
 
+#[test]
+fn pinned_desktop_pairing_lists_both_endpoints() {
+    nurvoice_connect::install_crypto();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let first = start(a.path(), NodeSettings {
+        tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk")
+    }, None);
+    let second = start(b.path(), node("laptop"), None);
+    let (ticket,_) = first.pair("laptop",true,PAIRING_VALID_DEFAULT).unwrap();
+    let peer = second.redeem_peer(&ticket.to_uri()).unwrap();
+    assert!(peer.fingerprint.is_some());
+    let b_id = second.devices().unwrap().device();
+    assert!(first.devices().unwrap().snapshot().is_listed(&b_id));
+    assert_eq!((peer.device, second.devices().unwrap().snapshot().is_listed(&ticket.device)),(Some(ticket.device),true));
+    second.remove_device(ticket.device).unwrap();
+    let (fresh,_) = first.pair("other",true,PAIRING_VALID_DEFAULT).unwrap();
+    assert!(second.redeem_peer(&fresh.to_uri()).unwrap_err().to_string().contains("new identity"));
+    let c = tempfile::tempdir().unwrap();
+    let third = start(c.path(),node("third"),None);
+    assert_eq!(third.redeem_peer(&fresh.to_uri()).unwrap().device,Some(ticket.device),"Code blieb unbenutzt");
+}
+
+#[test]
+fn removed_desktop_cannot_redeem_as_an_unbound_app() {
+    use nurvoice_node::TokenStore;
+    nurvoice_connect::install_crypto();
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let first = start(a.path(), NodeSettings {
+        tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk")
+    }, None);
+    let second = start(b.path(), node("laptop"), None);
+    let (ticket,_) = first.pair("laptop",true,PAIRING_VALID_DEFAULT).unwrap();
+    let peer = second.redeem_peer(&ticket.to_uri()).unwrap();
+    let b_id = second.devices().unwrap().device();
+    first.remove_device(b_id).unwrap();
+    assert!(first.tokens().authenticate(&peer.token).is_none());
+    let (ticket,_) = first.pair("laptop",true,PAIRING_VALID_DEFAULT).unwrap();
+    let error = second.redeem_peer(&ticket.to_uri()).unwrap_err();
+    assert!(error.to_string().contains("new identity"), "{error}");
+    assert!(first.tokens().list().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_phone_knows_a_gateway_before_its_first_archive_sync() {
+    nurvoice_connect::install_crypto();
+    let data = tempfile::tempdir().unwrap();
+    let server = tempfile::tempdir().unwrap();
+    let core = NurVoiceCore::open_with_secrets(CoreConfig {
+        data_dir: data.path().to_string_lossy().into_owned(), source: "ios".into(), connect_url: None,
+        relay_urls: vec![], iroh_enabled: false, bridge_enabled: false,
+    }, nurvoice_mobile::secrets::MemorySecrets::new()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg: nurvoice_server::config::Config = toml::from_str("profile = 'gateway'\nname = 'gateway'").unwrap();
+    cfg.data_dir = server.path().into();
+    cfg.listen.https = Some(addr);
+    cfg.listen.public_urls = vec![format!("https://{addr}")];
+    let gateway = nurvoice_server::app::build(&cfg, None).unwrap();
+    let handler = nurvoice_node::NetHandler::for_router(gateway.app.clone());
+    let code = server_device_ticket(handler.clone()).await;
+    let cert = nurvoice_net::tls::NodeCert::load_or_create(server.path(), &cfg.listen.tls_names).unwrap();
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler));
+    let paired = core.clone().pair(code, vec![]).await.unwrap();
+    core.set_node_own(paired.device.clone(), true).unwrap();
+    let devices = core.swarm_devices().unwrap();
+    assert!(devices.iter().any(|d| d.id == paired.device && d.profile.as_deref() == Some("gateway")));
+    let first = core.clone().sync_now().await;
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached,1);
+    assert_eq!(core.clone().sync_now().await.unwrap().rounds,0);
+    task.abort();
+    assert_eq!(first.unwrap().rounds,0);
+}
+
 /// Ein echter lokaler HTTP-Aufruf, ohne einen System-Socket anzufassen.
 async fn server_device_ticket(handler: nurvoice_node::NetHandler) -> String {
     use nurvoice_net::server::{Framing, serve_connection};

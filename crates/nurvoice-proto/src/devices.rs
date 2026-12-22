@@ -720,6 +720,37 @@ impl DeviceList {
         report
     }
 
+    /// Vor dem Verbrauch eines Einmalcodes: alles, was aus der lokalen
+    /// Liste und dem gescannten Ticket bereits feststeht.
+    pub fn check_pairing(&self, me: DeviceId, issuer: DeviceId, key: Option<[u8;32]>) -> Result<(), &'static str> {
+        if issuer == me { return Err("cannot pair this device with itself"); }
+        if [me, issuer].iter().any(|id| self.get(id).is_some_and(|r| !r.is_live())) {
+            return Err("a removed device needs a new identity before pairing again");
+        }
+        let needed = [me, issuer].iter().filter(|id| self.get(id).is_none()).count();
+        if self.records.len() + needed > MAX_DEVICES { return Err("device list full"); }
+        if let Some(key) = key && self.records().any(|r| (r.id == issuer) != (r.key == key)) {
+            return Err("device key belongs to a different identity");
+        }
+        Ok(())
+    }
+
+    /// Nur der selbst signierte Anfang und das separat signierte Profil
+    /// des direkt gekoppelten Ausstellers sind durch den Scan belegt.
+    pub fn accept_issuer(&mut self, me: DeviceId, key: &SigningKey, issuer: &DeviceRecord) -> Result<(), WriteError> {
+        self.check_signer(me, key)?;
+        let invalid = WriteError::Rejected(Reject::BadSignature);
+        self.check_pairing(me, issuer.id, Some(issuer.key)).map_err(|_| invalid)?;
+        if !issuer.is_live() || !issuer.origin_valid() { return Err(invalid); }
+        let mut entry = issuer.clone();
+        entry.admission = None;
+        entry.body = issuer.origin.as_ref().ok_or(invalid)?.body.clone();
+        if self.merge_from(Some(issuer.id), [entry]).rejected != 0 { return Err(invalid); }
+        self.adopt_start(issuer, me, key)?;
+        self.countersign(issuer.id, me, key)?;
+        Ok(())
+    }
+
     /// The key `by` signs with, when it is the key of its entry on the list.
     fn check_signer(&self, by: DeviceId, key: &SigningKey) -> Result<(), WriteError> {
         match self.records.get(&by) {

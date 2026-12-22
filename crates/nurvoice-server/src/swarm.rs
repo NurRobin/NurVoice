@@ -132,7 +132,7 @@ impl Introductions for Store {
 
     fn revoke(&self, device: DeviceId) -> Result<usize, String> {
         self.introductions.lock().unwrap().remove(&device);
-        if let Some(cache) = &self.cache {
+        if !self.state.lock().unwrap().live(device) && let Some(cache) = &self.cache {
             cache
                 .remove_member(&device, now_ms())
                 .map_err(|e| e.message)?;

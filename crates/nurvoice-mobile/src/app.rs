@@ -642,7 +642,7 @@ impl NurVoiceCore {
         t: &PairingTicket,
         code: &str,
         lan: &[LanService],
-    ) -> Result<(String, Option<bool>), MobileError> {
+    ) -> Result<(String, Option<bool>, Option<nurvoice_proto::devices::DeviceRecord>), MobileError> {
         let target = NodeTarget::from_ticket(t, &self.default_relays()?).map_err(invalid)?;
         let selector = self.selector_for(target.iroh.is_some()).await?;
         let found: Vec<_> = lan.iter().filter_map(net::found).collect();
@@ -659,13 +659,22 @@ impl NurVoiceCore {
         let proof = self.device_signing_key().ok().map(|k| {
             nurvoice_proto::devices::RedeemProof::sign(&k, self.lock().device(), t.device, code)
         });
-        let redeemed = match (&attempt, proof) {
+        let redeemed = match (&attempt, proof.clone()) {
             (Some(a), Some(p)) => selector.redeem_as_proved(&target, code, a, p, &found).await,
             (Some(a), None) => selector.redeem_as(&target, code, a, &found).await,
             (None, _) => selector.redeem(&target, code, &found).await,
         };
         match redeemed {
-            Ok(r) => Ok((r.token, r.own)),
+            Ok(r) => {
+                let issuer = match (r.issuer, proof) {
+                    (Some(issuer), Some(client)) if r.own == Some(true) => {
+                        if !issuer.verify(t.device, &client) { return Err(invalid("invalid issuer proof")); }
+                        Some(issuer.record)
+                    }
+                    _ => None,
+                };
+                Ok((r.token, r.own, issuer))
+            }
             Err(RedeemError::Rejected(m)) => Err(MobileError::InvalidInput {
                 message: format!(
                     "the pairing code was used already or has expired; show a new one on the PC ({m})"
@@ -683,11 +692,12 @@ impl NurVoiceCore {
     /// a token keeps that), then stores the node and makes it active.
     async fn pair_inner(&self, code: &str, lan: &[LanService]) -> Result<PairedNode, MobileError> {
         let mut t = pairing::parse(code).map_err(invalid)?;
-        let mut claim = None;
+        let (mut claim, mut issuer) = (None, None);
         if let Some(c) = t.pairing_code.take() {
-            (t.token, claim) = self.redeem_code(&t, &c, lan).await?;
+            Self::check_ticket(&self.lock(), &t)?;
+            (t.token, claim, issuer) = self.redeem_code(&t, &c, lan).await?;
         }
-        self.store_pairing(&t, claim)?;
+        self.keep_pairing(&t, claim, issuer.as_ref())?;
         if claim.is_none() {
             // a token that came with the ticket does not say whose node this is:
             // ask once, now that the node is there
@@ -711,19 +721,13 @@ impl NurVoiceCore {
         Ok(self.reply.get_or_init(|| key))
     }
 
-    /// Keeps a paired node: the ticket without its token in `m_nodes`, the
-    /// token in the secret store; the node becomes the active one.
-    /// `claim`: what the node said of itself when the code was redeemed (a
-    /// token that came with the ticket says nothing; the first `/health`
-    /// does). It is a suggestion only: whose node it is, is the user's choice.
-    pub(crate) fn store_pairing(&self, t: &PairingTicket, claim: Option<bool>) -> Result<PairedNode, MobileError> {
-        let now = now_ms();
-        let r = self.lock();
+    fn check_ticket(r: &Replica<SqliteStore>, t: &PairingTicket) -> Result<(), MobileError> {
+        crate::devices::checked_list(r)?.check_pairing(r.device(), t.device, t.iroh.as_ref().map(|i| i.endpoint_id)).map_err(invalid)?;
         // A code for a device that is paired already may renew its token and
         // addresses, but not swap its keys: whoever knows the device id (it
         // is announced in the home network) could otherwise put a node of
         // their own in its place with one scanned code or opened link.
-        let known: Option<String> = conn(&r)
+        let known: Option<String> = conn(r)
             .query_row(
                 "SELECT ticket FROM m_nodes WHERE device = ?1",
                 [t.device.to_string()],
@@ -738,6 +742,22 @@ impl NurVoiceCore {
                 "this PC is paired already, with other keys than this code has; unpair it first",
             ));
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_pairing(&self, t: &PairingTicket, claim: Option<bool>) -> Result<PairedNode, MobileError> {
+        self.keep_pairing(t, claim, None)
+    }
+
+    fn keep_pairing(&self, t: &PairingTicket, claim: Option<bool>, issuer: Option<&nurvoice_proto::devices::DeviceRecord>) -> Result<PairedNode, MobileError> {
+        let now = now_ms();
+        let r = self.lock();
+        Self::check_ticket(&r, t)?;
+        // Bis zur ausdrücklichen Bestätigung nur lokal vormerken, nicht
+        // in die replizierte Liste übernehmen.
+        let json = issuer.map(serde_json::to_string).transpose().map_err(storage)?;
+        store::kv_set(conn(&r), &format!("pair_issuer:{}", t.device), json.as_deref()).map_err(storage)?;
         self.secrets
             .set(secrets::token_key(&t.device), t.token.as_bytes().to_vec())?;
         self.token_cache()
@@ -754,6 +774,7 @@ impl NurVoiceCore {
         // yet, and `set_node_own(true)` gives it the place
         let flags = Self::flags_in(&r, &t.device.to_string());
         let mut takes = false;
+        if flags.own == Some(true) { self.accept_pending(&r, &t.device.to_string())?; }
         if flags.own == Some(true) && Self::takes_active_place(&r, t)? {
             store::kv_set(conn(&r), KV_ACTIVE, Some(&t.device.to_string())).map_err(storage)?;
             takes = true;
@@ -1489,6 +1510,7 @@ impl NurVoiceCore {
         }
         self.token_cache().remove(&device);
         let db = conn(&r);
+        store::kv_set(db, &format!("pair_issuer:{device}"), None).map_err(storage)?;
         db.execute("DELETE FROM m_nodes WHERE device = ?1", [&device])
             .map_err(storage)?;
         if store::kv_get(db, KV_ACTIVE).map_err(storage)?.as_deref() == Some(&device) {

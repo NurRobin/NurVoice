@@ -46,7 +46,7 @@ pub(crate) fn list_in(r: &Replica<SqliteStore>) -> DeviceList {
 }
 
 /// Für Freigaben und Listenänderungen ist ein Lesefehler keine leere Liste.
-fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, MobileError> {
+pub(crate) fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, MobileError> {
     let Some(json) = store::kv_get(conn(r), KV_LIST).map_err(storage)? else {
         return Ok(DeviceList::new());
     };
@@ -74,7 +74,8 @@ pub(crate) fn role_in(r: &Replica<SqliteStore>, id: DeviceId) -> Option<DeviceRo
 /// compute-only. A node the list does not know is paired only, and takes it.
 pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
     let Ok(list) = checked_list(r) else { return false };
-    is_own_node(r, &id.to_string()) && list.get(&id).is_none_or(DeviceRecord::has_archive)
+    is_own_node(r, &id.to_string()) && matches!(store::kv_get(conn(r), &format!("pair_issuer:{id}")), Ok(None))
+        && list.get(&id).is_none_or(DeviceRecord::has_archive)
 }
 
 /// Whether the phone may talk to `node` about the device list: a paired
@@ -272,6 +273,18 @@ impl NurVoiceCore {
         }
         list.describe(me, &key, "mobile", &["record", "collection"]).map_err(|e| invalid(format!("device profile: {e:?}")))?;
         Ok((me, key))
+    }
+
+    pub(crate) fn accept_pending(&self, r: &Replica<SqliteStore>, device: &str) -> Result<(), MobileError> {
+        let pending = format!("pair_issuer:{device}");
+        let Some(json) = store::kv_get(conn(r), &pending).map_err(storage)? else { return Ok(()) };
+        let rec: DeviceRecord = serde_json::from_str(&json).map_err(storage)?;
+        if rec.id.to_string() != device { return Err(invalid("wrong pairing issuer")); }
+        let mut list = checked_list(r)?;
+        let (me, key) = self.me_in(r, &mut list)?;
+        list.accept_issuer(me, &key, &rec).map_err(|_| invalid("invalid device identity"))?;
+        save_list(r, &list)?;
+        store::kv_set(conn(r), &pending, None).map_err(storage)
     }
 
     /// One exchange with a node: the phone's list and the proof that binds
@@ -636,6 +649,9 @@ impl NurVoiceCore {
     pub fn set_node_own(&self, device: String, own: bool) -> Result<(), MobileError> {
         {
             let r = self.lock();
+            if own && Self::stored_ticket_for(&r, &device)?.is_some() {
+                self.accept_pending(&r, &device)?;
+            }
             let n = conn(&r)
                 .execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", rusqlite::params![device, own])
                 .map_err(storage)?;
