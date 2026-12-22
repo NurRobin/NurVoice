@@ -1809,7 +1809,7 @@ pub async fn exchange_devices(
 
 /// The device id of the node at `remote`, from its health answer (which a
 /// token of the node's own gets it in).
-async fn peer_device(client: &nurvoice_net::client::Client, remote: &Remote, me: nurvoice_proto::sync::DeviceId) -> Result<nurvoice_proto::sync::DeviceId> {
+pub(crate) async fn peer_device(client: &nurvoice_net::client::Client, remote: &Remote, me: nurvoice_proto::sync::DeviceId) -> Result<nurvoice_proto::sync::DeviceId> {
     let http = hyper::Request::get(nurvoice_proto::endpoints::HEALTH).body(empty_body())?;
     let resp = call(client, remote, me, http).await?;
     let status = resp.status();

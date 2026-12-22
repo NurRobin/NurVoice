@@ -107,6 +107,18 @@ async fn gateway_owner_can_remove_a_device_without_a_cache() {
     local_request(&s, "GET", "/local/v1/devices", Some(token), 403).await;
     let devices = local_request(&s, "GET", "/local/v1/devices", None, 200).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    let refreshed = local_request(&s, "POST", "/local/v1/devices/refresh", None, 200).await;
+    let phone = refreshed["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id.to_string())
+        .unwrap();
+    assert_eq!(phone["reachable"], true);
+    assert!(phone["last_seen_ms"].as_u64().unwrap() > 0);
+    assert!(
+        phone["receive"].is_null() && phone["share_new"].is_null() && phone["editable"] == false
+    );
     assert!(!devices.to_string().contains("ticket"));
     local_request(&s, "DELETE", &path, Some("static"), 403).await;
     local_request(

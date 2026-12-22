@@ -639,6 +639,43 @@ impl Daemon {
     }
 }
 
+impl nurvoice_ipc::LocalApi for Daemon {
+    fn local(&self, method: &str, path: &str, body: &[u8]) -> (u16, serde_json::Value) {
+        use serde_json::json;
+        let error = |status, message: &str| (status, json!({"error":message}));
+        if !self.access.maintenance { return error(503, "restricted configuration"); }
+        if !body.is_empty() && serde_json::from_slice::<serde_json::Value>(body).ok() != Some(json!({})) {
+            return error(400, "expected an empty object");
+        }
+        match (method, path) {
+            ("GET", "/local/v1/devices") | ("POST", "/local/v1/devices/refresh") => {
+                if let Some(node) = &self.node && let Some(book) = node.devices() {
+                    if method == "POST" { node.refresh_devices(); }
+                    return (200, node.tokens().contacts.view(book));
+                }
+                let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+                let name = self.node.as_ref().map(|n| n.list_ticket().name).unwrap_or_else(|| "Desktop".into());
+                (200, json!({"devices":[{"id":archive.device(),"name":name,"local":true,"profile":"desktop",
+                    "tasks":["compute"],"reachable":true,"last_seen_ms":null,"share_new":null,"receive":null,"editable":false}]}))
+            }
+            ("DELETE", path) if path.starts_with("/local/v1/devices/") => {
+                let Ok(id) = nurvoice_proto::sync::DeviceId::parse(&path["/local/v1/devices/".len()..]) else {
+                    return error(400, "invalid device");
+                };
+                let Some(node) = &self.node else { return error(404, "no device list") };
+                let Some(book) = node.devices() else { return error(404, "no device list") };
+                if id == book.device() { return error(400, "cannot remove this device"); }
+                if book.live_record(&id).is_none() { return error(404, "device not found"); }
+                match node.remove_device(id) {
+                    Ok(()) => (200, json!({"listed":true,"told":0})),
+                    Err(_) => error(503, "could not save removal"),
+                }
+            }
+            _ => error(404, "unknown path"),
+        }
+    }
+}
+
 impl Handler for Daemon {
     fn handle(&self, req: Request) -> Result<Response, Error> {
         self.handle_connected(req, &|| true)

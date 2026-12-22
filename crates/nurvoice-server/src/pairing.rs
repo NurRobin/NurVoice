@@ -351,6 +351,7 @@ pub(crate) fn routes(
 ) -> axum::Router {
     axum::Router::new()
         .route("/local/v1/devices", get(devices))
+        .route("/local/v1/devices/refresh", post(devices))
         .route("/local/v1/devices/{device}", delete(remove_device))
         .route("/local/v1/join", post(join))
         .route("/local/v1/pair", post(pair))
@@ -395,24 +396,13 @@ async fn devices(
     State(s): State<Arc<Pairing>>,
     _: Local,
 ) -> Result<Json<serde_json::Value>, Failure> {
-    let book = device_book(&s)?;
-    let list = book.snapshot();
-    // Nur Anzeigedaten, insbesondere keine Tickets oder Schlüssel.
-    let rows: Vec<_> = list
-        .live_records()
-        .filter(|r| r.id == book.device() || list.is_listed(&r.id))
-        .map(|r| {
-            let local = r.id == book.device();
-            serde_json::json!({
-                "id":r.id, "name":r.body.name, "local":local,
-                "profile":r.profile.as_ref().map(|p| &p.profile),
-                "tasks":r.profile.as_ref().map(|p| p.tasks.as_slice()).unwrap_or_default(),
-                "reachable":local.then_some(true), "last_seen_ms":null,
-                "share_new":null, "receive":null, "editable":false,
-            })
-        })
-        .collect();
-    Ok(Json(serde_json::json!({"devices": rows})))
+    // Eingehende Kopplungen geben dem Server kein Token für die Gegenrichtung.
+    let swarm = s
+        .clients
+        .swarm
+        .get()
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no device list"))?;
+    Ok(Json(swarm.contacts.view(&swarm.book)))
 }
 
 async fn remove_device(

@@ -58,7 +58,7 @@ pub use backend::{
     RecordingForgetter, TranscribeJob, Transcriber,
 };
 pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit, Period};
-pub use devices::{DeviceBook, DeviceRows, Introductions, MemoryRows, ListPeer};
+pub use devices::{Contacts, DeviceBook, DeviceRows, Introductions, MemoryRows, ListPeer};
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};

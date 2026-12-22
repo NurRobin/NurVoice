@@ -89,6 +89,7 @@ pub const PAIRING_VALID_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 /// itself runs byte by byte; with 244 random bits there is nothing to
 /// guess, and a code is gone after its first use or its expiry.
 pub struct PairedTokens {
+    pub contacts: Arc<nurvoice_node::Contacts>,
     db: Mutex<Connection>,
     /// Told the name of a pairing that was removed or replaced, see
     /// [`Self::on_client_gone`].
@@ -153,7 +154,7 @@ impl PairedTokens {
         let db = Connection::open(archive_root.join("nurvoice.db"))?;
         db.busy_timeout(Duration::from_secs(5))?;
         crate::netstate::SeenBook::create_table(&db)?;
-        Ok(Self { db: Mutex::new(db), gone: Mutex::new(None), seen: Default::default(), recent: Mutex::new(Vec::new()) })
+        Ok(Self { contacts: Default::default(), db: Mutex::new(db), gone: Mutex::new(None), seen: Default::default(), recent: Mutex::new(Vec::new()) })
     }
 
     /// Calls `f` with the name of every pairing that ends from now on:
@@ -502,6 +503,9 @@ impl TokenStore for PairedTokens {
             })
             .optional()
             .map_err(|e| e.to_string())?;
+        if let Some((_, true, Some(device), _)) = &row && let Ok(id) = DeviceId::parse(device) {
+            self.contacts.note(id, true);
+        }
         if let Some((name, ..)) = &row {
             self.seen.seen(name, || self.db());
         }
@@ -530,6 +534,9 @@ impl TokenStore for PairedTokens {
                 })
         };
         let found = rows.into_iter().find(|(hash, ..)| BlobHash::parse(hash).is_ok_and(|h| proves(&h.0)));
+        if let Some((_, _, true, Some(device), _)) = &found && let Ok(id) = DeviceId::parse(device) {
+            self.contacts.note(id, true);
+        }
         if let Some((_, name, ..)) = &found {
             self.seen.seen(name, || self.db());
         }
@@ -1377,6 +1384,7 @@ impl nurvoice_node::Identity for ArchiveIdentity {
 
 /// The running node; dropping it stops the thread and closes every port.
 pub struct NodeHost {
+    probes: Vec<(Remote, nurvoice_node::ListPeer)>,
     node: Node,
     identity: Arc<ArchiveIdentity>,
     name: String,
@@ -1490,6 +1498,8 @@ impl NodeHost {
         }
         let idents: Vec<Option<nurvoice_node::ListPeer>> = peer_settings.iter().map(peer_ident).collect();
         let peers = peer_settings.iter().map(|p| remote_of(p, &relays)).collect::<Result<Vec<_>>>()?;
+        let probes = peers.iter().zip(&idents).filter_map(|(p, id)| id.map(|id| (p.clone(), id))).collect();
+        let contacts = tokens.contacts.clone();
         let net = crate::netstate::NetBoard::new(peer_settings.iter().map(|p| p.iroh.clone().unwrap_or_else(|| p.url.clone())).collect());
         let net2 = net.clone();
         if let Some(p) = peer_settings.iter().find(|p| p.iroh.is_some()) {
@@ -1670,7 +1680,7 @@ impl NodeHost {
                 let _ = ready_tx.send(Ok((node, reach, p2p.clone(), handle)));
                 if !peers.is_empty() {
                     let timing = (Duration::from_secs(s.sync_delay_secs), Duration::from_secs(s.peer_retry_secs.max(1)));
-                    let lists = book2.clone().map(|book| ListLink { book, key: signing2.clone(), idents });
+                    let lists = book2.clone().map(|book| ListLink { book, key: signing2.clone(), idents, contacts });
                     tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone(), lists));
                 }
                 let _ = stop_rx.await;
@@ -1687,7 +1697,7 @@ impl NodeHost {
             if opts.settings.bonjour { ", announced" } else { "" },
             if reachable.iroh.is_some() { "on" } else { "off" }
         );
-        let host = Self { node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
+        let host = Self { probes, node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
         if let Err(e) = host.announce_self() {
             log::warn!("node: writing the own entry of the device list: {e}");
         }
@@ -1791,6 +1801,28 @@ impl NodeHost {
             tasks.push("compute");
         }
         book.describe_self("desktop", &tasks).map_err(|e| anyhow!("{}", e.message))
+    }
+
+    /// Die manuelle Abfrage spricht nur konfigurierte, gebundene Partner an.
+    /// URLs aus einem fremd geschriebenen Listeneintrag sind keine Routen.
+    pub fn refresh_devices(&self) {
+        let Some(book) = &self.book else { return };
+        if book.removed_self() { return; }
+        let client = nurvoice_net::client::Client::new(self.p2p.clone());
+        let mut done = Vec::new();
+        for (remote, peer) in &self.probes {
+            let Some(id) = book.peer_device(*peer) else { continue };
+            let (remote, client, contacts, me) = (remote.clone(), client.clone(), self.tokens.contacts.clone(), book.device());
+            let (tx, rx) = mpsc::channel();
+            self.rt.spawn(async move {
+                let result = tokio::time::timeout(Duration::from_secs(5), crate::sync::peer_device(&client, &remote, me)).await;
+                contacts.note(id, matches!(result, Ok(Ok(actual)) if actual == id));
+                let _ = tx.send(());
+            });
+            done.push(rx);
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(6);
+        for rx in done { let _ = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())); }
     }
 
     /// Removes a device from the list: its tokens here end at once and the
@@ -1984,6 +2016,7 @@ fn peer_ident(p: &PeerSettings) -> Option<nurvoice_node::ListPeer> {
 /// What the peer sync needs of the device list: the list, this node's key,
 /// and who each peer is on it.
 struct ListLink {
+    contacts: Arc<nurvoice_node::Contacts>,
     book: Arc<nurvoice_node::DeviceBook>,
     key: Arc<nurvoice_proto::grant::SigningKey>,
     idents: Vec<Option<nurvoice_node::ListPeer>>,
@@ -2061,7 +2094,11 @@ async fn peer_sync(
                 }
                 // the list goes first: a token from before the list is bound by it, and
                 // removals and new devices travel the same way
-                if let Err(e) = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await {
+                let exchange = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await;
+                if let Some(device) = l.idents[i].and_then(|peer| l.book.peer_device(peer)) {
+                    l.contacts.note(device, exchange.is_ok());
+                }
+                if let Err(e) = exchange {
                     log::debug!("device list with {}: {e:#}", p.route);
                 }
                 if l.book.removed_self() || !l.syncs_with(i) || l.idents[i]
@@ -2524,7 +2561,7 @@ mod tests {
             let k = nurvoice_proto::grant::SigningKey::from_bytes(&[d.as_bytes()[0]; 32]);
             book.announce(NewDevice { id: d, key: k.verifying_key().to_bytes(), name: "x".into(), role: DeviceRole::Full, ticket: String::new() }, 1).unwrap();
         }
-        let link = ListLink { book: book.clone(), key: key.clone(), idents: vec![Some(ListPeer::Device(b)), Some(ListPeer::Device(c)), None] };
+        let link = ListLink { contacts: Default::default(), book: book.clone(), key: key.clone(), idents: vec![Some(ListPeer::Device(b)), Some(ListPeer::Device(c)), None] };
         assert!(link.syncs_with(0) && link.syncs_with(1) && link.syncs_with(2));
         book.remove(c, &key, 5).unwrap();
         assert!(link.syncs_with(0) && !link.syncs_with(1), "a removed device is skipped before the next round");
@@ -2564,7 +2601,7 @@ mod tests {
             book.announce(NewDevice { id: d, key: k, name: "x".into(), role, ticket: String::new() }, 1).unwrap();
         }
         let key_of = |n: u8| ListPeer::Key(sk(n).verifying_key().to_bytes());
-        let link = ListLink {
+        let link = ListLink { contacts: Default::default(),
             book: book.clone(),
             key: Arc::new(sk(1)),
             idents: vec![Some(key_of(2)), Some(key_of(3)), Some(key_of(4)), Some(key_of(77))],

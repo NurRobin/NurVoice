@@ -203,6 +203,52 @@ fn show(paths: &[PathSeen]) -> String {
     paths.iter().map(|p| format!("{:?}{}", p.addr, if p.selected { " (selected)" } else { "" })).collect::<Vec<_>>().join(", ")
 }
 
+#[cfg(unix)]
+#[test]
+fn desktop_http_and_ipc_share_the_owner_socket() {
+    use nurvoice_proto::{devices::{DeviceRole, NewDevice}, grant::SigningKey, sync::DeviceId};
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("test.sock");
+    let path = socket.to_str().unwrap();
+    let pc = Arc::new(start(root.path(), node("desk"), None));
+    let me = pc.devices().unwrap().device();
+    let other = DeviceId::new();
+    let key = SigningKey::from_bytes(&[2; 32]);
+    pc.devices().unwrap().adopt(NewDevice { id: other, key: key.verifying_key().to_bytes(), role: DeviceRole::Full,
+        name: "phone".into(), ticket: String::new() }, 1).unwrap();
+    let token = pc.tokens().add("phone", true, Some(other)).unwrap();
+    assert!(nurvoice_node::TokenStore::authenticate(pc.tokens(), &token).is_some());
+    let (tx, _) = mpsc::channel();
+    let daemon = nurvoiced::ipc::Daemon::new(Archive::open(root.path()).unwrap(), tx, Default::default(), AsrParams::default())
+        .with_node(Some(pc.clone()));
+    nurvoice_ipc::Server::bind(path).unwrap().spawn_local(Arc::new(daemon)).unwrap();
+    let call = |method: &str, endpoint: &str, extra: &str, status: u16| {
+        let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(stream, "{method} {endpoint} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{answer}");
+        assert!(!answer.contains(&token) && !answer.contains("ticket"));
+        serde_json::from_str::<serde_json::Value>(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let list = call("GET", "/local/v1/devices", "", 200);
+    let entries = list["devices"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let row = entries.iter().find(|r| r["id"] == other.to_string()).unwrap();
+    assert!(row["last_seen_ms"].as_u64().unwrap() > 0 && row["reachable"] == true);
+    assert!(row["share_new"].is_null() && row["receive"].is_null() && row["editable"] == false);
+    assert_eq!(call("POST", "/local/v1/devices/refresh", "", 200), list);
+    call("DELETE", &format!("/local/v1/devices/{me}"), "", 400);
+    let remove = format!("/local/v1/devices/{other}");
+    call("DELETE", &remove, "Content-Length: 0\r\nContent-Length: 0\r\n", 400);
+    assert!(call("DELETE", &remove, "", 200)["listed"] == true);
+    assert!(nurvoice_node::TokenStore::authenticate(pc.tokens(), &token).is_none());
+    assert_eq!(call("GET", "/local/v1/devices", "", 200)["devices"].as_array().unwrap().len(), 1);
+    nurvoice_ipc::Client::connect_to(path).unwrap().ping().unwrap();
+}
+
 /// Ein echter lokaler HTTP-Aufruf, ohne einen System-Socket anzufassen.
 async fn server_device_ticket(handler: nurvoice_node::NetHandler) -> String {
     use nurvoice_net::server::{Framing, serve_connection};

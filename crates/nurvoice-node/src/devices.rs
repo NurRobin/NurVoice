@@ -110,6 +110,37 @@ impl DeviceRows for MemoryRows {
     }
 }
 
+/// Nur direkte, authentifizierte Kontakte, nie Angaben aus fremden Listen.
+#[derive(Default)]
+pub struct Contacts(Mutex<std::collections::BTreeMap<DeviceId, (bool, Option<u64>)>>);
+
+impl Contacts {
+    pub fn note(&self, id: DeviceId, reached: bool) {
+        let mut contacts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = contacts.entry(id).or_default();
+        entry.0 = reached;
+        if reached { entry.1 = Some(now_ms()); }
+    }
+
+    pub fn view(&self, book: &DeviceBook) -> serde_json::Value {
+        let list = book.snapshot();
+        let contacts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let rows: Vec<_> = list.live_records().filter(|r| r.id == book.device() || list.is_listed(&r.id)).map(|r| {
+            let local = r.id == book.device();
+            let status = contacts.get(&r.id);
+            serde_json::json!({
+                "id":r.id, "name":r.body.name, "local":local,
+                "profile":r.profile.as_ref().map(|p| &p.profile),
+                "tasks":r.profile.as_ref().map(|p| p.tasks.as_slice()).unwrap_or_default(),
+                "reachable":local.then_some(true).or_else(|| status.map(|s| s.0)),
+                "last_seen_ms":status.and_then(|s| s.1),
+                "share_new":null, "receive":null, "editable":false,
+            })
+        }).collect();
+        serde_json::json!({"devices": rows})
+    }
+}
+
 /// The node's copy of the device list.
 pub struct DeviceBook {
     me: DeviceId,

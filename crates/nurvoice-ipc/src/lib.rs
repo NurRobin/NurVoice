@@ -15,6 +15,9 @@
 //! trusting it (module `win`). Named pipes have no read timeouts, so there
 //! the client waits for an answer on a short-lived thread.
 
+mod local;
+pub use local::LocalApi;
+
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::{Arc, mpsc};
@@ -484,6 +487,15 @@ impl Server {
 
     /// The accept loop; never returns while the listener works.
     pub fn serve(self, handler: Arc<dyn Handler>) {
+        self.listen_with(handler, None)
+    }
+
+    pub fn spawn_local<T: Handler + LocalApi>(self, handler: Arc<T>) -> io::Result<()> {
+        thread::Builder::new().name("ipc".into()).spawn(move || self.listen_with(handler.clone(), Some(handler)))?;
+        Ok(())
+    }
+
+    fn listen_with(self, handler: Arc<dyn Handler>, local: Option<Arc<dyn LocalApi>>) {
         loop {
             let stream = match self.listener.accept() {
                 Ok(s) => s,
@@ -495,7 +507,8 @@ impl Server {
                 }
             };
             let h = handler.clone();
-            if let Err(e) = thread::Builder::new().name("ipc-conn".into()).spawn(move || connection(stream, h)) {
+            let api = local.clone();
+            if let Err(e) = thread::Builder::new().name("ipc-conn".into()).spawn(move || connection(stream, h, api)) {
                 log::warn!("ipc connection thread: {e}");
             }
         }
@@ -542,7 +555,7 @@ fn readable(stream: &Stream) -> io::Result<bool> {
     }
 }
 
-fn connection(stream: Stream, handler: Arc<dyn Handler>) {
+fn connection(stream: Stream, handler: Arc<dyn Handler>, mut api: Option<Arc<dyn LocalApi>>) {
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
     loop {
@@ -553,6 +566,11 @@ fn connection(stream: Stream, handler: Arc<dyn Handler>) {
                 log::debug!("ipc read: {e}");
                 return;
             }
+        }
+        if let Some(api) = api.take()
+            && line.split_once(' ').is_some_and(|(_, rest)| rest.starts_with("/local/v1/"))
+        {
+            return local::serve(&line, &mut reader, &stream, &*api);
         }
         let text = line.trim();
         if text.is_empty() {

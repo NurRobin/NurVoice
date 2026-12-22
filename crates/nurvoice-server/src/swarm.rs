@@ -147,6 +147,7 @@ impl Introductions for Store {
 }
 
 pub(crate) struct Swarm {
+    pub contacts: nurvoice_node::Contacts,
     pub book: Arc<DeviceBook>,
     store: Arc<Store>,
 }
@@ -253,7 +254,7 @@ impl Swarm {
         }
         book.describe_self(profile, &tasks)
             .map_err(|e| anyhow!(e.message))?;
-        Ok(Some(Self { book, store }))
+        Ok(Some(Self { book, store, contacts: Default::default() }))
     }
 
     pub fn on_revoke(&self, forget: Forget) {
@@ -272,6 +273,7 @@ impl Swarm {
             return None;
         }
         let (&id, hash) = state.tokens.iter().find(|(_, h)| proves(&h.0))?;
+        self.contacts.note(id, true);
         Some(ClientInfo {
             device: Some(id),
             kind: PairKind::Desktop,
@@ -343,6 +345,7 @@ impl Swarm {
             s.tokens.insert(id, token);
             Ok(())
         })?;
+        self.contacts.note(id, true);
         Ok(true)
     }
 }

@@ -11,6 +11,7 @@ publish.workspace = true
 # connection, which keeps an idle daemon at zero wakeups.
 [dependencies]
 nurvoice-base = { path = "../nurvoice-base", default-features = false }
+httparse = "1"
 interprocess = "2.4.8"
 serde_json = "1"
 log = "0.4"
