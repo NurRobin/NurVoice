@@ -6022,6 +6022,7 @@ dependencies = [
  "nurvoice-platform",
  "nurvoice-processor",
  "nurvoice-proto",
+ "nurvoice-server",
  "nurvoice-sync",
  "regex",
  "rusqlite",

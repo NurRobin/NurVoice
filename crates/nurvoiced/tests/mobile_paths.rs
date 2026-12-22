@@ -203,6 +203,85 @@ fn show(paths: &[PathSeen]) -> String {
     paths.iter().map(|p| format!("{:?}{}", p.addr, if p.selected { " (selected)" } else { "" })).collect::<Vec<_>>().join(", ")
 }
 
+/// Ein echter lokaler HTTP-Aufruf, ohne einen System-Socket anzufassen.
+async fn server_device_ticket(handler: nurvoice_node::NetHandler) -> String {
+    use nurvoice_net::server::{Framing, serve_connection};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(serve_connection(server, nurvoice_net::Peer::Unix, Framing::Single, handler));
+    let body = r#"{"name":"mobile","own":true}"#;
+    let request = format!("POST /local/v1/pair HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    task.await.unwrap();
+    let (_, json) = reply.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str::<serde_json::Value>(json).unwrap()["uri"].as_str().unwrap().into()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_connects_pc_and_headless_server_and_removes_the_server() {
+    use nurvoice_proto::sync::DeviceId;
+    nurvoice_connect::install_crypto();
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let pc = start(root.path(), NodeSettings {
+        tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk")
+    }, None);
+    let core = NurVoiceCore::open_with_secrets(CoreConfig {
+        data_dir: data.path().to_string_lossy().into_owned(), source: "ios".into(), connect_url: None,
+        relay_urls: vec![], iroh_enabled: false, bridge_enabled: false,
+    }, nurvoice_mobile::secrets::MemorySecrets::new()).unwrap();
+    let (desk, _) = pc.pair("mobile", true, PAIRING_VALID_DEFAULT).unwrap();
+    core.clone().pair(desk.to_uri(), vec![]).await.unwrap();
+    core.set_node_own(desk.device.to_string(), true).unwrap();
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached, 1);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg: nurvoice_server::config::Config = toml::from_str("profile = 'gateway'\nname = 'gateway'").unwrap();
+    cfg.data_dir = server.path().into();
+    cfg.listen.https = Some(addr);
+    cfg.listen.public_urls = vec![format!("https://{addr}")];
+    let gateway = nurvoice_server::app::build(&cfg, None).unwrap();
+    let handler = nurvoice_node::NetHandler::for_router(gateway.app.clone());
+    let pc_code = server_device_ticket(handler.clone()).await;
+    let direct = tempfile::tempdir().unwrap();
+    let other = start(direct.path(), node("laptop"), None);
+    let second = handler.clone();
+    let cert = nurvoice_net::tls::NodeCert::load_or_create(server.path(), &cfg.listen.tls_names).unwrap();
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler));
+    let peer = tokio::task::block_in_place(|| other.redeem_peer(&pc_code)).unwrap();
+    assert_eq!(peer.device, Some(gateway.device));
+    let direct_list = other.devices().unwrap().snapshot();
+    assert_eq!(direct_list.live(&gateway.device).unwrap().profile.as_ref().unwrap().profile, "gateway");
+    let code = server_device_ticket(second).await;
+    let paired = core.clone().pair(code, vec![]).await.unwrap();
+    assert_eq!(paired.claims_own, Some(true));
+    assert_eq!(core.swarm_devices().unwrap().len(), 2, "keine Aufnahme ohne Bestätigung");
+    core.set_node_own(paired.device.clone(), true).unwrap();
+    let introduced = core.clone().introduce_new(paired.device.clone()).await.unwrap();
+    assert!(introduced.failed.is_empty() && introduced.linked.is_empty());
+    assert!(pc.devices().unwrap().snapshot().is_member(&gateway.device));
+    let devices = core.clone().refresh_swarm_devices().await.unwrap();
+    assert_eq!(devices.len(), 3, "{devices:?}");
+    let entry = devices.iter().find(|d| d.id == paired.device).unwrap();
+    assert_eq!(entry.profile.as_deref(), Some("gateway"));
+    assert_eq!(entry.tasks, ["router"]);
+    assert!(!entry.editable && entry.reachable == Some(true) && entry.last_seen_ms.is_some());
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached, 2);
+    let list = pc.devices().unwrap().snapshot();
+    assert!(list.is_member(&DeviceId::parse(&core.device_id()).unwrap()));
+    let row = list.live(&gateway.device).unwrap();
+    assert_eq!(row.profile.as_ref().unwrap().profile, "gateway");
+    let report = core.clone().remove_device(paired.device).await.unwrap();
+    assert_eq!(report.told, 1);
+    assert!(pc.devices().unwrap().snapshot().get(&gateway.device).unwrap().tomb.is_some());
+    assert_eq!(core.swarm_devices().unwrap().len(), 2);
+    task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_phone_takes_the_home_network_first() {
     let (relay, relay_url) = local_relay().await;
