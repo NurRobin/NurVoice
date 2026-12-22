@@ -118,9 +118,9 @@ fn failed_storage_keeps_the_old_list_until_a_local_or_remote_retry_succeeds() {
         let remove = || if seed == 2 { book.remove(id,&key(9),4) } else { book.absorb(ListPeer::Device(phone),peer.message(phone)) };
         *rows.0.lock().unwrap() = true;
         assert!(remove().is_err() && remove().is_err());
-        assert!(book.live_record(&id).is_some() && watch.has_changed().unwrap());
-        assert!(book.is_removed(&id) && !book.peer_syncs(ListPeer::Device(id)));
-        assert!(toks.revoked.lock().unwrap().contains(&id));
+        assert!(book.live_record(&id).is_some() && !watch.has_changed().unwrap());
+        assert!(!book.is_removed(&id) && book.peer_syncs(ListPeer::Device(id)));
+        assert!(!toks.revoked.lock().unwrap().contains(&id));
         *rows.0.lock().unwrap() = false;
         remove().unwrap();
         assert!(book.is_removed(&id) && watch.has_changed().unwrap());
