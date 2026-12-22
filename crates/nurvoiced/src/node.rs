@@ -673,7 +673,7 @@ impl LinkCtx {
             .ok_or_else(|| api_error(ErrorCode::Forbidden, "that device is not on the list"))?;
         let target = issuer_ticket(&rec, &code)?;
         let proof = RedeemProof::sign(&self.key, self.book.device(), rec.id, &code);
-        let mut peer = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(target, self.p2p.get().cloned(), Some(proof)))
+        let mut peer = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(target, self.p2p.get().cloned(), Some(proof), None))
             .await
             .map_err(|_| api_error(ErrorCode::Busy, "no answer from the other device in time"))?
             .map_err(|e| api_error(ErrorCode::Busy, format!("{e:#}")))?;
@@ -1183,7 +1183,7 @@ async fn redeem(tokens: Arc<PairedTokens>, gate: Arc<RedeemGate>, link: Option<A
     match got {
         Some((name, token, own)) => {
             log::info!("pairing of {name:?} redeemed");
-            Ok(json_response(StatusCode::OK, &RedeemAnswer { token, own }))
+            Ok(json_response(StatusCode::OK, &RedeemAnswer { token, own, issuer: None }))
         }
         None => {
             log::debug!("a pairing code was turned down");
@@ -1785,7 +1785,12 @@ impl NodeHost {
             &self.signing,
             unix_now() as u64 * 1000,
         )
-        .map_err(|e| anyhow!("{}", e.message))
+        .map_err(|e| anyhow!("{}", e.message))?;
+        let mut tasks = vec!["collection"];
+        if t.roles.contains(Roles::COMPUTE) {
+            tasks.push("compute");
+        }
+        book.describe_self("desktop", &tasks).map_err(|e| anyhow!("{}", e.message))
     }
 
     /// Removes a device from the list: its tokens here end at once and the
@@ -1805,6 +1810,7 @@ impl NodeHost {
     pub fn redeem_peer(&self, ticket: &str) -> Result<PeerSettings> {
         let t: PairingTicket = ticket.trim().parse().map_err(|e| anyhow!("{e}"))?;
         let p2p = self.p2p.clone();
+        let book = self.book.clone();
         // the proof of this device's key binds the token the issuer hands out
         // to this device, so the issuer lists it and a removal reaches it
         let proof = match (&self.book, t.pairing_code.as_deref()) {
@@ -1815,7 +1821,7 @@ impl NodeHost {
         self.rt.spawn(async move {
             // ends here, not behind the caller's back: a code redeemed after
             // the caller gave up would be an answer nobody reads
-            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p, proof))
+            let r = tokio::time::timeout(PEER_PAIRING_WAIT, peer_from_ticket(t, p2p, proof, book))
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("no answer from the other node in time; the same ticket may be tried again")));
             let _ = tx.send(r);
@@ -1827,7 +1833,7 @@ impl NodeHost {
 /// How long [`NodeHost::redeem_peer`] waits in all.
 const PEER_PAIRING_WAIT: Duration = Duration::from_secs(90);
 
-async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>, proof: Option<RedeemProof>) -> Result<PeerSettings> {
+async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>, proof: Option<RedeemProof>, book: Option<Arc<nurvoice_node::DeviceBook>>) -> Result<PeerSettings> {
     use nurvoice_net::client::Route;
     use nurvoice_net::route::{NodeTarget, Selector};
     let target = NodeTarget::from_ticket(&t, &nurvoice_net::relay::n0_relays()).map_err(|e| anyhow!("{e}"))?;
@@ -1839,16 +1845,25 @@ async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>,
         None => Vec::new(),
     };
     let selector = Selector::new(nurvoice_net::client::Client::new(p2p));
+    let mut device = None;
     let (token, route) = match t.pairing_code.as_deref() {
         Some(code) => {
             // a fresh attempt per run: the TOML entry printed by an earlier
             // run stays good, a run that lost its answer needs a new ticket
-            let r = match proof {
+            let r = match proof.clone() {
                 // an introduction: the code is bound to this device's key
                 Some(proof) => selector.redeem_proved(&target, code, proof, &lan).await,
                 None => selector.redeem(&target, code, &lan).await,
             }
             .map_err(|e| anyhow!("{e}"))?;
+            anyhow::ensure!(r.own != Some(false), "a client code cannot pair a sync peer");
+            if let (Some(book), Some(client), Some(issuer)) = (book, proof, r.issuer)
+                && r.own == Some(true)
+                && matches!(&r.route, Route::Tcp(tcp) if tcp.tls && tcp.pin.is_some() && tcp.pin == t.tls_sha256)
+            {
+                book.pair_issuer(t.device, &client, &issuer).map_err(|e| anyhow!(e.message))?;
+                device = Some(t.device);
+            }
             (r.token, r.route)
         }
         None if !t.token.is_empty() => {
@@ -1860,6 +1875,7 @@ async fn peer_from_ticket(t: PairingTicket, p2p: Option<nurvoice_net::p2p::P2p>,
     Ok(match route {
         Route::Tcp(r) => PeerSettings {
             url: r.url(),
+            device,
             fingerprint: r.pin.as_ref().map(nurvoice_proto::pairing::fingerprint_hex),
             token,
             ..Default::default()
@@ -2047,6 +2063,14 @@ async fn peer_sync(
                 // removals and new devices travel the same way
                 if let Err(e) = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await {
                     log::debug!("device list with {}: {e:#}", p.route);
+                }
+                if l.book.removed_self() || !l.syncs_with(i) || l.idents[i]
+                    .and_then(|peer| l.book.peer_device(peer))
+                    .and_then(|id| l.book.live_record(&id))
+                    .is_some_and(|rec| !rec.has_archive())
+                {
+                    if let Some(w) = waiter.take() { w.abort(); }
+                    continue;
                 }
             }
             let r = crate::sync::sync_with(&archive, &client, p).await;

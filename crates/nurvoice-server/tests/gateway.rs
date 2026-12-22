@@ -73,6 +73,212 @@ async fn offer(s: &Server) -> String {
     t.pairing_code.unwrap()
 }
 
+async fn device_code(s: &Server) -> String {
+    let answer = post(
+        s,
+        "/local/v1/pair",
+        Peer::local(),
+        None,
+        json!({"name":"phone", "own":true}),
+        200,
+    )
+    .await;
+    answer["uri"]
+        .as_str()
+        .unwrap()
+        .parse::<PairingTicket>()
+        .unwrap()
+        .pairing_code
+        .unwrap()
+}
+
+#[tokio::test]
+async fn only_proven_devices_join_and_a_removal_survives_restart_and_replay() {
+    use nurvoice_proto::devices::{DeviceList, DeviceRole, DevicesMessage, NewDevice, RedeemProof};
+    use nurvoice_proto::endpoints::DEVICES;
+    use nurvoice_proto::grant::SigningKey;
+    use nurvoice_proto::sync::DeviceId;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let s = build(&cfg, None).unwrap();
+    let id = DeviceId::new();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut list = DeviceList::new();
+    list.announce_self(
+        NewDevice {
+            id,
+            key: key.verifying_key().to_bytes(),
+            name: "phone".into(),
+            role: DeviceRole::Full,
+            ticket: String::new(),
+        },
+        &key,
+        10,
+    )
+    .unwrap();
+    let code = device_code(&s).await;
+    let proof = RedeemProof::sign(&key, id, s.device, &code);
+    let request = json!({"code":code,"attempt":"a".repeat(32),"proof":proof});
+    post(
+        &s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":code}),
+        403,
+    )
+    .await;
+    post(
+        &s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":code, "proof": RedeemProof::sign(&key, id, DeviceId::new(), &code)}),
+        403,
+    )
+    .await;
+    let foreign_code = offer(&s).await;
+    let foreign = post(
+        &s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":foreign_code,"proof":RedeemProof::sign(&key, id, s.device, &foreign_code)}),
+        200,
+    )
+    .await;
+    assert_eq!(foreign["own"], false);
+    assert!(foreign.get("issuer").is_none());
+    for t in [foreign["token"].as_str().unwrap(), "static"] {
+        post(
+            &s,
+            DEVICES,
+            Peer::network(),
+            Some(t),
+            json!(list.message(id)),
+            403,
+        )
+        .await;
+    }
+    let first = post(&s, PAIR_REDEEM, Peer::network(), None, request.clone(), 200).await;
+    let answer = post(&s, PAIR_REDEEM, Peer::network(), None, request.clone(), 200).await;
+    assert!(
+        s.tokens
+            .authenticate(first["token"].as_str().unwrap())
+            .is_none()
+    );
+    let token = answer["token"].as_str().unwrap();
+    let issuer: nurvoice_proto::devices::IssuerProof =
+        serde_json::from_value(answer["issuer"].clone()).unwrap();
+    assert!(issuer.verify(s.device, &proof));
+    assert!(!issuer.verify(s.device, &RedeemProof::sign(&key, id, s.device, "other")));
+    let state = std::fs::read_to_string(dir.path().join("devices.json")).unwrap();
+    assert!(!state.contains(token) && !state.contains(&code));
+    drop(s);
+    let s = build(&cfg, None).unwrap();
+    let client = s.tokens.authenticate(token).unwrap();
+    assert!(client.own && client.device == Some(id));
+    let response: DevicesMessage = serde_json::from_value(
+        post(
+            &s,
+            DEVICES,
+            Peer::network(),
+            Some(token),
+            json!(list.message(id)),
+            200,
+        )
+        .await,
+    )
+    .unwrap();
+    let mut list = DeviceList::from_records(response.records);
+    list.remove(id, &key, id, 100).unwrap();
+    post(
+        &s,
+        DEVICES,
+        Peer::network(),
+        Some(token),
+        json!(list.message(id)),
+        200,
+    )
+    .await;
+    assert!(s.tokens.authenticate(token).is_none());
+    drop(s);
+    let s = build(&cfg, None).unwrap();
+    assert!(s.tokens.authenticate(token).is_none());
+    post(&s, PAIR_REDEEM, Peer::network(), None, request, 403).await;
+    let code = device_code(&s).await;
+    post(
+        &s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":code,"proof":RedeemProof::sign(&key, id, s.device, &code)}),
+        403,
+    )
+    .await;
+    drop(s);
+    write_private(&dir.path().join("devices.json"), b"invalid").unwrap();
+    assert!(build(&cfg, None).is_err());
+}
+
+#[cfg(feature = "worker")]
+#[tokio::test]
+async fn profiles_report_actual_tasks_and_only_routers_can_join() {
+    use nurvoice_proto::devices::RedeemProof;
+    use nurvoice_proto::grant::SigningKey;
+    use nurvoice_proto::sync::DeviceId;
+    for (profile, storage, tasks) in [
+        ("gpu", "", vec!["compute"]),
+        ("home", "", vec!["router", "compute", "cache"]),
+        (
+            "home",
+            "storage = 'collection'",
+            vec!["router", "compute", "collection"],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: Config = toml::from_str(&format!(
+            "profile = '{profile}'\nname = 'server'\n{storage}\n\
+             [listen]\nhttps = '127.0.0.1:7473'\npublic_urls = ['https://127.0.0.1:7473']\n\
+             [worker]\nmodel = 'stub.bin'\nasr = 'stub'"
+        )).unwrap();
+        cfg.data_dir = dir.path().to_owned();
+        let s = build(&cfg, None).unwrap();
+        let code = device_code(&s).await;
+        let proof = RedeemProof::sign(
+            &SigningKey::from_bytes(&[5; 32]),
+            DeviceId::new(),
+            s.device,
+            &code,
+        );
+        let answer = post(
+            &s,
+            PAIR_REDEEM,
+            Peer::network(),
+            None,
+            json!({"code":code,"proof":proof}),
+            200,
+        )
+        .await;
+        let desc = &answer["issuer"]["record"]["profile"];
+        assert_eq!(desc["profile"], profile);
+        assert_eq!(desc["tasks"], json!(tasks));
+        assert_eq!(s.cache.is_some(), tasks.contains(&"cache"));
+        if let Some(cache) = &s.cache {
+            assert_eq!(cache.status().devices[0].device, proof.device);
+        }
+        post(
+            &s,
+            "/local/v1/join",
+            Peer::local(),
+            None,
+            json!({"ticket":"invalid"}),
+            if tasks.contains(&"router") { 400 } else { 403 },
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn only_the_socket_can_manage_pairings_and_clients_never_inherit_jobs() {
     let dir = tempfile::tempdir().unwrap();

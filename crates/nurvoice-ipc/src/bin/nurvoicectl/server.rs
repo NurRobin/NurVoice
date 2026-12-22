@@ -267,13 +267,13 @@ fn call(path: &str, args: &[String]) -> Result<()> {
     match super::parse(args) {
         Some(Request::Pair {
             name,
-            own: false,
+            own,
             valid_for_secs,
         }) if args[0] == "pair" => {
             let reply = json_post(
                 path,
                 "/local/v1/pair",
-                json!({"name": name, "valid_for_secs": valid_for_secs}),
+                json!({"name": name, "valid_for_secs": valid_for_secs, "own": own}),
             )?;
             super::print_pairing(&serde_json::from_str(&reply)?);
             Ok(())
@@ -295,7 +295,7 @@ fn call(path: &str, args: &[String]) -> Result<()> {
                 args.iter().any(|a| a == "--json"),
             )
         }
-        _ => Err("expected join TICKET, pair NAME --client or transcribe FILE".into()),
+        _ => Err("expected join TICKET, pair NAME [--client] or transcribe FILE".into()),
     }
 }
 

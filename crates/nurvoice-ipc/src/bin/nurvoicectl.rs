@@ -18,7 +18,7 @@
 //!   nurvoicectl meeting-defaults [desktop|app:ID] | forget-names [desktop|app:ID]
 //!   nurvoicectl speakers ID [me=NAME] [others=A,B] [voices=A,B,C]   (names of a finished
 //!                                                                  gespräch; "" the default)
-//!   nurvoicectl [--server [PATH]] join [-|TICKET] | pair NAME --client | transcribe FILE
+//!   nurvoicectl [--server [PATH]] join [-|TICKET] | pair NAME [--client] | transcribe FILE
 //!   nurvoicectl pair NAME [foreign] [--valid-for TIME]
 //!                      (pairs a phone or service with the node API: the ticket as a QR
 //!                       code in the terminal, its URI and code. It works once, for TIME:
@@ -44,7 +44,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: nurvoicectl --version | ping|status|mics|gpu|shutdown|level|stop|list [N]|brief [N]|transcripts ID|timeline ID|now [ID]|capture [SECS]\n\
          \x20      nurvoicectl transcribe FILE [--lang LANG] [--model ID] [--json] [--keep]\n\
-         \x20      nurvoicectl [--server [PATH]] join [-|TICKET] | pair NAME --client | transcribe FILE (Unix)\n\
+         \x20      nurvoicectl [--server [PATH]] join [-|TICKET] | pair NAME [--client] | transcribe FILE (Unix)\n\
          \x20      nurvoicectl config reset [--yes]\n\
          \x20      nurvoicectl events [levels]\n\
          \x20      nurvoicectl mictest MIC GAIN_DB DENOISE | retranscribe ID JSON | resummarize ID | ai-cancel ID | raw REQUEST_LINE\n\
@@ -337,6 +337,9 @@ fn toml_str(s: &str) -> String {
 fn print_peer(p: &nurvoice_base::ipc::PeerEntry) {
     println!("# sync with {}: add to the config and restart nurvoiced", toml_str(&p.node));
     println!("[[node.peers]]");
+    if let Some(device) = &p.device {
+        println!("device = {}", toml_str(device));
+    }
     if !p.url.is_empty() {
         println!("url = {}", toml_str(&p.url));
     }

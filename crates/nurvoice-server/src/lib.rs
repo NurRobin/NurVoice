@@ -26,6 +26,7 @@ pub mod cache;
 pub mod collection;
 pub mod config;
 mod pairing;
+mod swarm;
 #[cfg(feature = "worker")]
 pub mod decode;
 #[cfg(feature = "worker")]

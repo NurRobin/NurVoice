@@ -313,6 +313,13 @@ impl DeviceRecord {
         })
     }
 
+    /// Kein Archivverkehr mit einem reinen Router oder Rechenknoten.
+    /// Fehlende Metadaten von Bestandsgeräten ändern die v1-Rolle nicht.
+    pub fn has_archive(&self) -> bool {
+        self.is_live() && self.body.role.syncs()
+            && !self.profile.as_ref().is_some_and(|p| matches!(p.profile.as_str(), "gateway" | "gpu"))
+    }
+
     /// Only a removal is known of this entry: no start of its own, no body.
     fn is_placeholder(&self) -> bool {
         self.added_at == 0 && self.origin.is_none() && self.admission.is_none()
@@ -943,6 +950,35 @@ pub struct IntroduceAnswer {
 pub struct AcceptRequest {
     /// `NV1...` of the issuer with its one-time code.
     pub ticket: String,
+}
+
+/// Der direkt gescannte Aussteller belegt seinen Schlüssel auch ohne iroh.
+/// Die Antwort gilt nur für die konkrete Einlösung und deren Empfänger.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct IssuerProof {
+    pub record: DeviceRecord,
+    #[serde(with = "hex_sig")]
+    sig: [u8; 64],
+}
+
+impl IssuerProof {
+    fn message(record: &DeviceRecord, client: &RedeemProof) -> Vec<u8> {
+        let mut m = b"nurvoice-pair-issuer-v1\0".to_vec();
+        m.extend_from_slice(record.id.as_bytes());
+        m.extend_from_slice(&record.key);
+        m.extend_from_slice(&client.sig);
+        m
+    }
+
+    pub fn sign(key: &SigningKey, record: DeviceRecord, client: &RedeemProof) -> Self {
+        let sig = sign_message(key, &Self::message(&record, client));
+        Self { record, sig }
+    }
+
+    pub fn verify(&self, issuer: DeviceId, client: &RedeemProof) -> bool {
+        self.record.id == issuer && self.record.is_live() && self.record.origin_valid()
+            && verify_message(&self.record.key, &Self::message(&self.record, client), &self.sig)
+    }
 }
 
 /// The target's proof that it holds the device key a code is bound to.

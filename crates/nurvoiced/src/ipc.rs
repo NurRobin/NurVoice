@@ -810,6 +810,7 @@ impl Handler for Daemon {
                 let p = node.redeem_peer(&ticket).map_err(|e| Error::failed(format!("{e:#}")))?;
                 log::info!("paired with node {:?} as a peer", parsed.name);
                 Response::Peer(PeerEntry {
+                    device: p.device.map(|d| d.to_string()),
                     node: parsed.name,
                     url: p.url,
                     fingerprint: p.fingerprint,

@@ -92,6 +92,7 @@ impl Handler for Fake {
                 valid_for_secs: 600,
             }),
             Request::PairPeer { .. } => Response::Peer(nurvoice_base::ipc::PeerEntry {
+                device: None,
                 node: "desk".into(),
                 url: "https://192.0.2.20:7473".into(),
                 fingerprint: Some("ab".repeat(32)),

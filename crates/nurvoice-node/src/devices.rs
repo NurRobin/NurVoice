@@ -54,6 +54,11 @@ pub trait DeviceRows: Send + Sync + 'static {
 
 /// What the list needs of the token table.
 pub trait Introductions: Send + Sync + 'static {
+    /// Bestands-Tokens für die API sind nicht zwangsläufig Listenkopplungen.
+    fn allows_list(&self, _client: &ClientInfo) -> bool {
+        true
+    }
+
     /// A one-time code for the device `target` (whose key is `key`), good
     /// for `valid_for`, to be redeemed under the client name `name` with a
     /// proof of that key.
@@ -263,6 +268,16 @@ impl DeviceBook {
         self.settle(&l, &report)
     }
 
+    /// Signiert nur die eigenen Fähigkeiten. Das Profil vergibt keine Rechte.
+    pub fn describe_self(&self, profile: &str, tasks: &[&str]) -> Result<(), ApiError> {
+        let mut l = self.lock();
+        if l.live(&self.me).is_none() {
+            return Ok(());
+        }
+        let report = l.describe(self.me, &self.key, profile, tasks).map_err(write_error)?;
+        self.settle(&l, &report)
+    }
+
     /// Adds or updates a device as this node's own write (a scan of it).
     pub fn announce(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
         let mut l = self.lock();
@@ -286,7 +301,7 @@ impl DeviceBook {
     }
 
     fn check_member_in(&self, l: &DeviceList, caller: &ClientInfo) -> Result<(), ApiError> {
-        if !caller.own {
+        if !caller.own || !self.tokens.allows_list(caller) {
             return Err(ApiError::new(ErrorCode::Forbidden, "this token may not use the device list"));
         }
         match caller.device {
@@ -358,7 +373,7 @@ impl DeviceBook {
     /// `POST /v1/devices`: joins the caller's list, answers the joined one.
     pub fn exchange(&self, caller: &ClientInfo, msg: DevicesMessage) -> Result<DevicesMessage, ApiError> {
         let mut l = self.lock();
-        if caller.device.is_none() && caller.own && !l.is_empty() {
+        if caller.device.is_none() && caller.own && self.tokens.allows_list(caller) && !l.is_empty() {
             // a token from before the list: the device proves with its key
             // that the token is its own, on this node. Nothing of the message
             // is taken now, but the device itself: a live entry is bound as
@@ -409,6 +424,42 @@ impl DeviceBook {
         }
         self.sign_own_start(&mut l)?;
         Ok(l.message(self.me))
+    }
+
+    /// Nur für den lokal gescannten, gepinnten Aussteller. Keine fremden
+    /// Einträge, Gegenzeichnungen oder Grabsteine aus der Antwort übernehmen.
+    pub fn pair_issuer(
+        &self,
+        issuer: DeviceId,
+        client: &nurvoice_proto::devices::RedeemProof,
+        proof: &nurvoice_proto::devices::IssuerProof,
+    ) -> Result<(), ApiError> {
+        let mut l = self.lock();
+        let r = &proof.record;
+        if issuer == self.me || client.device != self.me || !proof.verify(issuer, client)
+            || l.live(&self.me).is_none() || l.get(&issuer).is_some_and(|x| !x.is_live() || x.key != r.key)
+            || l.records().any(|x| x.id != issuer && x.key == r.key)
+        {
+            return Err(ApiError::new(ErrorCode::Forbidden, "invalid device proof"));
+        }
+        let mut next = l.clone();
+        let mut entry = r.clone();
+        entry.admission = None;
+        entry.body = r.origin.as_ref().expect("verified origin").body.clone();
+        let report = next.merge_from(Some(issuer), [entry]);
+        if report.rejected != 0 {
+            return Err(ApiError::new(ErrorCode::BadRequest, "invalid device entry"));
+        }
+        next.adopt_start(r, self.me, &self.key).map_err(write_error)?;
+        next.countersign(issuer, self.me, &self.key).map_err(write_error)?;
+        self.rows.save(&next.message(self.me).records).map_err(internal)?;
+        *l = next;
+        Ok(())
+    }
+
+    pub fn issuer_proof(&self, client: &nurvoice_proto::devices::RedeemProof) -> Option<Box<nurvoice_proto::devices::IssuerProof>> {
+        let record = self.live_record(&self.me)?;
+        Some(Box::new(nurvoice_proto::devices::IssuerProof::sign(&self.key, record, client)))
     }
 
     /// The answer of `peer` to our own list message: joined only when the

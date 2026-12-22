@@ -1,5 +1,5 @@
 //! Gateway pairing: outbound credentials are private, inbound ones are hashes.
-//! Neither direction enrolls a device in the archive's device list.
+//! Nur ein ausdrücklich eigener Code nimmt ein Gerät in die Liste auf.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -187,6 +187,7 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
 }
 
 struct Offer {
+    own: bool,
     name: String,
     until: u64,
     // Only the original attempt may recover a lost answer, by rotating its token.
@@ -201,6 +202,7 @@ struct Book {
 }
 
 pub(crate) struct Clients {
+    pub swarm: std::sync::OnceLock<crate::swarm::Swarm>,
     path: PathBuf,
     book: Mutex<Book>,
 }
@@ -208,6 +210,7 @@ pub(crate) struct Clients {
 impl Clients {
     pub fn new(dir: &Path) -> Self {
         Self {
+            swarm: Default::default(),
             path: dir.join("clients.toml"),
             book: Mutex::default(),
         }
@@ -224,6 +227,9 @@ impl Clients {
 
     pub fn find(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(client) = self.swarm.get().and_then(|swarm| swarm.find(proves)) {
+            return Some(client);
+        }
         self.refresh(&mut book).ok()?;
         // A replacement must not inherit the previous client's jobs.
         book.tokens
@@ -232,7 +238,7 @@ impl Clients {
             .map(|h| ClientInfo::foreign(format!("paired-{}", &h.to_string()[..32])))
     }
 
-    fn offer(&self, name: &str, until: u64) -> Result<String> {
+    fn offer(&self, name: &str, until: u64, own: bool) -> Result<String> {
         let code = new_token()?;
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
         let now = unix_now();
@@ -240,6 +246,7 @@ impl Clients {
         book.offers.insert(
             BlobHash::of(code.as_bytes()),
             Offer {
+                own,
                 name: name.into(),
                 until,
                 redeemed: None,
@@ -257,29 +264,48 @@ impl Clients {
             .filter(|s| s.len() >= 32)
             .map(|s| BlobHash::of(s.as_bytes()));
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
-        if book.offers.get(&hash).is_none_or(|o| o.until <= now) {
-            return Ok(None);
-        }
-        let _guard = lock(&self.path)?;
-        self.refresh(&mut book)?;
-        let Book {
-            offers,
-            tokens,
-            seen,
-        } = &mut *book;
-        let offer = offers.get_mut(&hash).expect("checked under the same lock");
-        if let Some((id, previous)) = offer.redeemed
-            && (Some(id) != attempt || tokens.get(&offer.name) != Some(&previous))
-        {
-            return Ok(None);
-        }
         let token = new_token()?;
         let next = BlobHash::of(token.as_bytes());
-        let mut updated = tokens.clone();
-        updated.insert(offer.name.clone(), next);
-        write_private(&self.path, toml::to_string(&updated)?.as_bytes())?;
-        *tokens = updated;
-        *seen = None;
+        let Some(offer) = book.offers.get(&hash) else {
+            if let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref())
+                && swarm.introduced(proof, &req.code)
+                && swarm.bind("device", proof, &req.code, None, next)?
+            {
+                return Ok(Some(RedeemAnswer {
+                    token,
+                    own: Some(true),
+                    issuer: swarm.book.issuer_proof(proof),
+                }));
+            }
+            return Ok(None);
+        };
+        if offer.until <= now || offer.redeemed.is_some_and(|(id, _)| Some(id) != attempt) {
+            return Ok(None);
+        }
+        let own = offer.own;
+        let previous = offer.redeemed.map(|(_, h)| h);
+        let name = offer.name.clone();
+        if own {
+            let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref()) else {
+                return Ok(None);
+            };
+            if !swarm.bind(&name, proof, &req.code, previous, next)? {
+                return Ok(None);
+            }
+        } else {
+            let _guard = lock(&self.path)?;
+            self.refresh(&mut book)?;
+            if previous.is_some_and(|h| book.tokens.get(&name) != Some(&h)) {
+                return Ok(None);
+            }
+            let mut updated = book.tokens.clone();
+            updated.insert(name, next);
+            write_private(&self.path, toml::to_string(&updated)?.as_bytes())?;
+            book.tokens = updated;
+            book.seen = None;
+        }
+        let offers = &mut book.offers;
+        let offer = offers.get_mut(&hash).expect("checked under the same lock");
         if let Some(id) = attempt {
             if offer.redeemed.is_none() {
                 offer.until = now + REDEEM_REPEAT_SECS;
@@ -290,7 +316,12 @@ impl Clients {
         }
         Ok(Some(RedeemAnswer {
             token,
-            own: Some(false),
+            own: Some(own),
+            issuer: req
+                .proof
+                .as_ref()
+                .filter(|_| own)
+                .and_then(|p| self.swarm.get()?.book.issuer_proof(p)),
         }))
     }
 }
@@ -363,7 +394,7 @@ async fn join(
     let path = s.joined.as_deref().ok_or_else(|| {
         Failure::new(
             ErrorCode::Forbidden,
-            "cannot join a PC while client limits require local routing; no ticket was redeemed",
+            "cannot join a PC on a non-router or while client limits require local routing; no ticket was redeemed",
         )
     })?;
     // Queue local commands without filling the blocking pool with file-lock waiters.
@@ -375,6 +406,8 @@ async fn join(
 
 #[derive(Deserialize)]
 struct Pair {
+    #[serde(default)]
+    own: bool,
     name: String,
     valid_for_secs: Option<u64>,
 }
@@ -385,6 +418,18 @@ async fn pair(
     Json(req): Json<Pair>,
 ) -> Result<Json<PairingInfo>, Failure> {
     let name = req.name.trim();
+    if req.own
+        && (name.len() > 100
+            || s.clients
+                .swarm
+                .get()
+                .is_none_or(|swarm| swarm.book.removed_self()))
+    {
+        return Err(Failure::new(
+            ErrorCode::BadRequest,
+            "cannot issue this device code",
+        ));
+    }
     let valid_for_secs = req.valid_for_secs.unwrap_or(600);
     if name.is_empty()
         || name.len() > 128
@@ -406,9 +451,13 @@ async fn pair(
             .map(|a| format!("https://{a}"))
             .collect();
     }
-    ticket
-        .addrs
-        .retain(|url| TcpRoute::parse(url, ticket.tls_sha256).is_ok());
+    if req.own {
+        retain_pinned(&mut ticket.addrs, ticket.tls_sha256);
+    } else {
+        ticket
+            .addrs
+            .retain(|url| TcpRoute::parse(url, ticket.tls_sha256).is_ok());
+    }
     if ticket.addrs.is_empty() {
         return Err(Failure::new(
             ErrorCode::BadRequest,
@@ -416,7 +465,11 @@ async fn pair(
         ));
     }
     let expires_at = unix_now() + valid_for_secs;
-    ticket.pairing_code = Some(s.clients.offer(name, expires_at).map_err(internal)?);
+    ticket.pairing_code = Some(
+        s.clients
+            .offer(name, expires_at, req.own)
+            .map_err(internal)?,
+    );
     Ok(Json(PairingInfo {
         uri: ticket.to_uri(),
         code: ticket.encode(),
@@ -572,9 +625,9 @@ mod tests {
             attempt: Some("a".repeat(32)),
             proof: None,
         };
-        let expired = clients.offer("test", now).unwrap();
+        let expired = clients.offer("test", now, false).unwrap();
         assert!(clients.redeem(request(expired), now).unwrap().is_none());
-        let r = request(clients.offer("test", now + 60).unwrap());
+        let r = request(clients.offer("test", now + 60, false).unwrap());
         assert!(clients.redeem(r.clone(), now).unwrap().is_some());
         assert!(clients.redeem(r.clone(), now + 10).unwrap().is_some());
         assert!(

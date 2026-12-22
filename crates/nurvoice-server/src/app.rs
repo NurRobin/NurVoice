@@ -139,7 +139,7 @@ pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
     if takes_testers(cfg) {
         t = t.with_testers(&cfg.testers_file(), cfg.testers.limits());
     }
-    if cfg.has(Role::Router) {
+    if cfg.has(Role::Router) || matches!(cfg.profile, Some(Profile::Gpu | Profile::Home)) {
         t.paired = Some(Arc::new(crate::pairing::Clients::new(&cfg.data_dir)));
     }
     Ok(t)
@@ -410,6 +410,12 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
         b = b.sync(Arc::new(CacheSync(c.clone()))).blobs(blobs);
         cache = Some(c);
     }
+    if let Some(clients) = &tokens.paired
+        && let Some(swarm) = crate::swarm::Swarm::open(cfg, device, &name, cache.clone())?
+    {
+        b = b.devices(swarm.book.clone());
+        clients.swarm.set(swarm).map_err(|_| anyhow::anyhow!("duplicate device book"))?;
+    }
     let node = b.build();
     // a tester taken out of the table leaves nothing behind: its jobs end,
     // its results, push targets and the day's count go
@@ -439,10 +445,13 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     };
     let mut app = compose(&node, router.as_ref(), cache.as_ref(), gate.clone(), tokens.clone());
     if let Some(clients) = &tokens.paired {
+        if let Some(swarm) = clients.swarm.get() {
+            swarm.on_revoke(node.client_forgetter());
+        }
         let mut ticket = ticket_for_token(cfg, String::new(), None)?;
         ticket.bridge_key = None;
         app = app.merge(crate::pairing::routes(
-            gate, clients.clone(), ticket, cfg.listen.https, joined,
+            gate, clients.clone(), ticket, cfg.listen.https, joined.filter(|_| cfg.has(Role::Router)),
         ));
     }
     Ok(Server {

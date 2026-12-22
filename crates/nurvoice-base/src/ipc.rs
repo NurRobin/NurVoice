@@ -330,6 +330,8 @@ pub struct PairingInfo {
 /// `PairPeer`: the `[[node.peers]]` entry for the other node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// The other node's shown name.
     pub node: String,
     /// "https://host:port", empty when it is reached over iroh.
