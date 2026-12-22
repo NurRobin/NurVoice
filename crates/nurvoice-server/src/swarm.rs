@@ -200,6 +200,15 @@ impl Swarm {
                 "device key changed"
             );
         }
+        // Statische Cache-Mitglieder wurden beim Start aus der Konfiguration
+        // ergänzt. Ein gespeicherter Widerruf hat auch hier Vorrang.
+        if let Some(cache) = &cache {
+            for r in state.records.iter().filter(|r| !r.is_live()) {
+                cache
+                    .remove_member(&r.id, now_ms())
+                    .map_err(|e| anyhow!(e.message))?;
+            }
+        }
         let store = Arc::new(Store {
             path,
             failed: AtomicBool::new(false),
@@ -249,6 +258,12 @@ impl Swarm {
 
     pub fn on_revoke(&self, forget: Forget) {
         let _ = self.store.forget.set(forget);
+    }
+
+    pub fn permits_existing(&self, id: DeviceId) -> bool {
+        let state = self.store.state.lock().unwrap();
+        !self.store.failed.load(Ordering::Acquire)
+            && !state.records.iter().any(|r| r.id == id && !r.is_live())
     }
 
     pub fn find(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {

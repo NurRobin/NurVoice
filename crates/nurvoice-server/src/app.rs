@@ -664,7 +664,20 @@ async fn swarm_remove(
     let device = DeviceId::parse(&device)
         .map_err(|_| Failure::new(ErrorCode::BadRequest, "invalid device id"))?;
     let c = s.cache.clone();
-    let removed = blocking(|| c.remove_member(&device, nurvoice_sync::now_ms()))?;
+    let removed = if let Some(swarm) = s.tokens.paired.as_ref().and_then(|clients| clients.swarm.get())
+        && swarm.book.live_record(&device).is_some()
+    {
+        // Ein bisheriger Cache-Admin darf keine signierten Löschungen für
+        // den gesamten Verbund ausstellen. Niemals nur den Cache leeren
+        // und bei einem gekoppelten Gerät trotzdem Erfolg melden.
+        if !matches!(caller, Caller::Local) {
+            return Err(Failure::new(ErrorCode::Forbidden, "paired devices require the local socket"));
+        }
+        blocking(|| swarm.book.remove_other(device))?;
+        true
+    } else {
+        blocking(|| c.remove_member(&device, nurvoice_sync::now_ms()))?
+    };
     if !removed {
         return Err(Failure::new(ErrorCode::NotFound, "device not in the swarm"));
     }

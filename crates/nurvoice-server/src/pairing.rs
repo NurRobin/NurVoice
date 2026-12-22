@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use axum::Json;
 use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::routing::post;
+use axum::routing::{delete, get, post};
 use nurvoice_base::ipc::PairingInfo;
 use nurvoice_net::client::{Client, Route, TcpRoute};
 use nurvoice_net::keys::write_private;
@@ -350,6 +350,8 @@ pub(crate) fn routes(
     joined: Option<PathBuf>,
 ) -> axum::Router {
     axum::Router::new()
+        .route("/local/v1/devices", get(devices))
+        .route("/local/v1/devices/{device}", delete(remove_device))
         .route("/local/v1/join", post(join))
         .route("/local/v1/pair", post(pair))
         .route(PAIR_REDEEM, post(redeem))
@@ -379,6 +381,50 @@ impl FromRequestParts<Arc<Pairing>> for Local {
             )),
         }
     }
+}
+
+fn device_book(s: &Pairing) -> Result<&nurvoice_node::DeviceBook, Failure> {
+    s.clients
+        .swarm
+        .get()
+        .map(|swarm| swarm.book.as_ref())
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no device list"))
+}
+
+async fn devices(
+    State(s): State<Arc<Pairing>>,
+    _: Local,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let book = device_book(&s)?;
+    let list = book.snapshot();
+    // Nur Anzeigedaten, insbesondere keine Tickets oder Schlüssel.
+    let rows: Vec<_> = list
+        .live_records()
+        .filter(|r| r.id == book.device() || list.is_listed(&r.id))
+        .map(|r| {
+            let local = r.id == book.device();
+            serde_json::json!({
+                "id":r.id, "name":r.body.name, "local":local,
+                "profile":r.profile.as_ref().map(|p| &p.profile),
+                "tasks":r.profile.as_ref().map(|p| p.tasks.as_slice()).unwrap_or_default(),
+                "reachable":local.then_some(true), "last_seen_ms":null,
+                "share_new":null, "receive":null, "editable":false,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({"devices": rows})))
+}
+
+async fn remove_device(
+    State(s): State<Arc<Pairing>>,
+    _: Local,
+    axum::extract::Path(device): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let device = DeviceId::parse(&device)
+        .map_err(|_| Failure::new(ErrorCode::BadRequest, "invalid device id"))?;
+    let book = device_book(&s)?;
+    crate::blobs::blocking(|| book.remove_other(device))?;
+    Ok(Json(serde_json::json!({"listed":true, "told":0})))
 }
 
 #[derive(Deserialize)]

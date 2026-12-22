@@ -56,6 +56,87 @@ async fn post(
     serde_json::from_slice(&bytes).unwrap()
 }
 
+async fn local_request(
+    s: &Server,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    expected: u16,
+) -> Value {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        request = request
+            .extension(Peer::network())
+            .header("Authorization", format!("Bearer {token}"));
+    } else {
+        request = request.extension(Peer::local());
+    }
+    let response = s
+        .app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected);
+    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn gateway_owner_can_remove_a_device_without_a_cache() {
+    use nurvoice_proto::devices::RedeemProof;
+    use nurvoice_proto::grant::SigningKey;
+    use nurvoice_proto::sync::DeviceId;
+    let dir = tempfile::tempdir().unwrap();
+    let id = DeviceId::new();
+    let mut cfg = config(&dir);
+    cfg.tokens[0].device = Some(id.to_string());
+    let s = build(&cfg, None).unwrap();
+    let code = device_code(&s).await;
+    let proof = RedeemProof::sign(&SigningKey::from_bytes(&[4; 32]), id, s.device, &code);
+    let answer = post(
+        &s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        json!({"code":code,"proof":proof}),
+        200,
+    )
+    .await;
+    let token = answer["token"].as_str().unwrap();
+    let path = format!("/local/v1/devices/{id}");
+    local_request(&s, "GET", "/local/v1/devices", Some(token), 403).await;
+    let devices = local_request(&s, "GET", "/local/v1/devices", None, 200).await;
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    assert!(!devices.to_string().contains("ticket"));
+    local_request(&s, "DELETE", &path, Some("static"), 403).await;
+    local_request(
+        &s,
+        "DELETE",
+        &format!("/local/v1/devices/{}", s.device),
+        None,
+        400,
+    )
+    .await;
+    assert!(s.tokens.authenticate(token).is_some());
+    local_request(&s, "DELETE", &path, None, 200).await;
+    assert!(s.tokens.authenticate(token).is_none());
+    let digest = nurvoice_proto::sync::BlobHash::of(b"static");
+    assert!(s.tokens.authenticate("static").is_none());
+    assert!(
+        s.tokens
+            .find_by_token_hash(&mut |h| h == &digest.0)
+            .is_none()
+    );
+    drop(s);
+    assert!(
+        build(&cfg, None)
+            .unwrap()
+            .tokens
+            .authenticate(token)
+            .is_none()
+    );
+}
+
 async fn offer(s: &Server) -> String {
     let out = post(
         s,
@@ -241,8 +322,11 @@ async fn profiles_report_actual_tasks_and_only_routers_can_join() {
             "profile = '{profile}'\nname = 'server'\n{storage}\n\
              [listen]\nhttps = '127.0.0.1:7473'\npublic_urls = ['https://127.0.0.1:7473']\n\
              [worker]\nmodel = 'stub.bin'\nasr = 'stub'"
-        )).unwrap();
+        ))
+        .unwrap();
         cfg.data_dir = dir.path().to_owned();
+        cfg.tokens
+            .push(toml::from_str("client = 'admin'\ntoken = 'static'\nadmin = true").unwrap());
         let s = build(&cfg, None).unwrap();
         let code = device_code(&s).await;
         let proof = RedeemProof::sign(
@@ -266,6 +350,21 @@ async fn profiles_report_actual_tasks_and_only_routers_can_join() {
         assert_eq!(s.cache.is_some(), tasks.contains(&"cache"));
         if let Some(cache) = &s.cache {
             assert_eq!(cache.status().devices[0].device, proof.device);
+            let path = format!("/v1/swarm/{}", proof.device);
+            let token = answer["token"].as_str().unwrap();
+            local_request(&s, "DELETE", &path, Some(token), 403).await;
+            local_request(&s, "DELETE", &path, Some("static"), 403).await;
+            assert!(s.tokens.authenticate(token).is_some());
+            local_request(&s, "DELETE", &path, None, 200).await;
+            assert!(cache.status().devices.is_empty());
+            assert!(s.tokens.authenticate(token).is_none());
+            assert!(
+                build(&cfg, None)
+                    .unwrap()
+                    .tokens
+                    .authenticate(token)
+                    .is_none()
+            );
         }
         post(
             &s,

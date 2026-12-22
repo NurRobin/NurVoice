@@ -293,6 +293,14 @@ impl DeviceBook {
         self.settle(&l, &report)
     }
 
+    /// Lokaler Besitzerbefehl. Die eigene Identität bleibt erhalten.
+    pub fn remove_other(&self, id: DeviceId) -> Result<(), ApiError> {
+        if id == self.me {
+            return Err(ApiError::new(ErrorCode::BadRequest, "cannot remove this device locally"));
+        }
+        self.remove(id, &self.key, now_ms())
+    }
+
     /// What a caller of the list or of an introduction must be: one of the
     /// user's own devices, bound to a device id once a list exists, and not
     /// removed or compute-only.

@@ -213,6 +213,19 @@ impl ConfigTokens {
         self.admins.contains(client_id)
     }
 
+    /// Ein altes Token mit expliziter Gerätebindung darf einen späteren
+    /// Widerruf weder über HTTP noch über den Brückennachweis umgehen.
+    fn configured(&self, client: &ClientInfo) -> Option<ClientInfo> {
+        if client.own
+            && let Some(id) = client.device
+            && let Some(swarm) = self.paired.as_ref().and_then(|p| p.swarm.get())
+            && !swarm.permits_existing(id)
+        {
+            return None;
+        }
+        Some(client.clone())
+    }
+
     /// The paired devices of own clients: the swarm a cache waits for.
     /// Testers have no paired device and are never part of it.
     pub fn own_devices(&self) -> BTreeMap<DeviceId, String> {
@@ -228,17 +241,17 @@ impl TokenStore for ConfigTokens {
     fn authenticate(&self, token: &str) -> Option<ClientInfo> {
         self.refresh();
         let hash = BlobHash::of(token.as_bytes());
-        self.by_hash
-            .get(&hash)
-            .cloned()
-            .or_else(|| self.paired.as_ref()?.find(&mut |h| h == &hash.0))
+        if let Some(client) = self.by_hash.get(&hash) {
+            return self.configured(client);
+        }
+        self.paired.as_ref().and_then(|p| p.find(&mut |h| h == &hash.0))
             .or_else(|| self.tester(&hash))
     }
 
     fn find_by_token_hash(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
         self.refresh();
         if let Some((_, c)) = self.by_hash.iter().find(|(h, _)| proves(&h.0)) {
-            return Some(c.clone());
+            return self.configured(c);
         }
         if let Some(client) = self.paired.as_ref().and_then(|p| p.find(proves)) {
             return Some(client);
