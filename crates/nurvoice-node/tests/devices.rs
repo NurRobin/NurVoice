@@ -22,6 +22,7 @@ const PHONE: [u8; 16] = [1; 16];
 #[derive(Default)]
 struct Tokens {
     revoked: Mutex<Vec<DeviceId>>,
+    fail_once: Mutex<Option<DeviceId>>,
     offered: Mutex<Vec<(String, DeviceId, [u8; 32])>>,
     bound: Mutex<Vec<(String, DeviceId)>>,
     /// Devices this node holds a bound token of.
@@ -35,6 +36,7 @@ impl Introductions for Tokens {
     }
     fn revoke(&self, device: DeviceId) -> Result<usize, String> {
         self.revoked.lock().unwrap().push(device);
+        if self.fail_once.lock().unwrap().take() == Some(device) { return Err("locked".into()); }
         Ok(1)
     }
     fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String> {
@@ -125,6 +127,21 @@ fn failed_storage_keeps_the_old_list_until_a_local_or_remote_retry_succeeds() {
         watch.mark_unchanged();
         assert!(toks.revoked.lock().unwrap().contains(&id));
     }
+}
+
+#[test]
+fn a_failed_token_cleanup_retries_even_with_an_unchanged_tombstone() {
+    let toks = Arc::new(Tokens::default());
+    let me = DeviceId::from_bytes(PC);
+    let book = DeviceBook::open(me,Arc::new(key(9)),Arc::new(MemoryRows::default()),toks.clone()).unwrap();
+    book.announce_self(new_device(9, DeviceRole::Full),&key(9),1).unwrap();
+    let id = DeviceId::from_bytes(PHONE);
+    book.adopt(new_device(1,DeviceRole::Full),2).unwrap();
+    *toks.fail_once.lock().unwrap() = Some(id);
+    assert!(book.remove(id,&key(9),3).is_err());
+    assert!(book.is_removed(&id));
+    book.remove(id,&key(9),3).unwrap();
+    assert_eq!(*toks.revoked.lock().unwrap(),[id,id]);
 }
 
 fn setup() -> (Node, Arc<DeviceBook>, Arc<Tokens>) {

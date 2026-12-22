@@ -243,7 +243,9 @@ impl DeviceBook {
     pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
         let mut current = self.lock();
         let mut l = current.clone();
-        if self.denied(&d.id) { return Err(ApiError::new(ErrorCode::Forbidden, "device removal pending")); }
+        if self.denied(&d.id) || l.records().any(|r| r.id != d.id && r.key == d.key) {
+            return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key already registered"));
+        }
         if let Some(record) = l.get(&d.id) {
             if !record.is_live() || record.key != d.key {
                 return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key changed"));
