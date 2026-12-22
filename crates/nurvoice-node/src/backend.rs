@@ -378,8 +378,8 @@ pub trait Transcriber: Send + Sync + 'static {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>>;
 
-    /// The model subject to GPU admission, if known at construction time.
-    fn gpu_model(&self) -> Option<&str> {
+    /// Configured model and whether its child uses a GPU, if known here.
+    fn speed_backend(&self) -> Option<(&str, bool)> {
         None
     }
 

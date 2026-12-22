@@ -1521,8 +1521,8 @@ impl Service {
 
     /// The running node API, told about dictations from now on.
     pub fn with_node(mut self, node: Option<nurvoice_node::Node>) -> Self {
-        if self.asr_uses_gpu && let Some(n) = &node {
-            n.prepare_gpu_model(&self.cfg.model_name());
+        if let Some(n) = &node {
+            n.select_speed_backend(&self.cfg.model_name(), self.asr_uses_gpu);
         }
         self.node = node;
         self

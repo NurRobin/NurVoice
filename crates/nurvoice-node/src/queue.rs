@@ -26,7 +26,7 @@ use nurvoice_proto::api::{
     ApiError, AttemptId, ErrorCode, Job, JobClass, JobId, JobState, TranscriptionRequest, TranscriptionVerbose,
 };
 use nurvoice_proto::sync::{BlobHash, Uid};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::auth::{Caller, ClientInfo, Owner, restrict_request};
 use crate::backend::{
@@ -161,6 +161,12 @@ impl EarlyCancels {
 }
 
 #[derive(Default)]
+struct Benchmark {
+    cancel: CancelToken,
+    demand: Notify,
+}
+
+#[derive(Default)]
 struct State {
     early_cancels: EarlyCancels,
     jobs: HashMap<JobId, Entry>,
@@ -170,9 +176,8 @@ struct State {
     dictations: usize,
     /// The daemon reports a hotkey dictation outside the queue.
     dictation_hold: bool,
-    /// The speed benchmark runs (cancelled for a dictation): no job starts
-    /// meanwhile.
-    bench: Option<CancelToken>,
+    /// Always yields to dictation; yields to other jobs during GPU admission.
+    bench: Option<Arc<Benchmark>>,
     seq: u64,
     batch: u64,
     /// Final jobs in the order they ended, for pruning. Without the jobs
@@ -492,6 +497,8 @@ impl Queue {
                     st.jobs.insert(id, entry);
                     if sub.class == JobClass::Dictation {
                         self.preempt(&mut st);
+                    } else if let Some(bench) = &st.bench {
+                        bench.demand.notify_one();
                     }
                 }
             }
@@ -724,14 +731,15 @@ impl Queue {
             (e.tx.subscribe(), admission)
         };
         let changed = async {
-            let done = rx.wait_for(|s| s.is_final());
             if let Some((waiting, mut admission)) = admission {
+                // A retry replaces the admission channel. Wake the router
+                // even if the previous worker still owns its sender.
                 tokio::select! {
-                    _ = done => (),
+                    _ = rx.changed() => (),
                     _ = admission.wait_for(|w| w.is_some() != waiting) => (),
                 }
             } else {
-                let _ = done.await;
+                let _ = rx.wait_for(|s| s.is_final()).await;
             }
         };
         match wait {
@@ -858,7 +866,7 @@ impl Queue {
     fn preempt(&self, st: &mut State) {
         // the benchmark always gives way
         if let Some(b) = &st.bench {
-            b.cancel();
+            b.cancel.cancel();
         }
         let Some(from) = self.preempt_from else {
             return;
@@ -1028,7 +1036,7 @@ impl Queue {
         {
             return;
         }
-        let cancel = CancelToken::new();
+        let bench = Arc::new(Benchmark::default());
         {
             let mut st = self.lock();
             let idle = st.running == 0
@@ -1041,13 +1049,13 @@ impl Queue {
                 self.bench_tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&model.name);
                 return;
             }
-            st.bench = Some(cancel.clone());
+            st.bench = Some(bench.clone());
         }
         let q = Arc::clone(self);
         self.rt.spawn(async move {
-            let done = q.benchmark(&model.name, cancel).await;
+            let done = q.benchmark(&model.name, &bench).await;
             if !done {
-                // a dictation came in or the engine failed: later again
+                // Retry only on a later model load or job completion.
                 q.bench_tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&model.name);
             }
             q.lock().bench = None;
@@ -1056,7 +1064,7 @@ impl Queue {
     }
 
     /// `true` when it ran through.
-    async fn benchmark(&self, model: &str, cancel: CancelToken) -> bool {
+    async fn benchmark(&self, model: &str, bench: &Benchmark) -> bool {
         let id = JobId::new();
         let job = TranscribeJob {
             id,
@@ -1070,9 +1078,24 @@ impl Queue {
             meter: None,
         };
         let t0 = Instant::now();
-        let res = AssertUnwindSafe(self.transcriber.transcribe(&job, cancel))
-            .catch_unwind()
-            .await;
+        let run = AssertUnwindSafe(self.transcriber.transcribe(&job, bench.cancel.clone())).catch_unwind();
+        tokio::pin!(run);
+        // Demand may arrive before the first admission check. Notify keeps
+        // that permit, and watch also sees a wait that has already started.
+        let yield_to_job = async {
+            bench.demand.notified().await;
+            let mut admission = job.progress.watch_gpu();
+            let _ = admission.wait_for(Option::is_some).await;
+        };
+        let res = tokio::select! {
+            res = &mut run => res,
+            _ = yield_to_job => {
+                bench.cancel.cancel();
+                // The worker must release admission before the real job starts.
+                let _ = run.await;
+                return false;
+            }
+        };
         match res {
             Ok(Ok(result)) => {
                 // A successful but unusable run still consumes the one try.

@@ -468,3 +468,78 @@ async fn a_client_with_a_daily_limit_is_decoded_no_further_than_its_rest() {
     assert_eq!(refused.state, JobState::Failed);
     server.abort();
 }
+
+// Start from a legacy file without any backend information.
+fn upgrade_on_gpu(path: &std::path::Path, old_rate: f64, fixed: f64, cpu_first: bool) {
+    use nurvoice_node::SpeedBook;
+    std::fs::write(path, serde_json::json!({ (TURBO): {
+        "model": TURBO, "rate": old_rate, "fixed_s": fixed, "cold_load_s": 0.6, "samples": 6
+    }}).to_string()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    if cpu_first {
+        rt.block_on(async { timed_worker("cpu", 6, false, Arc::new(SpeedBook::open(path))) });
+    }
+    let book = Arc::new(SpeedBook::open(path));
+    let n = rt.block_on(async { timed_worker("gpu", 6, true, book.clone()) });
+    let first = n.health().speeds.remove(0);
+    assert_eq!((first.rate, first.samples, first.fixed_s, first.cold_load_s), (0., 0, 0., 0.));
+    assert_eq!(first.from_report().rate, 3.);
+    book.record_own(TURBO, 15.8, Duration::from_millis(670), Some(Duration::from_millis(500)), 1);
+    book.record_benchmark(TURBO, 30., 1., 2);
+    let again = rt.block_on(async { timed_worker("gpu", 6, true, Arc::new(SpeedBook::open(path))) });
+    assert_eq!(again.health().speeds[0].rate, 30.);
+}
+
+#[test]
+fn legacy_cpu_survives_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    upgrade_on_gpu(&path, 0.167, 58.29, true);
+    let cpu = nurvoice_node::SpeedBook::open(&path).get(TURBO).unwrap();
+    assert_eq!((cpu.rate, cpu.fixed_s), (0.167, 58.29));
+}
+
+#[test]
+fn legacy_gpu_never_teaches_a_cpu_rate() {
+    use nurvoice_node::SpeedBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    upgrade_on_gpu(&path, 37.9, 0.3, false);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let cpu = timed_worker("now-cpu", 6, false, Arc::new(SpeedBook::open(&path)));
+        let speeds = Arc::new(SpeedBook::in_memory());
+        let gpu = timed_worker("gpu", 7, true, speeds.clone());
+        // Faster than an unmeasured CPU, slower than the legacy GPU rate.
+        speeds.record_benchmark(TURBO, 30.0, 5.0, 1);
+        assert_eq!(cpu.health().speeds[0].samples, 0);
+        assert_gpu_wins(cpu, gpu).await;
+    });
+}
+
+#[tokio::test]
+async fn waiting_benchmark_must_not_hide_the_gpu_from_router() {
+    use nurvoice_node::SpeedBook;
+    use nurvoice_proto::endpoints::job_result_path;
+    use nurvoice_server::router::{Link, NodeEntry, RouterConfig};
+    let (engine, _gate) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, std::sync::atomic::Ordering::SeqCst);
+    let speeds = Arc::new(SpeedBook::in_memory());
+    speeds.record_benchmark("fake", 37.9, 1., 1);
+    let gpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([7; 16]), "gpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens())).transcriber(engine.clone()).speeds(speeds).benchmark(true).build();
+    gpu.select_speed_backend("fake", true);
+    gpu.model_ready();
+    until("benchmark started", || engine.classes().len() == 1).await;
+    let cpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens())).transcriber(Fake::new("cpu")).build();
+    let rs = router_server(vec![
+        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()) },
+        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()) },
+    ], RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() }).await;
+    let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], b"second").await;
+    let id = serde_json::from_slice::<Job>(&r.body).unwrap().id;
+    let r = get(&rs.route, &job_result_path(&id, 3), Some(FOREIGN)).await;
+    let j = serde_json::from_slice::<Job>(&r.body).unwrap();
+    assert_eq!((j.state, j.node), (JobState::Done, Some(cpu.config().device)));
+}

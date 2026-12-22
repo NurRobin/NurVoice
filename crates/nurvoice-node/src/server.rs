@@ -374,8 +374,8 @@ impl NodeBuilder {
             .notifier
             .map(|n| Arc::new(n.with_identity(identity.clone()).with_book(self.push.clone())));
         let speeds = self.speeds.unwrap_or_default();
-        if let Some(model) = transcriber.gpu_model() {
-            speeds.select_backend(model, true);
+        if let Some((model, gpu)) = transcriber.speed_backend() {
+            speeds.select_backend(model, gpu);
         }
         let queue = Arc::new(Queue::new(
             &self.cfg,
@@ -535,9 +535,9 @@ impl Node {
         self.shared.queue.model_ready();
     }
 
-    /// For hosts which select the actual GPU child outside the transcriber.
-    pub fn prepare_gpu_model(&self, model: &str) {
-        self.shared.queue.speeds().select_backend(model, true);
+    /// For hosts which select the actual child outside the transcriber.
+    pub fn select_speed_backend(&self, model: &str, gpu: bool) {
+        self.shared.queue.speeds().select_backend(model, gpu);
     }
 
     /// The full health report (what an authorized caller gets).
