@@ -118,6 +118,13 @@ impl SpeedBook {
         self.save(&mut b);
     }
 
+    pub(crate) fn record_load(&self, model: &str, load_s: f64) {
+        let mut b = self.lock();
+        let s = b.speeds.entry(model.to_string()).or_insert_with(|| NodeSpeed::new(model));
+        s.cold_load_s = load_s;
+        self.save(&mut b);
+    }
+
     /// A finished job of this device's own, with `compute_s` the engine's
     /// time alone; `cold`: the model had to be loaded for it.
     pub fn record_own(&self, model: &str, audio_s: f64, compute_s: f64, cold: bool, now_ms: u64) {

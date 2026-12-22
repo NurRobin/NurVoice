@@ -17,7 +17,7 @@ use nurvoice_proto::sync::DeviceId;
 use nurvoice_server::worker::{AsrWorker, WorkerConfig};
 use tokio::net::TcpListener;
 
-fn wav(seconds: f32) -> Vec<u8> {
+fn wav(seconds: f64) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     let spec = hound::WavSpec {
         channels: 1,
@@ -35,6 +35,10 @@ fn wav(seconds: f32) -> Vec<u8> {
 }
 
 fn stub_worker(unload_after: Duration) -> Arc<AsrWorker> {
+    named_stub("stub", unload_after)
+}
+
+fn named_stub(model: &str, unload_after: Duration) -> Arc<AsrWorker> {
     Arc::new(AsrWorker::new(WorkerConfig {
         asr_exe: env!("CARGO_BIN_EXE_server-asr-stub").into(),
         model: "/nowhere/model.bin".into(),
@@ -42,7 +46,7 @@ fn stub_worker(unload_after: Duration) -> Arc<AsrWorker> {
         gpu: false,
         gpu_wait: Default::default(),
         gpu_min_free_vram_mb: 2560,
-        model_name: "stub".into(),
+        model_name: model.into(),
         unload_after,
         ffmpeg: None,
         beam_size: 1,
@@ -132,6 +136,69 @@ async fn gpu_wait_moves_a_foreign_job_once_to_the_local_asr_stub() {
     let list = get(&rs.route, "/v1/jobs", Some(FOREIGN)).await;
     assert_eq!(serde_json::from_slice::<Vec<Job>>(&list.body).unwrap(), [done]);
     assert_eq!(gpu.engine.started().len(), 1);
+}
+
+#[tokio::test]
+async fn a_short_wav_moves_to_the_measured_cpu_after_a_long_gpu_wait() {
+    use axum::{Json, body::to_bytes, http::Uri, middleware::map_response, response::{IntoResponse, Response}};
+    use nurvoice_node::{NetHandler, SpeedBook};
+    use nurvoice_proto::{api::Health, endpoints::job_result_path};
+    use nurvoice_server::router::{Link, NodeEntry};
+
+    const MODEL: &str = "ggml-large-v3-turbo-q8_0";
+    // The real job endpoint stays. Only the reported wait is moved ahead,
+    // and both nodes name the same model class.
+    async fn replay(uri: Uri, response: Response) -> Response {
+        if uri.path() == "/health" {
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let mut health: Health = serde_json::from_slice(&body).unwrap();
+            health.speeds[0].model = MODEL.into();
+            return Json(health).into_response();
+        }
+        if uri.path().ends_with("/result") && response.status().is_success() {
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let mut job: Job = serde_json::from_slice(&body).unwrap();
+            if job.gpu_wait_ms.is_some() {
+                job.gpu_wait_ms = Some(225_360);
+            }
+            return Json(job).into_response();
+        }
+        response
+    }
+    let (engine, _blocked) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, std::sync::atomic::Ordering::SeqCst);
+    let gpu = FakeNode::start_measured(engine, 10, Some(70.0)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = gpu.target();
+    target.urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+    target.token = FOREIGN.into();
+    let app = gpu.node.router().layer(map_response(replay));
+    tokio::spawn(nurvoice_net::server::serve_tcp(listener, NetHandler::for_router(app)));
+    let remote = NodeEntry { name: "gpu".into(), link: Link::Remote { target, foreign_token: None } };
+
+    let speeds = Arc::new(SpeedBook::in_memory());
+    speeds.record_benchmark(MODEL, 29.26525, 175.480788851, 1);
+    speeds.record_own(MODEL, 15.8345625, 177.367653583, true, 2);
+    speeds.record_own(MODEL, 19.3408125, 174.260000119, false, 3);
+    let local = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(named_stub(MODEL, Duration::from_secs(60)))
+        .speeds(speeds.clone())
+        .build();
+    let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()) };
+    let rs = router_server(vec![remote, cpu], quick()).await;
+    let audio = wav(15.8345625);
+    let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], &audio).await;
+    let id = serde_json::from_slice::<Job>(&r.body).unwrap().id;
+    let reply = get(&rs.route, &job_result_path(&id, 5), Some(FOREIGN)).await;
+    let done: Job = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(done.state, JobState::Done);
+    assert_eq!(done.node, Some(local.config().device));
+    assert_eq!(done.result.unwrap().job_id, Some(id));
+    let learned = speeds.get(MODEL).unwrap();
+    assert!(learned.cold_load_s < 5.0, "{learned:?}");
+    assert_eq!(learned.samples, 2);
+    until("GPU job cancelled", || gpu.node.job(&id).unwrap().state == JobState::Cancelled).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
