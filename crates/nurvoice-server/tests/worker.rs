@@ -146,8 +146,8 @@ async fn a_short_wav_moves_to_the_measured_cpu_after_a_long_gpu_wait() {
     use nurvoice_server::router::{Link, NodeEntry};
 
     const MODEL: &str = "ggml-large-v3-turbo-q8_0";
-    // Der echte Job-Endpunkt bleibt erhalten. Nur die gemeldete Wartezeit
-    // vorspulen und für beide Knoten dieselbe Modellklasse verwenden.
+    // The real job endpoint stays. Only the reported wait is moved ahead,
+    // and both nodes name the same model class.
     async fn replay(uri: Uri, response: Response) -> Response {
         if uri.path() == "/health" {
             let body = to_bytes(response.into_body(), 65536).await.unwrap();

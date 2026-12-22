@@ -751,9 +751,9 @@ impl Router {
             });
         }
         for s in &mut speeds {
-            // Bei alten CPU-Werten kann der erste kurze Kaltlauf den Aufwand
-            // des ersten Whisper-Fensters als Ladezeit verbucht haben. Bei
-            // wenigen Messungen den größeren der beiden Zuschläge verwenden.
+            // In older CPU numbers the first short cold run may have booked
+            // the cost of the first Whisper window as load time. With few
+            // measurements, count only the larger of the two.
             if !s.loaded && s.samples < placement::MIN_SAMPLES
                 && h.model.as_ref().is_some_and(|m| m.name == s.model && m.backend.as_deref() == Some("cpu"))
                 && matches!(s.model_class, placement::ModelClass::WhisperSmall
@@ -1775,8 +1775,8 @@ fn idempotency_key(h: &HeaderMap) -> Result<Option<JobId>, Failure> {
         .transpose()
 }
 
-/// Nur den Header lesen. Fehlende, abgeschnittene oder widersprüchliche
-/// Angaben lassen die bisherige Größenschätzung unverändert.
+/// Reads the header only. Missing, cut off or contradicting numbers leave
+/// the estimate from the upload's size as it is.
 fn wav_seconds(prefix: &[u8], file_bytes: usize) -> Option<f64> {
     let wav = hound::WavReader::new(std::io::Cursor::new(prefix)).ok()?;
     let spec = wav.spec();

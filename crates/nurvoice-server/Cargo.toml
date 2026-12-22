@@ -47,7 +47,7 @@ anyhow = "1"
 getrandom = "0.4"
 qrcodegen = "1.8"
 png = "0.18"
-# Auch der reine Router liest WAV-Header für die Laufzeitprognose.
+# The router alone also reads WAV headers, for the expected finish.
 hound = "3.5"
 
 [[bin]]
