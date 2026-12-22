@@ -12,7 +12,7 @@ publish.workspace = true
 [features]
 default = ["worker", "opus"]
 # the transcription role: audio decoding and the nurvoice-asr child
-worker = ["dep:hound", "dep:nurvoice-decode"]
+worker = ["dep:nurvoice-decode"]
 # Compatibility for builds that select opus explicitly; all workers now read Opus.
 opus = ["worker"]
 # notification stage 2: APNs directly with the .p8 key of an own app build
@@ -47,7 +47,8 @@ anyhow = "1"
 getrandom = "0.4"
 qrcodegen = "1.8"
 png = "0.18"
-hound = { version = "3.5", optional = true }
+# The router alone also reads WAV headers, for the expected finish.
+hound = "3.5"
 
 [[bin]]
 name = "nurvoice-server"
