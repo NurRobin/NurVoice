@@ -751,6 +751,16 @@ impl Router {
             });
         }
         for s in &mut speeds {
+            // Bei alten CPU-Werten kann der erste kurze Kaltlauf den Aufwand
+            // des ersten Whisper-Fensters als Ladezeit verbucht haben. Bei
+            // wenigen Messungen den größeren der beiden Zuschläge verwenden.
+            if !s.loaded && s.samples < placement::MIN_SAMPLES
+                && h.model.as_ref().is_some_and(|m| m.name == s.model && m.backend.as_deref() == Some("cpu"))
+                && matches!(s.model_class, placement::ModelClass::WhisperSmall
+                    | placement::ModelClass::WhisperMedium | placement::ModelClass::WhisperLarge)
+            {
+                s.cold_load_s = (s.cold_load_s - s.fixed_s).max(0.0);
+            }
             s.queued_audio_s += f64::from(sent) * audio_s;
         }
         Candidate {
@@ -1765,6 +1775,19 @@ fn idempotency_key(h: &HeaderMap) -> Result<Option<JobId>, Failure> {
         .transpose()
 }
 
+/// Nur den Header lesen. Fehlende, abgeschnittene oder widersprüchliche
+/// Angaben lassen die bisherige Größenschätzung unverändert.
+fn wav_seconds(prefix: &[u8], file_bytes: usize) -> Option<f64> {
+    let wav = hound::WavReader::new(std::io::Cursor::new(prefix)).ok()?;
+    let spec = wav.spec();
+    let frames = wav.duration();
+    let bytes = u64::from(wav.len()) * u64::from(spec.bits_per_sample.div_ceil(8));
+    if frames == 0 || spec.sample_rate == 0 || bytes + wav.into_inner().position() > file_bytes as u64 {
+        return None;
+    }
+    Some(f64::from(frames) / f64::from(spec.sample_rate))
+}
+
 /// Reads the client's multipart body: the file goes into `upload` as it
 /// arrives, the fields into the returned request (with its final job id).
 async fn ingest(
@@ -1772,9 +1795,10 @@ async fn ingest(
     upload: Option<&Upload>,
     max: usize,
     header_key: Option<JobId>,
-) -> Result<TranscriptionRequest, Failure> {
+) -> Result<(TranscriptionRequest, Option<f64>), Failure> {
     let mut req = TranscriptionRequest::default();
     let mut file_bytes: Option<usize> = None;
+    let mut prefix = Vec::new();
     while let Some(mut field) = mp.next_field().await.map_err(multipart_error)? {
         let name = field.name().unwrap_or_default().to_string();
         if name == form::FILE {
@@ -1791,6 +1815,8 @@ async fn ingest(
                     return Err(Failure::new(ErrorCode::PayloadTooLarge, "upload too large"));
                 }
                 if let Some(up) = upload {
+                    const HEADER_LIMIT: usize = 4096;
+                    prefix.extend_from_slice(&chunk[..chunk.len().min(HEADER_LIMIT - prefix.len())]);
                     up.push(chunk);
                 }
             }
@@ -1803,9 +1829,9 @@ async fn ingest(
             req.set_form_field(&name, &value)?;
         }
     }
-    if file_bytes.is_none_or(|n| n == 0) {
+    let Some(n) = file_bytes.filter(|&n| n > 0) else {
         return Err(bad_request("file is required").into_param(form::FILE));
-    }
+    };
     if let Some(k) = header_key {
         if req.job_id.is_some_and(|j| j != k) {
             return Err(bad_request("job_id and Idempotency-Key differ").into_param(form::JOB_ID));
@@ -1813,7 +1839,7 @@ async fn ingest(
         req.job_id = Some(k);
     }
     req.job_id.get_or_insert_with(JobId::new);
-    Ok(req)
+    Ok((req, wav_seconds(&prefix, n)))
 }
 
 trait IntoParam {
@@ -1865,7 +1891,7 @@ async fn post_transcriptions(
     } else {
         None
     };
-    let sender = Sender::of(&caller, &headers);
+    let mut sender = Sender::of(&caller, &headers);
     // a repeated upload: answer from the job there is, send nothing on;
     // after a failure or a cancel it is a retry and goes out again
     if let Some(j) = header_key
@@ -1875,7 +1901,7 @@ async fn post_transcriptions(
         if !caller.may_access(&j.owner) {
             return Err(Failure::new(ErrorCode::Conflict, "job id taken"));
         }
-        let req = ingest(&mut mp, None, max, header_key).await?;
+        let (req, _) = ingest(&mut mp, None, max, header_key).await?;
         return r.answer(j, &req, &caller).await;
     }
     let arriving = r.admit(&caller)?;
@@ -1892,7 +1918,10 @@ async fn post_transcriptions(
             (res, attempts)
         }
     });
-    let mut req = ingest(&mut mp, Some(&upload), max, header_key).await?;
+    let (mut req, duration) = ingest(&mut mp, Some(&upload), max, header_key).await?;
+    if let Some(seconds) = duration {
+        sender.audio_s = seconds;
+    }
     caller.restrict(&mut req)?;
     let id = req.job_id.expect("ingest sets the job id");
     let (job, new) = r.register(id, &caller, &req, &upload, fallback, sender);
@@ -2012,6 +2041,48 @@ mod tests {
         // 44 s compute + 10 s queued + 5 s cold load + 1 s fixed.
         assert!(!Router::worth_moving(&candidate, 440.0, minute));
         assert!(Router::worth_moving(&candidate, 440.0, Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn wav_estimate_needs_a_complete_header_and_enough_audio() {
+        let wav = nurvoice_node::speed::BENCH_WAV;
+        assert_eq!(wav_seconds(&wav[..44], wav.len()), Some(nurvoice_node::speed::BENCH_SECONDS));
+        assert_eq!(wav_seconds(&wav[..43], wav.len()), None);
+        assert_eq!(wav_seconds(&wav[..44], wav.len() - 1), None);
+        assert_eq!(wav_seconds(b"OggS", wav.len()), None);
+    }
+
+    #[test]
+    fn cold_cpu_estimate_for_short_and_long_recordings() {
+        let mut h: Health = serde_json::from_value(serde_json::json!({
+            "protocol": 1, "version": "1", "roles": ["compute"],
+            "model": {"name": "ggml-large-v3-turbo-q8_0", "backend": "cpu", "loaded": false},
+            "speeds": [{"model": "ggml-large-v3-turbo-q8_0", "rate": 0.16677181696994195,
+                "fixed_s": 58.28829188075565, "cold_load_s": 82.42018111615066, "samples": 2}]
+        })).unwrap();
+        let short = 15.8345625;
+        let long = 60.045;
+        let cpu = Router::candidate(Pick::Slot(1), &h, 0, short);
+        let estimate = |audio| placement::expected_finish(&cpu, audio, None).unwrap();
+        assert!((estimate(short) - 182.486).abs() < 10.0);
+        assert!((estimate(long) / 354.526 - 1.0).abs() < 0.25);
+        for ms in [60_176, 115_236, 170_295] {
+            assert!(!Router::worth_moving(&cpu, short, Duration::from_millis(ms)));
+        }
+        let waited = Duration::from_millis(225_360);
+        assert!(Router::worth_moving(&cpu, short, waited));
+        assert!(!Router::worth_moving(&cpu, long, waited));
+        h.speeds[0].queued_audio_s = 15.0;
+        let queued = Router::candidate(Pick::Slot(1), &h, 0, short);
+        assert!(!Router::worth_moving(&queued, short, waited));
+        h.speeds[0].queued_audio_s = 0.0;
+        h.speeds[0].samples = placement::MIN_SAMPLES;
+        let established = Router::candidate(Pick::Slot(1), &h, 0, short);
+        assert!(!Router::worth_moving(&established, short, waited));
+        h.speeds[0].samples = 2;
+        h.model.as_mut().unwrap().backend = Some("cuda".into());
+        let gpu = Router::candidate(Pick::Slot(1), &h, 0, short);
+        assert!(!Router::worth_moving(&gpu, short, waited));
     }
 
     #[test]

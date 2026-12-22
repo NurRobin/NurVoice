@@ -1118,6 +1118,18 @@ impl Queue {
         self.speeds.note_size(work.audio.bytes.len(), audio_s);
         // without a status before the job, assume a warm model
         let cold = loaded_before == Some(false);
+        // Bei kurzen Aufnahmen umfasst der Rest über der linearen Prognose
+        // auch Rechenzeit. Wo der CPU-Worker das Laden getrennt meldet,
+        // ersetzt die Messung diese Schätzung.
+        if cold && model.backend.as_deref() == Some("cpu")
+            && let [.., load, start] = work.progress.timeline().events()
+            && (load.reason, start.reason) == (Reason::Loading, Reason::Transcribing)
+            && let Some(ms) = start.at_ms.checked_sub(load.at_ms)
+            && ms as f64 <= compute_s * 1000.0 + 1.0
+        {
+            self.speeds.record_load(&model.name, ms as f64 / 1000.0);
+            return;
+        }
         self.speeds.record(&model.name, audio_s, compute_s, cold, now_ms());
     }
 
