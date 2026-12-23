@@ -1485,6 +1485,14 @@ fn the_configured_share_mode_starts_the_rule_and_counts_again_when_it_changed() 
     assert!(!shared(record()));
     let pc = start(ShareMode::Blacklist);
     assert!(!rule(&pc) && !shared(record()));
+    drop(pc);
+    // an older version ran in between and wrote the list without the rules
+    let db = rusqlite::Connection::open(root.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE device_list SET json = json_remove(json, '$.rules', '$.rules_seen')", []).unwrap();
+    drop(db);
+    assert!(!shared(record()));
+    let pc = start(ShareMode::Blacklist);
+    assert!(!rule(&pc) && !shared(record()));
     set(&pc, true);
     assert!(shared(record()));
     drop(pc);

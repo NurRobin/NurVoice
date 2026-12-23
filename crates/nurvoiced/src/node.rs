@@ -582,6 +582,14 @@ impl SqlRows {
                 "INSERT INTO device_list (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = ?2",
                 params![r.id.to_string(), serde_json::to_string(r)?],
             )?;
+            // an older version rewrites the list without the rules
+            if r.rules.is_some() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value)
+                     SELECT ?1, ?2 FROM sync_meta WHERE key = 'device' AND value = ?3",
+                    params![crate::sync::OWN_RULES, serde_json::to_string(r)?, r.id.to_string()],
+                )?;
+            }
         }
         Ok(())
     }
@@ -598,11 +606,21 @@ impl nurvoice_node::DeviceRows for SqlRows {
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = db.prepare("SELECT json FROM device_list").map_err(|e| e.to_string())?;
         let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut out: Vec<nurvoice_proto::devices::DeviceRecord> = Vec::new();
         for j in rows {
             // an entry that cannot be read may be a removal
             let json = j.map_err(|e| e.to_string())?;
             out.push(serde_json::from_str(&json).map_err(|e| e.to_string())?);
+        }
+        let own: Option<String> = db
+            .query_row("SELECT value FROM meta WHERE key = ?1", [crate::sync::OWN_RULES], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(own) = own {
+            let own: nurvoice_proto::devices::DeviceRecord = serde_json::from_str(&own).map_err(|e| e.to_string())?;
+            for r in out.iter_mut().filter(|r| r.id == own.id && r.key == own.key && r.rules.is_none()) {
+                r.rules = own.rules.clone();
+            }
         }
         Ok(out)
     }

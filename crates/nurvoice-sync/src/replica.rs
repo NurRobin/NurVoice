@@ -474,10 +474,8 @@ impl<S: Store> Replica<S> {
         let (from, to) = if local { (shared, shadow) } else { (shadow, shared) };
         self.atomically(|r| {
             let logs = r.store.version_vector()?;
-            let mut seq = logs.get(&to);
             let mut renamed = BTreeMap::new();
-            for op in ops {
-                seq += 1;
+            for (seq, op) in (logs.get(&to) + 1..).zip(ops) {
                 let hlc = Hlc { device: to, ..r.clock.now(wall_ms) };
                 let body = rename_stamps(op.body, &renamed);
                 renamed.insert(op.hlc, hlc);

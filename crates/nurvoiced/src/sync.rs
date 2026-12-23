@@ -77,6 +77,10 @@ impl ReplicaCell {
 /// own sharing rule has taken over ([`crate::node::NodeHost`]).
 pub(crate) const SHARE_APPLIED: &str = "share_applied";
 
+/// Archive meta: a copy of this device's entry with its rules. An older
+/// version that ran in between keeps the list, but not the rules in it.
+pub(crate) const OWN_RULES: &str = "own_rules";
+
 /// The value of [`SHARE_APPLIED`].
 pub(crate) fn share_word(mode: ShareMode) -> &'static str {
     match mode {
@@ -981,13 +985,17 @@ impl Archive {
 
     /// `share_new` of this device's entry in the stored list.
     fn own_rule(&self) -> Result<Option<bool>> {
-        let entry: Option<String> = self
-            .db
-            .prepare_cached("SELECT json FROM device_list WHERE id = (SELECT value FROM sync_meta WHERE key = 'device')")?
-            .query_row([], |r| r.get(0))
-            .optional()?;
-        let Some(entry) = entry else { return Ok(None) };
-        Ok(serde_json::from_str::<nurvoice_proto::devices::DeviceRecord>(&entry)?.shares_new())
+        let mut entries = self.db.prepare_cached(
+            "SELECT json FROM device_list WHERE id = (SELECT value FROM sync_meta WHERE key = 'device')
+             UNION ALL SELECT value FROM meta WHERE key = ?1",
+        )?;
+        for entry in entries.query_map([OWN_RULES], |r| r.get::<_, String>(0))? {
+            let entry: nurvoice_proto::devices::DeviceRecord = serde_json::from_str(&entry?)?;
+            if let Some(shares) = entry.shares_new() {
+                return Ok(Some(shares));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether a recording with `mark` leaves this device by the mode; no

@@ -557,6 +557,14 @@ impl NurVoiceCore {
         Ok(found.map(|(t, _)| t))
     }
 
+    /// [`Self::may_compute`] as an error for the app.
+    fn check_compute(r: &Replica<SqliteStore>, recording: &str, node: &str) -> Result<(), MobileError> {
+        if Self::may_compute(r, recording, node) {
+            return Ok(());
+        }
+        Err(MobileError::Unavailable { message: "no machine of the user's own can take this recording now".into() })
+    }
+
     /// A way to the node an item was placed on, found now when needed; an
     /// item without a place gets one first.
     async fn link_for_item(&self, item: i64) -> Result<crate::net::Link, MobileError> {
@@ -570,11 +578,8 @@ impl NurVoiceCore {
             let node = Self::item_node(&r, item);
             if needs_upload(it.stage)
                 && let Some(to) = node.clone().or_else(|| Self::active_device_in(&r))
-                && !Self::may_compute(&r, &it.recording, &to)
             {
-                return Err(MobileError::Unavailable {
-                    message: "no machine of the user's own can take this recording now".into(),
-                });
+                Self::check_compute(&r, &it.recording, &to)?;
             }
             node
         };
@@ -1813,6 +1818,10 @@ impl NurVoiceCore {
             let audio = Self::audio_file_in(&r, &f.hash).ok_or_else(|| MobileError::NotFound {
                 message: "the audio is no longer on this device".into(),
             })?;
+            if needs_upload(it.stage) {
+                // it may be kept on this phone since the way was looked for
+                Self::check_compute(&r, &it.recording, &link.target.device.to_string())?;
+            }
             (it.clone(), self.transcription_request(&r, &it, &f), Self::is_kept(&r, &it.recording), f, audio)
         };
         if !needs_upload(it.stage) {

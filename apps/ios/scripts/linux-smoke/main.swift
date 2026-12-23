@@ -187,14 +187,22 @@ core.setSwarmObserver(observer: watcher)
 try core.setDeviceKind(kind: "iphone")
 check(watcher.changed.wait(timeout: .now() + 5) == .success, "the observer hears of a change")
 let me = try core.swarmDevices()[0]
-check(me.local && me.kind == "iphone" && me.shareNew == nil && me.receive == nil && !me.editable, "this phone, rules unknown")
+check(me.local && me.kind == "iphone" && me.shareNew == true && me.receive == true && me.editable, "this phone shares and receives")
 check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
+let rules = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
+check(!rules.shareNew && rules.receive && rules.shareNewStatus?.effective == true, "its own rule holds at once")
+let kept = try core.createRecording(kind: .memo, startedMs: 1, durationMs: 1, source: nil)
+check(try core.recordingShare(recording: kept).shared == false, "a new recording stays here")
+let released = try core.setRecordingShare(recording: kept, shared: true)
+check(released.shared == true && released.recording != kept, "released under a new id")
+check(try core.recording(id: kept) == nil && core.recording(id: released.recording) != nil, "the old id is gone")
 do {
-    _ = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
-    check(false, "a rule nobody enforces is refused")
-} catch MobileError.Unavailable {
-    check(true, "a rule nobody enforces is refused")
+    _ = try core.setDeviceRules(device: "00000000-0000-4000-8000-000000000001", shareNew: false, receive: nil)
+    check(false, "an unknown device has no rules")
+} catch MobileError.NotFound {
+    check(true, "an unknown device has no rules")
 }
+_ = try core.setDeviceRules(device: me.id, shareNew: true, receive: nil)
 check(linked?.summary.share.recording == pcRec && linked?.summary.share.madeHere == true, "a row says where it comes from")
 core.setSwarmObserver(observer: nil)
 
