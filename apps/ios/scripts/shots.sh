@@ -13,27 +13,29 @@ out="$(cd "$out" && pwd)"
 cd "$(dirname "$0")/.."
 bundle=org.nurvoice.NurVoice
 
-xcodebuild build -quiet -project NurVoice.xcodeproj -scheme NurVoice -configuration Debug \
-    -destination 'generic/platform=iOS Simulator' -derivedDataPath build/shots
-app="build/shots/Build/Products/Debug-iphonesimulator/NurVoice.app"
-
-# a new simulator of the first of the named types that this Xcode has
-make_device() {
-    xcrun simctl list -j | python3 -c '
+# The simulators Xcode comes with: the first start of a new one takes minutes.
+device() {
+    xcrun simctl list devices available -j | python3 -c '
 import json, sys
-d = json.load(sys.stdin)
-have = {t["name"]: t["identifier"] for t in d["devicetypes"]}
-runtime = max((r for r in d["runtimes"] if r["isAvailable"] and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS")),
-              key=lambda r: [int(x) for x in r["version"].split(".")])
-print(next(have[n] for n in sys.argv[2:] if n in have), runtime["identifier"], sys.argv[1])' "$@" |
-        while read -r type runtime name; do xcrun simctl create "$name" "$type" "$runtime"; done
+found = {}
+for runtime, devices in sorted(json.load(sys.stdin)["devices"].items()):
+    if ".iOS-" in runtime:
+        found.update({d["name"]: d["udid"] for d in devices})
+print(next(found[n] for n in sys.argv[1:] if n in found))' "$@"
 }
 
-iphone="$(make_device nv-shots-iphone 'iPhone 17' 'iPhone 17 Pro' 'iPhone 16')"
-ipad="$(make_device nv-shots-ipad 'iPad Pro 11-inch (M5)' 'iPad Pro 11-inch (M4)' 'iPad Air 11-inch (M3)')"
-trap 'xcrun simctl delete "$iphone" "$ipad" >/dev/null 2>&1 || true' EXIT
+iphone="$(device 'iPhone 17' 'iPhone 17 Pro' 'iPhone 16')"
+ipad="$(device 'iPad Pro 11-inch (M5)' 'iPad Pro 11-inch (M4)' 'iPad Air 11-inch (M3)')"
+trap 'xcrun simctl shutdown all >/dev/null 2>&1 || true' EXIT
+for d in "$iphone" "$ipad"; do xcrun simctl boot "$d" 2>/dev/null || true; done
 
-for d in "$iphone" "$ipad"; do xcrun simctl boot "$d"; done
+if ! xcodebuild build -quiet -project NurVoice.xcodeproj -scheme NurVoice -configuration Debug \
+    -destination 'generic/platform=iOS Simulator' -derivedDataPath build/shots >"$out/build.log" 2>&1; then
+    grep -E 'error:' "$out/build.log" | sort -u
+    exit 1
+fi
+app="build/shots/Build/Products/Debug-iphonesimulator/NurVoice.app"
+
 for d in "$iphone" "$ipad"; do
     xcrun simctl bootstatus "$d" -b >/dev/null
     xcrun simctl install "$d" "$app"
@@ -44,7 +46,7 @@ done
 # shot DEVICE NAME SCENE light|dark [LANGUAGE] [TEXT SIZE]
 shot() {
     local d="$1" file="$out/$2.png" scene="$3" look="$4" lang="${5:-de}" size="${6:-large}"
-    local locale=de_DE last="" now="" same=0 data
+    local locale=de_DE last="" now="" data
     [ "$lang" = en ] && locale=en_US
     xcrun simctl terminate "$d" "$bundle" >/dev/null 2>&1 || true
     xcrun simctl ui "$d" appearance "$look"
@@ -53,13 +55,12 @@ shot() {
     data="$(xcrun simctl get_app_container "$d" "$bundle" data)"
     rm -rf "$data/Library/SplashBoard"
     xcrun simctl launch "$d" "$bundle" -nvSample "$scene" -AppleLanguages "($lang)" -AppleLocale "$locale" >/dev/null
-    sleep 3
-    # stands still: three equal pictures in a row
+    sleep 2
+    # stands still: two equal pictures in a row
     for _ in $(seq 20); do
         xcrun simctl io "$d" screenshot "$file" >/dev/null 2>&1
         now="$(shasum "$file")"
-        if [ "$now" = "$last" ]; then same=$((same + 1)); else same=0; fi
-        [ "$same" -ge 2 ] && break
+        [ "$now" = "$last" ] && break
         last="$now"
         sleep 0.5
     done
@@ -104,7 +105,7 @@ open -a Simulator --args -CurrentDeviceUDID "$ipad"
 sleep 8
 osascript -e 'tell application "Simulator" to activate' \
     -e 'tell application "System Events" to tell process "Simulator"' \
-    -e 'perform action "AXRaise" of (first window whose name contains "nv-shots-ipad")' \
+    -e 'perform action "AXRaise" of (first window whose name contains "iPad")' \
     -e 'click menu item "Rotate Left" of menu "Device" of menu bar 1' -e 'end tell'
 sleep 3
 scenes "$ipad" ipad
