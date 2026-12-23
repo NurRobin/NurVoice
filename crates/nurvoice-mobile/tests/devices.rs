@@ -144,6 +144,10 @@ async fn pc_on(seed: u8, name: &'static str, l: TcpListener) -> Pc {
 fn phone(dir: &std::path::Path) -> Arc<NurVoiceCore> {
     let secrets = MemorySecrets::new();
     secrets.set(IROH_KEY.into(), PHONE_KEY.to_vec()).unwrap();
+    phone_with(dir, secrets)
+}
+
+fn phone_with(dir: &std::path::Path, secrets: Arc<MemorySecrets>) -> Arc<NurVoiceCore> {
     NurVoiceCore::open_with_secrets(
         CoreConfig {
             data_dir: dir.to_string_lossy().into_owned(),
@@ -833,6 +837,44 @@ async fn both_directions_stop_at_the_phone_and_only_what_is_shared_leaves_it() {
     assert!(pc.book.may_receive(Some(me)));
     let r = core.clone().sync_now().await.unwrap();
     assert!(r.received_ops == 0 && at_pc(&fourth) && core.recording(theirs).unwrap().is_none(), "{r:?}");
+    pc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_the_node_still_waits_for_is_not_sent_once_its_recording_is_kept_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = MemorySecrets::new();
+    secrets.set(IROH_KEY.into(), PHONE_KEY.to_vec()).unwrap();
+    let core = phone_with(dir.path(), secrets.clone());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let on = |network| NetworkConditions { network, expensive: false, constrained: false, low_power: false };
+    core.set_upload_rules(UploadRules { wifi_only: true, ..core.upload_rules() }).unwrap();
+    let id = memo(&core, dir.path(), "spaeter");
+    core.evaluate_queue(on(NetworkKind::Cellular)).unwrap();
+    assert_eq!(core.clone().sync_now().await.unwrap().blobs_uploaded, 0, "not over the mobile network");
+    let blobs = |core: &NurVoiceCore| {
+        let all = core.next_transfers(on(NetworkKind::Wifi), vec![], 10).unwrap();
+        all.into_iter().filter(|t| t.purpose == TransferPurpose::BlobChunk).collect::<Vec<_>>()
+    };
+    let planned = blobs(&core);
+    assert_eq!(std::fs::read(planned[0].body_file.as_ref().unwrap()).unwrap(), b"spaeter");
+
+    // the app starts again with the recording kept back meanwhile
+    let kept = core.set_recording_share(id, Some(false)).unwrap().recording;
+    drop(core);
+    let core = phone_with(dir.path(), secrets);
+    core.clone().connect(vec![]).await.unwrap();
+    assert!(blobs(&core).is_empty());
+    // a piece that was under way does not make the node's copy count
+    let late = TransferResponse { status: 204, headers: vec![], body: None, body_file: None };
+    core.transfer_finished(planned[0].transfer_id.clone(), late).unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(core.storage_overview().unwrap().only_here_bytes, 7);
+    assert!(core.recording(kept).unwrap().unwrap().summary.audio_on_device);
     pc.task.abort();
 }
 
