@@ -1430,3 +1430,85 @@ async fn an_upload_to_a_foreign_machine_ends_after_the_transcript_came_by_sync()
         foreign.task.abort();
     }
 }
+
+/// Takes the port of a PC that just stopped.
+async fn port_again(port: u16) -> TcpListener {
+    for _ in 0..100 {
+        if let Ok(l) = TcpListener::bind(("127.0.0.1", port)).await {
+            return l;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("port {port} stays taken");
+}
+
+/// Answers every request with 500, as a PC does whose archive is broken.
+async fn broken_on(l: TcpListener) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    while let Ok((mut s, _)) = l.accept().await {
+        tokio::spawn(async move {
+            let _ = s.read(&mut [0u8; 65536]).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await;
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sync_is_forgotten_once_another_pc_syncs_and_the_first_answers() {
+    for broken in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = MemorySecrets::new();
+        secrets.set(IROH_KEY.into(), PHONE_KEY.to_vec()).unwrap();
+        let core = phone_with(dir.path(), secrets.clone());
+        let (desk, attic) = (pc_at(9, "desk").await, pc_at(8, "attic").await);
+        for (pc, name) in [(&desk, "desk"), (&attic, "attic")] {
+            core.clone().pair(ticket_for(pc.id, name, pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+            core.set_node_own(pc.id.to_string(), true).unwrap();
+            list_the_phone(pc, &core);
+        }
+        core.clone().sync_devices().await.unwrap();
+        core.set_active_node(desk.id.to_string()).unwrap();
+        core.clone().sync_now().await.unwrap();
+
+        desk.task.abort();
+        let _ = desk.task.await;
+        let l = port_again(desk.port).await;
+        let answers = if broken {
+            Some(tokio::spawn(broken_on(l)))
+        } else {
+            drop(l);
+            None
+        };
+        core.clone().sync_now().await.unwrap_err();
+        let failed = core.swarm_sync().failures;
+        let reason = if broken { "failed" } else { "unreachable" };
+        assert_eq!(failed.iter().map(|f| (f.device.clone(), f.reason.as_str())).collect::<Vec<_>>(), [(desk.id.to_string(), reason)]);
+        if let Some(t) = answers {
+            t.abort();
+            let _ = t.await;
+        }
+
+        let back = pc_on(9, "desk", port_again(desk.port).await).await;
+        list_the_phone(&back, &core);
+        // the device list alone does not mend a failed archive sync of the active PC
+        core.clone().sync_devices().await.unwrap();
+        let still: Vec<_> = core.swarm_sync().failures.into_iter().map(|f| f.reason).collect();
+        assert_eq!(still, if broken { vec!["failed"] } else { vec![] });
+
+        core.set_active_node(attic.id.to_string()).unwrap();
+        core.clone().sync_now().await.unwrap();
+        core.clone().sync_devices().await.unwrap();
+        assert_eq!(core.swarm_sync().failures, [], "after {reason}");
+        drop(core);
+        let core = phone_with(dir.path(), secrets);
+        assert_eq!(core.swarm_sync().failures, [], "after {reason} and a restart");
+
+        back.task.abort();
+        let _ = back.task.await;
+        core.clone().sync_devices().await.unwrap();
+        assert_eq!(core.swarm_sync().failures.iter().map(|f| f.reason.as_str()).collect::<Vec<_>>(), ["unreachable"], "a new outage counts");
+        attic.task.abort();
+    }
+}

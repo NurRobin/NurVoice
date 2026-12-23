@@ -404,6 +404,7 @@ impl NurVoiceCore {
         let r = self.lock();
         let names = Self::device_names(&r);
         let stats = place::stats_in(&r);
+        let active = Self::active_device_in(&r);
         let mut sync = SwarmSync {
             running: self.watching.running.load(Ordering::SeqCst) > 0,
             ..Default::default()
@@ -420,7 +421,13 @@ impl NurVoiceCore {
                 unreachable: true,
                 message: "no answer to the device list".into(),
             });
-            let Some(e) = st.archive_error.clone().or(list_error) else {
+            // Only the archive of the active node is synced: at another one no
+            // later round would ever clear the error. No answer is over with
+            // the next answer, whatever was asked.
+            let archive_error = st.archive_error.clone().filter(|e| {
+                active.as_ref() == Some(&node) && (!e.unreachable || e.at_ms > st.contact().0)
+            });
+            let Some(e) = archive_error.or(list_error) else {
                 continue;
             };
             sync.failures.push(SwarmSyncFailure {
