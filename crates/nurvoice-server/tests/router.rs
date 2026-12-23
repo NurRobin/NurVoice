@@ -91,7 +91,7 @@ async fn a_waiting_gpu_yields_to_local_but_keeps_its_job_without_an_alternative(
         .tokens(Arc::new(client_tokens()))
         .transcriber(Fake::new("cpu"))
         .build();
-    let local = NodeEntry { name: "cpu".into(), link: Link::Local(cpu) };
+    let local = NodeEntry { name: "cpu".into(), link: Link::Local(cpu), own: true };
     let both = router_server(vec![gpu.entry(), local], quick()).await;
     let response = tokio::time::timeout(
         Duration::from_secs(5),
@@ -198,7 +198,7 @@ async fn older(node: &FakeNode) -> (NodeEntry, tokio::task::JoinHandle<std::io::
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut target = node.target();
     target.urls = vec![format!("http://{}", l.local_addr().unwrap())];
-    let entry = NodeEntry { name: "older".into(), link: Link::Remote { target, foreign_token: None } };
+    let entry = NodeEntry { name: "older".into(), link: Link::Remote { target, foreign_token: None }, own: true };
     (entry, tokio::spawn(nurvoice_net::server::serve_tcp(l, nurvoice_node::NetHandler::for_router(app))))
 }
 
@@ -206,7 +206,7 @@ async fn older(node: &FakeNode) -> (NodeEntry, tokio::task::JoinHandle<std::io::
 async fn audio_that_must_stay_on_own_machines_never_goes_to_an_external_service() {
     let engine = Fake::new("outside");
     let external = outside(engine.clone());
-    let entry = || NodeEntry { name: "outside".into(), link: Link::Local(external.clone()) };
+    let entry = || NodeEntry { name: "outside".into(), link: Link::Local(external.clone()), own: true };
     let inside = FakeNode::start(Fake::new("inside"), 10).await;
     let old = FakeNode::start(Fake::new("old"), 11).await;
     let (old_entry, old_task) = older(&old).await;
@@ -233,7 +233,7 @@ async fn audio_that_must_stay_on_own_machines_never_goes_to_an_external_service(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_router_behind_a_router_hears_that_audio_must_stay_on_own_machines() {
     let engine = Fake::new("outside");
-    let external = NodeEntry { name: "outside".into(), link: Link::Local(outside(engine.clone())) };
+    let external = NodeEntry { name: "outside".into(), link: Link::Local(outside(engine.clone())), own: true };
     let inside = FakeNode::start(Fake::new("inside"), 10).await;
     // a server that computes itself and spreads jobs over other nodes too
     let own = Fake::new("inner");
@@ -253,7 +253,7 @@ async fn a_router_behind_a_router_hears_that_audio_must_stay_on_own_machines() {
         tls_sha256: None,
         iroh: None,
     };
-    let outer = router_server(vec![NodeEntry { name: "inner".into(), link: Link::Remote { target, foreign_token: None } }], quick()).await;
+    let outer = router_server(vec![NodeEntry { name: "inner".into(), link: Link::Remote { target, foreign_token: None }, own: true }], quick()).await;
     let marked = [("response_format", "text"), ("no_external", "true")];
     let wants = [(WANTS_HEADER, WANTS_NO_EXTERNAL.to_string())];
     let r = upload_with(&outer.route, Some(PHONE), &marked, b"b", &wants).await;
@@ -471,6 +471,7 @@ async fn the_node_in_the_process_sees_the_client_not_the_local_user() {
     let entry = NodeEntry {
         name: "here".into(),
         link: Link::Local(node),
+        own: true,
     };
     let rs = router_server(vec![entry], quick()).await;
     let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], b"x").await;
@@ -509,6 +510,7 @@ async fn the_worker_and_local_router_expire_each_submission_without_another_uplo
         vec![NodeEntry {
             name: "here".into(),
             link: Link::Local(node.clone()),
+            own: true,
         }],
         Selector::new(Client::default()),
         gate(&tokens),
@@ -575,6 +577,7 @@ async fn the_node_in_the_process_keeps_taking_jobs_past_max_queue() {
     let entry = NodeEntry {
         name: "here".into(),
         link: Link::Local(node),
+        own: true,
     };
     let cfg = quick();
     let jobs = cfg.max_queue + 2;
@@ -766,6 +769,7 @@ async fn slow_to_accept(node: &FakeNode, delay: Duration, drain_only: bool) -> N
             target,
             foreign_token: None,
         },
+        own: true,
     }
 }
 
@@ -861,9 +865,14 @@ async fn the_answer_limit_starts_once_the_node_has_the_whole_upload() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn audio_that_must_stay_on_own_machines_goes_to_no_machine_joined_as_a_client() {
     let friend = FakeNode::start(Fake::new("friend"), 12).await;
-    let mut entry = friend.entry();
-    let Link::Remote { target, .. } = &mut entry.link else { unreachable!() };
-    target.token = FOREIGN.into();
+    // it calls itself the user's own, which proves nothing
+    let claims: Health = {
+        let Link::Remote { target, .. } = friend.entry().link else { unreachable!() };
+        let route = nurvoice_net::client::TcpRoute::parse(&target.urls[0], None).unwrap();
+        serde_json::from_slice(&get(&route, "/health", Some(&target.token)).await.body).unwrap()
+    };
+    assert_eq!(claims.own, Some(true));
+    let entry = NodeEntry { own: false, ..friend.entry() };
     let alone = router_server(vec![entry.clone()], quick()).await;
     let marked = [("response_format", "text"), ("no_external", "true")];
     let wants = [(WANTS_HEADER, WANTS_NO_EXTERNAL.to_string())];
@@ -880,4 +889,28 @@ async fn audio_that_must_stay_on_own_machines_goes_to_no_machine_joined_as_a_cli
     assert!(takes(get(&both.route, "/health", Some(PHONE)).await));
     assert_eq!(upload_with(&both.route, Some(PHONE), &marked, b"privat", &wants).await.text(), "mine: privat\n");
     assert_eq!(friend.engine.started(), ["egal"]);
+}
+
+/// A PC gave the job away and may be waiting for the answer with the only
+/// worker it has: it is no place for its own job, for anybody else's it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_does_not_go_back_to_the_device_that_sent_it() {
+    let desk = FakeNode::start_measured(Fake::new("desk"), 2, Some(70.0)).await;
+    assert_eq!(desk.device, desk_device());
+    let text = [("response_format", "text")];
+    let alone = router_server(vec![desk.entry()], quick()).await;
+    let t0 = std::time::Instant::now();
+    let r = upload(&alone.route, Some(DESK), &text, b"eigen").await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert!(r.text().contains("no_node"), "{}", r.text());
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    assert!(desk.engine.started().is_empty());
+    assert_eq!(upload(&alone.route, Some(PHONE), &text, b"handy").await.text(), "desk: handy\n");
+    let slow = FakeNode::start(Fake::new("slow"), 11).await;
+    let both = router_server(vec![desk.entry(), slow.entry()], quick()).await;
+    assert_eq!(upload(&both.route, Some(DESK), &text, b"eigen").await.text(), "slow: eigen\n");
+    // nor by failover, when the other one breaks
+    slow.engine.fail.store(true, Ordering::SeqCst);
+    assert_eq!(upload(&both.route, Some(DESK), &text, b"noch eins").await.status, 503);
+    assert_eq!(desk.engine.started(), ["handy"]);
 }

@@ -218,6 +218,7 @@ impl FakeNode {
                 target: self.target(),
                 foreign_token: None,
             },
+            own: true,
         }
     }
 }

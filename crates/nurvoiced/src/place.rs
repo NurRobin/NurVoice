@@ -12,7 +12,8 @@
 //! A job that goes out comes back as text here (a dictation still lands in
 //! the window of this PC, like a local result). When the peer does not
 //! answer, answers an error or is gone halfway, the caller gets `None` and
-//! transcribes itself.
+//! transcribes itself. The worker of this PC waits meanwhile, so its node
+//! does not take the same job back from a router ([`JobsAway`]).
 //!
 //! A dictation (`short`) goes out only to a peer whose identity is proven: an
 //! iroh route, whose endpoint key belongs to a live member of the device list
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use nurvoice_base::asr_proto::{AsrParams, Segment, Transcript};
 use nurvoice_net::client::{AnswerWithin, Client};
-use nurvoice_node::SpeedBook;
+use nurvoice_node::{JobsAway, SpeedBook};
 use nurvoice_proto::api::{Health, TranscriptionVerbose};
 use nurvoice_proto::endpoints::{HEALTH, TRANSCRIPTIONS};
 use nurvoice_proto::placement::{self, Candidate, CandidateKind, NodeSpeed};
@@ -194,6 +195,7 @@ struct Inner {
     client: OnceLock<Client>,
     seen: Mutex<HashMap<usize, Seen>>,
     measured: Mutex<Measures>,
+    away: Arc<JobsAway>,
 }
 
 /// The peers of this PC as places for jobs.
@@ -215,7 +217,7 @@ impl PeerPlacer {
     /// dictation. Without it no peer is.
     pub fn new_gated(peers: Vec<Remote>, speeds: Arc<SpeedBook>, live: Option<PeerLive>, dictation: Option<KeyMember>) -> Self {
         let dictation = dictation.map_or(Dictation::Nobody, Dictation::Members);
-        Self(Arc::new(Inner { heard: OnceLock::new(), peers, live, dictation, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()) }))
+        Self(Arc::new(Inner { heard: OnceLock::new(), peers, live, dictation, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()), away: Arc::default() }))
     }
 
     /// As [`Self::new`], but a dictation goes to any peer: for tests, whose
@@ -238,6 +240,12 @@ impl PeerPlacer {
     /// Calls `f` after each peer was asked for its health.
     pub fn on_contact(&self, f: impl Fn(usize, bool) + Send + Sync + 'static) {
         let _ = self.0.heard.set(Box::new(f));
+    }
+
+    /// The jobs that wait at a peer now, for the node of this PC: a router
+    /// may choose this PC for them.
+    pub fn away(&self) -> &Arc<JobsAway> {
+        &self.0.away
     }
 
     /// The speeds this PC measured for its own jobs.
@@ -473,6 +481,7 @@ impl Inner {
         };
         log::info!("placement: {audio_s:.1} s of audio goes to {} (expected {expected_s:.1} s)", self.peers[i].route);
         let job_id = nurvoice_proto::api::JobId::new();
+        let _away = self.away.send(job_id);
         let run = self.run_on(client, i, job, audio_s, expected_s, job_id);
         let result = match deadline {
             Some(d) => match tokio::time::timeout(d, run).await {

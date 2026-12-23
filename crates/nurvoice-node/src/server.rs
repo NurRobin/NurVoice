@@ -280,6 +280,7 @@ pub struct NodeBuilder {
     cloud: Option<Arc<Cloud>>,
     speeds: Option<Arc<crate::speed::SpeedBook>>,
     benchmark: bool,
+    away: Arc<crate::queue::JobsAway>,
 }
 
 impl NodeBuilder {
@@ -356,6 +357,11 @@ impl NodeBuilder {
         self.benchmark = on;
         self
     }
+    /// The own jobs that wait at other nodes; the node does not take them back.
+    pub fn jobs_away(mut self, jobs: Arc<crate::queue::JobsAway>) -> Self {
+        self.away = jobs;
+        self
+    }
     /// The runtime jobs run on; default: the one `build` is called in.
     pub fn runtime(mut self, h: tokio::runtime::Handle) -> Self {
         self.runtime = Some(h);
@@ -389,6 +395,7 @@ impl NodeBuilder {
             speeds,
             self.benchmark,
             rt,
+            self.away,
         ));
         if let Some(archive) = self.archive {
             let weak = Arc::downgrade(&queue);
@@ -449,6 +456,7 @@ impl Node {
             cloud: None,
             speeds: None,
             benchmark: false,
+            away: Arc::default(),
         }
     }
 

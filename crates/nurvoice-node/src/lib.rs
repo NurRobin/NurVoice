@@ -65,7 +65,7 @@ pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};
 pub use push::PushBook;
-pub use queue::{QueueStats, Submission};
+pub use queue::{Away, JobsAway, QueueStats, Submission};
 pub use replica::{BlobStat, BlobStore, MemoryBlobs, SyncCaller, SyncStore};
 pub use server::{Node, NodeBuilder, StreamListener};
 pub use speed::SpeedBook;

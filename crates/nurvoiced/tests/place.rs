@@ -78,6 +78,10 @@ fn home_pc(root: &std::path::Path, rate: f64) -> NodeHost {
 }
 
 fn home_pc_with(root: &std::path::Path, rate: f64, engine: Arc<dyn Transcriber>) -> NodeHost {
+    home_pc_of(root, rate, engine, vec![])
+}
+
+fn home_pc_of(root: &std::path::Path, rate: f64, engine: Arc<dyn Transcriber>, peers: Vec<nurvoiced::config::PeerSettings>) -> NodeHost {
     let node_dir = root.join("node");
     std::fs::create_dir_all(&node_dir).unwrap();
     let speed = NodeSpeed { rate, loaded: true, samples: 5, measured_at: nurvoice_sync::now_ms(), ..NodeSpeed::new("whisper-turbo") };
@@ -90,6 +94,7 @@ fn home_pc_with(root: &std::path::Path, rate: f64, engine: Arc<dyn Transcriber>)
         tls_bind: vec![],
         bonjour: false,
         iroh: false,
+        peers,
         ..Default::default()
     };
     NodeHost::start(HostOptions { archive_root: root.to_path_buf(), settings, engine: Some(engine), daemon: None, watch: None }).unwrap()
@@ -277,4 +282,83 @@ async fn a_dictation_never_waits_for_a_health_answer_and_uses_what_is_cached() {
     assert!(t0.elapsed() < Duration::from_millis(300), "{:?}", t0.elapsed());
     drop(home);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// The one worker of a PC: busy while an own job waits for its place.
+struct OneAtATime(Arc<tokio::sync::Mutex<()>>);
+
+impl Transcriber for OneAtATime {
+    fn status(&self) -> nurvoice_node::BackendStatus {
+        Home.status()
+    }
+
+    fn transcribe<'a>(&'a self, job: &'a TranscribeJob, cancel: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            let _worker = self.0.lock().await;
+            Home.transcribe(job, cancel).await
+        })
+    }
+}
+
+/// A server is faster on paper and hands jobs on to this very PC, whose
+/// worker waits for the answer. The server knows who sent the job by the
+/// token of a paired device, not by an older one that names none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_does_not_hand_a_job_back_to_the_pc_that_waits_for_it() {
+    use nurvoice_net::route::{NodeTarget, Selector};
+    use nurvoice_node::{ClientInfo, NetHandler, Node, NodeConfig};
+    use nurvoice_proto::api::Roles;
+    use nurvoice_proto::sync::DeviceId;
+    use nurvoice_server::router::{Gate, Link, NodeEntry, Router, RouterConfig};
+    use nurvoice_server::tokens::ConfigTokens;
+
+    for (token, other) in [("paired", false), ("older", false), ("paired", true), ("older", true)] {
+        let root = dir(&format!("returned-{token}-{other}"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let peer = nurvoiced::config::PeerSettings { url, token: token.into(), ..Default::default() };
+        let worker = Arc::new(tokio::sync::Mutex::new(()));
+        let pc = home_pc_of(&root, 3.0, Arc::new(OneAtATime(worker.clone())), vec![peer]);
+        let device = pc.list_ticket().device;
+
+        let tokens = Arc::new(
+            ConfigTokens::new()
+                .with("paired", ClientInfo { device: Some(device), ..ClientInfo::own("pc") })
+                .with("older", ClientInfo::own("pc before pairing")),
+        );
+        let speeds = Arc::new(SpeedBook::in_memory());
+        speeds.record_benchmark("whisper-turbo", 700.0, 10.0, nurvoice_sync::now_ms());
+        let node = |id: u8, speeds| {
+            Node::builder(NodeConfig::new(DeviceId::from_bytes([id; 16]), "server", Roles::COMPUTE | Roles::ROUTER))
+                .tokens(tokens.clone())
+                .transcriber(Arc::new(Home))
+                .speeds(speeds)
+                .build()
+        };
+        let target = NodeTarget {
+            device,
+            token: pc.tokens().add("server", true, None).unwrap(),
+            urls: vec![format!("http://{}", pc.reachable().local[0])],
+            tls_sha256: None,
+            iroh: None,
+        };
+        let mut nodes = vec![NodeEntry { name: "pc".into(), link: Link::Remote { target, foreign_token: None }, own: true }];
+        if other {
+            // slower than the PC, so only the second choice
+            nodes.push(NodeEntry { name: "cpu".into(), link: Link::Local(node(8, Arc::default())), own: true });
+        }
+        let gate = Gate { tokens: tokens.clone(), local_without_token: false };
+        let router = Router::new(RouterConfig::default(), nodes, Selector::new(Client::default()), gate.clone());
+        let app = nurvoice_server::app::compose(&node(9, speeds), Some(&router), None, gate, tokens.clone());
+        let server = tokio::spawn(nurvoice_net::server::serve_tcp(listener, NetHandler::for_router(app)));
+
+        let busy = worker.lock().await;
+        let placed = tokio::time::timeout(Duration::from_secs(10), place(pc.placer().unwrap(), 90.0, false)).await;
+        let placed = placed.unwrap_or_else(|_| panic!("{token}: the PC and the server wait for each other"));
+        assert_eq!(matches!(placed, Placement::Remote(_)), other, "{token}");
+        drop(busy);
+        server.abort();
+        drop(pc);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

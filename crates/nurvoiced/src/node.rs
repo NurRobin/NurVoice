@@ -1688,6 +1688,9 @@ impl NodeHost {
                     if let Some(e) = engine {
                         b = b.transcriber(e);
                     }
+                    if let Some(p) = &placer2 {
+                        b = b.jobs_away(p.away().clone());
+                    }
                     // a compute-only node has no archive and no sync to serve
                     if !compute_only {
                         b = b
@@ -1922,6 +1925,11 @@ impl NodeHost {
             self.placer.clone().map(|p| Arc::new(p) as Arc<dyn crate::place::Placer>),
             Some(self.speeds.clone()),
         );
+    }
+
+    /// Where own jobs may run, when this node has peers and places jobs.
+    pub fn placer(&self) -> Option<&crate::place::PeerPlacer> {
+        self.placer.as_ref()
     }
 
     /// The device list, unless this node is compute-only.

@@ -226,13 +226,21 @@ async fn removal_also_revokes_explicitly_bound_client_tokens() {
 /// kept on the phone goes there only once it is on the device list.
 #[tokio::test]
 async fn a_joined_pc_takes_kept_audio_only_as_an_own_device() {
-    use common::FOREIGN;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
     let desk = FakeNode::start(Fake::new("desk"), 23).await;
-    cfg.router.nodes.push(
-        toml::from_str(&format!("name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{FOREIGN}'", desk.device, desk.addr)).unwrap(),
-    );
+    // its /health calls it the user's own; only the list or the configuration counts
+    let node = |more: &str| {
+        toml::from_str(&format!("name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{ROUTER_TOKEN}'\n{more}", desk.device, desk.addr)).unwrap()
+    };
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir);
+        cfg.router.nodes.push(node("own = true"));
+        let s = build(&cfg, None).unwrap();
+        assert_eq!(local_request(&s, "GET", "/health", Some("static"), 200).await["no_external"], json!(true));
+    }
+    cfg.router.nodes.push(node(""));
     let s = build(&cfg, None).unwrap();
     let upload = || {
         let (ct, body) = common::multipart(&[("no_external", "true")], b"privat");

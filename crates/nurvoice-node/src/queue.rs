@@ -223,6 +223,33 @@ pub(crate) struct Queue {
     bench: bool,
     bench_tried: Mutex<HashSet<String>>,
     rt: tokio::runtime::Handle,
+    away: Arc<JobsAway>,
+}
+
+/// The jobs of this node's own user that wait at another node right now. One
+/// that is handed back from there is turned down: the engine here may be
+/// waiting for that very job.
+#[derive(Default)]
+pub struct JobsAway(Mutex<HashSet<JobId>>);
+
+/// Counts a job as away until it is dropped.
+pub struct Away(Arc<JobsAway>, JobId);
+
+impl JobsAway {
+    pub fn send(self: &Arc<Self>, id: JobId) -> Away {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        Away(self.clone(), id)
+    }
+
+    fn contains(&self, id: &JobId) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+    }
 }
 
 impl Entry {
@@ -255,6 +282,7 @@ impl Queue {
         speeds: Arc<SpeedBook>,
         bench: bool,
         rt: tokio::runtime::Handle,
+        away: Arc<JobsAway>,
     ) -> Self {
         Self {
             external_processor: cfg.external_processor,
@@ -277,6 +305,7 @@ impl Queue {
             bench,
             bench_tried: Mutex::default(),
             rt,
+            away,
         }
     }
 
@@ -347,6 +376,10 @@ impl Queue {
             Some(id) => id,
             None => JobId::new(),
         };
+        if self.away.contains(&id) {
+            // a router passes such a node over for this job only
+            return Err(ApiError::new(ErrorCode::Cancelled, "the job came from this node"));
+        }
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);

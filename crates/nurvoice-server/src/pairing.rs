@@ -110,6 +110,7 @@ pub(crate) fn entries(path: &Path) -> Result<Vec<NodeEntry>> {
                     },
                     foreign_token: None,
                 },
+                own: false,
             })
         })
         .collect())

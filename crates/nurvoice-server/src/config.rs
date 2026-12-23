@@ -780,6 +780,10 @@ pub struct NodeConfigEntry {
     /// The worker in this process (roles worker and router together).
     #[serde(default)]
     pub local: bool,
+    /// A machine of the user's own: it also takes recordings that must not
+    /// leave the user's machines. Not needed for one on the device list.
+    #[serde(default)]
+    pub own: bool,
     /// A pairing ticket of the node (`NV1...`) that carries a token (a
     /// headless server's `--ticket`); or the fields below. A ticket with a
     /// one-time code is refused: it would be used up by the first start.

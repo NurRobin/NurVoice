@@ -261,6 +261,7 @@ pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
             out.push(NodeEntry {
                 name: n.name.clone(),
                 link: Link::Local(local.clone()),
+                own: true,
             });
             continue;
         }
@@ -271,6 +272,7 @@ pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
                 target,
                 foreign_token: n.foreign_token.clone(),
             },
+            own: n.own,
         });
     }
     Ok(out)

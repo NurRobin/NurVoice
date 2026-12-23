@@ -11,7 +11,7 @@
 //! its `/health`, asked only when a job comes in and reused for
 //! [`RouterConfig::health_ttl`]. Free nodes come first, then nodes with a
 //! short queue. Prefer a node not dictating or waiting for GPU admission.
-//! Skip non-compute nodes and full queues. When no node can take the job, a
+//! Skip non-compute nodes, full queues and the device that sent the job. When no node can take the job, a
 //! fallback the client named in the [`FALLBACK_HEADER`] header is tried.
 //!
 //! Failover: when a node fails (unreachable, `503`, `500`, lost the job,
@@ -161,6 +161,8 @@ pub enum Link {
 pub struct NodeEntry {
     pub name: String,
     pub link: Link,
+    /// The configuration calls it a machine of the user's own.
+    pub own: bool,
 }
 
 #[derive(Default)]
@@ -543,6 +545,12 @@ impl Router {
         !self.revoked_ids.contains(&id) && self.devices.as_ref().is_none_or(|book| id == book.device() || !book.is_removed(&id))
     }
 
+    /// Whether slot `i` is the device that sent the job. It gave the job away,
+    /// and its worker may be waiting for this very answer.
+    fn is_sender(&self, i: usize, sender: &Sender) -> bool {
+        matches!(&self.slots[i].entry.link, Link::Remote { target, .. } if Some(target.device) == sender.device)
+    }
+
     fn permitted_slot(&self, i: usize) -> bool {
         match &self.slots[i].entry.link {
             Link::Local(_) => true,
@@ -755,15 +763,15 @@ impl Router {
 
     /// Whether audio that is to stay on the user's own machines may go
     /// there: the node says that it keeps to that, and it is the user's.
-    /// That is known of this process, of a node that counts this router among
-    /// its owner's devices, and of one on the device list. A machine joined
-    /// as a client only may be anybody's.
+    /// That is known of this process, of a node the configuration says it of
+    /// and of one on the signed device list, never of what the node answers.
+    /// A machine joined as a client only may be anybody's.
     fn keeps_inside(&self, pick: Pick, h: &Health) -> bool {
         let Pick::Slot(i) = pick else { return false };
         let own = match &self.slots[i].entry.link {
             Link::Local(_) => true,
             Link::Remote { target, .. } => {
-                h.own == Some(true) || self.devices.as_ref().is_some_and(|book| book.snapshot().is_listed(&target.device))
+                self.slots[i].entry.own || self.devices.as_ref().is_some_and(|book| book.snapshot().is_listed(&target.device))
             }
         };
         own && h.takes_no_external()
@@ -904,7 +912,7 @@ impl Router {
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<Placement> {
         let probes = (0..self.slots.len())
-            .filter(|&i| attempts.allows(Pick::Slot(i), replacing))
+            .filter(|&i| attempts.allows(Pick::Slot(i), replacing) && !self.is_sender(i, sender))
             .map(|i| async move {
                 let returning = attempts.left.contains(&Pick::Slot(i));
                 (i, self.health_of(i, returning).await)
@@ -912,7 +920,7 @@ impl Router {
         let mut seen = Vec::new();
         for (i, got) in join_all(probes).await {
             let Some((h, route)) = got else { continue };
-            if !self.permitted_slot(i) || h.device.is_some_and(|id| !self.permitted(id)) { continue; }
+            if !self.permitted_slot(i) || h.device.is_some_and(|id| !self.permitted(id) || Some(id) == sender.device) { continue; }
             let pick = Pick::Slot(i);
             if let Some((rank, candidate)) = self.assess(pick, &h, sender, attempts, replacing) {
                 let node = match &self.slots[i].entry.link {
