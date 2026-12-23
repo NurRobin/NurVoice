@@ -90,7 +90,9 @@ impl Device {
             local: record.id == me,
             kind: profile.and_then(|p| p.kind()).map(str::to_owned),
             profile: profile.map(|p| p.profile.clone()),
-            tasks: profile.map(|p| p.tasks().map(str::to_owned).collect()).unwrap_or_default(),
+            tasks: profile
+                .map(|p| p.tasks().map(str::to_owned).collect())
+                .unwrap_or_default(),
             ..Self::default()
         }
     }
@@ -215,28 +217,44 @@ mod tests {
         let d: Devices = example(include_str!("../tests/data/swarm/devices.json"));
         assert_eq!(d.devices.iter().filter(|d| d.local).count(), 1);
         assert!(d.devices[0].local && d.sync.failures.len() == 1);
-        let now: Devices = example(include_str!("../tests/data/swarm/devices-without-rules.json"));
-        assert!(now.devices.iter().all(|d| d.share_new.is_none() && d.receive.is_none() && !d.editable));
+        let now: Devices = example(include_str!(
+            "../tests/data/swarm/devices-without-rules.json"
+        ));
+        assert!(
+            now.devices
+                .iter()
+                .all(|d| d.share_new.is_none() && d.receive.is_none() && !d.editable)
+        );
         example::<RulesPatch>(include_str!("../tests/data/swarm/rules-request.json"));
         example::<Rules>(include_str!("../tests/data/swarm/rules.json"));
         example::<SharePut>(include_str!("../tests/data/swarm/share-request.json"));
         let mine: RecordingShare = example(include_str!("../tests/data/swarm/share-own.json"));
         assert!(mine.made_here && mine.editable && mine.origin_name.is_none());
-        let theirs: RecordingShare = example(include_str!("../tests/data/swarm/share-received.json"));
+        let theirs: RecordingShare =
+            example(include_str!("../tests/data/swarm/share-received.json"));
         assert!(!theirs.made_here && !theirs.editable && theirs.origin_name.is_some());
     }
 
     #[test]
     fn a_change_says_what_it_changes() {
         assert!(serde_json::from_str::<SharePut>("{}").is_err());
-        assert!(serde_json::from_str::<SharePut>(r#"{"shared":null}"#).unwrap().shared.is_none());
+        assert!(
+            serde_json::from_str::<SharePut>(r#"{"shared":null}"#)
+                .unwrap()
+                .shared
+                .is_none()
+        );
         assert!(serde_json::from_str::<RulesPatch>("{}").unwrap().is_empty());
         assert!(serde_json::from_str::<RulesPatch>(r#"{"recieve":false}"#).is_err());
     }
 
     #[test]
     fn an_older_answer_reads_as_unknown() {
-        let d: Devices = serde_json::from_str(r#"{"devices":[{"id":"a","name":"x","local":false}]}"#).unwrap();
-        assert_eq!((d.devices[0].receive, d.devices[0].reachable, d.sync.running), (None, None, false));
+        let d: Devices =
+            serde_json::from_str(r#"{"devices":[{"id":"a","name":"x","local":false}]}"#).unwrap();
+        assert_eq!(
+            (d.devices[0].receive, d.devices[0].reachable, d.sync.running),
+            (None, None, false)
+        );
     }
 }

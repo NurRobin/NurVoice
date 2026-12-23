@@ -36,7 +36,9 @@ impl Contact {
         if self.failed {
             return Some(false);
         }
-        self.last_seen_ms.filter(|t| now.saturating_sub(*t) < RECENT_MS).map(|_| true)
+        self.last_seen_ms
+            .filter(|t| now.saturating_sub(*t) < RECENT_MS)
+            .map(|_| true)
     }
 }
 
@@ -172,7 +174,11 @@ impl Contacts {
             c.last_seen_ms = Some(now);
             c.failed = false;
         });
-        OpenContact { contacts: Arc::clone(self), device: id, lost: false }
+        OpenContact {
+            contacts: Arc::clone(self),
+            device: id,
+            lost: false,
+        }
     }
 
     pub(crate) fn forget(&self, id: &DeviceId) {
@@ -189,16 +195,28 @@ impl Contacts {
 
     fn state_at(&self, id: &DeviceId, now: u64) -> (Option<bool>, Option<u64>) {
         let inner = self.lock();
-        let Some(c) = inner.contacts.get(id) else { return (None, None) };
-        (c.reachable(now), if c.open > 0 { Some(now) } else { c.last_seen_ms })
+        let Some(c) = inner.contacts.get(id) else {
+            return (None, None);
+        };
+        (
+            c.reachable(now),
+            if c.open > 0 {
+                Some(now)
+            } else {
+                c.last_seen_ms
+            },
+        )
     }
 }
 
 impl Inner {
     fn write(&self) {
         let Some(file) = &self.file else { return };
-        let times: BTreeMap<&DeviceId, u64> =
-            self.contacts.iter().filter_map(|(id, c)| Some((id, c.last_seen_ms?))).collect();
+        let times: BTreeMap<&DeviceId, u64> = self
+            .contacts
+            .iter()
+            .filter_map(|(id, c)| Some((id, c.last_seen_ms?)))
+            .collect();
         let put = || -> std::io::Result<()> {
             let tmp = file.with_extension("tmp");
             std::fs::write(&tmp, serde_json::to_vec(&times)?)?;
@@ -233,7 +251,10 @@ mod tests {
         let (there, seen) = c.state(&id);
         let seen = seen.unwrap();
         assert_eq!(there, Some(true));
-        assert_eq!(c.state_at(&id, seen + RECENT_MS - 1), (Some(true), Some(seen)));
+        assert_eq!(
+            c.state_at(&id, seen + RECENT_MS - 1),
+            (Some(true), Some(seen))
+        );
         assert_eq!(c.state_at(&id, seen + RECENT_MS), (None, Some(seen)));
         c.missed(id);
         assert_eq!(c.state(&id), (Some(false), Some(seen)));
@@ -249,7 +270,11 @@ mod tests {
         let later = now_ms() + 10 * RECENT_MS;
         assert_eq!(c.state_at(&id, later), (Some(true), Some(later)));
         drop(first);
-        assert_eq!(c.state_at(&id, later).0, Some(true), "the other one is still open");
+        assert_eq!(
+            c.state_at(&id, later).0,
+            Some(true),
+            "the other one is still open"
+        );
         second.lost();
         assert_eq!(c.state(&id).0, Some(false));
     }

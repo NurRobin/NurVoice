@@ -165,8 +165,14 @@ impl NurVoiceCore {
     /// Tells the observer when something is different from the last time. Not
     /// with the database locked.
     pub(crate) fn swarm_moved(&self) {
-        let mut observer = self.watching.observer.lock().unwrap_or_else(|p| p.into_inner());
-        let Some((tell, last)) = observer.as_mut() else { return };
+        let mut observer = self
+            .watching
+            .observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some((tell, last)) = observer.as_mut() else {
+            return;
+        };
         let Some(now) = self.seen() else { return };
         if *last != now {
             *last = now;
@@ -192,7 +198,10 @@ impl NurVoiceCore {
                 Err(e) => {
                     st.archive_error = Some(place::SyncError {
                         at_ms: now,
-                        unreachable: matches!(e, MobileError::Unreachable { .. } | MobileError::Network { .. }),
+                        unreachable: matches!(
+                            e,
+                            MobileError::Unreachable { .. } | MobileError::Network { .. }
+                        ),
                         message: e.to_string(),
                     });
                 }
@@ -212,15 +221,29 @@ impl NurVoiceCore {
         struct Body {
             name: String,
         }
-        let stored = store::kv_get(conn(r), crate::devices::KV_LIST).ok().flatten();
-        let entries: Vec<Entry> = stored.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default();
-        entries.into_iter().filter(|e| !e.body.name.is_empty()).map(|e| (e.id, e.body.name)).collect()
+        let stored = store::kv_get(conn(r), crate::devices::KV_LIST)
+            .ok()
+            .flatten();
+        let entries: Vec<Entry> = stored
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        entries
+            .into_iter()
+            .filter(|e| !e.body.name.is_empty())
+            .map(|e| (e.id, e.body.name))
+            .collect()
     }
 
     /// Fills in what the row alone does not say. `names` is read once, for
     /// the first recording of another device.
-    pub(crate) fn complete_share(r: &Replica<SqliteStore>, s: &mut RecordingSummary, names: &mut Option<Names>) {
-        let Some(origin) = s.share.origin.clone() else { return };
+    pub(crate) fn complete_share(
+        r: &Replica<SqliteStore>,
+        s: &mut RecordingSummary,
+        names: &mut Option<Names>,
+    ) {
+        let Some(origin) = s.share.origin.clone() else {
+            return;
+        };
         let me = r.device().to_string();
         let shadow = DeviceId::parse(&origin).is_ok_and(|d| d.is_local_shadow());
         if origin == me || shadow {
@@ -230,7 +253,10 @@ impl NurVoiceCore {
         }
         // it arrived here, so it is shared
         s.share.shared = Some(true);
-        s.share.origin_name = names.get_or_insert_with(|| Self::device_names(r)).get(&origin).cloned();
+        s.share.origin_name = names
+            .get_or_insert_with(|| Self::device_names(r))
+            .get(&origin)
+            .cloned();
     }
 
     /// Notes the origin of recordings listed before the column existed.
@@ -244,8 +270,11 @@ impl NurVoiceCore {
         for id in missing {
             let state = r.recording(crate::app::uid(&id)?).map_err(storage)?;
             if let Some(created) = state.and_then(|s| s.created) {
-                db.execute("UPDATE m_recordings SET origin = ?2 WHERE uid = ?1", [&id, &created.hlc.device.to_string()])
-                    .map_err(storage)?;
+                db.execute(
+                    "UPDATE m_recordings SET origin = ?2 WHERE uid = ?1",
+                    [&id, &created.hlc.device.to_string()],
+                )
+                .map_err(storage)?;
             }
         }
         Ok(())
@@ -272,12 +301,18 @@ impl NurVoiceCore {
             reachable: Some(true),
             ..Default::default()
         }];
-        for rec in list.live_records().filter(|rec| rec.id != r.device() && list.is_listed(&rec.id)) {
+        for rec in list
+            .live_records()
+            .filter(|rec| rec.id != r.device() && list.is_listed(&rec.id))
+        {
             let d = swarm::Device::of(rec, r.device());
             if !may_address(&r, &d.id) {
                 continue;
             }
-            let (seen, failed) = stats.nodes.get(&d.id).map_or((0, 0), place::NodeStat::contact);
+            let (seen, failed) = stats
+                .nodes
+                .get(&d.id)
+                .map_or((0, 0), place::NodeStat::contact);
             devices.push(SwarmDevice {
                 id: d.id,
                 name: d.name,
@@ -309,20 +344,34 @@ impl NurVoiceCore {
         let r = self.lock();
         let names = Self::device_names(&r);
         let stats = place::stats_in(&r);
-        let mut sync = SwarmSync { running: self.watching.running.load(Ordering::SeqCst) > 0, ..Default::default() };
+        let mut sync = SwarmSync {
+            running: self.watching.running.load(Ordering::SeqCst) > 0,
+            ..Default::default()
+        };
         for node in Self::own_paired_devices(&r) {
-            let Some(st) = stats.nodes.get(&node) else { continue };
-            sync.last_ok_ms = sync.last_ok_ms.max(Some(st.list_ok_ms.max(st.archive_ok_ms)).filter(|t| *t > 0));
+            let Some(st) = stats.nodes.get(&node) else {
+                continue;
+            };
+            sync.last_ok_ms = sync
+                .last_ok_ms
+                .max(Some(st.list_ok_ms.max(st.archive_ok_ms)).filter(|t| *t > 0));
             let list_error = (st.list_down_ms > st.list_ok_ms).then(|| place::SyncError {
                 at_ms: st.list_down_ms,
                 unreachable: true,
                 message: "no answer to the device list".into(),
             });
-            let Some(e) = st.archive_error.clone().or(list_error) else { continue };
+            let Some(e) = st.archive_error.clone().or(list_error) else {
+                continue;
+            };
             sync.failures.push(SwarmSyncFailure {
                 name: names.get(&node).cloned().unwrap_or_else(|| node.clone()),
                 device: node,
-                reason: if e.unreachable { SyncFailure::UNREACHABLE } else { SyncFailure::FAILED }.into(),
+                reason: if e.unreachable {
+                    SyncFailure::UNREACHABLE
+                } else {
+                    SyncFailure::FAILED
+                }
+                .into(),
                 message: e.message,
                 at_ms: e.at_ms,
             });
@@ -333,13 +382,20 @@ impl NurVoiceCore {
     /// The one observer of the devices and their sync; `nil` ends it.
     pub fn set_swarm_observer(&self, observer: Option<Arc<dyn SwarmObserver>>) {
         let seen = self.seen().unwrap_or_default();
-        *self.watching.observer.lock().unwrap_or_else(|p| p.into_inner()) = observer.map(|o| (o, seen));
+        *self
+            .watching
+            .observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = observer.map(|o| (o, seen));
     }
 
     /// Whether this is an `iphone` or an `ipad`, for the other devices. It
     /// is written to the list with the next exchange.
     pub fn set_device_kind(&self, kind: String) -> Result<(), MobileError> {
-        if kind.is_empty() || DeviceProfile::kind_task(&kind).len() > 32 || !kind.bytes().all(|b| b.is_ascii_lowercase()) {
+        if kind.is_empty()
+            || DeviceProfile::kind_task(&kind).len() > 32
+            || !kind.bytes().all(|b| b.is_ascii_lowercase())
+        {
             return Err(invalid("a device kind is one lower-case word"));
         }
         store::kv_set(conn(&self.lock()), KV_KIND, Some(&kind)).map_err(storage)?;
@@ -359,9 +415,13 @@ impl NurVoiceCore {
             return Err(invalid("no rule to change"));
         }
         if !self.swarm_devices()?.iter().any(|d| d.id == device) {
-            return Err(MobileError::NotFound { message: format!("device {device}") });
+            return Err(MobileError::NotFound {
+                message: format!("device {device}"),
+            });
         }
-        Err(MobileError::Unavailable { message: "sharing rules are not available yet".into() })
+        Err(MobileError::Unavailable {
+            message: "sharing rules are not available yet".into(),
+        })
     }
 
     /// The share of one recording, as its row in the list has it.
@@ -369,19 +429,29 @@ impl NurVoiceCore {
         crate::app::uid(&recording)?;
         Self::summary_of(&self.lock(), &recording)?
             .map(|s| s.share)
-            .ok_or_else(|| MobileError::NotFound { message: format!("recording {recording}") })
+            .ok_or_else(|| MobileError::NotFound {
+                message: format!("recording {recording}"),
+            })
     }
 
     /// Shares one recording of this phone or keeps it here; `nil` drops its
     /// mark. Use the `recording` of the answer from then on.
-    pub fn set_recording_share(&self, recording: String, shared: Option<bool>) -> Result<RecordingShare, MobileError> {
+    pub fn set_recording_share(
+        &self,
+        recording: String,
+        shared: Option<bool>,
+    ) -> Result<RecordingShare, MobileError> {
         let now = self.recording_share(recording)?;
         if !now.made_here {
-            return Err(MobileError::Forbidden { message: "only the device that made a recording decides about it".into() });
+            return Err(MobileError::Forbidden {
+                message: "only the device that made a recording decides about it".into(),
+            });
         }
         if shared.is_none() && now.override_shared.is_none() {
             return Ok(now);
         }
-        Err(MobileError::Unavailable { message: "keeping a recording on this phone is not available yet".into() })
+        Err(MobileError::Unavailable {
+            message: "keeping a recording on this phone is not available yet".into(),
+        })
     }
 }

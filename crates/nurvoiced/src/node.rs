@@ -1607,7 +1607,15 @@ impl NodeHost {
             });
             // a dictation goes only to a key of a full member of the list
             let members = book.clone().map(|b| Arc::new(move |k: &[u8; 32]| b.is_full_member_key(k)) as crate::place::KeyMember);
-            crate::place::PeerPlacer::new_gated(peers.clone(), speeds.clone(), live, members)
+            let placer = crate::place::PeerPlacer::new_gated(peers.clone(), speeds.clone(), live, members);
+            if let Some(b) = book.clone() {
+                let idents = idents.clone();
+                placer.on_contact(move |i, answered| {
+                    let Some(id) = idents.get(i).copied().flatten().and_then(|p| b.peer_device(p)) else { return };
+                    if answered { b.contacts().reached(id) } else { b.contacts().missed(id) }
+                });
+            }
+            placer
         });
         let placer2 = placer.clone();
         let speeds2 = speeds.clone();

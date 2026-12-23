@@ -671,9 +671,8 @@ impl Daemon {
                 if body_of::<serde_json::Value>(body)? != serde_json::json!({"confirm":true}) {
                     return Err(ApiError::new(ErrorCode::Forbidden, "renewal requires explicit local confirmation"));
                 }
-                if !self.node.as_ref().is_some_and(|node| node.request_renewal().is_ok()) {
-                    return Err(ApiError::new(ErrorCode::Busy, "cannot renew device identity"));
-                }
+                let node = self.node.as_ref().ok_or_else(no_list)?;
+                node.request_renewal().map_err(|_| ApiError::new(ErrorCode::Busy, "cannot renew device identity"))?;
                 Ok(serde_json::json!({"restart_required":true}))
             }
             ("PATCH", ["devices", id, "rules"]) => {

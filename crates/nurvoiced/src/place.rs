@@ -181,7 +181,11 @@ enum Dictation {
     Nobody,
 }
 
+/// Told whether peer `i` answered when it was asked.
+type OnContact = Box<dyn Fn(usize, bool) + Send + Sync>;
+
 struct Inner {
+    heard: OnceLock<OnContact>,
     peers: Vec<Remote>,
     live: Option<PeerLive>,
     dictation: Dictation,
@@ -211,7 +215,7 @@ impl PeerPlacer {
     /// dictation. Without it no peer is.
     pub fn new_gated(peers: Vec<Remote>, speeds: Arc<SpeedBook>, live: Option<PeerLive>, dictation: Option<KeyMember>) -> Self {
         let dictation = dictation.map_or(Dictation::Nobody, Dictation::Members);
-        Self(Arc::new(Inner { peers, live, dictation, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()) }))
+        Self(Arc::new(Inner { heard: OnceLock::new(), peers, live, dictation, speeds, rt: OnceLock::new(), client: OnceLock::new(), seen: Mutex::new(HashMap::new()), measured: Mutex::new(HashMap::new()) }))
     }
 
     /// As [`Self::new`], but a dictation goes to any peer: for tests, whose
@@ -229,6 +233,11 @@ impl PeerPlacer {
     pub fn attach(&self, rt: tokio::runtime::Handle, client: Client) {
         let _ = self.0.rt.set(rt);
         let _ = self.0.client.set(client);
+    }
+
+    /// Calls `f` after each peer was asked for its health.
+    pub fn on_contact(&self, f: impl Fn(usize, bool) + Send + Sync + 'static) {
+        let _ = self.0.heard.set(Box::new(f));
     }
 
     /// The speeds this PC measured for its own jobs.
@@ -276,17 +285,13 @@ impl Inner {
             anyhow::ensure!(status == 200, "health: {status}");
             Ok::<_, anyhow::Error>(serde_json::from_slice::<Health>(&body)?)
         };
-        let health = match tokio::time::timeout(HEALTH_WAIT, got).await {
-            Ok(Ok(h)) => Some(h),
-            Ok(Err(e)) => {
-                log::debug!("placement: {}: {e:#}", self.peers[i].route);
-                None
-            }
-            Err(_) => {
-                log::debug!("placement: {} did not answer in time", self.peers[i].route);
-                None
-            }
-        };
+        let got = tokio::time::timeout(HEALTH_WAIT, got).await.unwrap_or_else(|_| Err(nurvoice_net::NetError::Timeout.into()));
+        if let Some(heard) = self.heard.get()
+            && (got.is_ok() || got.as_ref().is_err_and(crate::sync::unreachable))
+        {
+            heard(i, got.is_ok());
+        }
+        let health = got.map_err(|e| log::debug!("placement: {}: {e:#}", self.peers[i].route)).ok();
         let s = Seen { at: Instant::now(), rtt: t0.elapsed(), health };
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(i, Seen { at: s.at, rtt: s.rtt, health: s.health.clone() });
         s
