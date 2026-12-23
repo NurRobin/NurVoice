@@ -1298,3 +1298,135 @@ async fn a_recording_moves_back_and_forth_with_what_others_changed() {
     assert_eq!(there.pending_count().unwrap(), 0);
     pc.task.abort();
 }
+
+/// The node ran the job and files its transcript in the archive, as a PC does.
+fn transcribed_on(pc: &Pc, rec: &str, job: &str) {
+    use nurvoice_proto::sync::{OpBody, Uid};
+    let job = nurvoice_proto::api::JobId::parse(job).unwrap();
+    let u = Uid::parse(rec).unwrap();
+    let mut r = pc.replica.lock().unwrap();
+    let tracks = r.recording(u).unwrap().unwrap().tracks.keys().copied().collect();
+    let body = OpBody::TranscriptAdded {
+        transcript: nurvoice_sync::job_uid(Uid::from_bytes(*job.as_bytes()), "transcript"),
+        model: "large-v3".into(),
+        language: None,
+        tracks,
+        text: "Hallo".into(),
+        segments: vec![],
+        elapsed_ms: None,
+    };
+    r.record(u, body, now_ms()).unwrap();
+}
+
+/// The answer to an upload was lost and the retry sits in the background
+/// session when the result comes with the archive, or when the app has sent
+/// the job itself meanwhile: the retry is taken back all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_is_taken_back_after_its_job_got_through_another_way() {
+    for by_sync in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = phone(dir.path());
+        let pc = pc().await;
+        core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        list_the_phone(&pc, &core);
+        core.clone().sync_devices().await.unwrap();
+        let id = memo(&core, dir.path(), "wiederholt");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().sync_now().await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap();
+        core.transfer_finished(first.transfer_id, busy()).unwrap();
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let retry = upload(&core, &[]).unwrap();
+        assert!(retry.not_before_ms.is_some() && !no_external(&retry));
+        let flight = vec![retry.transfer_id.clone()];
+        let item = core.queue(false).unwrap().remove(0);
+        let stage = if by_sync {
+            transcribed_on(&pc, &id, &item.job);
+            core.clone().sync_now().await.unwrap();
+            core.evaluate_queue(WIFI).unwrap();
+            QueueStage::Transcribed
+        } else {
+            core.clone().upload_now(item.id).await.unwrap();
+            QueueStage::Waiting
+        };
+        assert_eq!(core.queue(true).unwrap()[0].stage, stage);
+        core.set_recording_share(id, Some(false)).unwrap();
+        assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight, "{stage:?}");
+        assert!(!std::path::Path::new(retry.body_file.as_ref().unwrap()).exists());
+        let now = core.queue(true).unwrap().remove(0);
+        assert_eq!((now.stage, &now.job), (stage, &item.job), "the job itself stays as it is");
+        if !by_sync {
+            let done = core.clone().poll_result(item.id, 10).await.unwrap().item.unwrap();
+            // what the node's stand-in engine answers
+            assert_eq!((done.stage, done.detail.as_deref()), (QueueStage::Failed, Some("unused")), "the awaited result still counts");
+        }
+        pc.task.abort();
+    }
+}
+
+/// The PC has the audio but drops off the network before it answers, so the
+/// job goes on to a machine that is not the user's. The result comes with the
+/// archive while that one is still getting the audio.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_to_a_foreign_machine_ends_after_the_transcript_came_by_sync() {
+    for background in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = phone(dir.path());
+        let pc = pc().await;
+        core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        let other = DeviceId::from_bytes([77; 16]);
+        let foreign = Silent::start(Roles::COMPUTE, serde_json::json!({"device": other, "own": false})).await;
+        let ticket = PairingTicket { roles: Roles::COMPUTE, ..ticket_for(other, "fremd", foreign.port, "x") };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(other.to_string(), false).unwrap();
+        let id = memo(&core, dir.path(), "unterwegs");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap();
+        assert!(first.url.contains(&pc.port.to_string()));
+        core.set_node_enabled(other.to_string(), true).unwrap();
+        pc.task.abort();
+        let _ = pc.task.await;
+        core.transfer_failed(first.transfer_id, "timed out".into(), false).unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let item = core.queue(false).unwrap().remove(0);
+        let (mut planned, mut running) = (None, None);
+        if background {
+            let up = upload(&core, &[]).unwrap();
+            assert!(up.url.contains(&foreign.port.to_string()));
+            planned = Some(up);
+        } else {
+            running = Some(tokio::spawn(core.clone().upload_now(item.id)));
+            foreign.until("upload", |f| f.posts().iter().any(|(t, _)| t.contains("unterwegs"))).await;
+        }
+
+        let pc = pc_on(9, "desk", TcpListener::bind(("127.0.0.1", pc.port)).await.unwrap()).await;
+        list_the_phone(&pc, &core);
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().sync_now().await.unwrap();
+        transcribed_on(&pc, &id, &item.job);
+        core.clone().sync_now().await.unwrap();
+        core.evaluate_queue(WIFI).unwrap();
+        assert_eq!(core.queue(true).unwrap()[0].stage, QueueStage::Transcribed);
+        core.set_recording_share(id, Some(false)).unwrap();
+        if let Some(up) = planned {
+            let flight = vec![up.transfer_id];
+            assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+            assert!(!std::path::Path::new(&up.body_file.unwrap()).exists());
+        }
+        if let Some(running) = running {
+            let e = tokio::time::timeout(Duration::from_secs(5), running).await.expect("the upload ends").unwrap().unwrap_err();
+            assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+            foreign.until("end of the upload", |f| f.posts()[0].1).await;
+        }
+        let cancelled = format!("DELETE /v1/jobs/{}", item.job);
+        foreign.until("cancel", |f| f.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+        assert!(core.queue(false).unwrap().is_empty(), "nothing is sent again");
+        pc.task.abort();
+        foreign.task.abort();
+    }
+}

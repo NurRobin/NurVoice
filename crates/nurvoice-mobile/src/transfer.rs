@@ -1783,11 +1783,15 @@ impl NurVoiceCore {
         Ok(out)
     }
 
-    /// Ends when the upload of `item` under `job` was taken back
-    /// ([`Self::recall`]).
-    async fn recalled(&self, item: i64, job: &str) {
+    /// Ends when the upload of `item` was taken back ([`Self::recall`]):
+    /// keeping a recording gives it a new id, so it is no longer `recording`.
+    async fn recalled(&self, item: i64, recording: &str) {
+        let runs = || {
+            let r = self.lock();
+            Self::item_in(&r, item).is_ok_and(|it| it.recording == recording || !Self::is_kept(&r, &it.recording))
+        };
         let mut changes = self.recalls.subscribe();
-        while Self::item_in(&self.lock(), item).is_ok_and(|it| it.job == job) {
+        while runs() {
             if changes.changed().await.is_err() {
                 return std::future::pending().await;
             }
@@ -1795,27 +1799,37 @@ impl NurVoiceCore {
     }
 
     /// The uploads of a recording that is kept on this phone from now on end:
-    /// they were meant for any place and did not carry the mark. Each job goes
-    /// back to be placed again, under a new id, so that nothing of the old one
-    /// is taken for its result.
+    /// they were meant for any place and did not carry the mark. An item can
+    /// have one at any stage, because its result may come another way first.
+    /// A job that still has to travel goes back to be placed again, under a
+    /// new id, so that nothing of the old one is taken for its result.
     pub(crate) fn recall(&self, r: &Replica<SqliteStore>, recording: &str) -> Result<(), MobileError> {
         let ids: Vec<i64> = {
-            let mut st = conn(r)
-                .prepare("SELECT id FROM m_queue WHERE recording = ?1 AND stage IN ('recorded', 'uploading')")
-                .map_err(storage)?;
+            let mut st = conn(r).prepare("SELECT id FROM m_queue WHERE recording = ?1").map_err(storage)?;
             st.query_map([recording], |row| row.get(0)).map_err(storage)?.collect::<Result<_, _>>().map_err(storage)?
         };
         for id in ids {
             let mut it = Self::item_in(r, id)?;
+            let again = needs_upload(it.stage);
+            let body = format!("{}.multipart", it.job);
+            // the body goes with the answer: while it is there, a node may be
+            // getting a job whose result nobody waits for any more
+            let unanswered = !awaiting_result(it.stage) && self.staging(&body).exists();
             // a retry given to the session with a start time may be under way
             // while the item still says recorded
-            let link = self.link_of_item(r, id).filter(|_| it.via == Some(Via::Direct));
+            let link = self.link_of_item(r, id).filter(|_| it.via == Some(Via::Direct) && (again || unanswered));
             if let (Some(link), Ok(job)) = (link, JobId::parse(&it.job)) {
                 Self::cancel_on(link, job, r.device());
             }
-            self.planned.forget_item(id);
-            self.remove_staging(&format!("{}.multipart", it.job));
+            self.remove_staging(&body);
             self.remove_staging(&format!("{}.nvb", it.job));
+            if !again {
+                // a poll for the result goes on
+                self.planned.done(&format!("up:{id}"));
+                self.planned.done(&format!("bup:{id}"));
+                continue;
+            }
+            self.planned.forget_item(id);
             Self::set_item_node(r, id, None);
             it.job = JobId::new().to_string();
             conn(r)
@@ -1917,7 +1931,7 @@ impl NurVoiceCore {
         let sending = link.post_file(TRANSCRIPTIONS, &mp.content_type, &extra, self.staging(&name));
         let sent = tokio::select! {
             biased;
-            _ = self.recalled(item, &it.job) => {
+            _ = self.recalled(item, &it.recording) => {
                 // dropped with the connection: the node never has all of it
                 return Err(MobileError::Unavailable {
                     message: "the recording is kept on this phone now; it is placed again".into(),
