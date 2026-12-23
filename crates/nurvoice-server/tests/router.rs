@@ -857,3 +857,27 @@ async fn the_answer_limit_starts_once_the_node_has_the_whole_upload() {
     let reply = upload(&rs.route, Some(PHONE), &[], &audio).await;
     assert_eq!(reply.status, 415, "expected the worker response, not a timeout");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_that_must_stay_on_own_machines_goes_to_no_machine_joined_as_a_client() {
+    let friend = FakeNode::start(Fake::new("friend"), 12).await;
+    let mut entry = friend.entry();
+    let Link::Remote { target, .. } = &mut entry.link else { unreachable!() };
+    target.token = FOREIGN.into();
+    let alone = router_server(vec![entry.clone()], quick()).await;
+    let marked = [("response_format", "text"), ("no_external", "true")];
+    let wants = [(WANTS_HEADER, WANTS_NO_EXTERNAL.to_string())];
+    let r = upload_with(&alone.route, Some(PHONE), &marked, b"privat", &wants).await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert!(friend.engine.started().is_empty());
+    // the phone sees it before and keeps the recording waiting
+    let takes = |r: Reply| serde_json::from_slice::<Health>(&r.body).unwrap().takes_no_external();
+    assert!(!takes(get(&alone.route, "/health", Some(PHONE)).await));
+    assert_eq!(upload(&alone.route, Some(PHONE), &marked[..1], b"egal").await.text(), "friend: egal\n");
+    // beside one of the user's own that one is taken, though it is second
+    let mine = FakeNode::start(Fake::new("mine"), 13).await;
+    let both = router_server(vec![entry, mine.entry()], quick()).await;
+    assert!(takes(get(&both.route, "/health", Some(PHONE)).await));
+    assert_eq!(upload_with(&both.route, Some(PHONE), &marked, b"privat", &wants).await.text(), "mine: privat\n");
+    assert_eq!(friend.engine.started(), ["egal"]);
+}

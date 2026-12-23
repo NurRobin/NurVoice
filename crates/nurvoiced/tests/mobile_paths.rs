@@ -1176,6 +1176,8 @@ async fn a_desktop_that_goes_is_noticed_and_reported_without_asking() {
     let first = issuer(a.path(), port);
     tokio::task::block_in_place(|| second.refresh_devices());
     assert_eq!(seen(&second, &desk).0.reachable, Some(true), "a refresh finds it again");
+    // the one retry may have come before the desktop was back
+    second.net().sync_now();
     until("the round after it", 20, || seen(&second, &desk).1.failures.is_empty().then_some(())).await;
     // the time is kept over a restart
     drop((first, second));
@@ -1279,16 +1281,18 @@ impl Home {
     }
 }
 
-/// The files under `dir`, whose content must not hold `needle`.
-fn nowhere_in(dir: &Path, needle: &[u8]) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            nowhere_in(&path, needle);
-        } else if let Ok(bytes) = std::fs::read(&path) {
-            assert!(!bytes.windows(needle.len()).any(|w| w == needle), "{} has it", path.display());
-        }
-    }
+/// How many files under `dir` hold `needle`.
+fn holding(dir: &Path, needle: &[u8]) -> usize {
+    let entries = std::fs::read_dir(dir).map(|all| all.filter_map(Result::ok)).into_iter().flatten();
+    entries
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return holding(&path, needle);
+            }
+            usize::from(std::fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)))
+        })
+        .sum()
 }
 
 /// A phone, a PC and a home server behind the PC, none of which knows a rule
@@ -1396,8 +1400,7 @@ async fn rules_hold_between_a_phone_a_pc_and_a_home_server() {
     let job = pc.node().job(&nurvoice_proto::api::JobId::parse(&item.job).unwrap()).unwrap();
     assert!(job.recording.is_none() && job.result.is_some());
     for dir in [root.path(), depot.path()] {
-        nowhere_in(dir, private.as_bytes());
-        nowhere_in(dir, b"nur hier");
+        assert_eq!((holding(dir, private.as_bytes()), holding(dir, b"nur hier")), (0, 0), "{}", dir.display());
     }
 
     // ---- the home server is away while the phone is told to receive nothing
@@ -1505,4 +1508,76 @@ fn the_configured_share_mode_starts_the_rule_and_counts_again_when_it_changed() 
     let db = rusqlite::Connection::open(root.path().join("nurvoice.db")).unwrap();
     db.execute("UPDATE device_list SET json = '{'", []).unwrap();
     assert!(!shared(record()));
+}
+
+/// The list of a device whose clock runs ahead is news once, not with every
+/// round, or each round would start the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_from_a_clock_that_runs_ahead_leaves_the_sync_idle() {
+    use nurvoice_proto::devices::NewDevice;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = two_desks(a.path(), b.path());
+    let ticket = code(&one, "laptop", true);
+    tokio::task::block_in_place(|| two.redeem_peer(&ticket)).unwrap();
+    drop(two);
+    let two = start(b.path(), node("laptop"), None);
+    until("lists", 20, || (lists(&one, &two) && lists(&two, &one)).then_some(())).await;
+    let book = one.devices().unwrap();
+    let rec = book.live_record(&book.device()).unwrap();
+    let key = nurvoice_net::keys::load_or_create_secret_key(&a.path().join("node").join("iroh.key")).unwrap();
+    let ahead = nurvoice_sync::now_ms() + 3_600_000;
+    let renamed = NewDevice { id: rec.id, key: rec.key, name: "umbenannt".into(), role: rec.body.role, ticket: rec.body.ticket.clone() };
+    book.announce_self(renamed, &nurvoice_proto::grant::SigningKey::from_bytes(&key.to_bytes()), ahead).unwrap();
+    two.net().sync_now();
+    let there = two.devices().unwrap();
+    until("the new name", 20, || there.live_record(&rec.id).filter(|r| r.body.name == "umbenannt")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut changes = there.changes();
+    for _ in 0..3 {
+        two.net().sync_now();
+        let changed = tokio::time::timeout(Duration::from_secs(1), changes.changed()).await;
+        assert!(changed.is_err(), "the same entry counted as a change");
+    }
+}
+
+/// A recording kept back leaves nothing at the devices that had it, the
+/// audio file of the home server included, and comes back whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_kept_back_leaves_no_audio_at_the_others() {
+    let (root, data, depot, inbox) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let home = Home::start(depot.path(), addr).await;
+    let port = free_port();
+    let daemon = Arc::new(FakeDaemon::default());
+    let open_pc = || {
+        let https = NodeSettings { tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk") };
+        start(root.path(), https, Some(daemon.clone()))
+    };
+    let pc = open_pc();
+    let ticket = server_device_ticket(home.handler.clone()).await;
+    tokio::task::block_in_place(|| pc.redeem_peer(&ticket)).unwrap();
+    drop(pc);
+    let pc = open_pc();
+    let core = phone_core(data.path(), &nurvoice_mobile::secrets::MemorySecrets::new());
+    let paired = core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap();
+    core.set_node_own(paired.device.clone(), true).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    let memo = memo_transcribed(&core, inbox.path(), &daemon).await;
+    core.set_title(memo.clone(), Some("vom Telefon".into())).unwrap();
+    core.clone().sync_now().await.unwrap();
+    let sound = &M4A[M4A.len() / 2..M4A.len() / 2 + 64];
+    let with_audio = |n: usize| {
+        let copies = [root.path(), depot.path()].map(|dir| holding(dir, sound));
+        (copies == [n, n]).then_some(())
+    };
+    until("the audio at both", 30, || with_audio(1)).await;
+    let kept = core.set_recording_share(memo.clone(), Some(false)).unwrap().recording;
+    core.clone().sync_now().await.unwrap();
+    until("its end at both", 20, || with_audio(0).filter(|()| home.title(&memo).is_none())).await;
+    // the same audio under a new id is asked for again
+    let again = core.set_recording_share(kept, Some(true)).unwrap().recording;
+    core.clone().sync_now().await.unwrap();
+    until("the audio at both again", 30, || with_audio(1).filter(|()| home.title(&again).is_some())).await;
+    home.stop().await;
 }

@@ -222,6 +222,40 @@ async fn removal_also_revokes_explicitly_bound_client_tokens() {
     );
 }
 
+/// A machine that runs the gateway's jobs as a client may be anybody's: audio
+/// kept on the phone goes there only once it is on the device list.
+#[tokio::test]
+async fn a_joined_pc_takes_kept_audio_only_as_an_own_device() {
+    use common::FOREIGN;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let desk = FakeNode::start(Fake::new("desk"), 23).await;
+    cfg.router.nodes.push(
+        toml::from_str(&format!("name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{FOREIGN}'", desk.device, desk.addr)).unwrap(),
+    );
+    let s = build(&cfg, None).unwrap();
+    let upload = || {
+        let (ct, body) = common::multipart(&[("no_external", "true")], b"privat");
+        let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+            .extension(Peer::network())
+            .header("content-type", ct)
+            .header("NurVoice-Wants", "no-external")
+            .body(Body::from(body))
+            .unwrap();
+        s.app.clone().oneshot(req)
+    };
+    let health = || local_request(&s, "GET", "/health", Some("static"), 200);
+    assert_eq!(health().await["no_external"], json!(false));
+    assert_eq!(upload().await.unwrap().status(), 503);
+    assert!(desk.engine.started().is_empty());
+    pair_device(&s, desk.device, 23).await;
+    assert_eq!(health().await["no_external"], json!(true));
+    assert_eq!(upload().await.unwrap().status(), 200);
+    assert_eq!(desk.engine.started(), ["privat"]);
+    local_request(&s, "DELETE", &format!("/local/v1/devices/{}", desk.device), None, 200).await;
+    assert_eq!(upload().await.unwrap().status(), 503);
+}
+
 #[tokio::test]
 async fn removed_joined_and_static_targets_get_no_new_audio() {
     let dir = tempfile::tempdir().unwrap();

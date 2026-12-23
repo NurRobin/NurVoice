@@ -1,8 +1,9 @@
 //! The collection role: a full replica of the archive on the server
 //! (nurvoice-sync over SQLite plus the blob directory), off by default.
 //!
-//! Sync rounds go to the replica ([`nurvoice_node::ReplicaSync`]); a blob
-//! that finished uploading is reported to it, so it stops asking for it.
+//! Sync rounds go to the replica; a blob that finished uploading is reported
+//! to it, so it stops asking for it. A blob is stored and handed out only
+//! while a recording names it: its file goes with the purge.
 //! Jobs with `archive=true` become a recording with the audio as its track
 //! and the result as a transcript version; jobs with `recording=<uid>` add
 //! a transcript version to that recording.
@@ -10,10 +11,13 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use nurvoice_node::{ArchiveHook, ArchiveItem, BoxFuture, ReplicaSync};
+use bytes::Bytes;
+use nurvoice_node::{ArchiveHook, ArchiveItem, BlobStat, BlobStore, BoxFuture, SyncCaller, SyncStore};
 use nurvoice_proto::api::{ApiError, ErrorCode};
-use nurvoice_proto::sync::{BlobRef, DeviceId, OpBody, RecordingKind, TimedText, TrackRole, Uid};
-use nurvoice_sync::{Replica, SqliteStore};
+use nurvoice_proto::sync::{
+    BlobHash, BlobRef, DeviceId, OpBody, RecordingKind, SyncRequest, SyncResponse, TimedText, TrackRole, Uid,
+};
+use nurvoice_sync::{BlobState, Replica, SqliteError, SqliteStore};
 
 use crate::blobs::FileBlobs;
 
@@ -22,6 +26,14 @@ pub type SharedReplica = Arc<Mutex<Replica<SqliteStore>>>;
 pub struct Collection {
     replica: SharedReplica,
     blobs: Arc<FileBlobs>,
+    /// Held from storing a job's audio until its recording names it, so
+    /// that it is not taken for left over in between.
+    filing: Mutex<()>,
+}
+
+fn store_failed(e: impl std::fmt::Display) -> ApiError {
+    log::warn!("collection: {e}");
+    ApiError::new(ErrorCode::Internal, "the replica store failed")
 }
 
 impl Collection {
@@ -44,15 +56,68 @@ impl Collection {
                 log::warn!("collection: marking blob {h} stored: {e}");
             }
         }));
-        Ok(Self { replica, blobs })
+        let this = Self { replica, blobs, filing: Mutex::new(()) };
+        this.drop_unnamed(this.stored());
+        Ok(this)
     }
 
     pub fn replica(&self) -> &SharedReplica {
         &self.replica
     }
 
-    pub fn sync_store(&self) -> ReplicaSync<SqliteStore> {
-        ReplicaSync::shared(self.replica.clone())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Replica<SqliteStore>> {
+        self.replica.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn stored(&self) -> Vec<BlobHash> {
+        self.blobs.list().into_iter().map(|(h, _)| h).collect()
+    }
+
+    /// Whether a recording names the blob.
+    fn named(&self, hash: &BlobHash) -> Result<bool, ApiError> {
+        self.lock().blob_shared(hash).map_err(store_failed)
+    }
+
+    /// Deletes those of the blobs, complete or partial, no recording names any
+    /// more. The replica forgets that it had them, so it asks for one again
+    /// when a new recording names it. A complete file this replica never knew
+    /// stays: beside a database that was lost, it may be the only copy of
+    /// audio whose recordings are still to come.
+    fn drop_unnamed(&self, blobs: impl IntoIterator<Item = BlobHash>) {
+        let _filing = self.filing.lock().unwrap_or_else(|p| p.into_inner());
+        let mut r = self.lock();
+        for h in blobs {
+            let left_over = (|| {
+                let known = !self.blobs.is_complete(&h) || r.blob_state(&h)? == Some(BlobState::Present);
+                Ok::<_, SqliteError>(known && !r.blob_shared(&h)?)
+            })();
+            let dropped = left_over.and_then(|left| {
+                if left {
+                    self.blobs.remove(&h);
+                    r.blob_lost(&h)?;
+                }
+                Ok(())
+            });
+            if let Err(e) = dropped {
+                log::warn!("collection: blob {h}: {e}");
+            }
+        }
+    }
+
+    fn sync_round(&self, req: SyncRequest) -> Result<SyncResponse, ApiError> {
+        let (resp, purged) = {
+            let mut r = self.lock();
+            let (resp, report) = r.handle_sync_report(req, nurvoice_sync::now_ms()).map_err(store_failed)?;
+            let mut purged = false;
+            for rec in &report.changed {
+                purged = purged || r.recording(*rec).map_err(store_failed)?.is_some_and(|s| s.is_purged());
+            }
+            (resp, purged)
+        };
+        if purged {
+            self.drop_unnamed(self.stored());
+        }
+        Ok(resp)
     }
 
     fn store_sync(&self, item: &ArchiveItem<'_>) -> Result<Option<Uid>, ApiError> {
@@ -63,10 +128,13 @@ impl Collection {
                 "only the user's own devices may add to a recording",
             ));
         }
-        self.file(item).map_err(|e| {
+        let filed = self.file(item).map_err(|e| {
             log::warn!("collection: storing job {}: {e}", job.id);
             ApiError::new(ErrorCode::Internal, "the collection could not store the job")
-        })
+        });
+        // its recording was purged before, or did not come about
+        self.drop_unnamed([job.audio.hash]);
+        filed
     }
 
     fn file(&self, item: &ArchiveItem<'_>) -> Result<Option<Uid>, String> {
@@ -87,13 +155,14 @@ impl Collection {
         let model = res.model.clone().unwrap_or_else(|| "server".into());
         let language = Some(res.language.clone()).filter(|l| !l.is_empty());
         let new_recording = job.request.recording.is_none() && job.request.archive;
+        let _filing = self.filing.lock().unwrap_or_else(|p| p.into_inner());
         if new_recording {
             // before the replica is locked: a finished blob reports to it
             self.blobs
                 .put_whole(&job.audio.hash, &job.audio.bytes)
                 .map_err(|e| e.message)?;
         }
-        let mut r = self.replica.lock().unwrap_or_else(|p| p.into_inner());
+        let mut r = self.lock();
         // the uids come from the job: filed twice (a router moved the job to
         // another node while this one still ran), it merges into one; a
         // foreign client's jobs in a space of their own
@@ -187,10 +256,62 @@ impl ArchiveHook for Collection {
     }
 }
 
+impl SyncStore for Collection {
+    fn sync<'a>(&'a self, _from: &'a SyncCaller, req: SyncRequest) -> BoxFuture<'a, Result<SyncResponse, ApiError>> {
+        Box::pin(async move { crate::blobs::blocking(|| self.sync_round(req)) })
+    }
+}
+
+/// The blob files of the recordings here; any other hash is not stored.
+impl BlobStore for Collection {
+    fn stat<'a>(&'a self, hash: &'a BlobHash) -> BoxFuture<'a, Result<Option<BlobStat>, ApiError>> {
+        Box::pin(async move {
+            let here = crate::blobs::blocking(|| {
+                let mut r = self.lock();
+                if !r.blob_shared(hash)? {
+                    return Ok(false);
+                }
+                // a file from before this database: nobody uploads it again
+                if self.blobs.is_complete(hash) && r.blob_state(hash)? != Some(BlobState::Present) {
+                    r.blob_stored(hash)?;
+                }
+                Ok(true)
+            });
+            if here.map_err(|e: SqliteError| store_failed(e))? { self.blobs.stat(hash).await } else { Ok(None) }
+        })
+    }
+
+    fn append<'a>(
+        &'a self,
+        hash: &'a BlobHash,
+        offset: u64,
+        length: u64,
+        data: Bytes,
+    ) -> BoxFuture<'a, Result<BlobStat, ApiError>> {
+        Box::pin(async move {
+            if !crate::blobs::blocking(|| self.named(hash))? {
+                return Err(ApiError::new(ErrorCode::NotFound, "no recording has this audio"));
+            }
+            let stat = self.blobs.append(hash, offset, length, data).await;
+            // the recording may have been purged while the piece was written
+            crate::blobs::blocking(|| self.drop_unnamed([*hash]));
+            stat
+        })
+    }
+
+    fn read<'a>(&'a self, hash: &'a BlobHash, offset: u64, max: usize) -> BoxFuture<'a, Result<Bytes, ApiError>> {
+        Box::pin(async move {
+            if !crate::blobs::blocking(|| self.named(hash))? {
+                return Err(ApiError::new(ErrorCode::NotFound, "blob not found"));
+            }
+            self.blobs.read(hash, offset, max).await
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use nurvoice_node::{Audio, ClientInfo, Progress, TranscribeJob};
     use nurvoice_proto::api::{JobClass, JobId, TranscriptionRequest, TranscriptionVerbose};
 
@@ -295,6 +416,104 @@ mod tests {
         assert_eq!((s.tracks.len(), s.transcripts.len()), (1, 1));
         assert!(s.has_tag("iphone"));
         assert_eq!(r.version_vector().unwrap().get(&r.device()), 4, "created, track, tag, transcript; nothing twice");
+    }
+
+    /// A recording of the device 7 with `audio`, and its purge.
+    fn recorded(audio: &[u8]) -> (Uid, BlobHash, Replica<SqliteStore>) {
+        let mut r = Replica::open_with_device(SqliteStore::open_in_memory().unwrap(), DeviceId::from_bytes([7; 16])).unwrap();
+        let now = nurvoice_sync::now_ms();
+        let blob = BlobRef { hash: BlobHash::of(audio), size: audio.len() as u64, mime: "audio/mp4".into() };
+        let (rec, _) = r.create_recording(RecordingKind::Memo, now, 1000, None, now).unwrap();
+        r.add_track(rec, blob.clone(), TrackRole::Mic, 0, now).unwrap();
+        (rec, blob.hash, r)
+    }
+
+    async fn upload(c: &Collection, from: &Replica<SqliteStore>) -> SyncResponse {
+        let req = from.sync_request(Some(&c.lock().version_vector().unwrap()), None, None).unwrap();
+        let from = SyncCaller { caller: nurvoice_node::Caller::Local, device: None };
+        c.sync(&from, req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_audio_of_a_purged_recording_goes_and_comes_back_with_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let blobs = Arc::new(FileBlobs::open(&dir.path().join("blobs")).unwrap());
+            Collection::open(dir.path(), DeviceId::from_bytes([9; 16]), blobs).unwrap()
+        };
+        let audio = Bytes::from_static(b"the audio of one recording");
+        let (len, now) = (audio.len() as u64, nurvoice_sync::now_ms());
+        let (rec, hash, mut phone) = recorded(&audio);
+        let c = open();
+        // nobody named it yet
+        assert_eq!(c.append(&hash, 0, len, audio.clone()).await.unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(upload(&c, &phone).await.want_blobs, [hash]);
+        assert!(c.append(&hash, 0, len, audio.clone()).await.unwrap().complete());
+        assert_eq!(c.read(&hash, 0, 100).await.unwrap(), audio);
+        // a second recording with the same audio keeps the file
+        let (twin, _) = phone.create_recording(RecordingKind::Memo, now, 1000, None, now).unwrap();
+        let blob = BlobRef { hash, size: len, mime: "audio/mp4".into() };
+        phone.add_track(twin, blob.clone(), TrackRole::Mic, 0, now).unwrap();
+        phone.purge(rec, now).unwrap();
+        upload(&c, &phone).await;
+        assert!(c.stat(&hash).await.unwrap().is_some());
+
+        phone.purge(twin, now).unwrap();
+        assert!(upload(&c, &phone).await.want_blobs.is_empty());
+        assert!(c.stat(&hash).await.unwrap().is_none() && c.stored().is_empty());
+        assert_eq!(c.read(&hash, 0, 100).await.unwrap_err().code, ErrorCode::NotFound);
+
+        // shared again: asked for and stored anew, half of it this time
+        let (again, _) = phone.create_recording(RecordingKind::Memo, now, 1000, None, now).unwrap();
+        phone.add_track(again, blob, TrackRole::Mic, 0, now).unwrap();
+        assert_eq!(upload(&c, &phone).await.want_blobs, [hash]);
+        c.append(&hash, 0, len, audio.slice(..5)).await.unwrap();
+        phone.purge(again, now).unwrap();
+        upload(&c, &phone).await;
+        assert!(c.stored().is_empty(), "a part of it goes too");
+
+        // what an earlier version left behind goes with the next start
+        c.blobs.put_whole(&hash, &audio).unwrap();
+        drop(c);
+        assert!(open().stored().is_empty() && !dir.path().join("blobs").join(hash.to_string()).exists());
+    }
+
+    #[tokio::test]
+    async fn files_beside_a_lost_database_wait_for_their_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(FileBlobs::open(&dir.path().join("blobs")).unwrap());
+        let audio = b"the only copy";
+        let (rec, hash, mut phone) = recorded(audio);
+        blobs.put_whole(&hash, audio).unwrap();
+        let c = Collection::open(dir.path(), DeviceId::from_bytes([9; 16]), blobs).unwrap();
+        // the purge of another recording arrives before its own does
+        let (gone, now) = (Uid::new(), nurvoice_sync::now_ms());
+        c.lock().add_tag(gone, "x", now).unwrap();
+        let mut other = Replica::open_with_device(SqliteStore::open_in_memory().unwrap(), DeviceId::from_bytes([8; 16])).unwrap();
+        other.purge(gone, now).unwrap();
+        upload(&c, &other).await;
+        assert!(c.lock().recording(gone).unwrap().unwrap().is_purged());
+        assert!(c.stat(&hash).await.unwrap().is_none(), "nobody named it yet");
+        assert_eq!(c.stored(), [hash]);
+        upload(&c, &phone).await;
+        assert!(c.stat(&hash).await.unwrap().unwrap().complete());
+        assert!(upload(&c, &phone).await.want_blobs.is_empty());
+        phone.purge(rec, nurvoice_sync::now_ms()).unwrap();
+        upload(&c, &phone).await;
+        assert!(c.stored().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_filed_again_after_its_recording_was_purged_leaves_no_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = Arc::new(FileBlobs::open(&dir.path().join("blobs")).unwrap());
+        let c = Collection::open(dir.path(), DeviceId::from_bytes([9; 16]), blobs).unwrap();
+        let j = job(JobId::new(), Some(ClientInfo::own("iphone")), None);
+        let rec = store(&c, &j, "eins").await.unwrap().unwrap();
+        assert_eq!(c.stored(), [j.audio.hash]);
+        c.lock().purge(rec, nurvoice_sync::now_ms()).unwrap();
+        assert_eq!(store(&c, &j, "eins").await.unwrap(), Some(rec));
+        assert!(c.stored().is_empty());
     }
 
     async fn store(c: &Collection, j: &TranscribeJob, text: &str) -> Result<Option<Uid>, ApiError> {

@@ -606,8 +606,9 @@ pub struct Health {
     pub external_processor: Option<bool>,
     /// It keeps audio marked [`TranscriptionRequest::no_external`] from every
     /// external service: it refuses such a job when it would use one itself,
-    /// and a router hands it only to nodes that say this too. Absent on an
-    /// older node, which does not know the mark.
+    /// and a router hands it only to the user's own nodes that say this too
+    /// (`false` to an own device while it reaches none). Absent on an older
+    /// node, which does not know the mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_external: Option<bool>,
     /// Filled only for an authorized caller from here on.

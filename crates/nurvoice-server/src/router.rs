@@ -198,7 +198,8 @@ struct Sender {
     auth: Option<HeaderValue>,
     /// A gespräch ([`WANTS_HEADER`]): a node with speaker separation first.
     speakers: bool,
-    /// Only to nodes that keep the audio to themselves ([`WANTS_NO_EXTERNAL`]).
+    /// Only to the user's own machines, away from external services
+    /// ([`WANTS_NO_EXTERNAL`]).
     no_external: bool,
     /// Audio seconds the upload probably holds, from its size: the router
     /// places the job while the body still arrives.
@@ -731,6 +732,43 @@ impl Router {
         self.snapshot().probe_hosts().await
     }
 
+    /// Whether a machine of the user behind this router can take audio that
+    /// is to stay on their own machines, as [`Self::hosts`] saw them last.
+    pub fn has_place_inside(&self) -> bool {
+        let r = self.snapshot();
+        (0..r.slots.len()).any(|i| {
+            r.permitted_slot(i)
+                && r.last_health(i).0.is_some_and(|h| h.roles.contains(Roles::COMPUTE) && r.keeps_inside(Pick::Slot(i), &h))
+        })
+    }
+
+    /// The node's `/health` as it was last answered, and when.
+    fn last_health(&self, i: usize) -> (Option<Health>, Option<u64>) {
+        match &self.slots[i].entry.link {
+            Link::Local(node) => (Some(node.health()), Some(nurvoice_sync::now_ms())),
+            Link::Remote { .. } => {
+                let s = self.seen(i);
+                (s.health.clone(), s.answered_ms)
+            }
+        }
+    }
+
+    /// Whether audio that is to stay on the user's own machines may go
+    /// there: the node says that it keeps to that, and it is the user's.
+    /// That is known of this process, of a node that counts this router among
+    /// its owner's devices, and of one on the device list. A machine joined
+    /// as a client only may be anybody's.
+    fn keeps_inside(&self, pick: Pick, h: &Health) -> bool {
+        let Pick::Slot(i) = pick else { return false };
+        let own = match &self.slots[i].entry.link {
+            Link::Local(_) => true,
+            Link::Remote { target, .. } => {
+                h.own == Some(true) || self.devices.as_ref().is_some_and(|book| book.snapshot().is_listed(&target.device))
+            }
+        };
+        own && h.takes_no_external()
+    }
+
     async fn probe_hosts(&self) -> Vec<Host> {
         let probes: Vec<_> = (0..self.slots.len())
             .map(|i| {
@@ -746,13 +784,7 @@ impl Router {
             .enumerate()
             .filter(|(i, _)| self.permitted_slot(*i))
             .map(|(i, slot)| {
-                let (health, seen_ms) = match &slot.entry.link {
-                    Link::Local(node) => (Some(node.health()), Some(nurvoice_sync::now_ms())),
-                    Link::Remote { .. } => {
-                        let s = self.seen(i);
-                        (s.health.clone(), s.answered_ms)
-                    }
-                };
+                let (health, seen_ms) = self.last_health(i);
                 Host {
                     name: slot.entry.name.clone(),
                     health,
@@ -839,7 +871,7 @@ impl Router {
         attempts: &Attempts,
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<(Rank, Candidate)> {
-        if sender.no_external && !h.takes_no_external() {
+        if sender.no_external && !self.keeps_inside(pick, h) {
             return None;
         }
         let sent = match pick {
