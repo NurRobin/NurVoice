@@ -574,28 +574,12 @@ struct GeraetInhalt: View {
     @Environment(RecordingController.self) private var recorder
     @Environment(\.dynamicTypeSize) private var typeSize
     let m: SwarmMember
-    @State private var entfernen = GeraetInhalt.entfernenAnfangs
-    @State private var erneuern = GeraetInhalt.erneuernAnfangs
+    @State private var entfernen = false
+    @State private var erneuern = false
     @State private var laeuft = false
     @State private var fehler: String?
     /// The rule whose last change failed, with the reason.
     @State private var abgelehnt: (rule: SwarmMember.Rule, text: String)?
-
-    private static var entfernenAnfangs: Bool {
-        #if DEBUG
-        return SampleData.active == .schwarmEntfernen
-        #else
-        return false
-        #endif
-    }
-
-    private static var erneuernAnfangs: Bool {
-        #if DEBUG
-        return SampleData.active == .schwarmErneuern
-        #else
-        return false
-        #endif
-    }
 
     private var kante: HorizontalAlignment { typeSize.isAccessibilitySize ? .leading : .trailing }
 
@@ -618,6 +602,15 @@ struct GeraetInhalt: View {
             SeitenAbschnitt(String(localized: "swarm"))
             mitgliedschaft
         }
+        #if DEBUG
+        .task {
+            // the scenes' questions, once the page stands
+            guard let s = SampleData.active, s == .schwarmEntfernen || s == .schwarmErneuern else { return }
+            try? await Task.sleep(for: .seconds(1))
+            entfernen = s == .schwarmEntfernen
+            erneuern = s == .schwarmErneuern
+        }
+        #endif
         .modifier(EntfernenFrage(m: m, offen: $entfernen, laeuft: $laeuft) { fehler = $0 })
         .alert("Renew this device?", isPresented: $erneuern) {
             Button("Cancel", role: .cancel) {}

@@ -85,7 +85,7 @@ photograph() {
     data="$(xcrun simctl get_app_container "$d" "$bundle" data)"
     rm -rf "$data/Library/SplashBoard"
     xcrun simctl launch "$d" "$bundle" -nvSample "$3" -AppleLanguages "($4)" -AppleLocale "$locale" >/dev/null
-    sleep 3
+    sleep 4
     # stands still: three equal pictures in a row, and not the empty window
     # of an app that is still starting (a small file)
     for _ in $(seq 40); do
