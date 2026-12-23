@@ -107,7 +107,7 @@ async fn a_removed_server_still_computes_for_the_clients_of_its_configuration() 
     let dir = tempfile::tempdir().unwrap();
     let toml = |head: &str| -> Config {
         let mut cfg: Config = toml::from_str(&format!(
-            "{head}\n[listen]\nhttps = '192.0.2.1:7473'\n[worker]\nmodel = 'stub.bin'\nasr = 'stub'\n\
+            "{head}\n[listen]\nhttps = '192.0.2.1:7473'\n[worker]\nmodel = 'stub.bin'\nasr = 'stub'\nffmpeg = ''\n\
              [[tokens]]\nclient = 'owner'\ntoken = 'static'"
         ))
         .unwrap();
@@ -130,7 +130,8 @@ async fn a_removed_server_still_computes_for_the_clients_of_its_configuration() 
         let body: Value = serde_json::from_slice(&body).unwrap();
         body["error"]["code"].as_str().unwrap().to_owned()
     };
-    // the stand-in worker cannot run; what counts is that it was chosen
+    // the worker refuses bytes that are no audio; what counts is that it was
+    // chosen. Without ffmpeg, so that the answer is the same on every machine.
     assert_ne!(ask(&s).await, "no_node");
     drop(s);
     let s = build(
