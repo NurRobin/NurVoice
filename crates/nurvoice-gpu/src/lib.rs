@@ -10,7 +10,9 @@ pub mod windows;
 pub mod gpu_select;
 // The settings editor needs the queue policy, but no GPU driver.
 mod gate;
+mod own;
 pub use gate::*;
+pub use own::{OwnLoad, OwnRun};
 
 /// The selected executable can be a CPU fallback despite GPU preferences.
 pub fn cpu_only(path: &std::path::Path) -> bool {
