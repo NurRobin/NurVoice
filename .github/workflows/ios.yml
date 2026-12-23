@@ -78,7 +78,7 @@ jobs:
           xcodebuild build -project NurVoice.xcodeproj -scheme NurVoice \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
       - name: Photograph the app in the simulator
-        timeout-minutes: 35
+        timeout-minutes: 45
         run: apps/ios/scripts/shots.sh "$RUNNER_TEMP/shots"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() || failure()

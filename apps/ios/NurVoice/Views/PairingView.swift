@@ -28,6 +28,7 @@ struct PairingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.haptikAn) private var haptikAn
+    @Environment(\.dynamicTypeSize) private var typeSize
     let initialCode: String?
 
     enum Schritt: Int { case scannen = 0, vergleichen, zuordnung, mitteilungen, fertig }
@@ -238,7 +239,10 @@ struct PairingView: View {
                     // the field stays when the camera comes back meanwhile
                     if ausfall != nil { eingeben = true }
                 }
-                .frame(height: 220)
+                // without a picture the field below has to fit on an iPad's sheet
+                .frame(height: kameraAus == nil || typeSize.isAccessibilitySize ? 220 : 110)
+                .accessibilityLabel("Camera for the QR code")
+                .accessibilityHidden(kameraAus != nil)
                 .overlay {
                     if let kameraAus {
                         Text(kameraAus.text)
@@ -252,7 +256,6 @@ struct PairingView: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: T.Radius.karte))
                 .overlay(RoundedRectangle(cornerRadius: T.Radius.karte).strokeBorder(T.ink, lineWidth: 1))
-                .accessibilityLabel("Camera for the QR code")
             }
             if eingeben || ohneKamera {
                 TextField("NV1…", text: $code, axis: .vertical)
