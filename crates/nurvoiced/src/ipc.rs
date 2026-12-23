@@ -954,7 +954,7 @@ impl Handler for Daemon {
                     .list()
                     .map_err(|e| Error::failed(format!("{e:#}")))?
                     .into_iter()
-                    .map(|p| PairedClient { name: p.name, own: p.own, created_at: p.created_at, last_seen: p.last_seen })
+                    .map(|p| PairedClient { name: p.name, own: p.own, created_at: p.created_at, last_seen: p.last_seen, device: p.device })
                     .collect(),
             ),
             Request::SyncNow => {

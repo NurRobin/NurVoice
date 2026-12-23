@@ -253,6 +253,8 @@ struct State {
     toast: Timer,
     /// new fassungen asked for: recording id -> fassungen before the request
     angefordert: HashMap<i64, usize>,
+    /// sharing asked for and not answered yet: recording id -> shared
+    freigaben: HashMap<i64, bool>,
     /// the next comparison of the list with the daemon's (single shot); only
     /// for a daemon without events
     abgleich: Timer,
@@ -462,6 +464,9 @@ fn zeichne_liste(ui: &AppWindow, s: &State) {
             markiert: Some(r.id) == s.markiert,
             neu: neu.contains(&r.id),
             loeschbar: r.quelle.is_some(),
+            geteilt: geteilt(r),
+            teilbar: r.quelle.as_ref().and_then(|q| q.share.as_ref()).is_some_and(|f| f.editable),
+            von: von(r).into(),
         });
     }
     let gezeigt = zeilen.iter().filter(|z| !z.kopf).count();
@@ -490,6 +495,17 @@ fn zeichne_liste(ui: &AppWindow, s: &State) {
     ui.set_wartend(s.recs.iter().filter(|r| r.status == "queued").count() as i32);
 }
 
+/// Whether the other own devices get `r`: 1 yes, 0 no, -1 not known.
+fn geteilt(r: &Rec) -> i32 {
+    r.quelle.as_ref().and_then(|q| q.share.as_ref()?.shared).map_or(-1, i32::from)
+}
+
+/// The other device `r` was made on; "" for this one, or not known.
+fn von(r: &Rec) -> String {
+    let Some(f) = r.quelle.as_ref().and_then(|q| q.share.as_ref()).filter(|f| !f.made_here) else { return String::new() };
+    f.origin.as_deref().and_then(geraete::name_von).or_else(|| f.origin_name.clone()).unwrap_or_default()
+}
+
 /// Bars of the player: at most this many, so each one is as wide as the
 /// bars of the level track and the pill.
 const PLAYER_BALKEN: usize = 64;
@@ -500,6 +516,15 @@ fn balken(peaks: &[f32], n: usize) -> Vec<f32> {
         return peaks.to_vec();
     }
     (0..n).map(|i| peaks[i * peaks.len() / n..(i + 1) * peaks.len() / n].iter().copied().fold(0.0, f32::max)).collect()
+}
+
+/// The sharing of the open recording.
+fn zeichne_freigabe(ui: &AppWindow, s: &State) {
+    let Some(r) = s.offen.and_then(|id| s.recs.iter().find(|r| r.id == id)) else { return };
+    ui.set_d_geteilt(geteilt(r));
+    ui.set_d_teilbar(r.quelle.as_ref().and_then(|q| q.share.as_ref()).is_some_and(|f| f.editable));
+    ui.set_d_von(von(r).into());
+    ui.set_d_freigabe_wartet(s.freigaben.get(&r.id).map_or(-1, |an| i32::from(*an)));
 }
 
 fn zeichne_blatt(ui: &AppWindow, s: &State) {
@@ -522,6 +547,8 @@ fn zeichne_blatt(ui: &AppWindow, s: &State) {
     ui.set_d_meta(meta.join("   /   ").into());
     ui.set_d_art(r.kind.clone().into());
     ui.set_d_loeschbar(r.quelle.is_some());
+    ui.set_d_id(r.id as i32);
+    zeichne_freigabe(ui, s);
     ui.set_d_zeige_titel(r.kind == "memo" || r.kind == "meeting");
     ui.set_d_ohne_titel(r.title.is_none());
     ui.set_d_titel(r.title.clone().unwrap_or_else(|| tr("untitled.").into()).into());
@@ -734,6 +761,13 @@ fn fehler(ui: &AppWindow, s: &State, text: &str) {
     melden(ui, s, text, Art::Fehler);
 }
 
+/// `fehler` from where the state is not at hand.
+fn fehler_melden(ui: &AppWindow, text: &str) {
+    if let Some((_, s)) = UI_STATE.with(|u| u.borrow().clone()) {
+        fehler(ui, &s.borrow(), text);
+    }
+}
+
 thread_local! {
     /// when the event stream of a running service broke (Unix seconds);
     /// None while connected, and when it never was
@@ -833,23 +867,43 @@ fn mit_absatz(mut text: String, neu: &str) -> String {
 
 // ------------------------------------------------------------ daemon
 
+/// What a row from the daemon changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Neu {
+    /// only who gets the recording: its texts and its player go on
+    Freigabe,
+    Inhalt,
+}
+
+/// The daemon's row `z` into the one shown; None when it says nothing new.
+fn zeile_neu(r: &mut Rec, z: dienst::Aufnahme) -> Option<Neu> {
+    if let Some(q) = r.quelle.as_mut() {
+        if *q == z {
+            return None;
+        }
+        q.share.clone_from(&z.share);
+        if *q == z {
+            return Some(Neu::Freigabe);
+        }
+    }
+    *r = Rec::from(z);
+    Some(Neu::Inhalt)
+}
+
 /// Merges daemon rows into the list: new ones are added, changed ones
 /// replaced, the rest stays (the daemon never deletes a recording; rows of
 /// pages not asked for again stay as they are). A row that did not change
-/// keeps its loaded text and fassungen. Returns the ids that are new or changed.
-fn einpflegen(st: &mut State, zeilen: Vec<dienst::Aufnahme>) -> HashSet<i64> {
+/// keeps its loaded text and fassungen. Returns the ids that are new or changed, and how.
+fn einpflegen(st: &mut State, zeilen: Vec<dienst::Aufnahme>) -> HashMap<i64, Neu> {
     let mut wo: HashMap<i64, usize> =
         st.recs.iter().enumerate().filter(|(_, r)| r.quelle.is_some()).map(|(i, r)| (r.id, i)).collect();
-    let mut geaendert = HashSet::new();
+    let mut geaendert = HashMap::new();
     for z in zeilen {
-        match wo.get(&z.id) {
-            Some(&i) if st.recs[i].quelle.as_ref() == Some(&z) => {}
-            Some(&i) => {
-                geaendert.insert(z.id);
-                st.recs[i] = Rec::from(z);
-            }
+        let id = z.id;
+        match wo.get(&id) {
+            Some(&i) => geaendert.extend(zeile_neu(&mut st.recs[i], z).map(|neu| (id, neu))),
             None => {
-                geaendert.insert(z.id);
+                geaendert.insert(id, Neu::Inhalt);
                 wo.insert(z.id, st.recs.len());
                 st.recs.push(Rec::from(z));
             }
@@ -1129,7 +1183,7 @@ fn zeilen_einpflegen(ui: &AppWindow, s: &Rc<RefCell<State>>, zeilen: Vec<dienst:
                 r.text = gezeigt.and_then(|v| v.text.clone()).or(r.text.take());
                 r.versions = v;
             }
-            geaendert.insert(id);
+            geaendert.insert(id, Neu::Inhalt);
         }
     }
     // a failed or vanished run ends the wait as well
@@ -1139,7 +1193,10 @@ fn zeilen_einpflegen(ui: &AppWindow, s: &Rc<RefCell<State>>, zeilen: Vec<dienst:
         return;
     }
     zeichne_liste(ui, &st);
-    let Some(id) = st.offen.filter(|id| geaendert.contains(id)) else { return };
+    let Some((id, neu)) = st.offen.and_then(|id| Some((id, *geaendert.get(&id)?))) else { return };
+    if neu == Neu::Freigabe {
+        return zeichne_freigabe(ui, &st);
+    }
     if st.recs.iter().any(|r| r.id == id) {
         merke_notiz(ui, &mut st);
         stop(ui, &mut st);
@@ -2429,7 +2486,9 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
     }
     // screenshot aid: NV_TASTEN=tab,tab,return types these keys, one every
     // 300 ms from NV_TASTEN_AB ms on (default 1500): tab, backtab, return,
-    // escape, space, up, down, or a single character
+    // escape, space, up, down, or a single character; "links:X:Y" and
+    // "rechts:X:Y" click that button there, "doppel:MS:X:Y" clicks twice, MS
+    // apart, "nix" waits
     if let Ok(tasten) = std::env::var("NV_TASTEN") {
         let ab = std::env::var("NV_TASTEN_AB").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
         let folge: Vec<String> = tasten.split(',').filter(|t| !t.is_empty()).map(String::from).collect();
@@ -2438,6 +2497,33 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
             Timer::single_shot(Duration::from_millis(ab + 300 * i as u64), move || {
                 use slint::platform::{Key, WindowEvent};
                 let Some(ui) = w.upgrade() else { return };
+                if t == "nix" {
+                    return;
+                }
+                let zahlen = |p: &str| -> Vec<f32> { p.split(':').map(|v| v.parse().unwrap_or(0.0)).collect() };
+                let klick = |ui: &AppWindow, x: f32, y: f32, button: slint::platform::PointerEventButton| {
+                    let position = slint::LogicalPosition::new(x, y);
+                    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                };
+                if let Some((art, p)) = t.split_once(':').filter(|(art, _)| matches!(*art, "links" | "rechts" | "doppel")) {
+                    use slint::platform::PointerEventButton::{Left, Right};
+                    match (art, &zahlen(p)[..]) {
+                        ("doppel", &[ms, x, y]) => {
+                            klick(&ui, x, y, Left);
+                            let w = ui.as_weak();
+                            Timer::single_shot(Duration::from_millis(ms as u64), move || {
+                                if let Some(ui) = w.upgrade() {
+                                    klick(&ui, x, y, Left);
+                                }
+                            });
+                        }
+                        (art, &[x, y]) => klick(&ui, x, y, if art == "links" { Left } else { Right }),
+                        _ => eprintln!("NV_TASTEN: {t}"),
+                    }
+                    return;
+                }
                 let text: SharedString = match t.as_str() {
                     "tab" => Key::Tab.into(),
                     "backtab" => Key::Backtab.into(),
@@ -2488,6 +2574,7 @@ fn texte_neu(ui: &AppWindow) {
         update::einst(ui, &e.cfg);
         daten::auffrischen_verlaesst(ui, &e.cfg);
     }
+    geraete::texte_neu(ui);
     ki::texte_neu(ui);
     assistent::texte_neu(ui);
     gespraech::texte_neu(ui);
@@ -2569,6 +2656,7 @@ fn main() {
         timer: Timer::default(),
         toast: Timer::default(),
         angefordert: HashMap::new(),
+        freigaben: HashMap::new(),
         abgleich: Timer::default(),
         abgleich_laeuft: false,
         abo: Abo::Offen,
@@ -2959,6 +3047,42 @@ fn main() {
         });
     }
     {
+        let w = ui.as_weak();
+        ui.on_freigeben(move |id, an| {
+            let id = id as i64;
+            let (Some(ui), Some((_, s))) = (w.upgrade(), UI_STATE.with(|u| u.borrow().clone())) else { return };
+            {
+                let mut st = s.borrow_mut();
+                // one change at a time: the answer to the last one is still out
+                if st.freigaben.contains_key(&id) {
+                    return;
+                }
+                st.freigaben.insert(id, an);
+                zeichne_freigabe(&ui, &st);
+            }
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let r = DIENST.freigeben(id, an);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let (Some(ui), Some((_, s))) = (w.upgrade(), UI_STATE.with(|u| u.borrow().clone())) else { return };
+                    let mut st = s.borrow_mut();
+                    st.freigaben.remove(&id);
+                    match r {
+                        Ok(neu) => {
+                            // the event brings the row as well, before or after this
+                            if let Some(q) = st.recs.iter_mut().find(|r| r.id == id).and_then(|r| r.quelle.as_mut()) {
+                                q.share = Some(neu);
+                            }
+                            zeichne_liste(&ui, &st);
+                        }
+                        Err(e) => fehler(&ui, &st, &trf("sharing not changed: {error}", &[("error", &e)])),
+                    }
+                    zeichne_freigabe(&ui, &st);
+                });
+            });
+        });
+    }
+    {
         let (w, s) = (ui.as_weak(), s.clone());
         ui.on_tags_setzen(move |text| {
             let Some(id) = s.borrow().offen else { return };
@@ -3229,6 +3353,8 @@ mod tests {
         ui.invoke_e_konfig_reset();
         ui.invoke_frage_antwort("ja".into());
         assert_eq!(count.get(), 1);
+
+        geraete::tests::nobody_is_online_without_the_service(&ui);
     }
 
     #[test]
@@ -3272,7 +3398,23 @@ mod tests {
             meeting: None,
             tags: vec![],
             note: None,
+            share: None,
         }
+    }
+
+    #[test]
+    fn a_changed_sharing_leaves_the_rest_of_a_recording_alone() {
+        let mit = |shared| dienst::Aufnahme {
+            share: Some(nurvoice_proto::swarm::RecordingShare { shared: Some(shared), editable: true, made_here: true, ..Default::default() }),
+            ..zeile("memo", "text", None, None)
+        };
+        let mut r = Rec::from(mit(false));
+        r.peaks = vec![0.5];
+        assert_eq!(zeile_neu(&mut r, mit(false)), None);
+        assert_eq!(zeile_neu(&mut r, mit(true)), Some(Neu::Freigabe), "the player goes on");
+        assert_eq!((geteilt(&r), r.peaks.len()), (1, 1));
+        assert_eq!(zeile_neu(&mut r, dienst::Aufnahme { duration_ms: 2000, ..mit(false) }), Some(Neu::Inhalt));
+        assert_eq!((geteilt(&r), r.duration_ms, r.peaks.len()), (0, 2000, 0));
     }
 
     #[test]

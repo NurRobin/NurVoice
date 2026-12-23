@@ -450,12 +450,24 @@ pub fn zustand_text(cfg: &Settings) -> String {
 
 /// "nov 14, 3:05 pm" in the local time.
 pub fn wann_text(ts: u64) -> String {
+    let (day, vor, jahr, t) = tag_von(ts);
+    nurvoice_base::datetime::date_time(day, vor, jahr, t.hour(), t.minute())
+}
+
+/// `wann_text`, for a day before yesterday the date alone.
+pub fn wann_kurz(ts: u64) -> String {
+    let (day, vor, jahr, _) = tag_von(ts);
+    if vor > 1 { nurvoice_base::datetime::short_date(day, vor, jahr) } else { wann_text(ts) }
+}
+
+/// The local day of `ts`, how many days ago that was, this year, and `ts` in local time.
+fn tag_von(ts: u64) -> (nurvoice_base::datetime::Day, i64, i32, time::OffsetDateTime) {
     let off = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
     let t = time::OffsetDateTime::from_unix_timestamp(ts as i64).unwrap_or(time::OffsetDateTime::UNIX_EPOCH).to_offset(off);
     let heute = time::OffsetDateTime::from_unix_timestamp(jetzt() as i64).unwrap_or(time::OffsetDateTime::UNIX_EPOCH).to_offset(off).date();
     let d = t.date();
     let day = nurvoice_base::datetime::Day { year: d.year(), month: u8::from(d.month()), day: d.day(), weekday: d.weekday().number_days_from_monday() };
-    nurvoice_base::datetime::date_time(day, (heute - d).whole_days(), heute.year(), t.hour(), t.minute())
+    (day, (heute - d).whole_days(), heute.year(), t)
 }
 
 /// The settings switch: on writes `update_check = true`; off removes the key

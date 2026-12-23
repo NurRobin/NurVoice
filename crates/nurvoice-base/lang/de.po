@@ -1550,9 +1550,6 @@ msgstr "connect-brücke"
 msgid "connecting …"
 msgstr "verbindet …"
 
-msgid "foreign service"
-msgstr "fremder dienst"
-
 msgid "home network"
 msgstr "heimnetz"
 
@@ -1564,9 +1561,6 @@ msgstr "mitteilungen"
 
 msgid "not seen yet"
 msgstr "noch nicht gesehen"
-
-msgid "not synced yet"
-msgstr "noch nicht abgeglichen"
 
 msgid "own device"
 msgstr "eigenes gerät"
@@ -1592,9 +1586,6 @@ msgstr "zuletzt gesehen {time}"
 msgid "last sent {time}"
 msgstr "zuletzt gesendet {time}"
 
-msgid "last synced {time}"
-msgstr "zuletzt abgeglichen {time}"
-
 msgid "not announced · {addresses}"
 msgstr "nicht angekündigt · {addresses}"
 
@@ -1606,3 +1597,51 @@ msgstr "erreichbar seit {time}"
 
 msgid "RECONNECTING SINCE {time}"
 msgstr "VERBINDET NEU SEIT {time}"
+
+msgid "device"
+msgstr "gerät"
+
+msgid "records"
+msgstr "nimmt auf"
+
+msgid "transcribes"
+msgstr "transkribiert"
+
+msgid "transcribes through a service"
+msgstr "transkribiert über einen dienst"
+
+msgid "routes jobs"
+msgstr "verteilt aufträge"
+
+msgid "stores temporarily"
+msgstr "speichert vorübergehend"
+
+msgid "stores recordings"
+msgstr "speichert aufnahmen"
+
+msgid "{n} devices"
+msgstr "{n} geräte"
+
+msgid "unknown device"
+msgstr "unbekanntes gerät"
+
+msgid "not confirmed yet"
+msgstr "noch nicht bestätigt"
+
+msgid "{names} not reachable"
+msgstr "{names} nicht erreichbar"
+
+msgid "transcription only"
+msgstr "nur transkription"
+
+msgid "the service is older than the app."
+msgstr "der dienst ist älter als die app."
+
+msgid "sharing not changed: {error}"
+msgstr "freigabe nicht geändert: {error}"
+
+msgid "{name}: change failed"
+msgstr "{name}: änderung fehlgeschlagen"
+
+msgid "{name}: removal failed"
+msgstr "{name}: entfernen fehlgeschlagen"
