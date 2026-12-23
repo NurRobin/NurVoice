@@ -11,7 +11,7 @@ import Testing
 
     @Test func theKindComesFromTheDeviceElseFromItsProfile() {
         #expect(member(kind: "laptop", profile: "desktop").shape == .laptop)
-        #expect(member(profile: "desktop").shape == .pc)
+        #expect(member(profile: "desktop").shape == .other)
         #expect(member(profile: "gpu").isServer)
         // a kind a newer version sends is shown neutrally
         #expect(member(kind: "watch").kindWord == "device")
@@ -19,13 +19,12 @@ import Testing
     }
 
     @Test func tasksReadAsWordsInOneOrder() {
-        #expect(member(kind: "pc", profile: "desktop", tasks: ["collection", "compute"]).summary == "PC · records · transcribes")
-        #expect(member(kind: "iphone", profile: "mobile", tasks: ["record", "collection"]).summary == "iPhone · records")
+        #expect(member(kind: "pc", profile: "desktop", tasks: ["collection", "compute"]).summary == "PC · transcribes · stores recordings")
+        #expect(member(kind: "iphone", profile: "mobile", tasks: ["record", "collection"]).summary == "iPhone · records · stores recordings")
         #expect(member(kind: "server", profile: "home", tasks: ["collection", "router", "compute", "later"]).taskWords
             == ["transcribes", "routes jobs", "stores recordings"])
         #expect(member(kind: "server", tasks: ["compute.external", "cache"]).taskWords
-            == ["transcribes externally", "stores temporarily"])
-        #expect(member(tasks: ["collection"]).taskWords == ["stores recordings"])
+            == ["transcribes through a service", "stores temporarily"])
     }
 
     @Test func onlyARecentContactIsOnline() {
@@ -71,6 +70,15 @@ import Testing
         #expect(m.word(.shareNew) == "shares new")
         #expect(m.word(.receive) == "receives nothing")
         #expect(member(share: false, receive: true).word(.shareNew) == "new stays local")
+    }
+}
+
+@Suite struct SwarmSyncTroubleTests {
+    @Test func aDeviceThatIsOffIsNoAlarm() {
+        #expect(!SwarmSyncTrouble.onTop(reasons: [], anyOtherOnline: false))
+        #expect(!SwarmSyncTrouble.onTop(reasons: ["unreachable"], anyOtherOnline: true))
+        #expect(SwarmSyncTrouble.onTop(reasons: ["unreachable"], anyOtherOnline: false))
+        #expect(SwarmSyncTrouble.onTop(reasons: ["unreachable", "failed"], anyOtherOnline: true))
     }
 }
 

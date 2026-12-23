@@ -8618,17 +8618,6 @@
         }
       }
     },
-    "transcribes externally" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "transkribiert extern"
-          }
-        }
-      }
-    },
     "routes jobs" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -9208,6 +9197,17 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "transcribes through a service" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transkribiert über einen Dienst"
           }
         }
       }

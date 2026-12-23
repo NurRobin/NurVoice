@@ -48,7 +48,7 @@ public struct SwarmMember: Equatable, Identifiable, Sendable {
 
     public enum Kind: Equatable, Sendable { case pc, laptop, iphone, ipad, server, other }
 
-    /// The kind it names itself, else what its profile leaves no doubt about.
+    /// The kind it names itself. Of the profiles only the servers' leave no doubt.
     public var shape: Kind {
         switch kind {
         case "pc": .pc
@@ -58,7 +58,6 @@ public struct SwarmMember: Equatable, Identifiable, Sendable {
         case "server": .server
         default:
             switch profile {
-            case "desktop": .pc
             case "gateway", "gpu", "home": .server
             default: .other
             }
@@ -80,17 +79,13 @@ public struct SwarmMember: Equatable, Identifiable, Sendable {
     }
 
     /// What it does, in a fixed order. Tasks this version does not know are
-    /// left out. Every device with a user interface keeps recordings, so that
-    /// is said only of a server, or when there is nothing else to say.
+    /// left out.
     public var taskWords: [String] {
-        var words: [String] = []
-        if tasks.contains("record") || profile == "desktop" { words.append(tr("records")) }
-        if tasks.contains("compute") { words.append(tr("transcribes")) }
-        if tasks.contains("compute.external") { words.append(tr("transcribes externally")) }
-        if tasks.contains("router") { words.append(tr("routes jobs")) }
-        if tasks.contains("cache") { words.append(tr("stores temporarily")) }
-        if tasks.contains("collection"), isServer || words.isEmpty { words.append(tr("stores recordings")) }
-        return words
+        [("record", tr("records")), ("compute", tr("transcribes")),
+         ("compute.external", tr("transcribes through a service")), ("router", tr("routes jobs")),
+         ("cache", tr("stores temporarily")), ("collection", tr("stores recordings"))]
+            .filter { tasks.contains($0.0) }
+            .map(\.1)
     }
 
     /// "Laptop · records · transcribes".
@@ -143,6 +138,15 @@ public struct SwarmMember: Equatable, Identifiable, Sendable {
         case (.receive, true?): tr("receives")
         case (.receive, false?): tr("receives nothing")
         }
+    }
+}
+
+public enum SwarmSyncTrouble {
+    /// Whether a failed exchange belongs on top of the page: a device answered
+    /// and it still failed, or nobody could be reached. One device that is
+    /// switched off is everyday and only named beside the last exchange.
+    public static func onTop(reasons: [String], anyOtherOnline: Bool) -> Bool {
+        reasons.contains { $0 != "unreachable" } || !reasons.isEmpty && !anyOtherOnline
     }
 }
 

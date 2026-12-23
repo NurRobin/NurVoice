@@ -54,7 +54,9 @@ private struct GeraeteListe: View {
                 model.showPairing = true
             }
         } inhalt: {
-            if !model.schwarmAbgleich.failures.isEmpty { AbgleichFehler() }
+            let oben = SwarmSyncTrouble.onTop(reasons: model.schwarmAbgleich.failures.map(\.reason),
+                                              anyOtherOnline: model.schwarm.contains { !$0.local && $0.reachable == true })
+            if oben { AbgleichFehler() }
 
             SeitenAbschnitt(String(localized: "my swarm"), rechts: String(localized: "\(model.schwarm.count) devices"))
             ForEach(model.schwarm) { m in
@@ -74,7 +76,7 @@ private struct GeraeteListe: View {
             // a device alone has nobody to exchange with
             if model.schwarm.count > 1 || !model.conflicts.isEmpty {
                 SeitenAbschnitt(String(localized: "sync"))
-                AbgleichZeilen()
+                AbgleichZeilen(fehlend: oben ? [] : model.schwarmAbgleich.failures)
             }
             if model.cloudOffered, model.cloudAngemeldet || model.cloudNumber != nil || model.abonnementZeile != nil {
                 SeitenAbschnitt("cloud")
@@ -516,10 +518,12 @@ private struct AbgleichKnopf: View {
 
 private struct AbgleichZeilen: View {
     @Environment(AppModel.self) private var model
+    /// Devices the last exchange did not reach, where that is no alarm.
+    let fehlend: [SwarmSyncFailure]
 
     var body: some View {
         EZeile(model.schwarmAbgleich.lastOkMs.map { SwarmTime.text(ms: $0) } ?? String(localized: "not synced yet"),
-               info: Erklaerung.abgleich) {
+               hinweis: fehlend.isEmpty ? nil : fehlend.map(\.line).joined(separator: " · "), info: Erklaerung.abgleich) {
             AbgleichKnopf(titel: String(localized: "sync now"))
         }
         if let trouble = model.lastSync?.troubleText {

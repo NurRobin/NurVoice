@@ -77,10 +77,14 @@ extension SampleData {
     var schwarmAbgleich: SwarmSync {
         guard istSchwarm, self != .schwarmEinzeln else { return SwarmSync(running: false, lastOkMs: nil, failures: []) }
         guard self == .schwarmFehler else {
-            return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 10, 28), failures: [])
+            // one that is off is named, the others went through
+            return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 10, 28), failures: [
+                SwarmSyncFailure(device: "s-mohn", name: "Mohn", reason: "unreachable", message: "no answer in time",
+                                 atMs: Self.ms(daysAgo: 0, 10, 28)),
+            ])
         }
         return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 8, 15), failures: [
-            SwarmSyncFailure(device: "s-atelier", name: "Atelier", reason: "unreachable", message: "no answer in time",
+            SwarmSyncFailure(device: "s-atelier", name: "Atelier", reason: "failed", message: "HTTP 500",
                              atMs: Self.ms(daysAgo: 0, 8, 40)),
         ])
     }
