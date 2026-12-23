@@ -35,16 +35,16 @@ fn wav(seconds: f64) -> Vec<u8> {
 }
 
 fn stub_worker(unload_after: Duration) -> Arc<AsrWorker> {
-    named_stub("stub", unload_after)
+    named_stub("stub", unload_after, false)
 }
 
-fn named_stub(model: &str, unload_after: Duration) -> Arc<AsrWorker> {
+fn named_stub(model: &str, unload_after: Duration, gpu: bool) -> Arc<AsrWorker> {
     Arc::new(AsrWorker::new(WorkerConfig {
         asr_exe: env!("CARGO_BIN_EXE_server-asr-stub").into(),
         model: "/nowhere/model.bin".into(),
         engine: None,
-        gpu: false,
-        gpu_wait: Default::default(),
+        gpu,
+        gpu_wait: nurvoice_gpu::GpuWait::Never,
         gpu_min_free_vram_mb: 2560,
         model_name: model.into(),
         unload_after,
@@ -139,6 +139,124 @@ async fn gpu_wait_moves_a_foreign_job_once_to_the_local_asr_stub() {
 }
 
 #[tokio::test]
+async fn a_free_gpu_beats_the_slow_cpu_on_the_first_upload_after_upgrade() {
+    use nurvoice_node::SpeedBook;
+
+    const MODEL: &str = "ggml-large-v3-turbo-q8_0";
+    let dir = tempfile::tempdir().unwrap();
+    let worker = |name: &str, device: u8, gpu, rate: f64, fixed: f64, load: f64, samples: u32| {
+        let path = dir.path().join(format!("{name}.json"));
+        let old = serde_json::json!({(MODEL): {"model": MODEL, "rate": rate,
+            "fixed_s": fixed, "cold_load_s": load, "samples": samples}});
+        std::fs::write(&path, old.to_string()).unwrap();
+        Node::builder(NodeConfig::new(DeviceId::from_bytes([device; 16]), name, Roles::COMPUTE))
+            .tokens(Arc::new(client_tokens()))
+            .transcriber(named_stub(MODEL, Duration::from_secs(60), gpu))
+            .speeds(Arc::new(SpeedBook::open(&path)))
+            .build()
+    };
+    let cpu = worker("cpu", 6, false, 0.167, 58.29, 0.835, 2);
+    let gpu = worker("gpu", 7, true, 37.9, 58.45, 256.59, 6);
+    let slow = &cpu.health().speeds[0];
+    assert_eq!((slow.rate, slow.fixed_s, slow.samples), (0.167, 58.29, 2));
+    assert_eq!(gpu.health().speeds[0].samples, 0);
+    assert_gpu_wins(cpu, gpu).await;
+}
+
+async fn assert_gpu_wins(cpu: Node, gpu: Node) {
+    use nurvoice_proto::endpoints::job_result_path;
+    use nurvoice_server::router::{Link, NodeEntry};
+    // Put the CPU first so that a tie would fail this test.
+    let rs = router_server(vec![
+        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()) },
+        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()) },
+    ], quick()).await;
+    let reply = upload(&rs.route, Some(FOREIGN), &[("async", "true")], &wav(15.8)).await;
+    let id = serde_json::from_slice::<Job>(&reply.body).unwrap().id;
+    let reply = get(&rs.route, &job_result_path(&id, 5), Some(FOREIGN)).await;
+    let done: Job = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(done.state, JobState::Done);
+    assert_eq!(done.node, Some(gpu.config().device));
+    assert!(cpu.job(&id).is_err());
+}
+
+const TURBO: &str = "ggml-large-v3-turbo-q8_0";
+fn timed_worker(name: &str, device: u8, gpu: bool, book: Arc<nurvoice_node::SpeedBook>) -> Node {
+    Node::builder(NodeConfig::new(DeviceId::from_bytes([device; 16]), name, Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(named_stub(TURBO, Duration::from_secs(60), gpu))
+        .speeds(book)
+        .build()
+}
+
+#[test]
+fn cpu_to_gpu_after_clean_cpu_benchmark() {
+    use nurvoice_node::SpeedBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let old = Arc::new(SpeedBook::open(&path));
+    let previous = rt.block_on(async { timed_worker("formerly-cpu", 7, false, old.clone()) });
+    old.record_benchmark(TURBO, 30.0, 180.0, 1);
+    old.record_own(TURBO, 15.8, Duration::from_secs(153), None, 2);
+    assert!(previous.health().speeds[0].fixed_s > 58.0);
+    drop(previous);
+    drop(old);
+    rt.block_on(async {
+        let gpu = timed_worker("now-gpu", 7, true, Arc::new(SpeedBook::open(&path)));
+        let cpu_book = Arc::new(SpeedBook::in_memory());
+        cpu_book.record_benchmark(TURBO, 30.0, 175.5, 1);
+        cpu_book.record_own(TURBO, 15.8, Duration::from_secs(150), None, 2);
+        let cpu = timed_worker("cpu", 6, false, cpu_book);
+        assert_gpu_wins(cpu, gpu).await;
+    });
+}
+
+#[test]
+fn gpu_to_cpu_must_not_announce_gpu_rate() {
+    use nurvoice_node::SpeedBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let old = Arc::new(SpeedBook::open(&path));
+    let previous = rt.block_on(async { timed_worker("gpu", 7, true, old.clone()) });
+    old.record_benchmark(TURBO, 37.9, 1.0, 1);
+    assert_eq!(previous.health().speeds[0].rate, 37.9);
+    drop(previous);
+    drop(old);
+    let cpu = rt.block_on(async { timed_worker("cpu", 7, false, Arc::new(SpeedBook::open(&path))) });
+    assert_ne!(cpu.health().speeds[0].rate, 37.9);
+}
+
+#[tokio::test]
+async fn inactive_legacy_model_must_not_decide_a_new_models_route() {
+    use nurvoice_node::SpeedBook;
+    const CURRENT: &str = "whisper-medium";
+    let dir = tempfile::tempdir().unwrap();
+    let worker = |name: &str, device: u8, gpu: bool, rate: f64, fixed: f64, load: f64| {
+        let path = dir.path().join(format!("{name}.json"));
+        let old = serde_json::json!({
+            (TURBO): {"model": TURBO, "rate": rate, "fixed_s": fixed,
+                             "cold_load_s": load, "samples": 2},
+            (CURRENT): {"model": CURRENT, "rate": rate, "fixed_s": fixed,
+                        "cold_load_s": load, "samples": 2}
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        Node::builder(NodeConfig::new(DeviceId::from_bytes([device; 16]), name, Roles::COMPUTE))
+            .tokens(Arc::new(client_tokens()))
+            .transcriber(named_stub(CURRENT, Duration::from_secs(60), gpu))
+            .speeds(Arc::new(SpeedBook::open(&path)))
+            .build()
+    };
+    let cpu = worker("cpu", 6, false, 0.167, 58.29, 0.835);
+    let gpu = worker("gpu", 7, true, 37.9, 58.45, 256.59);
+    let snapshot = gpu.health().speeds;
+    assert_eq!(snapshot.iter().find(|s| s.model == CURRENT).unwrap().samples, 0);
+    assert_gpu_wins(cpu, gpu).await;
+    assert_eq!(snapshot.len(), 1);
+}
+
+#[tokio::test]
 async fn a_short_wav_moves_to_the_measured_cpu_after_a_long_gpu_wait() {
     use axum::{Json, body::to_bytes, http::Uri, middleware::map_response, response::{IntoResponse, Response}};
     use nurvoice_node::{NetHandler, SpeedBook};
@@ -176,13 +294,15 @@ async fn a_short_wav_moves_to_the_measured_cpu_after_a_long_gpu_wait() {
     tokio::spawn(nurvoice_net::server::serve_tcp(listener, NetHandler::for_router(app)));
     let remote = NodeEntry { name: "gpu".into(), link: Link::Remote { target, foreign_token: None } };
 
-    let speeds = Arc::new(SpeedBook::in_memory());
-    speeds.record_benchmark(MODEL, 29.26525, 175.480788851, 1);
-    speeds.record_own(MODEL, 15.8345625, 177.367653583, true, 2);
-    speeds.record_own(MODEL, 19.3408125, 174.260000119, false, 3);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    let old = serde_json::json!({(MODEL): {"model": MODEL, "rate": 0.16677181696994195,
+        "fixed_s": 58.28829188075565, "cold_load_s": 82.42018111615066, "samples": 2}});
+    std::fs::write(&path, old.to_string()).unwrap();
+    let speeds = Arc::new(SpeedBook::open(&path));
     let local = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
         .tokens(Arc::new(client_tokens()))
-        .transcriber(named_stub(MODEL, Duration::from_secs(60)))
+        .transcriber(named_stub(MODEL, Duration::from_secs(60), false))
         .speeds(speeds.clone())
         .build();
     let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()) };
@@ -347,4 +467,79 @@ async fn a_client_with_a_daily_limit_is_decoded_no_further_than_its_rest() {
     let refused: Job = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(refused.state, JobState::Failed);
     server.abort();
+}
+
+// Start from a legacy file without any backend information.
+fn upgrade_on_gpu(path: &std::path::Path, old_rate: f64, fixed: f64, cpu_first: bool) {
+    use nurvoice_node::SpeedBook;
+    std::fs::write(path, serde_json::json!({ (TURBO): {
+        "model": TURBO, "rate": old_rate, "fixed_s": fixed, "cold_load_s": 0.6, "samples": 6
+    }}).to_string()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    if cpu_first {
+        rt.block_on(async { timed_worker("cpu", 6, false, Arc::new(SpeedBook::open(path))) });
+    }
+    let book = Arc::new(SpeedBook::open(path));
+    let n = rt.block_on(async { timed_worker("gpu", 6, true, book.clone()) });
+    let first = n.health().speeds.remove(0);
+    assert_eq!((first.rate, first.samples, first.fixed_s, first.cold_load_s), (0., 0, 0., 0.));
+    assert_eq!(first.from_report().rate, 3.);
+    book.record_own(TURBO, 15.8, Duration::from_millis(670), Some(Duration::from_millis(500)), 1);
+    book.record_benchmark(TURBO, 30., 1., 2);
+    let again = rt.block_on(async { timed_worker("gpu", 6, true, Arc::new(SpeedBook::open(path))) });
+    assert_eq!(again.health().speeds[0].rate, 30.);
+}
+
+#[test]
+fn legacy_cpu_survives_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    upgrade_on_gpu(&path, 0.167, 58.29, true);
+    let cpu = nurvoice_node::SpeedBook::open(&path).get(TURBO).unwrap();
+    assert_eq!((cpu.rate, cpu.fixed_s), (0.167, 58.29));
+}
+
+#[test]
+fn legacy_gpu_never_teaches_a_cpu_rate() {
+    use nurvoice_node::SpeedBook;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    upgrade_on_gpu(&path, 37.9, 0.3, false);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let cpu = timed_worker("now-cpu", 6, false, Arc::new(SpeedBook::open(&path)));
+        let speeds = Arc::new(SpeedBook::in_memory());
+        let gpu = timed_worker("gpu", 7, true, speeds.clone());
+        // Faster than an unmeasured CPU, slower than the legacy GPU rate.
+        speeds.record_benchmark(TURBO, 30.0, 5.0, 1);
+        assert_eq!(cpu.health().speeds[0].samples, 0);
+        assert_gpu_wins(cpu, gpu).await;
+    });
+}
+
+#[tokio::test]
+async fn waiting_benchmark_must_not_hide_the_gpu_from_router() {
+    use nurvoice_node::SpeedBook;
+    use nurvoice_proto::endpoints::job_result_path;
+    use nurvoice_server::router::{Link, NodeEntry, RouterConfig};
+    let (engine, _gate) = Fake::gated("gpu");
+    engine.gpu_wait.store(true, std::sync::atomic::Ordering::SeqCst);
+    let speeds = Arc::new(SpeedBook::in_memory());
+    speeds.record_benchmark("fake", 37.9, 1., 1);
+    let gpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([7; 16]), "gpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens())).transcriber(engine.clone()).speeds(speeds).benchmark(true).build();
+    gpu.select_speed_backend("fake", true);
+    gpu.model_ready();
+    until("benchmark started", || engine.classes().len() == 1).await;
+    let cpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens())).transcriber(Fake::new("cpu")).build();
+    let rs = router_server(vec![
+        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()) },
+        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()) },
+    ], RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() }).await;
+    let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], b"second").await;
+    let id = serde_json::from_slice::<Job>(&r.body).unwrap().id;
+    let r = get(&rs.route, &job_result_path(&id, 3), Some(FOREIGN)).await;
+    let j = serde_json::from_slice::<Job>(&r.body).unwrap();
+    assert_eq!((j.state, j.node), (JobState::Done, Some(cpu.config().device)));
 }

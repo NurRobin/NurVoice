@@ -34,6 +34,7 @@ impl Transcriber for Timed {
             let audio_s = job.audio.bytes.len() as f64 / 32_000.0;
             tokio::time::sleep(Duration::from_secs_f64(audio_s / 100.0)).await;
             let mut r = heard("x");
+            r.model = Some("whisper-turbo-q8".into());
             r.duration = audio_s;
             Ok(r)
         })
@@ -145,6 +146,94 @@ async fn the_benchmark_runs_once_after_the_first_job_and_gives_a_start_value() {
     assert_eq!(engine.calls.load(Ordering::SeqCst), 3);
 }
 
+/// A long admission wait, even for the benchmark. The first job and the
+/// benchmark both reload (e.g. the child changed priority while waiting).
+#[derive(Default)]
+struct WaitingGpu(AtomicU32);
+
+impl Transcriber for WaitingGpu {
+    fn status(&self) -> BackendStatus {
+        let mut status = Timed::default().status();
+        let model = status.model.as_mut().unwrap();
+        model.loaded = self.0.load(Ordering::SeqCst) != 0;
+        model.backend = Some("cuda".into());
+        status
+    }
+
+    fn transcribe<'a>(
+        &'a self, job: &'a TranscribeJob, _: CancelToken,
+    ) -> BoxFuture<'a, Result<nurvoice_proto::api::TranscriptionVerbose, ApiError>> {
+        use nurvoice_proto::timeline::Reason;
+        Box::pin(async move {
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            let p = &job.progress;
+            p.set_gpu_wait(Some("busy".into()));
+            p.mark(Reason::WaitingGpu);
+            tokio::time::sleep(Duration::from_secs(254)).await;
+            p.set_gpu_wait(None);
+            if call <= 1 {
+                p.mark(Reason::Loading);
+                p.model_loaded(Duration::from_millis(500 + 100 * call as u64));
+            }
+            if call == 2 {
+                // A failed attempt yielded to dictation. Its load must not
+                // turn the successful warm retry into a cold sample.
+                p.mark(Reason::Loading);
+                p.model_loaded(Duration::from_secs(12));
+                p.mark(Reason::Transcribing);
+                p.mark(Reason::Retry);
+                p.mark(Reason::Queued);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            p.mark(Reason::Transcribing);
+            let mut r = heard("x");
+            r.model = Some("whisper-turbo-q8".into());
+            r.duration = job.audio.bytes.len() as f64 / 32_000.0;
+            let millis = match call { 1 => 772, 3 => 1000, _ => 670 };
+            p.computed(Duration::from_millis(millis));
+            Ok(r)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_and_dictation_never_teach_the_benchmark_rate_fixed_or_load_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speeds.json");
+    std::fs::write(&path, serde_json::json!({"whisper-turbo-q8": {
+        "model": "whisper-turbo-q8", "rate": 37.9, "fixed_s": 58.45,
+        "cold_load_s": 256.59, "samples": 6
+    }}).to_string()).unwrap();
+    let n = Node::builder(config()).transcriber(Arc::new(WaitingGpu::default()))
+        .speeds(Arc::new(SpeedBook::open(&path))).benchmark(true).build();
+    n.select_speed_backend("whisper-turbo-q8", true);
+    assert_eq!(n.health().speeds[0].samples, 0);
+    async fn run(n: &Node, seconds: usize) {
+        let (job, _) = n.submit(Submission {
+            request: TranscriptionRequest::default(),
+            audio: nurvoice_node::Audio::new(vec![0; seconds * 32_000].into(), None, None),
+            class: JobClass::Own, owner: Owner::Local, client: None,
+        }).unwrap();
+        assert_eq!(n.wait(&job.id).await.unwrap().state, JobState::Done);
+    }
+    run(&n, 16).await;
+    assert_eq!(n.health().speeds[0].cold_load_s, 0.5);
+    tokio::time::sleep(Duration::from_secs(255)).await;
+    let benchmark = n.health().speeds.remove(0);
+    let rate = nurvoice_node::speed::BENCH_SECONDS / 0.772;
+    assert_eq!(benchmark.rate, rate);
+    assert_eq!(benchmark.cold_load_s, 0.6);
+    run(&n, 16).await;
+    let short = n.health().speeds.remove(0);
+    let fixed = 0.670 - 16.0 / rate;
+    assert_eq!(short.fixed_s, fixed);
+    assert_eq!(short.cold_load_s, 0.6);
+    run(&n, 30).await;
+    let long = n.health().speeds.remove(0);
+    assert_eq!(long.samples, 3);
+    assert!((long.rate - (0.7 * rate + 0.3 * 30.0 / (1.0 - fixed))).abs() < 1e-9);
+}
+
 #[tokio::test]
 async fn the_benchmark_is_off_unless_asked_for() {
     let engine = Arc::new(Timed::default());
@@ -184,4 +273,121 @@ async fn the_benchmark_runs_when_the_model_is_loaded_not_only_after_a_job() {
     n.model_ready();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(engine.calls.load(Ordering::SeqCst), 1);
+}
+
+struct UnusableBenchmark {
+    calls: AtomicU32,
+    elapsed: Option<Duration>,
+    model: &'static str,
+}
+
+impl Transcriber for UnusableBenchmark {
+    fn status(&self) -> BackendStatus {
+        BackendStatus {
+            model: Some(ModelStatus {
+                name: "gpu".into(),
+                loaded: true,
+                backend: None,
+                speakers: false,
+            }),
+            vram: None,
+        }
+    }
+    fn speed_backend(&self) -> Option<(&str, bool)> {
+        Some(("gpu", true))
+    }
+    fn transcribe<'a>(
+        &'a self,
+        work: &'a TranscribeJob,
+        _: CancelToken,
+    ) -> BoxFuture<'a, Result<nurvoice_proto::api::TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            use nurvoice_proto::timeline::Reason;
+            work.progress.mark(Reason::WaitingGpu);
+            work.progress.mark(Reason::Transcribing);
+            let mut r = heard("ok");
+            if work.progress.benchmark_model().is_some() {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(duration) = self.elapsed {
+                    work.progress.computed(duration);
+                }
+                r.model = Some(self.model.into());
+            }
+            r.duration = 60.0;
+            Ok(r)
+        })
+    }
+}
+
+#[tokio::test]
+async fn success_without_time_does_not_repeat_benchmark_after_each_job() {
+    assert_one_attempt(None, "gpu").await;
+    assert_one_attempt(Some(Duration::ZERO), "gpu").await;
+}
+
+#[tokio::test]
+async fn benchmark_of_another_model_does_not_teach_the_requested_one() {
+    assert_one_attempt(Some(Duration::from_secs(1)), "another").await;
+}
+
+async fn assert_one_attempt(elapsed: Option<Duration>, model: &'static str) {
+    let t = Arc::new(UnusableBenchmark { calls: AtomicU32::new(0), elapsed, model });
+    let n = Node::builder(config())
+        .transcriber(t.clone())
+        .benchmark(true)
+        .build();
+    for _ in 0..3 {
+        let (j, _) = n
+            .submit(Submission {
+                request: Default::default(),
+                class: JobClass::Own,
+                owner: Owner::Local,
+                client: None,
+                audio: nurvoice_node::Audio::new("abc".into(), None, None),
+            })
+            .unwrap();
+        assert_eq!(n.wait(&j.id).await.unwrap().state, JobState::Done);
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(n.health().speeds[0].samples, 0);
+    assert_eq!(t.calls.load(Ordering::SeqCst), 1);
+}
+
+struct HoldAttempt(tokio::sync::mpsc::UnboundedSender<nurvoice_node::Progress>);
+impl Transcriber for HoldAttempt {
+    fn transcribe<'a>(&'a self, work: &'a TranscribeJob, cancel: CancelToken)
+        -> BoxFuture<'a, Result<nurvoice_proto::api::TranscriptionVerbose, ApiError>> {
+        Box::pin(async move {
+            self.0.send(work.progress.clone()).unwrap();
+            cancel.cancelled().await;
+            Err(ApiError::new(nurvoice_proto::api::ErrorCode::Cancelled, "cancelled"))
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn poll_must_follow_retried_job_into_gpu_wait() {
+    use nurvoice_proto::endpoints::job_result_path;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let n = Node::builder(config()).transcriber(Arc::new(HoldAttempt(tx))).build();
+    let (j, _) = n.submit(Submission {
+        request: Default::default(), class: JobClass::Foreign, owner: Owner::Local, client: None,
+        audio: nurvoice_node::Audio::new("abc".into(), None, None),
+    }).unwrap();
+    let old = rx.recv().await.unwrap();
+    let path = format!("{}&gpu=false", job_result_path(&j.id, 55));
+    let mut poll = std::pin::pin!(call(&n, From::Local, common::get(&path)));
+    // Register the poll before interrupting the first attempt.
+    tokio::select! { biased; _ = &mut poll => panic!("early reply"), _ = std::future::ready(()) => {} }
+    n.set_dictation_active(true);
+    while n.job(&j.id).unwrap().state != JobState::Queued { tokio::task::yield_now().await; }
+    n.set_dictation_active(false);
+    let new = rx.recv().await.unwrap();
+    new.set_gpu_wait(Some("busy".into()));
+    assert!(n.health().waiting_for_gpu());
+    assert!(n.job(&j.id).unwrap().gpu_wait_ms.is_some());
+    let reply = tokio::time::timeout(Duration::from_secs(2), &mut poll).await.unwrap();
+    assert!(reply.json()["gpu_wait_ms"].is_number(), "{}", reply.text());
+    drop(old);
+    n.cancel(&j.id).unwrap();
 }

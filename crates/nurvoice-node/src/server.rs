@@ -189,7 +189,7 @@ impl Shared {
     fn health(&self) -> Health {
         let s = self;
         let stats = s.queue.stats();
-        let backend = s.queue.transcriber().status();
+        let backend = s.queue.status();
         let backend_model = backend.model.clone();
         let mut roles = s.cfg.roles;
         if !s.has_engine {
@@ -373,6 +373,10 @@ impl NodeBuilder {
         let notifier = self
             .notifier
             .map(|n| Arc::new(n.with_identity(identity.clone()).with_book(self.push.clone())));
+        let speeds = self.speeds.unwrap_or_default();
+        if let Some((model, gpu)) = transcriber.speed_backend() {
+            speeds.select_backend(model, gpu);
+        }
         let queue = Arc::new(Queue::new(
             &self.cfg,
             identity.clone(),
@@ -381,7 +385,7 @@ impl NodeBuilder {
             notifier,
             self.usage.unwrap_or_default(),
             self.cloud.clone(),
-            self.speeds.unwrap_or_default(),
+            speeds,
             self.benchmark,
             rt,
         ));
@@ -529,6 +533,11 @@ impl Node {
     /// that model yet and the queue is empty, instead of after the next job.
     pub fn model_ready(&self) {
         self.shared.queue.model_ready();
+    }
+
+    /// For hosts which select the actual child outside the transcriber.
+    pub fn select_speed_backend(&self, model: &str, gpu: bool) {
+        self.shared.queue.speeds().select_backend(model, gpu);
     }
 
     /// The full health report (what an authorized caller gets).

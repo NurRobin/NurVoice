@@ -321,14 +321,14 @@ impl AsrWorker {
         let stdin = proc.stdin.clone();
         let talk = tokio::task::spawn_blocking(move || {
             let mut proc = proc;
-            let r = (|| {
+            let r = (|| -> anyhow::Result<Response> {
                 if cold {
                     let mut w = proc.stdin.lock().unwrap_or_else(|p| p.into_inner());
                     asr_proto::write_msg(&mut *w, &Request::Preload)?;
                     w.flush()?;
                     drop(w);
                     match read_response(&mut proc)? {
-                        Response::Loaded { .. } => (),
+                        Response::Loaded { load_ms, .. } => progress.model_loaded(Duration::from_millis(load_ms)),
                         other => return Ok(other),
                     }
                 }
@@ -336,7 +336,11 @@ impl AsrWorker {
                     return Ok(Response::Aborted);
                 }
                 progress.mark(nurvoice_proto::timeline::Reason::Transcribing);
-                converse(&mut proc, params, samples)
+                let response = converse(&mut proc, params, samples)?;
+                if let Response::Done { elapsed_ms, .. } = &response {
+                    progress.computed(Duration::from_millis(*elapsed_ms));
+                }
+                Ok(response)
             })();
             (proc, r)
         });
@@ -454,6 +458,10 @@ impl Transcriber for AsrWorker {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
         Box::pin(self.run(job, cancel))
+    }
+
+    fn speed_backend(&self) -> Option<(&str, bool)> {
+        Some((&self.cfg.model_name, self.cfg.gpu && !nurvoice_gpu::cpu_only(&self.cfg.asr_exe)))
     }
 
     fn status(&self) -> BackendStatus {
@@ -586,5 +594,40 @@ mod tests {
         assert_eq!(reason, "GPU busy: 90 % in the last 0 s");
         assert_eq!(event.gpu_pct, Some(90));
         assert_eq!(event.window_s, Some(0));
+    }
+
+    #[tokio::test]
+    async fn real_job_takes_over_admission_from_the_benchmark() {
+        use nurvoice_node::{Audio, Caller, Node, NodeConfig, SpeedBook, Submission};
+        use nurvoice_proto::{api::{Roles, JobState}, sync::DeviceId};
+        let mut worker = AsrWorker::new(WorkerConfig {
+            asr_exe: "unused".into(), model: "unused".into(), engine: None, gpu: true,
+            gpu_wait: GpuWait::Never, gpu_min_free_vram_mb: 2560, model_name: "test".into(),
+            unload_after: Duration::from_secs(60), ffmpeg: None, beam_size: 1, threads: 0,
+            vad_model: None, language: None,
+        });
+        // A warm model, but every admission check now reports 90% usage.
+        // No real child or driver is needed to exercise the wait path.
+        worker.loaded.store(true, Ordering::SeqCst);
+        let mut busy = admission(4096);
+        busy.probe = Box::new(Probe { total: 4096, calls: 1 });
+        let a = Arc::new(Mutex::new(busy));
+        worker.admission = Some(a.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speeds.json");
+        std::fs::write(&path, r#"{"test":{"model":"test","rate":37.9,"samples":6}}"#).unwrap();
+        let node = Node::builder(NodeConfig::new(DeviceId::new(), "worker", Roles::COMPUTE))
+            .speeds(Arc::new(SpeedBook::open(&path))).transcriber(Arc::new(worker)).benchmark(true).build();
+        node.model_ready();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while a.lock().unwrap().gate.busy_pct != Some(90) { tokio::task::yield_now().await; }
+            let (job, _) = node.submit(Submission::from_caller(&Caller::Local, Default::default(),
+                Audio::new(wav(16_000).into(), None, None))).unwrap();
+            while !node.health().waiting_for_gpu() { tokio::task::yield_now().await; }
+            let running = node.job(&job.id).unwrap();
+            assert_eq!(running.state, JobState::Running);
+            assert!(running.gpu_wait_ms.is_some());
+            node.cancel(&job.id).unwrap();
+        }).await.unwrap();
     }
 }
