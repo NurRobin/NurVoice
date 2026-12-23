@@ -177,6 +177,27 @@ check(linked?.tracks.first?.localPath.map { FileManager.default.fileExists(atPat
 check(linked?.markers.first?.atMs == 5_500, "marker moved by the offset")
 check(try core.recording(id: take) == nil || core.recording(id: take)?.summary.deleted == true, "take purged")
 
+// the own devices: an observer written in Swift, and what no device enforces yet
+final class SwarmWatcher: SwarmObserver, @unchecked Sendable {
+    let changed = DispatchSemaphore(value: 0)
+    func swarmChanged() { changed.signal() }
+}
+let watcher = SwarmWatcher()
+core.setSwarmObserver(observer: watcher)
+try core.setDeviceKind(kind: "iphone")
+check(watcher.changed.wait(timeout: .now() + 5) == .success, "the observer hears of a change")
+let me = try core.swarmDevices()[0]
+check(me.local && me.kind == "iphone" && me.shareNew == nil && me.receive == nil && !me.editable, "this phone, rules unknown")
+check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
+do {
+    _ = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
+    check(false, "a rule nobody enforces is refused")
+} catch MobileError.Unavailable {
+    check(true, "a rule nobody enforces is refused")
+}
+check(linked?.summary.share.recording == pcRec && linked?.summary.share.madeHere == true, "a row says where it comes from")
+core.setSwarmObserver(observer: nil)
+
 // settings file
 let store = SettingsStore(url: dir.appendingPathComponent("settings.json"))
 check(store.load() == AppSettings(), "no file: defaults")

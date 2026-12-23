@@ -1707,6 +1707,17 @@
         }
       }
     },
+    "Not available yet." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch nicht verfügbar."
+          }
+        }
+      }
+    },
     "Not found." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1945,6 +1956,17 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Nur im WLAN"
+          }
+        }
+      }
+    },
+    "Only the device itself can change that." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das kann nur das Gerät selbst ändern."
           }
         }
       }

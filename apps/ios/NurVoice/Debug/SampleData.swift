@@ -488,7 +488,9 @@ enum SampleData: String {
                                 tags: [String] = []) -> RecordingSummary {
         RecordingSummary(id: id, kind: kind, startedMs: started, durationMs: duration, title: title, project: nil,
                          tags: tags, deleted: false, transcriptModel: model, hasSummary: stage == .summarized,
-                         conflicts: 0, excerpt: excerpt, audioOnDevice: true, queueStage: stage)
+                         conflicts: 0, excerpt: excerpt, audioOnDevice: true, queueStage: stage,
+                         share: RecordingShare(recording: id, shared: nil, overrideShared: nil, editable: false,
+                                               madeHere: true, origin: nil, originName: nil))
     }
 
     private static func item(_ id: Int64, _ recording: String, _ stage: QueueStage, blocked: BlockReason? = nil,

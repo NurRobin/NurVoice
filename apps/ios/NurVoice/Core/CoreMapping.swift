@@ -135,6 +135,8 @@ extension MobileError {
         case .Http(let status, let m): status == 401 ? BlockKey.tokenInvalid.hint : tr("The PC answered %lld: %@", Int(status), m)
         case .Storage(let m): tr("Storage error: %@", m)
         case .Crypto(let m): tr("Encryption error: %@", m)
+        case .Forbidden: tr("Only the device itself can change that.")
+        case .Unavailable: tr("Not available yet.")
         case .Secrets(let m): tr("The keychain cannot be read (%@). Unlock the iPhone and try again.", m)
         }
     }
