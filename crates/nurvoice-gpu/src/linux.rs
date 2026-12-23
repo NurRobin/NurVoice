@@ -3,14 +3,17 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use nurvoice_base::ports::{GpuInfo, GpuProbe, GpuReading, GpuSample, GpuVendor};
+use nurvoice_base::ports::{GpuInfo, GpuPast, GpuProbe, GpuReading, GpuSample, GpuVendor};
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::Sampling;
 use nvml_wrapper::enums::device::SampleValue;
 
+use crate::own::{MEMORY, OwnLoad};
+
 /// Unix microseconds, as returned by nvmlDeviceGetSamples. Identical timestamps
-/// in overlapping driver buffers refer to the same observation.
-type Sample = (u64, u32);
+/// in overlapping driver buffers refer to the same observation. The flag marks
+/// samples taken while NurVoice itself used the GPU.
+type Sample = (u64, u32, bool);
 
 #[derive(Default)]
 struct Ring {
@@ -19,18 +22,20 @@ struct Ring {
     // observed load expires. Keep the peak on a monotonic clock instead.
     reset: Option<(Instant, u32)>,
     clock: Option<(Instant, Duration)>,
+    own: OwnLoad,
 }
 
 impl Ring {
     fn invalidate(&mut self, now: Instant, incoming: &[Sample]) {
-        let peak = self.samples.iter().chain(incoming).map(|s| s.1).max().unwrap_or(0);
+        let foreign = self.samples.iter().chain(incoming).filter(|s| !s.2);
+        let peak = foreign.map(|s| s.1).max().unwrap_or(0);
         let previous = self.reset.map_or(0, |(_, pct)| pct);
         self.reset = Some((now, peak.max(previous)));
         self.samples.clear();
     }
 
     fn append(&mut self, samples: &[Sample], window: Duration, now: Instant) {
-        let Some(&(first, _)) = samples.first() else {
+        let Some(&(first, ..)) = samples.first() else {
             self.invalidate(now, &[]);
             return;
         };
@@ -39,7 +44,7 @@ impl Ring {
             return;
         }
         let mut skip = 0;
-        if let Some(&(last, _)) = self.samples.back() {
+        if let Some(&(last, ..)) = self.samples.back() {
             // NVML can recalibrate the same sample's epoch timestamp by a
             // fraction of a millisecond. Match one-to-one, never by dropping
             // everything older than the high-water mark. Keep the original
@@ -63,43 +68,63 @@ impl Ring {
         }
         self.samples.extend(&samples[skip..]);
         // Keep one sample across the boundary to prove the whole interval.
-        if let Some(&(last, _)) = self.samples.back() {
-            while self
-                .samples
-                .get(1)
-                .is_some_and(|&(ts, _)| u128::from(last - ts) >= window.as_micros())
-            {
-                self.samples.pop_front();
+        // Our own runs do not count, so the buffer reaches back beyond them.
+        let last = self.samples.back().map_or(0, |s| s.0);
+        let mut others = 0;
+        for i in (1..self.samples.len()).rev() {
+            let (ts, _, own) = self.samples[i - 1];
+            if !own {
+                others += self.samples[i].0 - ts;
+            }
+            if u128::from(others) >= window.as_micros() || u128::from(last - ts) >= MEMORY.max(window).as_micros() {
+                self.samples.drain(..i - 1);
+                break;
             }
         }
     }
 
-    fn history(&self, now: Instant, wall: Duration) -> Vec<(Duration, u32)> {
+    fn history(&self, now: Instant, wall: Duration) -> Vec<GpuPast> {
         let mut history: Vec<_> = self
             .samples
             .iter()
             .rev()
-            .filter_map(|&(ts, pct)| Some((wall.checked_sub(Duration::from_micros(ts))?, pct)))
-            .take_while(|(age, _)| self.reset.is_none_or(|(at, _)| *age <= now.duration_since(at)))
+            .filter_map(|&(ts, util_pct, own)| {
+                let age = wall.checked_sub(Duration::from_micros(ts))?;
+                Some(GpuPast { age, util_pct, own })
+            })
+            .take_while(|s| self.reset.is_none_or(|(at, _)| s.age <= now.duration_since(at)))
             .collect();
         if let Some((_, peak)) = self.reset {
             // Never fabricate quiet coverage. Attribute uncertain load to
             // the oldest trusted observation, or to now if there is none.
-            match history.last_mut() {
-                Some((_, pct)) => *pct = (*pct).max(peak),
-                None => history.push((Duration::ZERO, peak)),
-            }
+            let age = history.last().map_or(Duration::ZERO, |s| s.age);
+            history.push(GpuPast {
+                age,
+                util_pct: peak,
+                own: false,
+            });
         }
         history
+    }
+
+    fn mark(&self, samples: &mut [Sample], now: Instant, wall: Duration) {
+        for (ts, _, own) in samples {
+            let age = wall.saturating_sub(Duration::from_micros(*ts));
+            *own = now.checked_sub(age).is_some_and(|at| self.own.covers(at));
+        }
     }
 
     /// The sampler and on-demand reader serialize the fetch as well as the
     /// append, so a slow reader cannot overwrite a more recent observation.
     fn refresh(&mut self, nvml: &Nvml, window: Duration) -> Result<(Instant, Duration, Duration)> {
-        let samples = buffer(nvml).inspect_err(|_| self.invalidate(Instant::now(), &[]))?;
+        let mut samples = buffer(nvml).inspect_err(|_| self.invalidate(Instant::now(), &[]))?;
         let now = Instant::now();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        if self.reset.is_some_and(|(at, _)| now.duration_since(at) >= window) {
+        self.mark(&mut samples, now, wall);
+        if self
+            .reset
+            .is_some_and(|(at, _)| self.own.others_since(at, now) >= window)
+        {
             self.reset = None;
         }
         if let Some((at, then)) = self.clock.replace((now, wall))
@@ -133,7 +158,7 @@ fn buffer(nvml: &Nvml) -> Result<Vec<Sample>> {
                 SampleValue::U32(pct @ 0..=100) => pct,
                 _ => 100,
             };
-            (s.timestamp, pct)
+            (s.timestamp, pct, false)
         })
         .collect())
 }
@@ -146,13 +171,28 @@ fn interval(samples: &[Sample]) -> Option<Duration> {
 
 /// The history outlives queue polls and the associated driver handle. The
 /// sampler exits on probe drop or if the driver stops providing history.
-#[derive(Default)]
 pub struct GpuWatch {
     nvml: Option<Nvml>,
     ring: Arc<Mutex<Ring>>,
     window: Duration,
     sampler: Option<(mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     poll_limit: Option<Duration>,
+}
+
+impl Default for GpuWatch {
+    fn default() -> Self {
+        let ring = Ring {
+            own: OwnLoad::shared(),
+            ..Ring::default()
+        };
+        Self {
+            nvml: None,
+            ring: Arc::new(Mutex::new(ring)),
+            window: Duration::ZERO,
+            sampler: None,
+            poll_limit: None,
+        }
+    }
 }
 
 impl GpuWatch {
@@ -251,11 +291,13 @@ impl GpuProbe for GpuWatch {
         let Ok((now, wall, delay)) = ring.refresh(self.nvml()?, window) else {
             // Transfer any unreported peak to the gate before falling back
             // to observations without history. A quiet reading cannot undo it.
-            let peak = ring.reset.as_mut().map_or(0, |(_, pct)| std::mem::take(pct));
-            return Ok(GpuReading::Current(GpuSample {
-                util_pct: current.util_pct.max(peak),
-                ..current
-            }));
+            let util_pct = ring.reset.as_mut().map_or(0, |(_, pct)| std::mem::take(pct));
+            let peak = GpuPast {
+                age: Duration::ZERO,
+                util_pct,
+                own: false,
+            };
+            return Ok(GpuReading::History(current, vec![peak]));
         };
         let history = ring.history(now, wall);
         drop(ring);
@@ -291,7 +333,7 @@ mod tests {
     use super::*;
 
     fn quiet(start: u64, end: u64) -> Vec<Sample> {
-        (start..=end).map(|s| (s * 1_000_000, 0)).collect()
+        (start..=end).map(|s| (s * 1_000_000, 0, false)).collect()
     }
 
     fn check(ring: &Ring, now: Instant, wall: u64) -> crate::Gate {
@@ -313,7 +355,7 @@ mod tests {
         let mut ring = Ring::default();
         ring.append(&quiet(40, 100), window, t);
         assert!(check(&ring, t, 100).next.is_none());
-        ring.append(&[(99_000_000, 90)], window, t);
+        ring.append(&[(99_000_000, 90, false)], window, t);
         let mut tail = quiet(99, 101);
         tail[0].1 = 90;
         ring.append(&tail, window, t + Duration::from_secs(2));
@@ -401,14 +443,93 @@ mod tests {
         let mut ring = Ring::default();
         for start in (0..=60).step_by(12) {
             let samples: Vec<_> = (start..=start + 14)
-                .map(|s| (s * 1_000_000, u32::from(s == 20) * 80))
+                .map(|s| (s * 1_000_000, u32::from(s == 20) * 80, false))
                 .collect();
             assert_eq!(interval(&samples).unwrap().as_secs(), 11);
             ring.append(&samples, Duration::from_secs(60), Instant::now());
         }
         assert_eq!(ring.samples.len(), 61);
-        assert_eq!(ring.samples.front(), Some(&(14_000_000, 0)));
-        assert!(ring.samples.contains(&(20_000_000, 80)));
+        assert_eq!(ring.samples.front(), Some(&(14_000_000, 0, false)));
+        assert!(ring.samples.contains(&(20_000_000, 80, false)));
         assert_eq!(interval(&[]), None);
+    }
+
+    /// Appends one buffer of 14 seconds that ends at `end`, with 100 % while
+    /// a run was going and `foreign` otherwise. The wall clock starts at `t`.
+    fn feed(ring: &mut Ring, t: Instant, end: u64, foreign: u32) -> Instant {
+        let now = t + Duration::from_secs(end);
+        let mut samples = quiet(end - 14, end);
+        for s in &mut samples {
+            let at = t + Duration::from_micros(s.0);
+            s.1 = if ring.own.ran(at - Duration::from_secs(1), at) {
+                100
+            } else {
+                foreign
+            };
+        }
+        ring.mark(&mut samples, now, Duration::from_secs(end));
+        ring.append(&samples, Duration::from_secs(60), now);
+        now
+    }
+
+    fn admits(ring: &Ring, now: Instant, wall: u64) -> bool {
+        let current = GpuSample {
+            util_pct: 0,
+            mem_free_mb: 4096,
+            mem_used_mb: 0,
+        };
+        let reading = GpuReading::History(current, ring.history(now, Duration::from_secs(wall)));
+        let mut gate = crate::Gate::new(ring.own.clone());
+        gate.observe(now, crate::Policy::default(), &reading);
+        gate.next.is_none()
+    }
+
+    #[test]
+    fn the_buffer_reaches_back_beyond_our_own_run() {
+        let t = Instant::now();
+        for foreign_before in [0, 90] {
+            let mut ring = Ring::default();
+            let mut now = t;
+            for end in (14..=86).step_by(12) {
+                now = feed(&mut ring, t, end, if end == 86 { foreign_before } else { 0 });
+            }
+            assert_eq!(admits(&ring, now, 86), foreign_before == 0);
+            // Longer than the window, so no other sample is left inside it.
+            ring.own.begin_at(now);
+            ring.own.end_at(now + Duration::from_secs(120));
+            for end in (98..=206).step_by(12) {
+                feed(&mut ring, t, end, 0);
+            }
+            let now = feed(&mut ring, t, 210, 0);
+            assert_eq!(
+                admits(&ring, now, 210),
+                foreign_before == 0,
+                "{foreign_before} % before the run"
+            );
+        }
+    }
+
+    #[test]
+    fn a_very_long_run_does_not_grow_the_buffer_without_bounds() {
+        let t = Instant::now();
+        let mut ring = Ring::default();
+        ring.own.begin_at(t);
+        for end in (14..=2006).step_by(12) {
+            feed(&mut ring, t, end, 0);
+        }
+        assert_eq!(ring.samples.len() as u64, MEMORY.as_secs() + 1);
+    }
+
+    #[test]
+    fn a_broken_history_remembers_foreign_load_but_not_our_own() {
+        let t = Instant::now();
+        for foreign in [0, 90] {
+            let mut ring = Ring::default();
+            ring.own.begin_at(t + Duration::from_secs(20));
+            ring.own.end_at(t + Duration::from_secs(22));
+            let now = feed(&mut ring, t, 28, foreign);
+            ring.invalidate(now, &[]);
+            assert_eq!(ring.reset, Some((now, foreign)));
+        }
     }
 }

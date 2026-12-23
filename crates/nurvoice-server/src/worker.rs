@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use nurvoice_base::asr_proto::{self, AsrParams, Request, Response};
 use nurvoice_base::ports::GpuProbe;
-use nurvoice_gpu::{Gate, GpuWait, Policy};
+use nurvoice_gpu::{Gate, GpuWait, OwnLoad, Policy};
 use nurvoice_node::{BackendStatus, BoxFuture, CancelToken, TranscribeJob, Transcriber};
 use nurvoice_proto::api::{ApiError, ErrorCode, JobClass, ModelStatus, Segment, TranscriptionVerbose};
 
@@ -44,6 +44,12 @@ pub struct WorkerConfig {
     pub vad_model: Option<String>,
     /// Language when the request names none; `None`: detect.
     pub language: Option<String>,
+}
+
+impl WorkerConfig {
+    fn on_gpu(&self) -> bool {
+        self.gpu && !nurvoice_gpu::cpu_only(&self.asr_exe)
+    }
 }
 
 struct Proc {
@@ -110,13 +116,13 @@ struct Admission {
 
 impl Admission {
     fn new(cfg: &WorkerConfig) -> Option<Self> {
-        if !cfg.gpu || cfg.gpu_wait == GpuWait::Never || nurvoice_gpu::cpu_only(&cfg.asr_exe) {
+        if !cfg.on_gpu() || cfg.gpu_wait == GpuWait::Never {
             return None;
         }
         let policy = Policy { min_free_mb: cfg.gpu_min_free_vram_mb, ..Policy::default() };
         let mut probe = nurvoice_gpu::probe()?;
         probe.start_history(policy.window);
-        Some(Self { probe, policy, gate: Gate::default(), admitted: None })
+        Some(Self { probe, policy, gate: Gate::new(OwnLoad::shared()), admitted: None })
     }
 
     fn pause(&mut self) {
@@ -149,6 +155,7 @@ pub struct AsrWorker {
     loaded: Arc<AtomicBool>,
     /// Counts jobs, so an unload timer knows whether one came meanwhile.
     generation: Arc<AtomicU64>,
+    own: OwnLoad,
 }
 
 impl AsrWorker {
@@ -159,6 +166,7 @@ impl AsrWorker {
             proc: Arc::default(),
             loaded: Arc::default(),
             generation: Arc::default(),
+            own: OwnLoad::shared(),
         }
     }
 
@@ -319,7 +327,10 @@ impl AsrWorker {
         let progress = job.progress.clone();
         let stop = cancel.clone();
         let stdin = proc.stdin.clone();
+        let own = self.cfg.on_gpu().then(|| self.own.clone());
         let talk = tokio::task::spawn_blocking(move || {
+            // Loading and transcribing, even if the caller is gone meanwhile.
+            let _run = own.as_ref().map(OwnLoad::begin);
             let mut proc = proc;
             let r = (|| -> anyhow::Result<Response> {
                 if cold {
@@ -461,7 +472,7 @@ impl Transcriber for AsrWorker {
     }
 
     fn speed_backend(&self) -> Option<(&str, bool)> {
-        Some((&self.cfg.model_name, self.cfg.gpu && !nurvoice_gpu::cpu_only(&self.cfg.asr_exe)))
+        Some((&self.cfg.model_name, self.cfg.on_gpu()))
     }
 
     fn status(&self) -> BackendStatus {
@@ -629,5 +640,79 @@ mod tests {
             assert!(running.gpu_wait_ms.is_some());
             node.cancel(&job.id).unwrap();
         }).await.unwrap();
+    }
+
+    /// A card without driver history that shows the load of the last run for
+    /// a moment longer, and whatever `foreign` puts on it.
+    #[cfg(unix)]
+    struct Card { ran: PathBuf, foreign: Arc<AtomicU64> }
+
+    #[cfg(unix)]
+    impl GpuProbe for Card {
+        fn sample(&mut self) -> anyhow::Result<Option<GpuSample>> {
+            let own = std::fs::metadata(&self.ran).and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < Duration::from_millis(400));
+            let foreign = self.foreign.load(Ordering::SeqCst) as u32;
+            Ok(Some(GpuSample { util_pct: if own { 100 } else { foreign }, mem_free_mb: 4096, mem_used_mb: 0 }))
+        }
+        fn info(&mut self) -> Option<GpuInfo> { None }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_next_job_does_not_wait_for_the_load_of_the_last_one() {
+        use std::os::unix::fs::PermissionsExt;
+        use nurvoice_node::{Audio, Caller, Node, NodeConfig, Submission};
+        use nurvoice_proto::{api::{JobState, Roles}, sync::DeviceId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, ran) = (dir.path().join("child"), dir.path().join("ran"));
+        // Speaks just enough of the protocol: 16000 samples of four bytes.
+        std::fs::write(&exe, format!(r#"#!/bin/sh
+while read -r line; do
+  case "$line" in
+    *Preload*) echo '{{"Loaded":{{"load_ms":1,"caps":{{"language_select":false,"prompt":false,"beam":false,"timestamps":false,"translate":false,"max_secs":null}}}}}}' ;;
+    *) head -c 64000 >/dev/null; sleep 0.2; touch '{}'
+       echo '{{"Done":{{"text":"ok","segments":[],"elapsed_ms":200}}}}' ;;
+  esac
+done
+"#, ran.display())).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut worker = AsrWorker::new(WorkerConfig {
+            asr_exe: exe, model: "unused".into(), engine: None, gpu: true,
+            gpu_wait: GpuWait::Never, gpu_min_free_vram_mb: 2560, model_name: "test".into(),
+            unload_after: Duration::from_secs(60), ffmpeg: None, beam_size: 1, threads: 0,
+            vad_model: None, language: None,
+        });
+        let window = Duration::from_secs(3);
+        let foreign = Arc::new(AtomicU64::new(0));
+        let mut a = admission(4096);
+        a.probe = Box::new(Card { ran, foreign: foreign.clone() });
+        a.policy = Policy { window, ..Policy::default() };
+        worker.own = OwnLoad::default();
+        a.gate = Gate::new(worker.own.clone());
+        worker.admission = Some(Arc::new(Mutex::new(a)));
+        let node = Node::builder(NodeConfig::new(DeviceId::new(), "worker", Roles::COMPUTE))
+            .transcriber(Arc::new(worker)).build();
+        let submit = || node.submit(Submission::from_caller(&Caller::Local, Default::default(),
+            Audio::new(wav(16_000).into(), None, None))).unwrap().0;
+        let run = async || {
+            let start = std::time::Instant::now();
+            let job = node.wait(&submit().id).await.unwrap();
+            assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+            start.elapsed()
+        };
+        assert!(run().await >= window, "nothing is known about the card yet");
+        for _ in 0..2 {
+            let took = run().await;
+            assert!(took < window / 2, "waited {took:?} for its own load");
+        }
+        // Somebody else took the card while the last job ran.
+        foreign.store(90, Ordering::SeqCst);
+        let blocked = submit();
+        tokio::time::sleep(window + Duration::from_secs(1)).await;
+        assert!(node.job(&blocked.id).unwrap().gpu_wait_ms.is_some(), "foreign load must block");
+        node.cancel(&blocked.id).unwrap();
     }
 }

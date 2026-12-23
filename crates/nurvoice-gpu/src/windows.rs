@@ -121,6 +121,8 @@ struct Pdh {
     memory: PDH_HCOUNTER,
     last: Option<Instant>,
     adapter: gpu_select::Adapter,
+    /// Open a new query for the next queue.
+    failed: bool,
 }
 
 // SAFETY: PDH handles are plain handles; only the control loop uses them.
@@ -155,6 +157,7 @@ impl Pdh {
             memory: null_mut(),
             last: None,
             adapter,
+            failed: false,
         };
         // English names: the localized ones differ on a German Windows
         let (e, m) = (wide(ENGINE), wide(MEMORY));
@@ -271,7 +274,10 @@ impl GpuProbe for WinGpu {
             }
             match p.sample() {
                 Ok(reading) => return Ok(reading),
-                Err(e) => log::warn!("GPU counters: {e}"),
+                Err(e) => {
+                    log::warn!("GPU counters: {e}");
+                    p.failed = true;
+                }
             }
         }
         Ok(self.sample()?.map_or(GpuReading::Unmetered, GpuReading::Current))
@@ -297,8 +303,9 @@ impl GpuProbe for WinGpu {
     }
 
     fn release(&mut self) {
-        self.queue = None;
-        // the diagnostic performance counter query stays: its next sample needs the previous one
+        // The performance counter queries stay. They measure nothing until the
+        // next sample, which covers the time since the previous one.
+        self.queue.take_if(|p| p.failed);
         if matches!(self.backend, Backend::Nvml(_)) {
             self.backend = Backend::Unknown;
         }

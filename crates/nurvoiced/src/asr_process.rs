@@ -15,6 +15,7 @@ use nurvoice_base::asr_proto::{
     Aborted, AsrParams, Caps, Request, Response, Transcript, read_msg, transcript_from, write_msg, write_samples,
 };
 use nurvoice_base::i18n::trf;
+use nurvoice_gpu::OwnLoad;
 
 /// Overrides the child binary (tests use a stub without model and GPU).
 pub const BIN_ENV: &str = "NURVOICE_ASR_BIN";
@@ -301,6 +302,8 @@ pub struct AsrProcess {
     stdin: Pipe,
     stdout: BufReader<ChildStdout>,
     caps: Option<Caps>,
+    /// Where its work on the graphics card is noted; `None` on the processor.
+    own: Option<OwnLoad>,
 }
 
 /// `CREATE_NO_WINDOW` from the Windows API.
@@ -371,7 +374,8 @@ impl AsrProcess {
         if let Some(e) = spec.engine.as_deref().filter(|e| !e.trim().is_empty()) {
             cmd.arg("--engine").arg(e);
         }
-        if !spec.on_gpu() {
+        let on_gpu = spec.on_gpu();
+        if !on_gpu {
             cmd.arg("--cpu");
         } else if matches!(spec.accel, Accel::Only(v) if v != Variant::Cpu) && !spec.whisper() {
             // the self-test of an ONNX model times the card; a provider that
@@ -389,7 +393,8 @@ impl AsrProcess {
             .with_context(|| format!("spawn {}", exe.display()))?;
         let stdin = Arc::new(Mutex::new(Some(BufWriter::new(child.stdin.take().unwrap()))));
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, stdin, stdout, caps: None })
+        let own = (on_gpu && !nurvoice_gpu::cpu_only(exe)).then(OwnLoad::shared);
+        Ok(Self { child, stdin, stdout, caps: None, own })
     }
 
     pub fn pid(&self) -> u32 {
@@ -416,6 +421,7 @@ impl AsrProcess {
 
     /// Loads the model; returns the load time if this call loaded it.
     pub fn preload(&mut self) -> Result<Option<Duration>> {
+        let _run = self.own.as_ref().map(OwnLoad::begin);
         self.write(&Request::Preload, &[])?;
         match self.read()? {
             Response::Loaded { load_ms, caps } => {
@@ -432,6 +438,7 @@ impl AsrProcess {
         if abort.is_some_and(|a| a.requested()) {
             return Err(Aborted.into());
         }
+        let _run = self.own.as_ref().map(OwnLoad::begin);
         self.write(&Request::Transcribe { params: params.clone(), n_samples: samples.len() }, samples)?;
         if let Some(a) = abort {
             a.attach(&self.stdin);

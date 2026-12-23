@@ -1347,6 +1347,8 @@ pub struct Service {
     notes_forced: HashSet<i64>,
     /// The local AI job holding the GPU queue.
     notes_running: Option<i64>,
+    /// Its load is our own as well.
+    notes_load: Option<nurvoice_gpu::OwnRun>,
     /// The note folder; None when it is off. All its file work runs on its own thread.
     vault: Option<crate::vault::VaultHandle>,
     /// While `SetVault` swaps the folder: recordings that changed meanwhile,
@@ -1499,11 +1501,12 @@ impl Service {
             retranscribe: HashMap::new(),
             gpu: platform.gpu,
             asr_uses_gpu,
-            gate: Default::default(),
+            gate: nurvoice_gpu::Gate::new(nurvoice_gpu::OwnLoad::shared()),
             notes: None,
             notes_queue: VecDeque::new(),
             notes_forced: HashSet::new(),
             notes_running: None,
+            notes_load: None,
             vault,
             vault_switch: None,
             pruned: None,
@@ -1880,6 +1883,7 @@ impl Service {
                 self.vault_refresh(id);
                 if self.notes_running == Some(id) {
                     self.notes_running = None;
+                    self.notes_load = None;
                 }
                 if let Err(e) = result {
                     log::debug!("AI notes for {id} failed: {e}");
@@ -2513,6 +2517,7 @@ impl Service {
                 return false;
             }
             self.notes_running = Some(id);
+            self.notes_load = Some(nurvoice_gpu::OwnLoad::shared().begin());
             // the AI job starts only after the worker has dropped Whisper
             let _ = self.jobs.send(Job::Unload { then: self.notes.clone().map(|n| (n, id)) });
             return false;
