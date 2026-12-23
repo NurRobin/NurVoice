@@ -3097,9 +3097,10 @@ export component AppWindow inherits Window {
                 }
             }
             x: (root.width - self.width) / 2;
-            y: root.height - 120px + (self.da ? 0px : 8px);
-            width: meldung-text.preferred-width + 44px;
-            height: 34px;
+            // a text too long for the window wraps, and the box grows upwards
+            y: root.height - 86px - self.height + (self.da ? 0px : 8px);
+            width: min(meldung-text.preferred-width + 44px, root.width - 96px);
+            height: max(34px, meldung-text.preferred-height + 20px);
             border-radius: 3px;
             // fades through its colours' alpha (no `opacity`, see Led)
             property <float> sicht: self.da ? 1 : 0;
@@ -3132,6 +3133,8 @@ export component AppWindow inherits Window {
                 meldung-text := Label {
                     text: meldung.da ? root.toast : meldung.zuletzt;
                     color: T.paper.transparentize(1 - meldung.sicht);
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
                 }
             }
         }

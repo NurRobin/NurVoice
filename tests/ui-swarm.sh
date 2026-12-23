@@ -12,7 +12,7 @@
 #   NURVOICE_BIN=dir: the program in dir instead of target/release
 # Red when a picture is missing, the app panicked or asked for something
 # else; what the pictures show has to be looked at.
-# Needs: cargo build --release -p nurvoice-ui
+# Needs: cargo build --release -p nurvoice-ui, Python with Pillow
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tests/guard.sh
@@ -94,6 +94,32 @@ for l in open(sys.argv[1]):
   if [ "$got" = "$3" ]; then echo "ok   $2"; else echo "RED: $2"; echo "  expected: $3"; echo "  got:      $got"; red=1; fi
 }
 
+# inside NAME WHAT: the message at the bottom (the widest dark run of the light
+# picture's lower half) keeps a margin to both edges of the window
+inside() {
+  [ -s "$SHOTS/$1.png" ] || return 0
+  if python3 -I - "$SHOTS/$1.png" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("L")
+w, h = im.size
+best = (0, 0, 0)
+for y in range(h // 2, h - 60):
+    start = None
+    for x in range(w + 1):
+        dark = x < w and im.getpixel((x, y)) < 60
+        if dark and start is None:
+            start = x
+        elif not dark and start is not None:
+            best = max(best, (x - start, start, x))
+            start = None
+n, left, right = best
+print(f"  message from {left} to {right} of {w}")
+sys.exit(not (n > 200 and left >= 16 and right <= w - 16))
+PY
+  then echo "ok   $2"; else echo "RED: $2"; red=1; fi
+}
+
 s=(NV_EINSTELLUNGEN=1 NV_EINST_ZU=geraete)
 tall=(NV_GROESSE=1360x1600)
 small=(NV_GROESSE=960x560)
@@ -142,6 +168,9 @@ shot 70-calls-nobody called de "" "${s[@]}" "${tall[@]}"
 shot 71-partner-outside partner de "" "${s[@]}" "${tall[@]}"
 shot 72-share-waits slow+swarm de "tab,tab,tab,tab,tab,tab,return" NV_OFFEN=46
 shot 73-plays-on swarm de "links:1130:750,nix,nix,nix,tab,tab,tab,tab,tab,tab,return,nix,nix" NV_OFFEN=46
+
+shot 74-sync-time-unknown restarted+swarm de "" "${s[@]}" "${tall[@]}"
+shot 75-nobody-since-start restarted+apart en "" "${s[@]}" "${tall[@]}"
 
 # used with the keyboard; on a device's page the first tab is the way back
 if [[ 50-keys =~ $UI_SWARM_ONLY ]]; then
@@ -232,6 +261,9 @@ if [[ 96-late =~ $UI_SWARM_ONLY ]]; then
   asked 96-late "a removal refused after its page was left" 'DELETE devices/05 null 503'
   app 97-late-rule slow+refuse+swarm de "$(nth 2),return,tab,tab,return,escape,$w" "${s[@]}"
   asked 96-late "a rule refused after its page was left" 'PATCH devices/02/rules {"share_new": false} 503'
+  app 97-late-longest-name slow+refuse+longest de "$(nth 2),return,tab,tab,return,escape,$w" "${s[@]}" "${small[@]}"
+  inside 97-late-longest-name "the message about the longest name is whole"
+  inside 97-late-rule "a short message is found and whole"
 fi
 w=nix,nix,nix,nix,nix,nix,nix,nix
 shot 98-service-ends dies@3+swarm de "$w,$w" "${s[@]}"

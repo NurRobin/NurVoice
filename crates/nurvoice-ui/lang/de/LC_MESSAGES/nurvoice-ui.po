@@ -1334,6 +1334,9 @@ msgstr "von {}"
 msgid "last online {}"
 msgstr "zuletzt online {}"
 
+msgid "last sync unknown"
+msgstr "letzter abgleich unbekannt"
+
 msgid "local"
 msgstr "lokal"
 
@@ -1342,9 +1345,6 @@ msgstr "neue inhalte"
 
 msgid "new stays local"
 msgstr "neues bleibt lokal"
-
-msgid "not synced yet"
-msgstr "noch nicht abgeglichen"
 
 msgid "online"
 msgstr "online"

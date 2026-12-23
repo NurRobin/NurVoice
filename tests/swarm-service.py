@@ -19,6 +19,8 @@ CASE is one or more words joined by "+":
   old        a daemon from before the HTTP calls
   names      the names people give their devices, and rules that wait
   long       names that fit in no line
+  longest    the longest name a device can have (MAX_NAME)
+  restarted  the service has not synced since its start
   called     the others call this device, it calls nobody
   partner    alone, with a partner only the configuration knows
   slow       a change is answered after 2 s
@@ -138,6 +140,10 @@ if CASE & {"names", "long"}:
     waiting = lambda *who: {"effective": False, "pending_devices": [STATE["devices"][i]["id"] for i in who]}
     STATE["devices"][0].update(receive=False, receive_status=waiting(1, 2, 3))
     STATE["devices"][3].update(receive_status=waiting(1, 2, 6))
+if "longest" in CASE:
+    STATE["devices"][1]["name"] = "Telefon von Annemarie-Charlotte aus der Kostümwerkstatt im Erdgeschoss links neben der Bühne vorne"
+if "restarted" in CASE:
+    STATE["sync"]["last_ok_ms"] = None
 if CASE & {"called", "partner"}:
     STATE["sync"]["last_ok_ms"] = (NOW - HOUR) * 1000 if "partner" in CASE else None
 

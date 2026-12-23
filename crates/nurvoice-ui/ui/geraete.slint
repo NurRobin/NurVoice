@@ -875,7 +875,7 @@ component Uebersicht inherits VerticalLayout {
     if Geraete.an && Geraete.laeuft && Geraete.partner: Abschnitt {
         titel: @tr("SYNC");
         Zeile {
-            titel: Geraete.abgleich != "" ? Geraete.abgleich : @tr("not synced yet");
+            titel: Geraete.abgleich != "" ? Geraete.abgleich : @tr("last sync unknown");
             text: Geraete.abgleich-gestoert ? "" : Geraete.abgleich-fehler;
             fehler: Geraete.fehler;
             AbgleichTaste {
