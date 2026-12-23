@@ -147,6 +147,9 @@ const MIGRATIONS: &[&str] = &[
     // The mark of one recording: 1 shared, 0 kept here, NULL as the rule
     // for new ones had it. Whether it is kept here says `origin`.
     "ALTER TABLE m_recordings ADD COLUMN share INTEGER;",
+    // 1 while every background upload of the item is from before its
+    // recording was kept here; 0 again with the next one that is planned.
+    "ALTER TABLE m_queue ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// `m_recordings.origin` of a recording kept on this phone: the shadow
@@ -312,6 +315,11 @@ pub fn split_tags(s: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// How many steps come before the one that contains `text`.
+    fn before(text: &str) -> usize {
+        MIGRATIONS.iter().position(|step| step.contains(text)).unwrap()
+    }
+
     #[test]
     fn old_queue_failure_migrates_without_reclassification() {
         let mut db = Connection::open_in_memory().unwrap();
@@ -335,7 +343,7 @@ mod tests {
     fn pairings_from_before_keep_the_nodes_word_as_a_claim_and_are_asked_again() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 4;
+        let last = before("ADD COLUMN claims_own");
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }
@@ -371,7 +379,7 @@ mod tests {
     fn the_cloud_is_the_node_not_the_name_and_unasked_nodes_lose_their_unsent_jobs() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 3;
+        let last = before("SET node = 'cloud'");
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }

@@ -91,10 +91,6 @@ impl Planned {
         self.map().remove(id);
     }
 
-    fn knows(&self, id: &str) -> bool {
-        self.map().contains_key(id)
-    }
-
     /// Forgets every transfer of a queue item (retried or cancelled).
     pub(crate) fn forget_item(&self, item: i64) {
         self.map().retain(|k, _| item_of(k) != Some(item));
@@ -1515,6 +1511,10 @@ impl NurVoiceCore {
             if planned.is_some() && needs_upload(before.stage) {
                 // An earliestBeginDate is not evidence that any bytes moved.
                 Timing::planned(self.upload_station(it.via, Some(&conditions))).save(conn(&r), it.id);
+                // none from before is left, and this one may run
+                conn(&r)
+                    .execute("UPDATE m_queue SET revoked = 0 WHERE id = ?1", [it.id])
+                    .map_err(storage)?;
             }
             out.extend(planned);
         }
@@ -1528,18 +1528,18 @@ impl NurVoiceCore {
 
     /// The transfers among `in_flight` (the session's `taskDescription`s) the
     /// app has to cancel now: uploads of a recording that is kept on this
-    /// phone since they started. Ask after every
-    /// [`Self::set_recording_share`]; their jobs are planned anew by
-    /// [`Self::next_transfers`] once the tasks are gone.
+    /// phone since they were planned, also by an earlier run of the app. Ask
+    /// after every [`Self::set_recording_share`] and before every
+    /// [`Self::next_transfers`], which plans their jobs anew once the tasks
+    /// are gone.
     pub fn revoked_transfers(&self, in_flight: Vec<String>) -> Result<Vec<String>, MobileError> {
         let r = self.lock();
-        let revoked = self.revoked.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for id in in_flight {
             let audio = id.strip_prefix("blob:").and_then(|rest| rest.split(':').next()).and_then(|h| BlobHash::parse(h).ok());
             let kept = match audio {
                 Some(hash) => !r.blob_shared(&hash).map_err(storage)?,
-                None => revoked.contains(&id),
+                None => Self::is_revoked(&r, &id)?,
             };
             if kept {
                 out.push(id);
@@ -1555,7 +1555,7 @@ impl NurVoiceCore {
         response: TransferResponse,
     ) -> Result<TransferOutcome, MobileError> {
         self.planned.done(&transfer_id);
-        if self.was_revoked(&transfer_id) {
+        if Self::is_revoked(&self.lock(), &transfer_id)? {
             return Ok(TransferOutcome { item: None, follow_up: Vec::new(), notice: None, sync_suggested: false });
         }
         let out = self.take_answer(transfer_id, response)?;
@@ -1572,65 +1572,10 @@ impl NurVoiceCore {
         pin_mismatch: bool,
     ) -> Result<Option<QueueItem>, MobileError> {
         self.planned.done(&transfer_id);
-        if self.was_revoked(&transfer_id) {
+        if Self::is_revoked(&self.lock(), &transfer_id)? {
             return Ok(None);
         }
-        let Some((kind, rest)) = transfer_id.split_once(':') else {
-            return Err(invalid(format!("unknown transfer {transfer_id}")));
-        };
-        if kind == "blob" {
-            if let Some((hash, _)) = rest.split_once(':') {
-                self.blob_failed(hash);
-            }
-            return Ok(None);
-        }
-        if !matches!(kind, "up" | "res" | "bup" | "bres" | "bwait") {
-            return Ok(None);
-        }
-        if pin_mismatch {
-            *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(BlockReason::FingerprintMismatch);
-        }
-        let id: i64 = rest.parse().map_err(invalid)?;
-        let r = self.lock();
-        let mut it = Self::item_in(&r, id)?;
-        if matches!(it.stage, QueueStage::Cancelled | QueueStage::Transcribed | QueueStage::Summarized) {
-            return Ok(Some(it));
-        }
-        let failed_node = needs_upload(it.stage)
-            .then(|| Self::item_node(&r, id))
-            .flatten()
-            .filter(|n| n != crate::place::CLOUD_NODE);
-        let was_upload = needs_upload(it.stage);
-        if was_upload {
-            it.stage = QueueStage::Recorded;
-        }
-        update(conn(&r), &it.recording, |t| t.mark(Reason::Retry));
-        it.detail = Some(error);
-        it.attempts += 1;
-        it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
-        it.blocked = Some(if pin_mismatch {
-            BlockReason::FingerprintMismatch
-        } else {
-            BlockReason::NodeOffline
-        });
-        if was_upload && matches!(kind, "up" | "bup") {
-            // the place did not answer: the same job goes to the next
-            // candidate at once, if there is one
-            self.note_node_down(&r, &mut it);
-            if !pin_mismatch && self.choose_cached(&r, &it).is_some() {
-                it.retry_at_ms = None;
-                it.blocked = None;
-            }
-        }
-        Self::save_item(&r, &it)?;
-        drop(r);
-        // the route is stale; the next connect finds a new one
-        *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(n) = failed_node {
-            self.drop_link(&n);
-        }
-        Ok(Some(it))
+        self.take_failure(transfer_id, error, pin_mismatch)
     }
 
     /// A download of a recording's audio (a PC recording heard on the go,
@@ -1862,19 +1807,11 @@ impl NurVoiceCore {
         };
         for id in ids {
             let mut it = Self::item_in(r, id)?;
-            let sent = it.stage == QueueStage::Uploading;
-            let link = self.link_of_item(r, id).filter(|_| it.via != Some(Via::Bridge));
-            if let (true, Some(link), Ok(job)) = (sent, link, JobId::parse(&it.job)) {
+            // a retry given to the session with a start time may be under way
+            // while the item still says recorded
+            let link = self.link_of_item(r, id).filter(|_| it.via == Some(Via::Direct));
+            if let (Some(link), Ok(job)) = (link, JobId::parse(&it.job)) {
                 Self::cancel_on(link, job, r.device());
-            }
-            // only the one that runs: a mark for the other way would meet the
-            // next upload of this item
-            let way = if it.via == Some(Via::Bridge) { "bup" } else { "up" };
-            for kind in ["up", "bup"] {
-                let transfer = format!("{kind}:{id}");
-                if (sent && kind == way) || self.planned.knows(&transfer) {
-                    self.revoked.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer);
-                }
             }
             self.planned.forget_item(id);
             self.remove_staging(&format!("{}.multipart", it.job));
@@ -1914,9 +1851,18 @@ impl NurVoiceCore {
         });
     }
 
-    /// Whether the app was told to end `transfer`; its answer means nothing.
-    fn was_revoked(&self, transfer: &str) -> bool {
-        self.revoked.lock().unwrap_or_else(|e| e.into_inner()).remove(transfer)
+    /// Whether `transfer` of the background session is an upload from before
+    /// its recording was kept here: it has to end, and its answer means
+    /// nothing.
+    fn is_revoked(r: &Replica<SqliteStore>, transfer: &str) -> Result<bool, MobileError> {
+        let Some(item) = item_of(transfer).filter(|_| transfer.starts_with("up:") || transfer.starts_with("bup:")) else {
+            return Ok(false);
+        };
+        Ok(conn(r)
+            .query_row("SELECT revoked FROM m_queue WHERE id = ?1", [item], |row| row.get(0))
+            .optional()
+            .map_err(storage)?
+            .unwrap_or(false))
     }
 
     async fn upload_now_inner(&self, item: i64) -> Result<QueueItem, MobileError> {
@@ -1973,13 +1919,14 @@ impl NurVoiceCore {
             biased;
             _ = self.recalled(item, &it.job) => {
                 // dropped with the connection: the node never has all of it
-                self.was_revoked(&format!("up:{item}"));
                 return Err(MobileError::Unavailable {
                     message: "the recording is kept on this phone now; it is placed again".into(),
                 });
             }
             sent = sending => sent,
         };
+        // this answer is taken even while the session still has a revoked upload
+        self.planned.done(&format!("up:{item}"));
         let response = match sent {
             Ok(a) => TransferResponse {
                 status: a.status.as_u16(),
@@ -1993,11 +1940,12 @@ impl NurVoiceCore {
             },
             Err(e) => {
                 self.remove_staging(&name);
-                self.transfer_failed(format!("up:{item}"), e.to_string(), false)?;
+                self.take_failure(format!("up:{item}"), e.to_string(), false)?;
                 return Err(e);
             }
         };
-        let out = self.transfer_finished(format!("up:{item}"), response)?;
+        let out = self.take_answer(format!("up:{item}"), response)?;
+        self.planned.add(&out.follow_up, now_ms());
         out.item.ok_or_else(|| MobileError::NotFound {
             message: format!("queue item {item}"),
         })
@@ -2135,6 +2083,71 @@ impl NurVoiceCore {
         // the foreground caller polls itself
         out.follow_up.clear();
         Ok(out)
+    }
+
+    /// What [`Self::transfer_failed`] does with the error.
+    fn take_failure(
+        &self,
+        transfer_id: String,
+        error: String,
+        pin_mismatch: bool,
+    ) -> Result<Option<QueueItem>, MobileError> {
+        let Some((kind, rest)) = transfer_id.split_once(':') else {
+            return Err(invalid(format!("unknown transfer {transfer_id}")));
+        };
+        if kind == "blob" {
+            if let Some((hash, _)) = rest.split_once(':') {
+                self.blob_failed(hash);
+            }
+            return Ok(None);
+        }
+        if !matches!(kind, "up" | "res" | "bup" | "bres" | "bwait") {
+            return Ok(None);
+        }
+        if pin_mismatch {
+            *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(BlockReason::FingerprintMismatch);
+        }
+        let id: i64 = rest.parse().map_err(invalid)?;
+        let r = self.lock();
+        let mut it = Self::item_in(&r, id)?;
+        if matches!(it.stage, QueueStage::Cancelled | QueueStage::Transcribed | QueueStage::Summarized) {
+            return Ok(Some(it));
+        }
+        let failed_node = needs_upload(it.stage)
+            .then(|| Self::item_node(&r, id))
+            .flatten()
+            .filter(|n| n != crate::place::CLOUD_NODE);
+        let was_upload = needs_upload(it.stage);
+        if was_upload {
+            it.stage = QueueStage::Recorded;
+        }
+        update(conn(&r), &it.recording, |t| t.mark(Reason::Retry));
+        it.detail = Some(error);
+        it.attempts += 1;
+        it.retry_at_ms = Some(now_ms() + queue::backoff_ms(it.attempts));
+        it.blocked = Some(if pin_mismatch {
+            BlockReason::FingerprintMismatch
+        } else {
+            BlockReason::NodeOffline
+        });
+        if was_upload && matches!(kind, "up" | "bup") {
+            // the place did not answer: the same job goes to the next
+            // candidate at once, if there is one
+            self.note_node_down(&r, &mut it);
+            if !pin_mismatch && self.choose_cached(&r, &it).is_some() {
+                it.retry_at_ms = None;
+                it.blocked = None;
+            }
+        }
+        Self::save_item(&r, &it)?;
+        drop(r);
+        // the route is stale; the next connect finds a new one
+        *self.link.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(n) = failed_node {
+            self.drop_link(&n);
+        }
+        Ok(Some(it))
     }
 
     /// What [`Self::transfer_finished`] does with the answer.

@@ -121,8 +121,6 @@ pub struct NurVoiceCore {
     pub(crate) watching: crate::swarm::Watching,
     /// Counts the times uploads were taken back, for those that run here.
     pub(crate) recalls: tokio::sync::watch::Sender<u64>,
-    /// Background uploads the app has to cancel, by transfer id.
-    pub(crate) revoked: Mutex<BTreeSet<String>>,
 }
 
 pub(crate) fn storage(e: impl std::fmt::Display) -> MobileError {
@@ -1417,7 +1415,6 @@ impl NurVoiceCore {
             conditions: Mutex::new(None),
             watching: Default::default(),
             recalls: tokio::sync::watch::Sender::new(0),
-            revoked: Mutex::default(),
         };
         core.move_secrets()?;
         core.finish_renewal()?;

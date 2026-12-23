@@ -1170,24 +1170,95 @@ async fn the_id_from_before_a_move_takes_no_more_changes() {
     pc.task.abort();
 }
 
+const WIFI: NetworkConditions = NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+
+/// The background upload the core plans next.
+fn upload(core: &NurVoiceCore, in_flight: &[String]) -> Option<TransferRequest> {
+    let all = core.next_transfers(WIFI, in_flight.to_vec(), 10).unwrap();
+    all.into_iter().find(|t| t.purpose == TransferPurpose::Transcription)
+}
+
+fn no_external(t: &TransferRequest) -> bool {
+    t.headers.iter().any(|h| h.name.eq_ignore_ascii_case("nurvoice-wants") && h.value == "no-external")
+}
+
+fn busy() -> TransferResponse {
+    let body = br#"{"error":{"code":"busy","message":"busy","type":"server_error"}}"#;
+    TransferResponse { status: 503, headers: vec![], body: Some(body.to_vec()), body_file: None }
+}
+
+/// A retry waits in the background session with a start time. The item says
+/// recorded then, even while bytes flow, and the app may have been relaunched.
 #[tokio::test(flavor = "multi_thread")]
-async fn taking_an_upload_back_marks_only_the_way_it_went() {
+async fn a_retry_that_waits_in_the_session_is_taken_back() {
+    for relaunch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let router = Silent::start(Roles::ROUTER, serde_json::json!({"no_external": true})).await;
+        let secrets = MemorySecrets::new();
+        let mut core = phone_with(dir.path(), secrets.clone());
+        let ticket = PairingTicket { roles: Roles::ROUTER, ..ticket_of(router.port, TOKEN) };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        let id = memo(&core, dir.path(), "wartet");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap();
+        core.transfer_finished(first.transfer_id, busy()).unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let retry = upload(&core, &[]).unwrap();
+        assert!(retry.not_before_ms.is_some() && !no_external(&retry));
+        let flight = vec![retry.transfer_id.clone()];
+        if relaunch {
+            drop(core);
+            core = phone_with(dir.path(), secrets.clone());
+            core.clone().connect(vec![]).await.unwrap();
+            assert!(upload(&core, &flight).is_none());
+        }
+        let before = core.queue(false).unwrap().remove(0);
+        core.upload_started(before.id, WIFI);
+        assert_eq!(before.stage, QueueStage::Recorded);
+        core.set_recording_share(id, Some(false)).unwrap();
+        let cancelled = format!("DELETE /v1/jobs/{}", before.job);
+        router.until("cancel", |r| r.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+        assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight, "relaunch: {relaunch}");
+        if relaunch {
+            // ended before the app cancelled it
+            drop(core);
+            core = phone_with(dir.path(), secrets);
+            assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+        }
+        assert!(upload(&core, &flight).is_none(), "not beside the old one");
+        let late = core.transfer_finished(flight[0].clone(), busy()).unwrap();
+        assert!(late.item.is_none(), "{late:?}");
+        assert_eq!(core.queue(false).unwrap()[0].retry_at_ms, None);
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        assert!(no_external(&upload(&core, &[]).unwrap()));
+        assert!(core.revoked_transfers(flight).unwrap().is_empty());
+        router.task.abort();
+    }
+}
+
+/// The session has no task any more, or the app cancelled it, which it does
+/// not report: the next upload is allowed and its answer counts, over
+/// whichever way it goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_an_upload_back_does_not_meet_the_next_one() {
     let dir = tempfile::tempdir().unwrap();
     let router = Silent::start(Roles::ROUTER, serde_json::json!({"no_external": true})).await;
     let core = router.phone(dir.path(), Roles::ROUTER).await;
     let id = memo(&core, dir.path(), "hintergrund");
-    let wifi = NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
     core.clone().connect(vec![]).await.unwrap();
     core.clone().place_jobs(vec![]).await.unwrap();
-    let all = core.next_transfers(wifi, vec![], 10).unwrap();
-    let first = all.into_iter().find(|t| t.purpose == TransferPurpose::Transcription).unwrap().transfer_id;
+    let first = upload(&core, &[]).unwrap().transfer_id;
     core.set_recording_share(id, Some(false)).unwrap();
-    let item = first.strip_prefix("up:").unwrap();
-    let both = vec![first.clone(), format!("bup:{item}")];
-    // the job may go over the bridge next, and that upload is allowed
-    assert_eq!(core.revoked_transfers(both.clone()).unwrap(), [first.clone()]);
-    core.transfer_failed(first, "cancelled".into(), false).unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let next = upload(&core, &[]).expect("planned anew");
+    assert!(no_external(&next));
+    let both = vec![first.clone(), first.replace("up:", "bup:")];
     assert!(core.revoked_transfers(both).unwrap().is_empty());
+    let out = core.transfer_finished(next.transfer_id, busy()).unwrap();
+    assert!(out.item.unwrap().retry_at_ms.is_some());
     router.task.abort();
 }
 
