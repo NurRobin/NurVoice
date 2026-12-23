@@ -36,6 +36,8 @@ final class AppModel {
     /// The user's own devices with contact and sharing rules, this one first.
     private(set) var schwarm: [SwarmMember] = []
     /// How the exchange with them went last.
+    /// The note being typed on a recording's page.
+    @ObservationIgnored var notiz = NoteDraft()
     private(set) var schwarmAbgleich = SwarmSync(running: false, lastOkMs: nil, failures: [])
     /// The device beside the list where the page has two columns
     /// (`zweispaltig`); with one column a device is a page of `settingsPath`.
@@ -512,14 +514,26 @@ final class AppModel {
 
     // MARK: - Edits (each reloads what it touched)
 
-    func perform(_ action: (NurVoiceCore) throws -> Void) {
-        guard let core else { return }
+    /// False when it failed; the reason is shown.
+    @discardableResult
+    func perform(_ action: (NurVoiceCore) throws -> Void) -> Bool {
+        guard let core else { return false }
         do {
             try action(core)
             reloadAll()
+            return true
         } catch {
             toast = userMessage(error)
+            return false
         }
+    }
+
+    /// Writes the note being typed on `recording`, if one waits. False when
+    /// that failed.
+    @discardableResult
+    func sichereNotiz(_ recording: String) -> Bool {
+        guard notiz.waits(for: recording) else { return true }
+        return perform { try notiz.save(of: recording, in: $0) }
     }
 
     // MARK: - Network and queue
@@ -1023,6 +1037,8 @@ final class AppModel {
     }
 
     private func stelleUm(_ recording: String, _ shared: Bool, _ core: NurVoiceCore) throws {
+        // the id from before takes no more changes
+        try notiz.save(of: recording, in: core)
         let neu = try core.setRecordingShare(recording: recording, shared: shared).recording
         if neu != recording {
             for item in queue where item.recording == recording { hochgeladen[item.id] = nil }
@@ -1202,7 +1218,14 @@ final class AppModel {
 
     /// Shows a recording in the collection tab, from a notification tap,
     /// the queue or any other screen, whether or not that tab was shown yet.
-    func showRecording(_ id: String) {
+    /// `job`: what the notice was about. A recording whose sharing changed
+    /// since has a new id, and its job knows it.
+    func showRecording(_ id: String, job: String? = nil) {
+        var id = id
+        if let job, detail(id) == nil,
+           let item = try? core?.queue(includeFinished: true).first(where: { $0.job == job }) {
+            id = item.recording
+        }
         tab = .collection
         if collectionPath != [.recording(id)] { collectionPath = [.recording(id)] }
     }
@@ -1453,7 +1476,7 @@ extension AppModel {
         case .stand, .standweg, .standprueft:
             tab = .collection
             collectionPath = [.stand]
-        case .koppeln, .gekoppelt, .zuordnung: showPairing = true
+        case .koppeln, .gekoppelt, .zuordnung, .scannen: showPairing = true
         case .zuordnungBlatt: showOwnership = true
         case .detail, .jog, .scheibezu, .detailvorab, .detailwartet, .export:
             tab = .collection
@@ -1469,7 +1492,7 @@ extension AppModel {
             einweisung = Einweisung(schritt: .datenschutz)
         case .einstellungen: tab = .settings
         case .cloudwartet, .cloudprobe: tab = .collection
-        case .cloudgeraete, .cloudabo, .geraete, .verteilung, .schwarm, .schwarmEinzeln, .schwarmFehler, .schwarmUnten,
+        case .cloudgeraete, .cloudabo, .geraete, .verteilung, .schwarm, .schwarmEinzeln, .schwarmFehler, .schwarmEntfernt, .schwarmUnten,
              .schwarmAlt:
             tab = .settings
             settingsPath = [.seite(.geraete)]

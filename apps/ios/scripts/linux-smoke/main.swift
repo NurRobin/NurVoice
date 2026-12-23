@@ -198,14 +198,31 @@ check(me.member.presence == .online && me.member.summary == "iPhone · records" 
       "the row of this phone")
 check(SwarmMember.all(listed: [me], devices: try core.devices(), nodes: [], route: false).map(\.id) == [me.id],
       "a device is one row")
-check(SwarmSyncFailure(device: "a", name: "Atelier", reason: "unreachable", message: "", atMs: 0).line == "Atelier not reachable",
-      "a failed exchange names the device")
+func failed(_ reason: String, _ block: BlockReason? = nil, _ status: UInt16? = nil) -> SwarmSyncFailure {
+    SwarmSyncFailure(device: "a", name: "Atelier", reason: reason, block: block, status: status, message: "storage error: full", atMs: 0)
+}
+check(failed("unreachable").line == "Atelier not reachable", "a failed exchange names the device")
+check(failed("failed", .tokenInvalid).line == "Atelier no longer knows this device" && failed("failed", .tokenInvalid).unpaired,
+      "a removed device hears of it")
+check(failed("failed", .fingerprintMismatch).line == "Atelier: Wrong certificate", "another certificate")
+check(failed("failed", nil, 500).line == "Atelier answered with error 500", "an error of the PC")
+check(failed("failed", nil, 200).line == "Atelier: storage error: full", "anything else in the core's words")
 check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
 let rules = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
 check(!rules.shareNew && rules.receive && rules.shareNewStatus?.effective == true, "its own rule holds at once")
 let kept = try core.createRecording(kind: .memo, startedMs: 1, durationMs: 1, source: nil)
 check(try core.recordingShare(recording: kept).shared == false, "a new recording stays here")
+var note = NoteDraft()
+note.type("vor dem Teilen", saved: "", recording: kept)
+let keptAudio = dir.appendingPathComponent("kept.m4a")
+try Data("bleibt hier".utf8).write(to: keptAudio)
+_ = try core.addAudio(recording: kept, path: keptAudio.path, mime: "audio/mp4", role: .mic, offsetMs: 0)
+let job = try core.enqueueTranscription(recording: kept, urgent: false, language: nil)[0].job
+try note.save(of: kept, in: core)
 let released = try core.setRecordingShare(recording: kept, shared: true)
+check(try core.recording(id: released.recording)?.notes == "vor dem Teilen", "a note typed just before moves along")
+check(try core.queue(includeFinished: true).first { $0.job == job }?.recording == released.recording,
+      "a notice's job leads to the new id")
 check(released.shared == true && released.recording != kept, "released under a new id")
 check(try core.recording(id: kept) == nil && core.recording(id: released.recording) != nil, "the old id is gone")
 do {

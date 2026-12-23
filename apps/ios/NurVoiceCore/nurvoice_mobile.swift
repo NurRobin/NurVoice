@@ -6698,6 +6698,15 @@ public struct SwarmSyncFailure: Equatable, Hashable {
      */
     public var reason: String
     /**
+     * What only the user can clear: this phone was removed or unpaired there
+     * ([`BlockReason::TokenInvalid`]), or another machine answers.
+     */
+    public var block: BlockReason?
+    /**
+     * The HTTP status the device answered with.
+     */
+    public var status: UInt16?
+    /**
      * The technical text, for a details view.
      */
     public var message: String
@@ -6710,11 +6719,20 @@ public struct SwarmSyncFailure: Equatable, Hashable {
          * `unreachable` or `failed`; an open string.
          */reason: String, 
         /**
+         * What only the user can clear: this phone was removed or unpaired there
+         * ([`BlockReason::TokenInvalid`]), or another machine answers.
+         */block: BlockReason?, 
+        /**
+         * The HTTP status the device answered with.
+         */status: UInt16?, 
+        /**
          * The technical text, for a details view.
          */message: String, atMs: UInt64) {
         self.device = device
         self.name = name
         self.reason = reason
+        self.block = block
+        self.status = status
         self.message = message
         self.atMs = atMs
     }
@@ -6738,6 +6756,8 @@ public struct FfiConverterTypeSwarmSyncFailure: FfiConverterRustBuffer {
                 device: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 reason: FfiConverterString.read(from: &buf), 
+                block: FfiConverterOptionTypeBlockReason.read(from: &buf), 
+                status: FfiConverterOptionUInt16.read(from: &buf), 
                 message: FfiConverterString.read(from: &buf), 
                 atMs: FfiConverterUInt64.read(from: &buf)
         )
@@ -6747,6 +6767,8 @@ public struct FfiConverterTypeSwarmSyncFailure: FfiConverterRustBuffer {
         FfiConverterString.write(value.device, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.reason, into: &buf)
+        FfiConverterOptionTypeBlockReason.write(value.block, into: &buf)
+        FfiConverterOptionUInt16.write(value.status, into: &buf)
         FfiConverterString.write(value.message, into: &buf)
         FfiConverterUInt64.write(value.atMs, into: &buf)
     }
@@ -9477,6 +9499,30 @@ public func FfiConverterTypeWaitReason_lower(_ value: WaitReason) -> RustBuffer 
     return FfiConverterTypeWaitReason.lower(value)
 }
 
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
+    typealias SwiftType = UInt16?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt16.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt16.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
 
 #if swift(>=5.8)
 @_documentation(visibility: private)

@@ -23,8 +23,9 @@ use crate::MobileError;
 use crate::app::{NurVoiceCore, conn, invalid, runtime, storage};
 use crate::devices::{checked_list, may_address, own_rules, save_list};
 use crate::place;
+use crate::queue::parse_block;
 use crate::store;
-use crate::types::RecordingSummary;
+use crate::types::{BlockReason, RecordingSummary};
 
 const KV_KIND: &str = "device_kind";
 
@@ -128,6 +129,11 @@ pub struct SwarmSyncFailure {
     pub name: String,
     /// `unreachable` or `failed`; an open string.
     pub reason: String,
+    /// What only the user can clear: this phone was removed or unpaired there
+    /// ([`BlockReason::TokenInvalid`]), or another machine answers.
+    pub block: Option<BlockReason>,
+    /// The HTTP status the device answered with.
+    pub status: Option<u16>,
     /// The technical text, for a details view.
     pub message: String,
     pub at_ms: u64,
@@ -217,14 +223,7 @@ impl NurVoiceCore {
                     st.archive_error = None;
                 }
                 Err(e) => {
-                    st.archive_error = Some(place::SyncError {
-                        at_ms: now,
-                        unreachable: matches!(
-                            e,
-                            MobileError::Unreachable { .. } | MobileError::Network { .. }
-                        ),
-                        message: e.to_string(),
-                    });
+                    st.archive_error = Some(place::SyncError::of(e, now));
                 }
             }
         });
@@ -416,22 +415,19 @@ impl NurVoiceCore {
             sync.last_ok_ms = sync
                 .last_ok_ms
                 .max(Some(st.list_ok_ms.max(st.archive_ok_ms)).filter(|t| *t > 0));
-            let list_error = (st.list_down_ms > st.list_ok_ms).then(|| place::SyncError {
-                at_ms: st.list_down_ms,
-                unreachable: true,
-                message: "no answer to the device list".into(),
-            });
             // Only the archive of the active node is synced: at another one no
             // later round would ever clear the error. No answer is over with
             // the next answer, whatever was asked.
-            let archive_error = st.archive_error.clone().filter(|e| {
-                active.as_ref() == Some(&node) && (!e.unreachable || e.at_ms > st.contact().0)
-            });
-            let Some(e) = archive_error.or(list_error) else {
+            let archive_error = st.archive_error.as_ref().filter(|_| active.as_ref() == Some(&node));
+            let stands = |e: &&place::SyncError| !e.unreachable || e.at_ms > st.contact().0;
+            let list_error = st.list_error.as_ref().filter(stands);
+            let Some(e) = archive_error.filter(stands).or(list_error).cloned() else {
                 continue;
             };
+            // a node without a device list is known by its pairing only
+            let paired_as = || Self::stored_ticket_for(&r, &node).ok().flatten().map(|(t, _)| t.name);
             sync.failures.push(SwarmSyncFailure {
-                name: names.get(&node).cloned().unwrap_or_else(|| node.clone()),
+                name: names.get(&node).cloned().or_else(paired_as).unwrap_or_else(|| node.clone()),
                 device: node,
                 reason: if e.unreachable {
                     SyncFailure::UNREACHABLE
@@ -439,6 +435,8 @@ impl NurVoiceCore {
                     SyncFailure::FAILED
                 }
                 .into(),
+                block: e.block.as_deref().and_then(parse_block),
+                status: e.status,
                 message: e.message,
                 at_ms: e.at_ms,
             });

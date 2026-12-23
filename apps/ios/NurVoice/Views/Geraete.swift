@@ -506,8 +506,27 @@ private struct AbgleichFehler: View {
         .accessibilityElement(children: .combine)
     }
 
+    @ViewBuilder
     private var knopf: some View {
-        AbgleichKnopf(titel: String(localized: "try again"))
+        if model.schwarmAbgleich.failures.contains(where: \.unpaired) {
+            // another try would only fail again
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) { neuBeitreten }
+                VStack(alignment: .leading, spacing: 0) { neuBeitreten }
+            }
+        } else {
+            AbgleichKnopf(titel: String(localized: "try again"))
+        }
+    }
+
+    @ViewBuilder
+    private var neuBeitreten: some View {
+        Button("pair again") { model.showPairing = true }
+            .buttonStyle(.textknopf)
+        if let hier = model.schwarm.first(where: \.local), model.geraetAuswahl != hier.id {
+            Button("renew device") { model.oeffne(geraet: hier.id) }
+                .buttonStyle(.textknopf)
+        }
     }
 }
 

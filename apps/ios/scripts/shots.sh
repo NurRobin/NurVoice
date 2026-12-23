@@ -113,6 +113,10 @@ scenes() {
         shot "$d" "$p-10-aufnahme-$name" schwarmAufnahme "$look"
         shot "$d" "$p-12-ausstehend-$name" schwarmAusstehend "$look"
     done
+    shot "$d" "$p-26-entfernt" schwarmEntfernt light
+    shot "$d" "$p-27-entfernt-englisch" schwarmEntfernt dark en
+    shot "$d" "$p-28-scannen" scannen light
+    shot "$d" "$p-29-gross-entfernt" schwarmEntfernt light de accessibility-large
     shot "$d" "$p-02-ende" schwarmUnten light
     shot "$d" "$p-07-server" schwarmServer dark
     shot "$d" "$p-11-empfangen" schwarmEmpfangen light

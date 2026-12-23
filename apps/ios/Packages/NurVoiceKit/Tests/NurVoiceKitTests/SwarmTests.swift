@@ -175,3 +175,32 @@ import Testing
         #expect(revoked.inFlight([entry(1, "up:7", active: false)]).isEmpty)
     }
 }
+
+@Suite struct NoteDraftTests {
+    @Test func aNoteIsWrittenOnceAndOnlyWhenItDiffers() {
+        var draft = NoteDraft()
+        var written: [String?] = []
+        draft.type("a", saved: "a", recording: "r")
+        draft.save(of: "r") { written.append($0) }
+        draft.type("", saved: "a", recording: "r")
+        draft.save(of: "r") { written.append($0) }
+        draft.save(of: "r") { written.append($0) }
+        #expect(written == [nil])
+        draft.type("b", saved: "a", recording: "r")
+        draft.type("a", saved: "a", recording: "r")
+        #expect(!draft.waits(for: "r"))
+    }
+
+    @Test func aFailedWriteKeepsTheTextAndAnotherRecordingLeavesItAlone() {
+        struct Broken: Error {}
+        var draft = NoteDraft()
+        draft.type("b", saved: "", recording: "r")
+        #expect(throws: Broken.self) { try draft.save(of: "r") { _ in throw Broken() } }
+        draft.type("x", saved: "x", recording: "other")
+        draft.save(of: "other") { _ in Issue.record("not its note") }
+        draft.move(from: "r", to: "s")
+        var written: String?
+        draft.save(of: "s") { written = $0 }
+        #expect(written == "b" && !draft.waits(for: "s"))
+    }
+}

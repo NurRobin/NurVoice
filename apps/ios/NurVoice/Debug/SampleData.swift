@@ -23,6 +23,7 @@ struct FilmFlimmern: View {
 ///
 ///   erststart   no PC paired: the modem says "KEIN PC_"
 ///   koppeln     pairing sheet at "compare the code"
+///   scannen     pairing sheet at "scan the code", the camera off because of a second window (iPad)
 ///   gekoppelt   pairing sheet after the link: "LINK OK", all lamps lit
 ///   start       paired, idle recorder (solo)
 ///   tasteGedrueckt  idle recorder with the record key pressed down (stands there, for a close-up)
@@ -77,6 +78,7 @@ struct FilmFlimmern: View {
 ///   schwarm        seven devices and the cloud; schwarmUnten the same scrolled to the end
 ///   schwarmEinzeln this device alone, the cloud without a subscription
 ///   schwarmFehler  eight devices, the last exchange failed
+///   schwarmEntfernt  the PCs no longer know this device
 ///   schwarmAlt     one device that says nothing about sharing
 ///   schwarmFern    another device, both rules locked; schwarmEigen this one
 ///   schwarmServer  a server with three tasks
@@ -86,12 +88,12 @@ struct FilmFlimmern: View {
 ///   schwarmAufnahme, schwarmEmpfangen  a recording of this device, one of another
 ///   schwarmLaden   its audio is being fetched so that it can be kept here
 enum SampleData: String {
-    case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
+    case tasteGedrueckt, erststart, koppeln, scannen, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
          cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung, zuordnungBlatt,
-         schwarm, schwarmUnten, schwarmEinzeln, schwarmFehler, schwarmAlt, schwarmFern, schwarmEigen, schwarmServer,
+         schwarm, schwarmUnten, schwarmEinzeln, schwarmFehler, schwarmEntfernt, schwarmAlt, schwarmFern, schwarmEigen, schwarmServer,
          schwarmAusstehend, schwarmEntfernen, schwarmErneuern, schwarmListe, schwarmAufnahme, schwarmEmpfangen,
          schwarmLaden
 
@@ -184,7 +186,7 @@ enum SampleData: String {
         return ([.vorab, .pcfertig, .detailvorab, .detailwartet].contains(self)) && !Self.pcDa
     }
 
-    var paired: Bool { self != .erststart && self != .koppeln && self != .gekoppelt && self != .zuordnung }
+    var paired: Bool { self != .erststart && self != .koppeln && self != .scannen && self != .gekoppelt && self != .zuordnung }
     var recording: Bool {
         [.aufnahme, .sammlung, .gehalten, .gespraechlaeuft, .gespraechFehler].contains(self)
             || (self == .stadiumAblauf && Self.filmSchritt == 0)

@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use crate::app::{NurVoiceCore, conn, runtime};
 use crate::cloud::CLOUD_ORIGIN;
 use crate::store;
-use crate::types::{LanService, PathKind, QueueItem};
+use crate::queue::{block_str, needs_user};
+use crate::types::{BlockReason, LanService, PathKind, QueueItem};
 use crate::MobileError;
 
 /// The `m_queue.node` value of a job placed on the cloud.
@@ -125,12 +126,43 @@ pub(crate) fn kind_key(k: PathKind) -> &'static str {
     }
 }
 
-/// Why the last archive sync with a node failed.
+/// Why the last exchange with a node failed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SyncError {
     pub at_ms: u64,
     pub unreachable: bool,
     pub message: String,
+    /// What only the user can clear, as [`crate::queue::block_str`].
+    #[serde(default)]
+    pub block: Option<String>,
+    /// What the node answered.
+    #[serde(default)]
+    pub status: Option<u16>,
+}
+
+impl SyncError {
+    pub fn of(e: &MobileError, at_ms: u64) -> Self {
+        let status = match e {
+            MobileError::Http { status, .. } => Some(*status),
+            _ => None,
+        };
+        let block = match e {
+            MobileError::Unreachable { reason, .. } if needs_user(*reason) => Some(*reason),
+            _ => (status == Some(401)).then_some(BlockReason::TokenInvalid),
+        };
+        Self {
+            at_ms,
+            unreachable: block.is_none() && matches!(e, MobileError::Unreachable { .. } | MobileError::Network { .. }),
+            message: e.to_string(),
+            block: block.map(|b| block_str(b).to_owned()),
+            status,
+        }
+    }
+
+    /// The node itself answered, if only to turn this phone away.
+    fn answered(&self) -> bool {
+        self.status.is_some() || self.block.as_deref() == Some(block_str(BlockReason::TokenInvalid))
+    }
 }
 
 /// What is known about one paired node.
@@ -145,7 +177,7 @@ pub(crate) struct NodeStat {
     #[serde(default)]
     pub list_ok_ms: u64,
     #[serde(default)]
-    pub list_down_ms: u64,
+    pub list_error: Option<SyncError>,
     /// The archive sync with it, apart from the list.
     #[serde(default)]
     pub archive_ok_ms: u64,
@@ -167,10 +199,13 @@ pub(crate) struct NodeStat {
 impl NodeStat {
     /// When it answered last, whatever it was asked, and when it last did not.
     pub(crate) fn contact(&self) -> (u64, u64) {
-        let silent = self.archive_error.as_ref().filter(|e| e.unreachable).map_or(0, |e| e.at_ms);
+        let last = |of: fn(&SyncError) -> bool| {
+            let errors = [&self.archive_error, &self.list_error].into_iter().flatten();
+            errors.filter(|e| of(e)).map(|e| e.at_ms).max().unwrap_or(0)
+        };
         (
-            self.ok_ms.max(self.list_ok_ms).max(self.archive_ok_ms),
-            self.down_ms.max(self.list_down_ms).max(silent),
+            self.ok_ms.max(self.list_ok_ms).max(self.archive_ok_ms).max(last(SyncError::answered)),
+            self.down_ms.max(last(|e| e.unreachable)),
         )
     }
 

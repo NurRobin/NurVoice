@@ -19,6 +19,8 @@ struct RecordingDetailScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let recordingID: String
     @State private var detail: RecordingDetail?
+    /// The core has no such recording (any more).
+    @State private var fehlt = false
     @State private var player = PlayerModel()
     @State private var pane = Pane.transcript
     @State private var renaming: UInt32?
@@ -80,6 +82,10 @@ struct RecordingDetailScreen: View {
         Group {
             if let d = detail {
                 content(d)
+            } else if fehlt {
+                ContentUnavailableView {
+                    Text("Not found.").nvStil(.titelBlatt).foregroundStyle(T.ink)
+                }
             } else {
                 Lauflicht(farbe: T.ink)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -484,7 +490,9 @@ struct RecordingDetailScreen: View {
             return
         }
         #endif
-        guard let d = model.detail(recordingID) else { return }
+        let gefunden = model.detail(recordingID)
+        fehlt = gefunden == nil && model.core != nil
+        guard let d = gefunden else { return }
         // a new version while a finger is on the text waits until it lets go
         if detail != nil, rollt, d.transcript?.id != detail?.transcript?.id {
             aufgeschoben = d
@@ -806,11 +814,18 @@ private struct NotesPane: View {
                 loaded = true
             }
         }
-        .task(id: text) {
-            guard loaded, text != (detail.notes ?? "") else { return }
+        .onChange(of: text) {
+            guard loaded else { return }
+            model.notiz.type(text, saved: detail.notes ?? "", recording: detail.summary.id)
+        }
+        // sharing it or keeping it back gives the recording a new id
+        .onChange(of: detail.summary.id) { alt, neu in model.notiz.move(from: alt, to: neu) }
+        .onDisappear { model.sichereNotiz(detail.summary.id) }
+        .task(id: [detail.summary.id, text]) {
+            let recording = detail.summary.id
+            guard model.notiz.waits(for: recording) else { return }
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
-            model.perform { try $0.setNotes(recording: detail.summary.id, notes: text.isEmpty ? nil : text) }
+            guard !Task.isCancelled, model.sichereNotiz(recording) else { return }
             gesichert = true
             AccessibilityNotification.Announcement(String(localized: "saved")).post()
             try? await Task.sleep(for: .seconds(2.5))

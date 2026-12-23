@@ -155,6 +155,12 @@ extension SyncReport {
     }
 }
 
+extension NoteDraft {
+    mutating func save(of recording: String, in core: NurVoiceCore) throws {
+        try save(of: recording) { try core.setNotes(recording: recording, notes: $0) }
+    }
+}
+
 func userMessage(_ error: Error) -> String {
     if let m = error as? MobileError { return m.userMessage }
     return error.localizedDescription
@@ -206,9 +212,17 @@ extension SwarmMember {
 }
 
 extension SwarmSyncFailure {
-    /// Who the exchange failed with.
+    /// The device has no pairing for this one any more: it was removed or
+    /// unpaired there, and no further try gets through.
+    var unpaired: Bool { block == .tokenInvalid }
+
+    /// Who the exchange failed with, and why.
     var line: String {
-        reason == "unreachable" ? tr("%@ not reachable", name) : tr("with %@", name)
+        if unpaired { return tr("%@ no longer knows this device", name) }
+        if let block { return "\(name): \(block.key.title)" }
+        if reason == "unreachable" { return tr("%@ not reachable", name) }
+        if let status, status >= 400 { return tr("%@ answered with error %lld", name, Int(status)) }
+        return "\(name): \(message)"
     }
 }
 

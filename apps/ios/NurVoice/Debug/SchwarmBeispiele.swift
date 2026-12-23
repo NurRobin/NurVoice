@@ -89,15 +89,21 @@ extension SampleData {
         guard istSchwarm, self != .schwarmEinzeln else { return SwarmSync(running: false, lastOkMs: nil, failures: []) }
         // those that are off are named, the others went through
         let aus = schwarm.filter { $0.reachable == false }.map {
-            SwarmSyncFailure(device: $0.id, name: $0.name, reason: "unreachable", message: "no answer in time",
-                             atMs: Self.ms(daysAgo: 0, 10, 28))
+            SwarmSyncFailure(device: $0.id, name: $0.name, reason: "unreachable", block: nil, status: nil,
+                             message: "no answer in time", atMs: Self.ms(daysAgo: 0, 10, 28))
+        }
+        if self == .schwarmEntfernt {
+            return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 8, 15), failures: [
+                SwarmSyncFailure(device: "s-atelier", name: "Atelier", reason: "failed", block: .tokenInvalid, status: 401,
+                                 message: "HTTP 401", atMs: Self.ms(daysAgo: 0, 8, 40)),
+            ] + aus)
         }
         guard self == .schwarmFehler else {
             return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 10, 28), failures: aus)
         }
         return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 8, 15), failures: [
-            SwarmSyncFailure(device: "s-atelier", name: "Atelier", reason: "failed", message: "HTTP 500",
-                             atMs: Self.ms(daysAgo: 0, 8, 40)),
+            SwarmSyncFailure(device: "s-atelier", name: "Atelier", reason: "failed", block: nil, status: 500,
+                             message: "HTTP 500", atMs: Self.ms(daysAgo: 0, 8, 40)),
         ] + aus)
     }
 

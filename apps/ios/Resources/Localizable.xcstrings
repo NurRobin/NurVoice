@@ -8794,17 +8794,6 @@
         }
       }
     },
-    "with %@" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "mit %@"
-          }
-        }
-      }
-    },
     "add device" : {
       "localizations" : {
         "de" : {
@@ -9208,6 +9197,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "transkribiert über einen Dienst"
+          }
+        }
+      }
+    },
+    "%@ no longer knows this device" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ kennt dieses Gerät nicht mehr"
+          }
+        }
+      }
+    },
+    "%@ answered with error %lld" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ meldet Fehler %lld"
+          }
+        }
+      }
+    },
+    "Camera only in full screen. Enlarge the window or enter the code by hand." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kamera nur im Vollbild. Vergrößere das Fenster oder gib den Code von Hand ein."
           }
         }
       }

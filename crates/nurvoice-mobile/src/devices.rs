@@ -30,7 +30,7 @@ use nurvoice_proto::grant::SigningKey;
 use nurvoice_proto::sync::DeviceId;
 use nurvoice_sync::{Replica, SqliteStore, now_ms};
 
-use crate::MobileError;
+use crate::{BlockReason, MobileError};
 use crate::app::{NurVoiceCore, conn, invalid, runtime, storage};
 use crate::place::{self, DeviceRoleKind, PlaceKind};
 use crate::store;
@@ -208,7 +208,6 @@ enum Contact {
     Reached(Vec<DeviceId>),
     Refused,
     NoList,
-    Unreachable,
 }
 
 /// Reaches a device of the list through the phone's own token there.
@@ -354,12 +353,10 @@ impl NurVoiceCore {
     /// let the phone in for the first time, a second exchange hands over
     /// what the first could not (a node that binds a token takes nothing
     /// else from that message).
-    async fn exchange_node(&self, node: &str) -> Contact {
-        let Ok(node_id) = DeviceId::parse(node) else {
-            return Contact::Unreachable;
-        };
+    async fn exchange_node(&self, node: &str) -> Result<Contact, MobileError> {
+        let node_id = DeviceId::parse(node).map_err(|_| invalid(format!("not a device id: {node}")))?;
         if !Self::is_own_node(&self.lock(), node) {
-            return Contact::Refused;
+            return Ok(Contact::Refused);
         }
         let was_bound = place::stats_in(&self.lock()).nodes.get(node).is_some_and(|s| s.bound);
         let mut rounds = if was_bound { 1 } else { 2 };
@@ -369,48 +366,36 @@ impl NurVoiceCore {
             rounds -= 1;
             let (me, body) = {
                 let r = self.lock();
-                let Ok(mut list) = checked_list(&r) else { return Contact::Unreachable };
-                let Ok((me, key)) = self.me_in(&r, &mut list) else {
-                    return Contact::Unreachable;
-                };
-                if save_list(&r, &list).is_err() {
-                    return Contact::Unreachable;
-                }
+                let mut list = checked_list(&r)?;
+                let (me, key) = self.me_in(&r, &mut list)?;
+                save_list(&r, &list)?;
                 let mut msg = list.message(me);
                 msg.bind = Some(BindProof::sign(&key, me, node_id));
-                match serde_json::to_vec(&msg) {
-                    Ok(b) => (me, b),
-                    Err(_) => return Contact::Unreachable,
-                }
+                (me, serde_json::to_vec(&msg).map_err(storage)?)
             };
-            let link = match self.link_to(node).await {
-                Ok(l) => l,
-                Err(_) => return Contact::Unreachable,
-            };
+            let link = self.link_to(node).await?;
             let a = match link.json(Method::POST, DEVICES, me, Some(body)).await {
                 Ok(a) => a,
-                Err(_) => {
+                Err(e) => {
                     self.drop_link(node);
-                    return Contact::Unreachable;
+                    return Err(e);
                 }
             };
             match a.status.as_u16() {
                 200 => {}
                 404 => {
                     place::with_stats(&self.lock(), |s| s.nodes.entry(node.into()).or_default().no_list = true);
-                    return Contact::NoList;
+                    return Ok(Contact::NoList);
                 }
                 403 => {
                     place::with_stats(&self.lock(), |s| s.nodes.entry(node.into()).or_default().bound = false);
-                    return Contact::Refused;
+                    return Ok(Contact::Refused);
                 }
-                _ => return Contact::Unreachable,
+                _ => return Err(a.error()),
             }
-            let Ok(answer) = a.json::<DevicesMessage>() else {
-                return Contact::Unreachable;
-            };
+            let answer: DevicesMessage = a.json()?;
             if answer.device != node_id {
-                return Contact::Refused;
+                return Ok(Contact::Refused);
             }
             dead = answer.records.iter().filter(|r| !r.is_live()).map(|r| r.id).collect();
             let ended = {
@@ -421,10 +406,10 @@ impl NurVoiceCore {
                 // compute-only; a node the list has not seen yet brings its
                 // own entry
                 let mut ended = Vec::new();
-                let Ok(mut list) = checked_list(&r) else { return Contact::Unreachable };
+                let mut list = checked_list(&r)?;
                 let takes_part = list.get(&node_id).is_none() || list.role_of(&node_id) == Some(DeviceRole::Full);
                 if !Self::is_own_node(&r, node) {
-                    return Contact::Refused;
+                    return Ok(Contact::Refused);
                 }
                 if takes_part {
                     // the phone paired with this node, so it takes the node in itself, before
@@ -451,9 +436,7 @@ impl NurVoiceCore {
                     if seen(&list) != before && !std::mem::replace(&mut confirmed, true) {
                         rounds = rounds.max(1);
                     }
-                    if save_list(&r, &list).is_err() {
-                        return Contact::Unreachable;
-                    }
+                    save_list(&r, &list)?;
                     // a device the list removed gets no more data from this
                     // phone: its pairing ends here, token and link
                     ended = report.removed;
@@ -474,7 +457,7 @@ impl NurVoiceCore {
                 break;
             }
         }
-        Contact::Reached(dead)
+        Ok(Contact::Reached(dead))
     }
 
     /// Brings the list level with the nodes in `nodes`, in parallel.
@@ -494,11 +477,10 @@ impl NurVoiceCore {
                 if Self::is_own_node(&r, &node) {
                     place::with_stats(&r, |s| {
                         let st = s.nodes.entry(node).or_default();
-                        match result {
-                            Contact::Reached(_) => st.list_ok_ms = now_ms(),
-                            Contact::Unreachable => st.list_down_ms = now_ms(),
-                            _ => {}
+                        if matches!(result, Ok(Contact::Reached(_))) {
+                            st.list_ok_ms = now_ms();
                         }
+                        st.list_error = result.as_ref().err().map(|e| place::SyncError::of(e, now_ms()));
                     });
                 }
                 result
@@ -508,12 +490,15 @@ impl NurVoiceCore {
         let mut seen = Vec::new();
         while let Some(c) = set.join_next().await {
             match c {
-                Ok(Contact::Reached(dead)) => {
+                Ok(Ok(Contact::Reached(dead))) => {
                     report.reached += 1;
                     seen.push(dead);
                 }
-                Ok(Contact::Refused) => report.refused += 1,
-                Ok(Contact::NoList) => report.no_list += 1,
+                Ok(
+                    Ok(Contact::Refused)
+                    | Err(MobileError::Http { status: 401, .. } | MobileError::Unreachable { reason: BlockReason::TokenInvalid, .. }),
+                ) => report.refused += 1,
+                Ok(Ok(Contact::NoList)) => report.no_list += 1,
                 _ => report.unreachable += 1,
             }
         }

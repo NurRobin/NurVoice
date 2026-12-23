@@ -3,6 +3,7 @@
 //! introduction goes through the issuing node. Real node on loopback with
 //! the node's own `DeviceBook`.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,12 +29,19 @@ const PC: DeviceId = DeviceId::from_bytes([9; 16]);
 /// The token of one phone; a bind turns it into a desktop token with a device.
 struct Toks {
     client: Mutex<ClientInfo>,
+    struck: std::sync::atomic::AtomicBool,
     offered: Mutex<Vec<(String, DeviceId, [u8; 32])>>,
+}
+
+impl Toks {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { client: Mutex::new(ClientInfo::own("phone")), struck: Default::default(), offered: Default::default() })
+    }
 }
 
 impl TokenStore for Toks {
     fn authenticate(&self, token: &str) -> Option<ClientInfo> {
-        (token == TOKEN).then(|| self.client.lock().unwrap().clone())
+        (token == TOKEN && !self.struck.load(Ordering::SeqCst)).then(|| self.client.lock().unwrap().clone())
     }
 }
 
@@ -42,7 +50,10 @@ impl Introductions for Toks {
         self.offered.lock().unwrap().push((name.into(), target, key));
         Ok("code".into())
     }
-    fn revoke(&self, _: DeviceId) -> Result<usize, String> {
+    fn revoke(&self, device: DeviceId) -> Result<usize, String> {
+        if self.client.lock().unwrap().device == Some(device) {
+            self.struck.store(true, Ordering::SeqCst);
+        }
         Ok(1)
     }
     fn bind_device(&self, _: &str, device: DeviceId) -> Result<(), String> {
@@ -108,10 +119,7 @@ async fn pc_at(seed: u8, name: &'static str) -> Pc {
 
 async fn pc_on(seed: u8, name: &'static str, l: TcpListener) -> Pc {
     let (id, key) = (DeviceId::from_bytes([seed; 16]), SigningKey::from_bytes(&[seed; 32]));
-    let toks = Arc::new(Toks {
-        client: Mutex::new(ClientInfo::own("phone")),
-        offered: Mutex::new(Vec::new()),
-    });
+    let toks = Toks::new();
     let book = Arc::new(DeviceBook::open(id, Arc::new(key.clone()), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
     let replica = Arc::new(Mutex::new(Replica::open_with_device(MemoryStore::new(), id).unwrap()));
     let node = Node::builder(NodeConfig::new(id, name, Roles::COLLECTION | Roles::COMPUTE))
@@ -1485,6 +1493,7 @@ async fn a_failed_sync_is_forgotten_once_another_pc_syncs_and_the_first_answers(
         let failed = core.swarm_sync().failures;
         let reason = if broken { "failed" } else { "unreachable" };
         assert_eq!(failed.iter().map(|f| (f.device.clone(), f.reason.as_str())).collect::<Vec<_>>(), [(desk.id.to_string(), reason)]);
+        assert_eq!((failed[0].block, failed[0].status), (None, broken.then_some(500)));
         if let Some(t) = answers {
             t.abort();
             let _ = t.await;
@@ -1511,4 +1520,74 @@ async fn a_failed_sync_is_forgotten_once_another_pc_syncs_and_the_first_answers(
         assert_eq!(core.swarm_sync().failures.iter().map(|f| f.reason.as_str()).collect::<Vec<_>>(), ["unreachable"], "a new outage counts");
         attic.task.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_phone_hears_from_every_pc_that_it_is_no_longer_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let (desk, attic) = (pc_at(9, "desk").await, pc_at(8, "attic").await);
+    for (pc, name) in [(&desk, "desk"), (&attic, "attic")] {
+        core.clone().pair(ticket_for(pc.id, name, pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+        core.set_node_own(pc.id.to_string(), true).unwrap();
+        list_the_phone(pc, &core);
+    }
+    core.clone().refresh_swarm_devices().await.unwrap();
+    core.set_active_node(desk.id.to_string()).unwrap();
+    let me = DeviceId::parse(&core.device_id()).unwrap();
+    desk.book.remove(me, &pc_key(), now_ms()).unwrap();
+    attic.book.remove(me, &SigningKey::from_bytes(&[8; 32]), now_ms()).unwrap();
+
+    core.clone().sync_now().await.unwrap_err();
+    let report = core.clone().sync_devices().await.unwrap();
+    let failed = core.swarm_sync().failures;
+    assert_eq!((report.refused, report.unreachable), (2, 0), "{failed:?}");
+    assert_eq!(failed.len(), 2);
+    for f in failed {
+        assert_eq!((f.reason.as_str(), f.block), ("failed", Some(BlockReason::TokenInvalid)), "{}", f.name);
+    }
+    for d in core.swarm_devices().unwrap() {
+        assert_eq!(d.reachable, Some(true), "{} answered", d.name);
+    }
+    desk.task.abort();
+    attic.task.abort();
+}
+
+/// A PC of version 0.1.1 pairs and syncs, but has no device list.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_pc_that_is_off_is_named_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let id = DeviceId::from_bytes([7; 16]);
+    let old_pc = |l: TcpListener| {
+        let replica = Arc::new(Mutex::new(Replica::open_with_device(MemoryStore::new(), id).unwrap()));
+        let node = Node::builder(NodeConfig::new(id, "werkstatt", Roles::COLLECTION | Roles::COMPUTE))
+            .tokens(Toks::new())
+            .transcriber(Arc::new(Quiet))
+            .sync(Arc::new(ReplicaSync::shared(replica)))
+            .blobs(Arc::new(MemoryBlobs::new()))
+            .build();
+        tokio::spawn(async move {
+            let _ = nurvoice_net::server::serve_tcp(l, node.net_handler()).await;
+        })
+    };
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let task = old_pc(l);
+    core.clone().pair(ticket_for(id, "werkstatt", port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(id.to_string(), true).unwrap();
+    core.clone().sync_now().await.unwrap();
+    task.abort();
+    let _ = task.await;
+
+    core.clone().sync_now().await.unwrap_err();
+    core.clone().sync_devices().await.unwrap();
+    let failed = core.swarm_sync().failures;
+    assert_eq!(failed.iter().map(|f| (f.name.as_str(), f.reason.as_str())).collect::<Vec<_>>(), [("werkstatt", "unreachable")]);
+
+    let task = old_pc(port_again(port).await);
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(core.swarm_sync().failures, [], "it is there again");
+    task.abort();
 }
