@@ -428,7 +428,9 @@ async fn only_the_owner_can_prepare_a_fresh_identity_for_repairing() {
     drop(server);
     // cut off between the list and the id file: the next start finishes
     // the same request
-    let interrupted = dir.path().join(format!("renewed-{}.tmp", cfg.device.as_ref().unwrap()));
+    let interrupted = dir
+        .path()
+        .join(format!("renewed-{}.tmp", cfg.device.as_ref().unwrap()));
     std::fs::create_dir(&interrupted).unwrap();
     assert!(build(&cfg, None).is_err());
     std::fs::remove_dir(interrupted).unwrap();
@@ -1009,7 +1011,12 @@ async fn worker_stops(node: &FakeNode) {
             let res = node.node.router().oneshot(req).await.unwrap();
             let bytes = to_bytes(res.into_body(), 65536).await.unwrap();
             let jobs: Value = serde_json::from_slice(&bytes).unwrap();
-            if jobs.as_array().unwrap().iter().all(|j| j["state"] == "cancelled") {
+            if jobs
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|j| j["state"] == "cancelled")
+            {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1071,12 +1078,14 @@ async fn remove_server(s: &Server, member: nurvoice_proto::sync::DeviceId, seed:
         ticket: String::new(),
     };
     let mut list = DeviceList::new();
-    list.announce_self(me, &key, nurvoice_sync::now_ms()).unwrap();
+    list.announce_self(me, &key, nurvoice_sync::now_ms())
+        .unwrap();
     let mine = json!(list.message(member));
     let answer = post(s, DEVICES, Peer::network(), Some(token), mine, 200).await;
     let answer: DevicesMessage = serde_json::from_value(answer).unwrap();
     let mut list = DeviceList::from_records(answer.records);
-    list.remove(s.device, &key, member, nurvoice_sync::now_ms()).unwrap();
+    list.remove(s.device, &key, member, nurvoice_sync::now_ms())
+        .unwrap();
     let mine = json!(list.message(member));
     post(s, DEVICES, Peer::network(), Some(token), mine, 200).await;
 }
@@ -1101,16 +1110,39 @@ async fn a_removed_server_pairs_no_own_device_but_keeps_its_clients() {
     };
     post(&s, PAIR_REDEEM, Peer::network(), None, redeem(&before), 403).await;
     let foreign = offer(&s).await;
-    let answer = post(&s, PAIR_REDEEM, Peer::network(), None, redeem(&foreign), 200).await;
-    let client = s.tokens.authenticate(answer["token"].as_str().unwrap()).unwrap();
+    let answer = post(
+        &s,
+        PAIR_REDEEM,
+        Peer::network(),
+        None,
+        redeem(&foreign),
+        200,
+    )
+    .await;
+    let client = s
+        .tokens
+        .authenticate(answer["token"].as_str().unwrap())
+        .unwrap();
     assert!(!client.own && client.device.is_none());
     assert!(s.tokens.authenticate("static").is_some());
 
     let confirm = json!({"confirm": true});
-    post(&s, "/local/v1/devices/renew", Peer::local(), None, confirm, 200).await;
+    post(
+        &s,
+        "/local/v1/devices/renew",
+        Peer::local(),
+        None,
+        confirm,
+        200,
+    )
+    .await;
     drop(s);
     let s = build(&cfg, None).unwrap();
-    assert!(s.tokens.authenticate(answer["token"].as_str().unwrap()).is_some());
+    assert!(
+        s.tokens
+            .authenticate(answer["token"].as_str().unwrap())
+            .is_some()
+    );
     pair_device(&s, nurvoice_proto::sync::DeviceId::new(), 33).await;
 }
 
@@ -1146,7 +1178,11 @@ async fn a_removed_server_still_computes_for_the_clients_of_its_configuration() 
     // the stand-in worker cannot run; what counts is that it was chosen
     assert_ne!(ask(&s).await, "no_node");
     drop(s);
-    let s = build(&toml("roles = ['router', 'worker']\n[[router.nodes]]\nname = 'here'\nlocal = true"), None).unwrap();
+    let s = build(
+        &toml("roles = ['router', 'worker']\n[[router.nodes]]\nname = 'here'\nlocal = true"),
+        None,
+    )
+    .unwrap();
     assert_ne!(ask(&s).await, "no_node");
 }
 

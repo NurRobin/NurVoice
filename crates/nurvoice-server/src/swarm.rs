@@ -112,7 +112,9 @@ impl Store {
         // The rename made the new state visible; a failed directory sync
         // cannot take it back.
         #[cfg(unix)]
-        if let Err(e) = std::fs::File::open(self.path.parent().expect("data directory")).and_then(|d| d.sync_all()) {
+        if let Err(e) = std::fs::File::open(self.path.parent().expect("data directory"))
+            .and_then(|d| d.sync_all())
+        {
             log::error!("device directory sync failed after rename: {e}");
         }
         let old = std::mem::replace(&mut *current, next);
@@ -186,7 +188,9 @@ impl Introductions for Store {
 
     fn revoke(&self, device: DeviceId) -> Result<usize, String> {
         self.introductions.lock().unwrap().remove(&device);
-        if let Some(forget) = self.forget_device.get() { forget(device); }
+        if let Some(forget) = self.forget_device.get() {
+            forget(device);
+        }
         if !self.state.lock().unwrap().live(device)
             && let Some(cache) = &self.cache
         {
@@ -298,8 +302,14 @@ impl Swarm {
         // The configuration's devices are members already; a stored removal
         // goes before them.
         if let Some(cache) = &cache {
-            for r in state.records.iter().filter(|r| state.tokens.contains_key(&r.id)) {
-                cache.add_member(r.id, &r.body.name).map_err(|e| anyhow!(e.message))?;
+            for r in state
+                .records
+                .iter()
+                .filter(|r| state.tokens.contains_key(&r.id))
+            {
+                cache
+                    .add_member(r.id, &r.body.name)
+                    .map_err(|e| anyhow!(e.message))?;
             }
             for r in state.records.iter().filter(|r| !r.is_live()) {
                 cache
@@ -385,7 +395,9 @@ impl Swarm {
         let (&id, hash) = state.tokens.iter().find(|(_, h)| proves(&h.0))?;
         let owner = client_id(hash);
         drop(state);
-        if !self.permits_existing(id) { return None; }
+        if !self.permits_existing(id) {
+            return None;
+        }
         Some(ClientInfo {
             device: Some(id),
             kind: PairKind::Desktop,
@@ -430,14 +442,25 @@ impl Swarm {
             return Ok(false);
         }
         self.book.enroll(|change| {
-            change.adopt(NewDevice {
-                id, key: proof.key, name: name.into(), role: DeviceRole::Full, ticket: String::new(),
-            }, now_ms()).map_err(|e| anyhow!(e.message))?;
-            let persist = || self.store.update(|state| {
-                state.records = change.records();
-                state.tokens.insert(id, token);
-                Ok(())
-            });
+            change
+                .adopt(
+                    NewDevice {
+                        id,
+                        key: proof.key,
+                        name: name.into(),
+                        role: DeviceRole::Full,
+                        ticket: String::new(),
+                    },
+                    now_ms(),
+                )
+                .map_err(|e| anyhow!(e.message))?;
+            let persist = || {
+                self.store.update(|state| {
+                    state.records = change.records();
+                    state.tokens.insert(id, token);
+                    Ok(())
+                })
+            };
             match &self.store.cache {
                 Some(cache) => cache.with_new_member(id, name, persist),
                 None => persist(),

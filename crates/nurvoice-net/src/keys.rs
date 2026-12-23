@@ -90,7 +90,11 @@ impl Renewal {
         static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = WRITER.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(change) = Self::read(dir)? {
-            return if change.old == old { Ok(()) } else { Err(io::Error::other("different identity pending")) };
+            return if change.old == old {
+                Ok(())
+            } else {
+                Err(io::Error::other("different identity pending"))
+            };
         }
         let mut bytes = old.as_bytes().to_vec();
         bytes.extend_from_slice(nurvoice_proto::sync::DeviceId::new().as_bytes());
@@ -100,7 +104,9 @@ impl Renewal {
 
     pub fn read(dir: &Path) -> io::Result<Option<Self>> {
         let path = dir.join(Self::FILE);
-        if path.is_symlink() { return Err(io::Error::other("invalid renewal file")); }
+        if path.is_symlink() {
+            return Err(io::Error::other("invalid renewal file"));
+        }
         let data = match std::fs::read(&path) {
             Ok(bytes) if bytes.len() == 64 => bytes,
             Ok(_) => return Err(io::Error::other("invalid pending device identity")),
