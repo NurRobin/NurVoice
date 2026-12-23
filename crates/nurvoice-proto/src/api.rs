@@ -868,6 +868,7 @@ mod tests {
             recording: Some(Uid::new()),
             phone_recording: None,
             kind: Some(RecordingKind::Note),
+            no_external: true,
             r#async: true,
         };
         let mut back = TranscriptionRequest::default();
@@ -880,6 +881,21 @@ mod tests {
         for (k, v) in phone.to_form_fields() { back.set_form_field(k, &v).unwrap(); }
         assert_eq!(back, phone);
         assert!(TranscriptionRequest::default().to_form_fields().is_empty());
+        // sealed for the bridge it is JSON: an unmarked one is as it always was
+        assert!(!serde_json::to_string(&phone).unwrap().contains("no_external"));
+    }
+
+    #[test]
+    fn only_a_node_that_says_it_keeps_audio_inside_takes_marked_audio() {
+        let health = |more: serde_json::Value| {
+            let mut h = serde_json::json!({"protocol": 1, "version": "0", "roles": ["compute"]});
+            h.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<Health>(h).unwrap().takes_no_external()
+        };
+        assert!(!health(serde_json::json!({})));
+        assert!(!health(serde_json::json!({"external_processor": false})), "it does not know the mark");
+        assert!(!health(serde_json::json!({"external_processor": true, "no_external": true})));
+        assert!(health(serde_json::json!({"no_external": true})));
     }
 
     #[test]
