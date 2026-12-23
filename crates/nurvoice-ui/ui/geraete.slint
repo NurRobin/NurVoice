@@ -60,6 +60,11 @@ export global Geraete {
     // its row the focus back
     in-out property <string> zuletzt-offen;
     in-out property <bool> per-taste;
+    // which part of the list that can go away has the keyboard: a device's
+    // id, a pairing's name or "abgleich"; "" none. When it went away,
+    // `fokus-weg` changes and the page takes the keyboard back.
+    in-out property <string> fokus-auf;
+    in-out property <int> fokus-weg;
 
     in property <[SchwarmGeraet]> schwarm;
     // why there is no list; "" when there is one
@@ -81,6 +86,9 @@ export global Geraete {
     in-out property <string> frage;
     in property <string> entkoppeln-fehler;
 
+    // this device calls at least one other itself; if not, it has no sync to
+    // start and hears of none
+    in property <bool> partner;
     // the last sync ("today, 08:15"), what failed, and whether that needs a
     // look rather than being a device that is off
     in property <string> abgleich;
@@ -118,6 +126,15 @@ export global Geraete {
     callback entkoppeln(string);
     callback abgleichen();
     callback neustarten();
+
+    // the keyboard came to or left a part that can go away, see `fokus-auf`
+    public function fokus-meldet(wer: string, da: bool) {
+        if da {
+            self.fokus-auf = wer;
+        } else if self.fokus-auf == wer {
+            self.fokus-auf = "";
+        }
+    }
 
     // one view back; false when the list is already shown
     public function zurueck() -> bool {
@@ -399,6 +416,7 @@ component GeraetReihe inherits VerticalLayout {
                 root.oeffnen(true);
             }
             changed has-focus => {
+                Geraete.fokus-meldet(g.id, self.has-focus);
                 if !self.has-focus && Geraete.ansicht == "" {
                     Geraete.per-taste = false;
                 }
@@ -521,6 +539,47 @@ component Titel inherits Text {
     overflow: elide;
 }
 
+// a line under a control, after a lock or a yellow LED; a long one wraps, so
+// it never pushes the control out of the window
+component Hinweis inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> schloss;
+    property <length> zeichen: root.schloss ? 20px : 15px;
+    alignment: end;
+    mass := Text {
+        visible: false;
+        width: 0px;
+        text: root.text;
+        font-size: T.s-fein;
+    }
+
+    // wrapping text beside a sign: measured outside the layout (see EZeile)
+    Rectangle {
+        width: min(ceil(mass.preferred-width / 1px) * 1px + root.zeichen, 320px);
+        min-height: wort.preferred-height;
+        if root.schloss: Schloss {
+            x: 0;
+            y: 0;
+            height: mass.preferred-height;
+        }
+        if !root.schloss: Led {
+            x: 0;
+            y: (mass.preferred-height - self.height) / 2;
+            farbe: T.gelb;
+        }
+        wort := Text {
+            x: root.zeichen;
+            y: 0;
+            width: parent.width - root.zeichen;
+            height: self.preferred-height;
+            text: root.text;
+            font-size: T.s-fein;
+            color: T.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
 // one rule of the open device: its control, and what is to say about it
 component Regel inherits EZeile {
     // "teilt" or "empfaengt"
@@ -565,32 +624,12 @@ component Regel inherits EZeile {
                 }
             }
         }
-        if root.zu: HorizontalLayout {
-            alignment: end;
-            spacing: 7px;
-            Schloss { }
-
-            Text {
-                text: @tr("enable only on {}", Geraete.offen.name);
-                font-size: T.s-fein;
-                color: T.muted;
-            }
+        if root.zu: Hinweis {
+            text: @tr("enable only on {}", Geraete.offen.name);
+            schloss: true;
         }
-        if root.offen != "": HorizontalLayout {
-            alignment: end;
-            spacing: 7px;
-            VerticalLayout {
-                alignment: center;
-                Led {
-                    farbe: T.gelb;
-                }
-            }
-
-            Text {
-                text: @tr("sync pending: {}", root.offen);
-                font-size: T.s-fein;
-                color: T.muted;
-            }
+        if root.offen != "": Hinweis {
+            text: @tr("sync pending: {}", root.offen);
         }
         if Geraete.regel-fehler == root.regel: Text {
             text: @tr("change failed");
@@ -641,12 +680,19 @@ component Zugang inherits Zeile {
         if root.fragt: Leise {
             text: @tr("CANCEL");
             clicked => {
+                // this key goes away with the question
+                if self.hat-fokus {
+                    trennen.fokus();
+                }
                 Geraete.frage = "";
             }
         }
-        Leise {
+        trennen := Leise {
             text: root.fragt ? @tr("UNPAIR NOW") : @tr("UNPAIR");
             warnend: root.fragt;
+            changed hat-fokus => {
+                Geraete.fokus-meldet(k.name, self.hat-fokus);
+            }
             clicked => {
                 if root.fragt {
                     Geraete.entkoppeln(k.name);
@@ -660,7 +706,7 @@ component Zugang inherits Zeile {
 
 component Uebersicht inherits VerticalLayout {
     in property <string> nummer;
-    // the first other device: the key that adds it stands out
+    // no other device yet: the key that adds the first one stands out
     property <bool> allein: Geraete.schwarm.length < 2;
 
     Krumen {
@@ -678,7 +724,7 @@ component Uebersicht inherits VerticalLayout {
             Taste {
                 eins: @tr("ADD DEVICE");
                 icon: "M2 2 H6.5 V6.5 H2 Z M9.5 2 H14 V6.5 H9.5 Z M2 9.5 H6.5 V14 H2 Z M9.5 9.5 H12 V12 H9.5 Z M14 9 V11 M11.5 14 H14 V13";
-                signal: root.allein && Geraete.liste-fehler == "";
+                signal: root.allein && !Geraete.partner && Geraete.liste-fehler == "";
                 clicked => {
                     Geraete.per-taste = false;
                     Geraete.ansicht = "koppeln";
@@ -715,6 +761,9 @@ component Uebersicht inherits VerticalLayout {
                 alignment: center;
                 AbgleichTaste {
                     wort: @tr("TRY AGAIN");
+                    changed hat-fokus => {
+                        Geraete.fokus-meldet("abgleich", self.hat-fokus);
+                    }
                 }
             }
         }
@@ -809,7 +858,7 @@ component Uebersicht inherits VerticalLayout {
         }
     }
 
-    if Geraete.an && Geraete.laeuft && !root.allein: Abschnitt {
+    if Geraete.an && Geraete.laeuft && Geraete.partner: Abschnitt {
         titel: @tr("SYNC");
         Zeile {
             titel: Geraete.abgleich != "" ? Geraete.abgleich : @tr("not synced yet");

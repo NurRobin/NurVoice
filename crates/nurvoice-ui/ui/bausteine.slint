@@ -740,12 +740,15 @@ export component Optionen inherits HorizontalLayout {
     in property <bool> enabled: true;
     // one choice that cannot be taken; -1 none
     in property <int> gesperrt: -1;
+    // the choice that was asked for and has no answer yet: yellow, and until
+    // then no other can be taken, but the keyboard stays; -1 none
+    in property <int> wartet: -1;
     callback waehlen(int);
     spacing: 20px;
     alignment: end;
     for o[i] in root.optionen: Rectangle {
         property <bool> dran: i == root.gewaehlt;
-        property <bool> frei: root.enabled && i != root.gesperrt;
+        property <bool> frei: root.enabled && i != root.gesperrt && root.wartet < 0;
         property <bool> ueber: ta.has-hover && self.frei;
         property <float> deck: i == root.gesperrt ? 0.6 : 1;
         horizontal-stretch: 0;
@@ -767,9 +770,9 @@ export component Optionen inherits HorizontalLayout {
             VerticalLayout {
                 alignment: center;
                 Led {
-                    farbe: dran ? T.signal : ta.pressed ? T.ink : transparent;
+                    farbe: i == root.wartet ? T.gelb : dran ? T.signal : ta.pressed ? T.ink : transparent;
                     border-width: 1px;
-                    border-color: dran ? T.signal : ueber ? T.ink : T.led.transparentize(1 - deck);
+                    border-color: i == root.wartet ? T.gelb : dran ? T.signal : ueber ? T.ink : T.led.transparentize(1 - deck);
                     animate background, border-color {
                         duration: T.druck;
                         enabled: T.bewegt;
@@ -798,10 +801,12 @@ export component Optionen inherits HorizontalLayout {
         }
 
         fs := Fokus {
-            enabled: frei;
+            enabled: root.enabled && i != root.gesperrt;
             ausloesen => {
-                root.waehlen(i);
-                Klang.spiel("press");
+                if frei {
+                    root.waehlen(i);
+                    Klang.spiel("press");
+                }
             }
         }
 

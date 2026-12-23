@@ -130,6 +130,18 @@ shot 32-list-en swarm en ""
 shot 40-swarm-small swarm de "" "${s[@]}" "${small[@]}"
 shot 41-this-device-small swarm en "$(nth 1),return" "${s[@]}" "${small[@]}"
 shot 42-recording-small swarm de "" NV_OFFEN=46 "${small[@]}"
+shot 43-names names de "" "${s[@]}"
+shot 44-names-this-small names de "$(nth 1),return" "${s[@]}" "${small[@]}"
+shot 45-names-locked-small names en "$(nth 4),return" "${s[@]}" "${small[@]}"
+shot 46-long long de "" "${s[@]}" "${tall[@]}"
+shot 47-long-this-small long de "$(nth 1),return" "${s[@]}" "${small[@]}"
+shot 48-long-locked long de "$(nth 4),return" "${s[@]}"
+shot 49-long-locked-small long en "$(nth 4),return" "${s[@]}" "${small[@]}"
+shot 69-long-received long de "" NV_OFFEN=44 "${small[@]}"
+shot 70-calls-nobody called de "" "${s[@]}" "${tall[@]}"
+shot 71-partner-outside partner de "" "${s[@]}" "${tall[@]}"
+shot 72-share-waits slow+swarm de "tab,tab,tab,tab,tab,tab,return" NV_OFFEN=46
+shot 73-plays-on swarm de "links:1130:750,nix,nix,nix,tab,tab,tab,tab,tab,tab,return,nix,nix" NV_OFFEN=46
 
 # used with the keyboard; on a device's page the first tab is the way back
 if [[ 50-keys =~ $UI_SWARM_ONLY ]]; then
@@ -163,6 +175,31 @@ PATCH devices/01/rules {"share_new": true} 200'
   asked 50-keys "a guest is unpaired with the second press" 'Unpair Papierboot null 200'
   app 61-synced broken+swarm de "tab,tab,return" "${s[@]}"
   asked 50-keys "try again syncs" 'SyncNow  null 200'
+fi
+# the keyboard stays usable when the list changes under it (the recordings'
+# menu opens only once Escape has closed the settings), a slow answer is
+# waited for, and long names push nothing out of the window
+if [[ 80-focus =~ $UI_SWARM_ONLY ]]; then
+  wait=nix,nix,nix,nix,nix,nix,nix,nix
+  menu=rechts:600:206,down,down,return
+  shared='PUT recordings/46/share {"shared": true} 200'
+  app 80-gone-under-the-focus gone@4+swarm de "$(nth 5),$wait,escape,nix,$menu" "${s[@]}"
+  asked 80-focus "Escape works when the focused device is gone" "$shared"
+  app 81-new-before-the-focus new@4+swarm de "$(nth 5),$wait,return,tab,tab,return,tab,return" "${s[@]}"
+  asked 80-focus "the focus stays on Echo when a device comes before it" 'DELETE devices/05 null 200'
+  app 82-guest-gone swarm de "$(nth 9),return,return,nix,nix,escape,nix,$menu" "${s[@]}"
+  asked 80-focus "Escape works after a guest was unpaired" "Unpair Papierboot null 200
+$shared"
+  app 83-guest-kept swarm de "$(nth 9),return,backtab,return,escape,nix,$menu" "${s[@]}"
+  asked 80-focus "Escape works after the unpairing was cancelled" "$shared"
+  app 84-synced-escape broken+swarm de "tab,tab,return,nix,nix,nix,escape,nix,$menu" "${s[@]}"
+  asked 80-focus "Escape works after the warning is gone" "SyncNow  null 200
+$shared"
+  app 85-share-slow slow+swarm de "tab,tab,tab,tab,tab,tab,return,return,backtab,return,$wait,return,$wait" NV_OFFEN=46
+  asked 80-focus "a slow change of the sharing goes out once, and then back" "$shared
+PUT recordings/46/share {\"shared\": false} 200"
+  app 86-switch-in-reach names de "$(nth 1),return,links:888:416" "${s[@]}" "${small[@]}"
+  asked 80-focus "long names leave the switch in the window" 'PATCH devices/01/rules {"receive": true} 200'
 fi
 if grep -i 'panicked' "$WORK/ui.log"; then echo "RED: the app panicked"; red=1; fi
 if [ -s "$WORK/service.log" ]; then echo "RED: the test service failed"; tail -5 "$WORK/service.log"; red=1; fi

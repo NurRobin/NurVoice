@@ -270,6 +270,9 @@ pub fn status(ui: &AppWindow, status: Option<&StatusInfo>) {
         g.set_gleicht_ab(s.gleicht_ab || s.dienst_gleicht_ab);
         (neu, s.schwarm.devices.is_empty())
     });
+    if neu {
+        zeichne(ui);
+    }
     // once also without the page, for the names of the recordings' devices
     if neu && status.is_some() && (g.get_sichtbar() || leer) {
         laden(ui);
@@ -285,18 +288,38 @@ pub fn texte_neu(ui: &AppWindow) {
     zeichne(ui);
 }
 
-/// The rows into a model that stays: a row that only changes keeps its
-/// element, and with it the keyboard focus.
-fn setze<T: Clone + PartialEq + 'static>(m: &VecModel<T>, zeilen: Vec<T>) {
-    if m.row_count() == zeilen.len() {
-        for (i, z) in zeilen.into_iter().enumerate() {
-            if m.row_data(i).as_ref() != Some(&z) {
-                m.set_row_data(i, z);
-            }
+/// The rows into a model that stays: a row that is still there, by its `key`,
+/// keeps its element, and with it the keyboard focus.
+fn setze<T: Clone + PartialEq + 'static>(m: &VecModel<T>, zeilen: Vec<T>, key: impl Fn(&T) -> &SharedString) {
+    for i in (0..m.row_count()).rev() {
+        if m.row_data(i).is_some_and(|alt| !zeilen.iter().any(|z| key(z) == key(&alt))) {
+            m.remove(i);
         }
-    } else {
-        m.set_vec(zeilen);
     }
+    let n = zeilen.len();
+    for (i, z) in zeilen.into_iter().enumerate() {
+        match (i..m.row_count()).find(|j| m.row_data(*j).is_some_and(|alt| key(&alt) == key(&z))) {
+            Some(j) if j == i => {
+                if m.row_data(i).as_ref() != Some(&z) {
+                    m.set_row_data(i, z);
+                }
+            }
+            Some(j) => {
+                m.remove(j);
+                m.insert(i, z);
+            }
+            None => m.insert(i, z),
+        }
+    }
+    while m.row_count() > n {
+        m.remove(n);
+    }
+}
+
+/// Whether this device calls another one itself, and so has a sync of its
+/// own. One that was removed stays a peer until the service restarts.
+fn ruft_an(peers: &[PeerStatus], liste: &[Device]) -> bool {
+    peers.iter().any(|p| p.device.as_ref().is_none_or(|id| liste.iter().any(|d| d.id == *id)))
 }
 
 fn zeichne(ui: &AppWindow) {
@@ -304,10 +327,10 @@ fn zeichne(ui: &AppWindow) {
     STAND.with(|s| {
         let s = s.borrow();
         let liste = &s.schwarm.devices;
-        SCHWARM.with(|m| setze(m, liste.iter().map(|d| geraet_zeile(d, liste)).collect()));
+        SCHWARM.with(|m| setze(m, liste.iter().map(|d| geraet_zeile(d, liste)).collect(), |g| &g.id));
         let (gaeste, weitere) = kopplungen(&s.kopplungen, liste);
-        GAESTE.with(|m| setze(m, gaeste));
-        WEITERE.with(|m| setze(m, weitere));
+        GAESTE.with(|m| setze(m, gaeste, |k| &k.name));
+        WEITERE.with(|m| setze(m, weitere, |k| &k.name));
         g.set_liste_fehler(s.fehler.clone().unwrap_or_default().into());
         match liste.iter().find(|d| d.id == s.offen) {
             Some(d) => {
@@ -327,6 +350,18 @@ fn zeichne(ui: &AppWindow) {
         g.set_abgleich(s.schwarm.sync.last_ok_ms.map(|ms| wann_text(ms / 1000)).unwrap_or_default().into());
         g.set_abgleich_fehler(fehler.into());
         g.set_abgleich_gestoert(gestoert);
+        g.set_partner(s.spur.as_ref().is_some_and(|(_, _, peers)| ruft_an(peers, liste)));
+        let auf = g.get_fokus_auf();
+        let da = auf.is_empty()
+            || (auf == "abgleich" && gestoert)
+            || liste.iter().any(|d| auf == d.id.as_str())
+            || s.kopplungen.iter().any(|p| auf == p.name.as_str());
+        if !da {
+            g.set_fokus_auf("".into());
+            if g.get_sichtbar() && g.get_ansicht().is_empty() {
+                g.set_fokus_weg(g.get_fokus_weg().wrapping_add(1));
+            }
+        }
         g.set_gleicht_ab(s.gleicht_ab || s.dienst_gleicht_ab);
         if let Some((name, _, gemacht)) = &s.ticket {
             // the ticket's code was redeemed: a pairing of its name from then on
@@ -533,6 +568,7 @@ fn entkoppeln(ui: &AppWindow, name: String) {
 fn oeffnen(ui: &AppWindow, id: &str) {
     let g = ui.global::<Geraete>();
     STAND.with(|s| s.borrow_mut().offen = id.into());
+    g.set_fokus_auf("".into());
     g.set_zuletzt_offen(id.into());
     g.set_regel_fehler("".into());
     g.set_entfernen_fehler(false);
@@ -658,6 +694,7 @@ pub fn verbinden(ui: &AppWindow, schalten: impl Fn(&AppWindow) + 'static) {
     };
     g.on_zeigen(mit(|ui| {
         let g = ui.global::<Geraete>();
+        g.set_fokus_auf("".into());
         g.set_frage("".into());
         g.set_entkoppeln_fehler("".into());
         g.set_fehler("".into());
@@ -673,7 +710,12 @@ pub fn verbinden(ui: &AppWindow, schalten: impl Fn(&AppWindow) + 'static) {
         }
     }));
     g.on_gewechselt(mit(|ui| {
-        ui.global::<Geraete>().set_fehler("".into());
+        let g = ui.global::<Geraete>();
+        g.set_fehler("".into());
+        // its row went with the view
+        if !g.get_ansicht().is_empty() {
+            g.set_fokus_auf("".into());
+        }
         frist_zeigen(ui);
         takt(ui);
     }));
@@ -794,6 +836,33 @@ mod tests {
         assert_eq!(abgleich_fehler(&d), ("Folio".into(), true));
         d.sync.failures.clear();
         assert_eq!(abgleich_fehler(&d), (String::new(), false));
+    }
+
+    #[test]
+    fn only_a_device_that_calls_others_has_a_sync_to_start() {
+        let d = beispiel();
+        let peer = |device: Option<&str>| PeerStatus { name: "https://192.0.2.31:7473".into(), device: device.map(String::from), ..Default::default() };
+        assert!(!ruft_an(&[], &d.devices), "the others call this one");
+        assert!(ruft_an(&[peer(Some(&d.devices[1].id))], &d.devices));
+        assert!(ruft_an(&[peer(None)], &d.devices[..1]), "a partner only the configuration knows");
+        assert!(!ruft_an(&[peer(Some("removed"))], &d.devices));
+    }
+
+    #[test]
+    fn the_model_follows_the_rows() {
+        let k = |name: &str, text: &str| Kopplung { name: name.into(), text: text.into() };
+        let m = VecModel::from(vec![k("a", "1"), k("b", "1"), k("c", "1")]);
+        for zeilen in [
+            vec![k("a", "1"), k("c", "2")],
+            vec![k("x", "1"), k("a", "1"), k("c", "2")],
+            vec![k("c", "2"), k("x", "1"), k("a", "3"), k("a", "4")],
+            vec![k("a", "4")],
+            vec![],
+            vec![k("b", "1")],
+        ] {
+            setze(&m, zeilen.clone(), |k| &k.name);
+            assert_eq!(m.iter().collect::<Vec<_>>(), zeilen);
+        }
     }
 
     #[test]

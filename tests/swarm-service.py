@@ -17,6 +17,13 @@ CASE is one or more words joined by "+":
   refuse     every change is answered with 503
   removed    the open device is gone when it is to be removed (404)
   old        a daemon from before the HTTP calls
+  names      the names people give their devices, and rules that wait
+  long       names that fit in no line
+  called     the others call this device, it calls nobody
+  partner    alone, with a partner only the configuration knows
+  slow       a change is answered after 2 s
+  gone@4     the device Echo is gone 4 s after the start
+  new@4      another one comes in front of the others then
 """
 import copy
 import json
@@ -99,7 +106,7 @@ elif "today" in CASE:
     STATE["sync"]["running"] = False
 else:
     STATE = swarm()
-if CASE & {"alone", "off"}:
+if CASE & {"alone", "off", "partner"}:
     STATE["devices"] = STATE["devices"][:1]
     STATE["sync"]["last_ok_ms"] = None
 if "broken" in CASE:
@@ -114,8 +121,26 @@ if "apart" in CASE:
         for f in STATE["devices"][1:3]
     ]
 
+if CASE & {"names", "long"}:
+    if "names" in CASE:
+        names = {0: t("Wohnzimmer-PC", "Living room PC"), 1: t("iPhone von Annemarie", "Annemarie’s iPhone"),
+                 2: t("iPad von Annemarie", "Annemarie’s iPad"), 3: t("Laptop Arbeitszimmer", "Study laptop")}
+    else:
+        names = {0: "Atelier im Dachgeschoss mit dem großen Bildschirm am Fenster",
+                 1: "Telefon von Annemarie-Charlotte aus der Kostümwerkstatt im Erdgeschoss",
+                 2: "Folio aus dem großen Probenraum im Nebengebäude",
+                 3: "Falterlaptopausderrequisitenkammerimuntergeschosslinks0123456789",
+                 4: "echo-rechenserver-im-keller-hinter-der-werkstatt-neben-dem-heizungsraum"}
+    for i, n in names.items():
+        STATE["devices"][i]["name"] = n
+    waiting = lambda *who: {"effective": False, "pending_devices": [STATE["devices"][i]["id"] for i in who]}
+    STATE["devices"][0].update(receive=False, receive_status=waiting(1, 2, 3))
+    STATE["devices"][3].update(receive_status=waiting(1, 2, 6))
+if CASE & {"called", "partner"}:
+    STATE["sync"]["last_ok_ms"] = (NOW - HOUR) * 1000 if "partner" in CASE else None
+
 ME = STATE["devices"][0]["id"]
-CLIENTS = [] if CASE & {"alone", "off", "contract", "today"} else [
+CLIENTS = [] if CASE & {"alone", "off", "partner", "contract", "today"} else [
     {"name": "Kiesel", "own": True, "created_at": NOW - 90 * DAY, "last_seen": NOW - MIN, "device": STATE["devices"][1]["id"]},
     {"name": t("Altes Telefon", "Old phone"), "own": True, "created_at": NOW - 400 * DAY, "last_seen": morning(30)},
     {"name": "Papierboot", "own": False, "created_at": NOW - 9 * DAY, "last_seen": morning()},
@@ -138,7 +163,7 @@ def recording(n, at, kind, secs, title, text, shared, origin=None):
 def recordings():
     by = {d["name"]: d for d in STATE["devices"]}
     noon = morning() + 0
-    other = by.get("Folio") or STATE["devices"][-1]
+    other = by.get("Folio") or STATE["devices"][2 if CASE & {"names", "long"} else -1]
     phone = by.get("Kiesel") or by.get("Mohn") or other
     return [
         recording(46, noon - 5 * MIN, "memo", 136, t("Lichtprobe", "Lighting test"), t(
@@ -163,6 +188,7 @@ ROWS = recordings()
 def status():
     node = "off" not in CASE
     failed = {f["device"]: f for f in STATE["sync"]["failures"]}
+    calls = [] if "called" in CASE else STATE["devices"][1:3]
     net = {
         "lan": {"bonjour": True, "addrs": ["192.0.2.20:47321"]},
         "relay": {"configured": True, "connected": "https://relay.example.org/", "last_error": None},
@@ -171,9 +197,12 @@ def status():
             {"name": d["name"], "device": d["id"], "last_ok": NOW - HOUR, "last_try": NOW,
              "last_error": failed[d["id"]]["message"] if d["id"] in failed else None,
              "unreachable": d["id"] in failed and failed[d["id"]]["reason"] == "unreachable"}
-            for d in STATE["devices"][1:3]
+            for d in calls
         ],
     }
+    if "partner" in CASE:
+        net["peers"] = [{"name": "https://192.0.2.31:7473/", "device": None, "last_ok": NOW - HOUR, "last_try": NOW,
+                         "last_error": None, "unreachable": False}]
     return {
         "short_recording": False, "long_recording": False, "mic_test": False, "queued_job_running": None,
         "gpu_idle_secs": None, "last_gpu_util": None, "last_vram_free_mb": None,
@@ -279,6 +308,9 @@ def ipc(req):
         CLIENTS[:] = [c for c in CLIENTS if c["name"] != p["name"]]
         return ok("Done")
     if method == "SyncNow":
+        if "called" in CASE:
+            note(method, "", None, 500)
+            return {"err": {"kind": "Failed", "message": t("kein anderes gerät zum abgleichen eingerichtet.", "no other device is set up to sync with.")}}
         note(method, "", None, 200)
         STATE["sync"].update(failures=[], last_ok_ms=int(time.time() * 1000))
         changed()
@@ -299,6 +331,8 @@ def serve(s):
                 k, _, v = h.partition(":")
                 length = int(v) if k.lower() == "content-length" else length
             body = json.loads(f.read(length)) if length else None
+            if "slow" in CASE and words[0] != "GET":
+                time.sleep(2)
             with LOCK:
                 try:
                     code, answer = 200, copy.deepcopy(http(words[0], words[1], body))
@@ -327,6 +361,24 @@ def client(s):
         s.close()
 
 
+def later(word):
+    """A case with a time, "gone@4": done that many seconds after the start."""
+    what, seconds = word.split("@")
+
+    def act():
+        with LOCK:
+            if what == "gone":
+                STATE["devices"][:] = [d for d in STATE["devices"] if d["name"] != "Echo"]
+            else:
+                STATE["devices"].insert(1, device(9, "Neuling", "pc", ["compute"]))
+            changed()
+
+    threading.Timer(float(seconds), act).start()
+
+
+for case in CASE:
+    if "@" in case:
+        later(case)
 pathlib.Path(SOCKET).unlink(missing_ok=True)
 server = socket.socket(socket.AF_UNIX)
 server.bind(SOCKET)

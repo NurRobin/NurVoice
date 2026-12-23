@@ -434,6 +434,8 @@ export component AppWindow inherits Window {
     in property <bool> d-loeschbar;
     // whether the open recording is on the other own devices too, see `Zeile`
     in property <int> d-geteilt: -1;
+    // what was asked for and has no answer yet: 1 shared, 0 local, -1 nothing
+    in property <int> d-freigabe-wartet: -1;
     in property <bool> d-teilbar;
     in property <string> d-von;
     // recording, on the other own devices too
@@ -1541,6 +1543,7 @@ export component AppWindow inherits Window {
                                 Optionen {
                                     optionen: [@tr("LOCAL"), @tr("SHARED")];
                                     gewaehlt: root.d-geteilt;
+                                    wartet: root.d-freigabe-wartet;
                                     waehlen(i) => {
                                         if i != root.d-geteilt {
                                             root.freigeben(root.d-id, i == 1);
@@ -1564,6 +1567,7 @@ export component AppWindow inherits Window {
                                     font-size: T.s-fein;
                                     color: T.muted;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                         }
@@ -2882,6 +2886,10 @@ export component AppWindow inherits Window {
                                         // the view that is there now takes the keyboard
                                         property <string> ansicht: Geraete.ansicht;
                                         changed ansicht => {
+                                            self.fokus();
+                                        }
+                                        property <int> fokus-weg: Geraete.fokus-weg;
+                                        changed fokus-weg => {
                                             self.fokus();
                                         }
                                         property <bool> fragt: Geraete.frage-entfernen;
