@@ -444,6 +444,7 @@ impl Drop for Arriving {
 /// The router role. Cheap to clone.
 #[derive(Clone)]
 pub struct Router {
+    /// The removals on disk, for a server without a device list of its own.
     revoked_ids: Arc<HashSet<DeviceId>>,
     devices: Option<Arc<nurvoice_node::DeviceBook>>,
     inner: Arc<Inner>,
@@ -530,8 +531,10 @@ impl Router {
         !self.revoked_ids.is_empty() || self.devices.as_ref().is_some_and(|b| b.has_removals())
     }
 
+    /// Not removed. This server's own id always is: after its own removal it
+    /// still serves the clients of its configuration.
     fn permitted(&self, id: DeviceId) -> bool {
-        !self.revoked_ids.contains(&id) && self.devices.as_ref().is_none_or(|book| !book.is_removed(&id))
+        !self.revoked_ids.contains(&id) && self.devices.as_ref().is_none_or(|book| id == book.device() || !book.is_removed(&id))
     }
 
     fn permitted_slot(&self, i: usize) -> bool {
@@ -953,12 +956,14 @@ impl Router {
             && pl.node.map_or_else(|| !self.restricted(), |id| self.permitted(id))
     }
 
+    /// Ends when the node of `pl` is removed.
     async fn revoked(&self, pl: &Placement) {
         let Some(book) = &self.devices else { return std::future::pending().await };
         let mut changes = book.revocations();
         while self.still_permitted(pl) && changes.changed().await.is_ok() {}
     }
 
+    /// [`Self::post_active`] until the sender or the node is removed.
     async fn post(
         &self, target: &mut Placement, upload: &Arc<Upload>, fallback: Option<&Fallback>,
         sender: &Sender, speculative: bool,
@@ -1001,8 +1006,7 @@ impl Router {
         // a slow client is no reason to give up on the node. The node's
         // limit starts once it has the whole body, not when the client is
         // done: after a failover the router sends the upload anew.
-        // Vor jedem Upload, auch nach einem Wechsel des Rechenknotens,
-        // zählt die aktuelle Liste statt des Stands bei der Auswahl.
+        // The list of this moment counts, not that of the choice.
         if sender.device.is_some_and(|id| !self.permitted(id)) { return Err(PostErr::Aborted); }
         if !self.still_permitted(target) {
             return Err(PostErr::Skip("destination removed or not identified".to_owned()));
@@ -1152,17 +1156,21 @@ impl Router {
         }
     }
 
+    /// [`Self::follow_active`] until the sender or the node is removed.
     async fn follow(
         &self, job: &Arc<RJob>, id: JobId, pl: &Placement, upload: &Arc<Upload>, attempts: &mut Attempts,
     ) -> Follow {
+        // The cancelled job itself takes back what was handed over, also a
+        // transfer to another node that is still under way.
+        let sender_removed = async {
+            nurvoice_node::DeviceBook::wait_removed(self.devices.as_deref(), job.sender.device).await;
+            job.cancel.cancel();
+            job.finish(JobState::Cancelled, None, None);
+            std::future::pending::<()>().await
+        };
         tokio::select! {
             biased;
-            _ = nurvoice_node::DeviceBook::wait_removed(self.devices.as_deref(), job.sender.device) => {
-                job.cancel.cancel();
-                job.finish(JobState::Cancelled, None, None);
-                self.cancel_on(pl, id, job).await;
-                Follow::Cancelled
-            }
+            _ = sender_removed => unreachable!("never ends"),
             _ = self.revoked(pl) => Follow::Retry("destination removed".into()),
             result = self.follow_active(job, id, pl, upload, attempts) => result,
         }
@@ -2033,7 +2041,7 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
         sender.audio_s = seconds;
     }
     if sender.device.is_some_and(|id| !r.permitted(id)) {
-        return Err(Failure::new(ErrorCode::InvalidToken,"device removed"));
+        return Err(Failure::new(ErrorCode::InvalidToken, "device removed"));
     }
     caller.restrict(&mut req)?;
     let id = req.job_id.expect("ingest sets the job id");

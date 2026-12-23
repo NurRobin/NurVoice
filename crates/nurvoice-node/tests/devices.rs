@@ -144,6 +144,58 @@ fn a_failed_token_cleanup_retries_even_with_an_unchanged_tombstone() {
     assert_eq!(*toks.revoked.lock().unwrap(),[id,id]);
 }
 
+/// A phone that is removed in the middle of a transfer: what it still
+/// sends is not taken, and nothing more is handed to it.
+#[tokio::test]
+async fn a_removal_ends_the_running_transfers_of_the_device() {
+    use futures_util::StreamExt;
+    use nurvoice_proto::sync::BlobHash;
+    let hash = BlobHash::of(b"half and half");
+    let upload = multipart(&[], Some(&[b'a'; 4000]));
+    let cut = |all: Vec<u8>| {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (seen, reached) = tokio::sync::oneshot::channel::<()>();
+        let rest = all[all.len() / 2..].to_vec();
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(all[..all.len() / 2].to_vec())]);
+        let body = Body::from_stream(first.chain(futures_util::stream::once(async move {
+            let _ = seen.send(());
+            let _ = wait.await;
+            Ok(rest)
+        })));
+        (body, reached, go)
+    };
+    for path in ["/v1/audio/transcriptions", "blob"] {
+        let engine = Arc::new(Fake::default());
+        let (_, book, _) = setup();
+        let node = Node::builder(config())
+            .tokens(tokens())
+            .transcriber(engine.clone())
+            .sync(Arc::new(Echo))
+            .blobs(Arc::new(MemoryBlobs::new()))
+            .devices(book.clone())
+            .build();
+        book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+        book.adopt(new_device(1, DeviceRole::Full), 2).unwrap();
+        let (req, all) = if path == "blob" {
+            let r = Request::put(format!("/v1/blobs/{hash}")).header("upload-offset", 0).header("upload-length", 13);
+            (r, b"half and half".to_vec())
+        } else {
+            (Request::post(path).header("content-type", &upload.0), upload.1.clone())
+        };
+        let (body, reached, go) = cut(all);
+        let running = call(&node, From::Net(Some(OWN)), req.body(body).unwrap());
+        let remove = async {
+            reached.await.unwrap();
+            book.remove_other(DeviceId::from_bytes(PHONE)).unwrap();
+        };
+        let both = async { tokio::join!(running, remove).0 };
+        let r = tokio::time::timeout(Duration::from_secs(5), both).await.expect("ends without the rest");
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(go.send(()).is_err(), "{path}: the rest is not read");
+        assert!(engine.started().is_empty());
+    }
+}
+
 fn setup() -> (Node, Arc<DeviceBook>, Arc<Tokens>) {
     let toks = Arc::new(Tokens::default());
     let book = Arc::new(DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(key(9)), Arc::new(MemoryRows::default()), toks.clone()).unwrap());

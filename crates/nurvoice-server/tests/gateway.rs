@@ -426,8 +426,8 @@ async fn only_the_owner_can_prepare_a_fresh_identity_for_repairing() {
     )
     .await;
     drop(server);
-    // Abbruch zwischen dem Austausch der Liste und dem der Kennung:
-    // dieselbe Anforderung muss beim nächsten Start fertig werden.
+    // cut off between the list and the id file: the next start finishes
+    // the same request
     let interrupted = dir.path().join(format!("renewed-{}.tmp", cfg.device.as_ref().unwrap()));
     std::fs::create_dir(&interrupted).unwrap();
     assert!(build(&cfg, None).is_err());
@@ -1000,8 +1000,158 @@ async fn a_local_router_enforces_limits_and_cannot_acquire_a_remote_route() {
     assert_eq!(res.status(), 413);
 }
 
+/// Waits until the node behind the router has no job left to do.
+async fn worker_stops(node: &FakeNode) {
+    let stopped = async {
+        loop {
+            let req = Request::get("/v1/jobs").extension(Peer::local());
+            let req = req.body(Body::empty()).unwrap();
+            let res = node.node.router().oneshot(req).await.unwrap();
+            let bytes = to_bytes(res.into_body(), 65536).await.unwrap();
+            let jobs: Value = serde_json::from_slice(&bytes).unwrap();
+            if jobs.as_array().unwrap().iter().all(|j| j["state"] == "cancelled") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), stopped)
+        .await
+        .expect("the worker still has the job of a removed device");
+}
+
 #[tokio::test]
-async fn review_revoked_sender_inflight() {
+async fn an_async_job_ends_with_the_removal_though_nobody_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let (engine, _gate) = Fake::gated("desk");
+    let desk = FakeNode::start(engine, 28).await;
+    cfg.router.nodes.push(
+        toml::from_str(&format!(
+            "name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{}'",
+            desk.device, desk.addr, ROUTER_TOKEN
+        ))
+        .unwrap(),
+    );
+    let s = build(&cfg, None).unwrap();
+    let sender = nurvoice_proto::sync::DeviceId::new();
+    let token = pair_device(&s, sender, 29).await;
+    let (ct, body) = common::multipart(&[("async", "true")], b"synthetic");
+    let req = common::request("POST", "/v1/audio/transcriptions", Some(&token))
+        .extension(Peer::network())
+        .header("content-type", ct)
+        .body(Body::from(body))
+        .unwrap();
+    let res = s.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), 202);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while desk.engine.started().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = format!("/local/v1/devices/{sender}");
+    local_request(&s, "DELETE", &path, None, 200).await;
+    worker_stops(&desk).await;
+    let jobs = local_request(&s, "GET", "/v1/jobs", None, 200).await;
+    assert_eq!(jobs[0]["state"], "cancelled");
+}
+
+/// Another member removes the server itself.
+async fn remove_server(s: &Server, member: nurvoice_proto::sync::DeviceId, seed: u8, token: &str) {
+    use nurvoice_proto::devices::{DeviceList, DeviceRole, DevicesMessage, NewDevice};
+    use nurvoice_proto::endpoints::DEVICES;
+    let key = nurvoice_proto::grant::SigningKey::from_bytes(&[seed; 32]);
+    let me = NewDevice {
+        id: member,
+        key: key.verifying_key().to_bytes(),
+        name: "phone".into(),
+        role: DeviceRole::Full,
+        ticket: String::new(),
+    };
+    let mut list = DeviceList::new();
+    list.announce_self(me, &key, nurvoice_sync::now_ms()).unwrap();
+    let mine = json!(list.message(member));
+    let answer = post(s, DEVICES, Peer::network(), Some(token), mine, 200).await;
+    let answer: DevicesMessage = serde_json::from_value(answer).unwrap();
+    let mut list = DeviceList::from_records(answer.records);
+    list.remove(s.device, &key, member, nurvoice_sync::now_ms()).unwrap();
+    let mine = json!(list.message(member));
+    post(s, DEVICES, Peer::network(), Some(token), mine, 200).await;
+}
+
+#[tokio::test]
+async fn a_removed_server_pairs_no_own_device_but_keeps_its_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    let s = build(&cfg, None).unwrap();
+    let phone = nurvoice_proto::sync::DeviceId::new();
+    let token = pair_device(&s, phone, 31).await;
+    let before = device_code(&s).await;
+    remove_server(&s, phone, 31, &token).await;
+    assert!(s.tokens.authenticate(&token).is_none());
+
+    let own = json!({"name": "tablet", "own": true});
+    post(&s, "/local/v1/pair", Peer::local(), None, own, 400).await;
+    let redeem = |code: &str| {
+        let key = nurvoice_proto::grant::SigningKey::from_bytes(&[32; 32]);
+        let id = nurvoice_proto::sync::DeviceId::new();
+        json!({"code": code, "proof": nurvoice_proto::devices::RedeemProof::sign(&key, id, s.device, code)})
+    };
+    post(&s, PAIR_REDEEM, Peer::network(), None, redeem(&before), 403).await;
+    let foreign = offer(&s).await;
+    let answer = post(&s, PAIR_REDEEM, Peer::network(), None, redeem(&foreign), 200).await;
+    let client = s.tokens.authenticate(answer["token"].as_str().unwrap()).unwrap();
+    assert!(!client.own && client.device.is_none());
+    assert!(s.tokens.authenticate("static").is_some());
+
+    let confirm = json!({"confirm": true});
+    post(&s, "/local/v1/devices/renew", Peer::local(), None, confirm, 200).await;
+    drop(s);
+    let s = build(&cfg, None).unwrap();
+    assert!(s.tokens.authenticate(answer["token"].as_str().unwrap()).is_some());
+    pair_device(&s, nurvoice_proto::sync::DeviceId::new(), 33).await;
+}
+
+#[cfg(feature = "worker")]
+#[tokio::test]
+async fn a_removed_server_still_computes_for_the_clients_of_its_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let toml = |head: &str| -> Config {
+        let mut cfg: Config = toml::from_str(&format!(
+            "{head}\n[listen]\nhttps = '192.0.2.1:7473'\n[worker]\nmodel = 'stub.bin'\nasr = 'stub'\n\
+             [[tokens]]\nclient = 'owner'\ntoken = 'static'"
+        ))
+        .unwrap();
+        cfg.data_dir = dir.path().to_owned();
+        cfg
+    };
+    let s = build(&toml("profile = 'gpu'\n[router]"), None).unwrap();
+    let phone = nurvoice_proto::sync::DeviceId::new();
+    let token = pair_device(&s, phone, 34).await;
+    remove_server(&s, phone, 34, &token).await;
+    let ask = async |s: &Server| {
+        let (ct, body) = common::multipart(&[], b"synthetic");
+        let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+            .extension(Peer::network())
+            .header("content-type", ct)
+            .body(Body::from(body))
+            .unwrap();
+        let res = s.app.clone().oneshot(req).await.unwrap();
+        let body = to_bytes(res.into_body(), 65536).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        body["error"]["code"].as_str().unwrap().to_owned()
+    };
+    // the stand-in worker cannot run; what counts is that it was chosen
+    assert_ne!(ask(&s).await, "no_node");
+    drop(s);
+    let s = build(&toml("roles = ['router', 'worker']\n[[router.nodes]]\nname = 'here'\nlocal = true"), None).unwrap();
+    assert_ne!(ask(&s).await, "no_node");
+}
+
+#[tokio::test]
+async fn a_removed_sender_gets_no_result_of_its_running_job() {
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
@@ -1040,6 +1190,7 @@ async fn review_revoked_sender_inflight() {
     )
     .await;
     assert!(s.tokens.authenticate(&token).is_none());
+    worker_stops(&fixed).await;
     gate.add_permits(1);
     let res = tokio::time::timeout(Duration::from_secs(5), response)
         .await
@@ -1048,13 +1199,13 @@ async fn review_revoked_sender_inflight() {
         .unwrap();
     assert!(
         !res.status().is_success(),
-        "Widerrufener Absender erhält Ergebnis: {}",
+        "a removed sender got a result: {}",
         res.status()
     );
 }
 
 #[tokio::test]
-async fn review_failed_pairing_retries_after_disk_repaired() {
+async fn a_failed_pairing_leaves_the_others_in_and_works_again_after_the_repair() {
     use nurvoice_proto::sync::DeviceId;
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir);
@@ -1095,7 +1246,7 @@ async fn review_failed_pairing_retries_after_disk_repaired() {
 }
 
 #[tokio::test]
-async fn review_switch_to_legacy_roles() {
+async fn removals_hold_after_a_switch_from_a_profile_to_roles() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
     let dest = FakeNode::start(Fake::new("desk"), 22).await;
@@ -1122,7 +1273,8 @@ async fn review_switch_to_legacy_roles() {
     fallback.listen.unix = cfg.listen.unix.clone();
     fallback.router.nodes = cfg.router.nodes.clone();
     fallback.check().unwrap();
-    if let Ok(reopened) = build(&fallback, None) {
+    {
+        let reopened = build(&fallback, None).unwrap();
         let allowed = reopened.tokens.authenticate("static").is_some();
         let (ct, body) = common::multipart(&[], b"synthetic");
         let req = Request::post("/v1/audio/transcriptions")
@@ -1138,12 +1290,12 @@ async fn review_switch_to_legacy_roles() {
                 res.status().is_success()
             ),
             (false, 0, false),
-            "Widerruf nach Wechsel auf roles unwirksam"
+            "the removal must hold under roles"
         );
     }
 }
 
-async fn review_stream(remove_sender: bool) {
+async fn upload_cut_by_removal(remove_sender: bool) {
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
@@ -1192,23 +1344,23 @@ async fn review_stream(remove_sender: bool) {
         .unwrap();
     assert!(
         dest.engine.started().is_empty(),
-        "Verarbeitung nach Widerruf, Status {}",
+        "transcribed after the removal, status {}",
         res.status()
     );
     assert!(!res.status().is_success());
 }
 #[tokio::test]
-async fn review_stream_target() {
-    review_stream(false).await;
+async fn an_upload_ends_when_its_target_is_removed() {
+    upload_cut_by_removal(false).await;
 }
 #[tokio::test]
-async fn review_stream_sender() {
-    review_stream(true).await;
+async fn an_upload_ends_when_its_sender_is_removed() {
+    upload_cut_by_removal(true).await;
 }
 
 #[cfg(feature = "worker")]
 #[tokio::test]
-async fn review_home_incomplete_pair() {
+async fn a_device_is_listed_only_after_its_pairing_is_stored() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg:Config=toml::from_str("profile='home'\n[listen]\nhttps='127.0.0.1:7473'\npublic_urls=['https://127.0.0.1:7473']\n[worker]\nmodel='stub.bin'\nasr='stub'").unwrap();
     cfg.data_dir = dir.path().to_owned();
@@ -1241,11 +1393,11 @@ async fn review_home_incomplete_pair() {
             .unwrap()
             .iter()
             .any(|d| d["id"] == id.to_string()),
-        "Gerät ohne erfolgreich abgeschlossene Kopplung gelistet"
+        "listed without a stored pairing"
     );
 }
 #[tokio::test]
-async fn review_restart_before_retry() {
+async fn an_unstored_removal_did_not_happen() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(&dir);
     let s = build(&cfg, None).unwrap();
@@ -1260,6 +1412,6 @@ async fn review_restart_before_retry() {
     let s = build(&cfg, None).unwrap();
     assert!(
         s.tokens.authenticate(&token).is_some(),
-        "Ohne gespeicherten Widerruf bleibt der bisherige Stand bestehen"
+        "nothing was stored, so nothing changed"
     );
 }

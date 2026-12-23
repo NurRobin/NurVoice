@@ -1,5 +1,5 @@
-//! Eigene Geräte eines Servers. Liste und Schlüsselbindungen werden gemeinsam
-//! ersetzt: auch nach einem Absturz gibt es kein Token neben einem Grabstein.
+//! The own devices of a server. The list and the token hashes are one file,
+//! replaced as a whole: there is never a token beside its tombstone.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -71,11 +71,18 @@ impl State {
     }
 }
 
-/// Ohne Profil keine neue Kopplungsfunktion aktivieren. Vorhandene
-/// Grabsteine gelten unabhängig davon, welche Rollen der Server jetzt hat.
+/// The devices removed according to the file. For a server without a profile:
+/// it pairs no devices, but a stored removal holds whatever its roles are.
 pub(crate) fn revoked(dir: &std::path::Path) -> Result<std::collections::HashSet<DeviceId>> {
-    Ok(State::read(&dir.join("devices.json"))?.into_iter().flat_map(|s| s.records)
-        .filter(|r| !r.is_live()).map(|r| r.id).collect())
+    let Some(state) = State::read(&dir.join("devices.json"))? else {
+        return Ok(Default::default());
+    };
+    Ok(state
+        .records
+        .iter()
+        .filter(|r| !r.is_live() && r.id != state.device)
+        .map(|r| r.id)
+        .collect())
 }
 
 struct Introduction {
@@ -102,8 +109,8 @@ impl Store {
         change(&mut next)?;
         let bytes = serde_json::to_vec(&next)?;
         write_private(&self.path, &bytes)?;
-        // Nach dem atomaren Austausch ist der neue Stand sichtbar. Ein
-        // Verzeichnisfehler kann ihn nicht mehr zurücknehmen.
+        // The rename made the new state visible; a failed directory sync
+        // cannot take it back.
         #[cfg(unix)]
         if let Err(e) = std::fs::File::open(self.path.parent().expect("data directory")).and_then(|d| d.sync_all()) {
             log::error!("device directory sync failed after rename: {e}");
@@ -187,7 +194,7 @@ impl Introductions for Store {
                 .remove_member(&device, now_ms())
                 .map_err(|e| e.message)?;
         }
-        // Die Bindung selbst ist schon mit der Liste verschwunden.
+        // The token went with the list in `save`.
         Ok(0)
     }
 
@@ -196,8 +203,8 @@ impl Introductions for Store {
     }
 }
 
-/// Bei einem Abbruch nach einem der atomaren Dateitausche bleibt die
-/// Anforderung erhalten. Der nächste Start verwendet dieselbe neue Identität.
+/// Finishes a requested renewal. The request stays until the last file is
+/// written, so an abort continues with the same new identity.
 pub(crate) fn finish_renewal(cfg: &Config) -> Result<()> {
     use nurvoice_net::keys::Renewal;
     let dir = &cfg.data_dir;
@@ -288,8 +295,8 @@ impl Swarm {
                 "device key changed"
             );
         }
-        // Statische Cache-Mitglieder wurden beim Start aus der Konfiguration
-        // ergänzt. Ein gespeicherter Widerruf hat auch hier Vorrang.
+        // The configuration's devices are members already; a stored removal
+        // goes before them.
         if let Some(cache) = &cache {
             for r in state.records.iter().filter(|r| state.tokens.contains_key(&r.id)) {
                 cache.add_member(r.id, &r.body.name).map_err(|e| anyhow!(e.message))?;
@@ -318,7 +325,7 @@ impl Swarm {
                 key: key.verifying_key().to_bytes(),
                 name: name[..name.floor_char_boundary(nurvoice_proto::devices::MAX_NAME)].into(),
                 role: DeviceRole::Full,
-                // Keine fremden Router-Zugänge oder Auftragsziele in der Liste.
+                // The list carries no way to this server and no token.
                 ticket: String::new(),
             },
             &key,
@@ -345,6 +352,11 @@ impl Swarm {
         book.describe_self(profile, &tasks)
             .map_err(|e| anyhow!(e.message))?;
         Ok(Some(Self { book, store }))
+    }
+
+    /// The key a scanning device finds in the ticket of an own code.
+    pub fn device_key(&self) -> Option<[u8; 32]> {
+        Some(self.book.live_record(&self.book.device())?.key)
     }
 
     pub fn request_renewal(&self) -> Result<()> {

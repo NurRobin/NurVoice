@@ -25,6 +25,7 @@ use nurvoice_proto::sync::{BlobHash, DeviceId, SyncRequest, SyncResponse};
 
 use crate::auth::Caller;
 use crate::backend::BoxFuture;
+use crate::devices::DeviceBook;
 use crate::error::{Failure, bad_request, not_found};
 use crate::server::{Auth, Shared};
 
@@ -233,9 +234,19 @@ pub(crate) async fn post_sync(
     headers: HeaderMap,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<SyncResponse>, Failure> {
-    own_only(&s, &caller)?;
+    let by = caller.clone();
+    DeviceBook::while_authorized(s.devices.as_deref(), &by, sync_round(&s, caller, headers, body)).await
+}
+
+async fn sync_round(
+    s: &Arc<Shared>,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Result<Json<SyncResponse>, Failure> {
+    own_only(s, &caller)?;
     crate::auth::local_json(&caller, &headers)?;
-    let store = sync_store(&s)?;
+    let store = sync_store(s)?;
     let body = body.map_err(|e| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
             Failure::new(ErrorCode::PayloadTooLarge, "sync request too large")
@@ -324,8 +335,18 @@ pub(crate) async fn put_blob(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Failure> {
-    own_only(&s, &caller)?;
-    let store = blob_store(&s)?;
+    DeviceBook::while_authorized(s.devices.as_deref(), &caller, take_blob(&s, &caller, hash, headers, body)).await
+}
+
+async fn take_blob(
+    s: &Shared,
+    caller: &Caller,
+    hash: String,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Failure> {
+    own_only(s, caller)?;
+    let store = blob_store(s)?;
     let hash = parse_hash(&hash)?;
     let offset = u64_header(&headers, UPLOAD_OFFSET)?.unwrap_or(0);
     let length = u64_header(&headers, UPLOAD_LENGTH)?.ok_or_else(|| {
@@ -442,11 +463,16 @@ pub(crate) async fn get_blob(
     };
     let (start, end_incl) = range.unwrap_or((0, len.saturating_sub(1)));
     let count = if len == 0 { 0 } else { end_incl - start + 1 };
+    let (devices, device) = (s.devices.clone(), caller.client().and_then(|c| c.device));
     let stream = futures_util::stream::unfold((start, count), move |(at, left)| {
         let store = Arc::clone(&store);
+        let removed = devices.as_ref().zip(device).is_some_and(|(book, id)| book.is_removed(&id));
         async move {
             if left == 0 {
                 return None;
+            }
+            if removed {
+                return Some((Err(std::io::Error::other("device removed")), (at, 0)));
             }
             let max = (left as usize).min(CHUNK);
             match store.read(&hash, at, max).await {
