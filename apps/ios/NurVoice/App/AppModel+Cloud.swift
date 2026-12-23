@@ -65,7 +65,8 @@ extension AppModel {
         case .valid(_, let c), .expiresSoon(_, let c): grantClass = c
         default: break
         }
-        cloudAngemeldet = CloudGrantService.shared.registered
+        let angemeldet = CloudGrantService.shared.registered
+        if cloudAngemeldet != angemeldet { cloudAngemeldet = angemeldet }
         applyCloud(CloudSnapshot(enabled: enabled, state: state, grantClass: grantClass, processor: core.cloudProcessor()))
         askConsentIfNeeded()
     }

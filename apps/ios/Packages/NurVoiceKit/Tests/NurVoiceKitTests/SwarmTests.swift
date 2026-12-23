@@ -19,12 +19,20 @@ import Testing
     }
 
     @Test func tasksReadAsWordsInOneOrder() {
-        #expect(member(kind: "pc", profile: "desktop", tasks: ["collection", "compute"]).summary == "PC · transcribes · stores recordings")
-        #expect(member(kind: "iphone", profile: "mobile", tasks: ["record", "collection"]).summary == "iPhone · records · stores recordings")
+        #expect(member(kind: "pc", profile: "desktop", tasks: ["collection", "compute"]).summary == "PC · transcribes")
+        #expect(member(kind: "iphone", profile: "mobile", tasks: ["record", "collection"]).summary == "iPhone · records")
         #expect(member(kind: "server", profile: "home", tasks: ["collection", "router", "compute", "later"]).taskWords
             == ["transcribes", "routes jobs", "stores recordings"])
         #expect(member(kind: "server", tasks: ["compute.external", "cache"]).taskWords
             == ["transcribes through a service", "stores temporarily"])
+    }
+
+    @Test func theListLeavesOutWhatEveryDeviceDoes() {
+        let pc = member(kind: "pc", tasks: ["collection", "compute"])
+        #expect(pc.taskWords == ["transcribes", "stores recordings"])
+        #expect(pc.summary == "PC · transcribes")
+        #expect(member(kind: "pc", tasks: ["collection"]).summary == "PC · stores recordings")
+        #expect(member(kind: "server", tasks: ["compute", "collection"]).summary == "Server · transcribes · stores recordings")
     }
 
     @Test func onlyARecentContactIsOnline() {

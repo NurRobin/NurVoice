@@ -32,6 +32,7 @@ struct RecordView: View {
                         Task { await model.setCloud(true) }
                     }
                     .frame(maxWidth: 560)
+                    .frame(maxWidth: .infinity)
                     .transition(.opacity)
                 } else {
                     Rekorder(geraet: geraet)

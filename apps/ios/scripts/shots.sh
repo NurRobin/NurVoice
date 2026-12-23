@@ -46,16 +46,45 @@ start() {
 quer=""
 # shot DEVICE NAME SCENE light|dark [LANGUAGE] [TEXT SIZE]
 shot() {
-    local d="$1" file="$out/$2.png" scene="$3" look="$4" lang="${5:-de}" size="${6:-large}"
-    local locale=de_DE last="" now="" same=0 data
-    [ "$lang" = en ] && locale=en_US
-    xcrun simctl terminate "$d" "$bundle" >/dev/null 2>&1 || true
+    local d="$1" file="$out/$2.png" look="$4" size="${6:-large}" other=light
+    [ "$look" = light ] && other=dark
     xcrun simctl ui "$d" appearance "$look"
     xcrun simctl ui "$d" content_size "$size"
+    for _ in 1 2 3; do
+        photograph "$d" "$file" "$3" "${5:-de}"
+        [ "$(shade "$file")" = "$look" ] && break
+        # now and then a change of the appearance does not reach the apps
+        xcrun simctl ui "$d" appearance "$other"
+        sleep 2
+        xcrun simctl ui "$d" appearance "$look"
+        sleep 2
+    done
+    [ "$(shade "$file")" = "$look" ] || { echo "$2 is not $look" >&2; exit 1; }
+    # a turned device is still photographed upright
+    [ "$d" = "$ipad" ] && [ -n "$quer" ] && sips -r 270 "$file" >/dev/null
+    echo "$2"
+}
+
+# light or dark, by the picture's mean colour
+shade() {
+    sips -z 1 1 -s format bmp "$1" --out "$out/shade.bmp" >/dev/null
+    python3 -c '
+import sys
+d = open(sys.argv[1], "rb").read()
+start = int.from_bytes(d[10:14], "little")
+print("light" if sum(d[start:start + 3]) > 3 * 100 else "dark")' "$out/shade.bmp"
+    rm "$out/shade.bmp"
+}
+
+# photograph DEVICE FILE SCENE LANGUAGE
+photograph() {
+    local d="$1" file="$2" locale=de_DE last="" now="" same=0 data
+    [ "$4" = en ] && locale=en_US
+    xcrun simctl terminate "$d" "$bundle" >/dev/null 2>&1 || true
     # without the picture of the last run that iOS shows while the app starts
     data="$(xcrun simctl get_app_container "$d" "$bundle" data)"
     rm -rf "$data/Library/SplashBoard"
-    xcrun simctl launch "$d" "$bundle" -nvSample "$scene" -AppleLanguages "($lang)" -AppleLocale "$locale" >/dev/null
+    xcrun simctl launch "$d" "$bundle" -nvSample "$3" -AppleLanguages "($4)" -AppleLocale "$locale" >/dev/null
     sleep 3
     # stands still: three equal pictures in a row, and not the empty window
     # of an app that is still starting (a small file)
@@ -67,9 +96,6 @@ shot() {
         last="$now"
         sleep 0.4
     done
-    # a turned device is still photographed upright
-    [ "$d" = "$ipad" ] && [ -n "$quer" ] && sips -r 270 "$file" >/dev/null
-    echo "$2"
 }
 
 scenes() {
@@ -98,6 +124,7 @@ scenes() {
     shot "$d" "$p-18-gross-fern" schwarmFern light de accessibility-large
     shot "$d" "$p-19-gross-aufnahme" schwarmAufnahme light de accessibility-large
     shot "$d" "$p-20-start" start light
+    shot "$d" "$p-24-erststart" erststart light
     shot "$d" "$p-21-koppeln" zuordnung light
 }
 

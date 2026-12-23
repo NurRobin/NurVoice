@@ -345,6 +345,8 @@ struct PairingView: View {
         }
         .padding(.horizontal, T.Raum.rand)
         .padding(.top, 8)
+        // the sheet of an iPad ends without a safe area below the key
+        .padding(.bottom, UIDevice.current.userInterfaceIdiom == .pad ? T.Raum.x4 : 0)
         .background(T.canvas)
     }
 

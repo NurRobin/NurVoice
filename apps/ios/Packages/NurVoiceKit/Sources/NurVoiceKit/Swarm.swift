@@ -88,8 +88,12 @@ public struct SwarmMember: Equatable, Identifiable, Sendable {
             .map(\.1)
     }
 
-    /// "Laptop · records · transcribes".
-    public var summary: String { ([kindWord] + taskWords).joined(separator: " · ") }
+    /// "iPhone · records": what sets it apart in the list. Every device with
+    /// a user interface stores recordings, so there only its own page says it.
+    public var summary: String {
+        let words = isServer || tasks.count < 2 ? taskWords : taskWords.filter { $0 != tr("stores recordings") }
+        return ([kindWord] + words).joined(separator: " · ")
+    }
 
     // MARK: whether it is there
 
