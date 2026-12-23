@@ -1232,7 +1232,7 @@ mod tests {
         core.set_node_own(NODE.to_string(), true).unwrap();
         let mut it = queued(&core, dir.path());
         let node = NODE.to_string();
-        let says = |external| place::with_stats(&core.lock(), |s| s.nodes.entry(node.clone()).or_default().external = external);
+        let says = |yes| place::with_stats(&core.lock(), |s| s.nodes.entry(node.clone()).or_default().no_external = yes);
         let may = |rec: &str, node: &str| NurVoiceCore::may_compute(&core.lock(), rec, node);
         assert!(may(&it.recording, crate::place::CLOUD_NODE) && may(&it.recording, &node), "a shared one goes anywhere");
 
@@ -1249,22 +1249,13 @@ mod tests {
             assert!(req);
         }
         assert!(!may(&kept, crate::place::CLOUD_NODE));
-        assert!(may(&kept, &node), "a PC from before the word computes itself");
-        says(Some(true));
-        assert!(!may(&kept, &node), "it hands audio to a service");
+        assert!(!may(&kept, &node), "it never said that it keeps audio inside");
         assert!(matches!(core.clone().upload_now(it.id).await, Err(MobileError::Unavailable { .. })));
-        says(Some(false));
+        says(true);
         assert!(may(&kept, &node));
-        // a router has to say so
-        let router = PairingTicket { roles: Roles::ROUTER, ..review_ticket() };
-        core.store_pairing(&router, None).unwrap();
-        assert!(may(&kept, &node));
-        says(None);
-        assert!(!may(&kept, &node));
         // someone else's machine does not, whatever it says
         core.set_node_own(node.clone(), false).unwrap();
         core.set_node_enabled(node.clone(), true).unwrap();
-        says(Some(false));
         assert!(!may(&kept, &node));
         let wifi = crate::NetworkConditions { network: crate::NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
         assert_eq!(core.evaluate_queue(wifi).unwrap()[0].blocked, Some(crate::BlockReason::NotPaired));

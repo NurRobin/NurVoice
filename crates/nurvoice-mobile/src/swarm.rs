@@ -507,7 +507,8 @@ impl NurVoiceCore {
     /// mark, and it goes by the rule for new ones as it is now. Use the
     /// `recording` of the answer from then on. Keeping back a recording whose
     /// audio is not on this phone fails with [`MobileError::Unavailable`]: the
-    /// other copies go with it, so the audio has to be fetched first.
+    /// other copies go with it, so the audio has to be fetched first. After
+    /// keeping one back, cancel what [`Self::revoked_transfers`] names.
     pub fn set_recording_share(
         &self,
         recording: String,
@@ -555,6 +556,9 @@ impl NurVoiceCore {
             .map_err(storage)?
             .ok_or_else(forbidden)?;
         Self::refresh(&r, [moved])?;
+        if !share {
+            self.recall(&r, &moved.to_string())?;
+        }
         drop(r);
         self.recording_share(moved.to_string())
     }

@@ -1285,7 +1285,8 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * mark, and it goes by the rule for new ones as it is now. Use the
      * `recording` of the answer from then on. Keeping back a recording whose
      * audio is not on this phone fails with [`MobileError::Unavailable`]: the
-     * other copies go with it, so the audio has to be fetched first.
+     * other copies go with it, so the audio has to be fetched first. After
+     * keeping one back, cancel what [`Self::revoked_transfers`] names.
      */
     func setRecordingShare(recording: String, shared: Bool?) throws  -> RecordingShare
     
@@ -1397,6 +1398,15 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * Tries a failed or waiting item again now.
      */
     func retry(item: Int64) throws  -> QueueItem
+    
+    /**
+     * The transfers among `in_flight` (the session's `taskDescription`s) the
+     * app has to cancel now: uploads of a recording that is kept on this
+     * phone since they started. Ask after every
+     * [`Self::set_recording_share`]; their jobs are planned anew by
+     * [`Self::next_transfers`] once the tasks are gone.
+     */
+    func revokedTransfers(inFlight: [String]) throws  -> [String]
     
     func setUrgent(item: Int64, urgent: Bool) throws  -> QueueItem
     
@@ -2567,7 +2577,8 @@ open func setDeviceRules(device: String, shareNew: Bool?, receive: Bool?)throws 
      * mark, and it goes by the rule for new ones as it is now. Use the
      * `recording` of the answer from then on. Keeping back a recording whose
      * audio is not on this phone fails with [`MobileError::Unavailable`]: the
-     * other copies go with it, so the audio has to be fetched first.
+     * other copies go with it, so the audio has to be fetched first. After
+     * keeping one back, cancel what [`Self::revoked_transfers`] names.
      */
 open func setRecordingShare(recording: String, shared: Bool?)throws  -> RecordingShare  {
     return try  FfiConverterTypeRecordingShare_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
@@ -2831,6 +2842,23 @@ open func retry(item: Int64)throws  -> QueueItem  {
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_retry(
             self.uniffiCloneHandle(),
         FfiConverterInt64.lower(item),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The transfers among `in_flight` (the session's `taskDescription`s) the
+     * app has to cancel now: uploads of a recording that is kept on this
+     * phone since they started. Ask after every
+     * [`Self::set_recording_share`]; their jobs are planned anew by
+     * [`Self::next_transfers`] once the tasks are gone.
+     */
+open func revokedTransfers(inFlight: [String])throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_revoked_transfers(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(inFlight),uniffiCallStatus
     )
 })
 }
@@ -10944,7 +10972,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_rules() != 51131) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_recording_share() != 33453) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_recording_share() != 47883) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_swarm_observer() != 50478) {
@@ -10993,6 +11021,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_retry() != 17484) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers() != 18531) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_urgent() != 24838) {

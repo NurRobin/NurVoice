@@ -909,3 +909,178 @@ async fn a_received_recording_names_the_device_that_made_it() {
     assert_eq!(phone(dir.path()).recordings(all).unwrap()[0].share, share);
     pc.task.abort();
 }
+
+/// A machine that answers `/health` with what a test says and takes uploads
+/// without ever answering them, until the phone lets go.
+struct Silent {
+    port: u16,
+    /// Head and, once it is there whole, body of every request but `/health`.
+    seen: Arc<Mutex<Vec<(String, bool)>>>,
+    health: Arc<Mutex<serde_json::Value>>,
+    delay: Arc<Mutex<Duration>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Silent {
+    async fn start(roles: Roles, more: serde_json::Value) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut said = serde_json::json!({
+            "protocol": nurvoice_proto::PROTOCOL_VERSION, "version": "0", "roles": roles, "device": PC, "own": true,
+        });
+        said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, health, delay) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(said)), Arc::new(Mutex::new(Duration::ZERO)));
+        let (log, says, wait) = (seen.clone(), health.clone(), delay.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (log, says, wait) = (log.clone(), says.clone(), wait.clone());
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    if buf.starts_with(b"GET /health") {
+                        let d = *wait.lock().unwrap();
+                        tokio::time::sleep(d).await;
+                        let body = says.lock().unwrap().to_string();
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                        let _ = sock.write_all((head + &body).as_bytes()).await;
+                        return;
+                    }
+                    let at = {
+                        let mut log = log.lock().unwrap();
+                        log.push((String::from_utf8_lossy(&buf).into_owned(), false));
+                        log.len() - 1
+                    };
+                    // no answer: only the end of the connection is of interest
+                    while let Ok(n) = sock.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        log.lock().unwrap()[at].0.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                    log.lock().unwrap()[at].1 = true;
+                });
+            }
+        });
+        Self { port, seen, health, delay, task }
+    }
+
+    fn posts(&self) -> Vec<(String, bool)> {
+        self.seen.lock().unwrap().iter().filter(|(t, _)| t.starts_with("POST /v1/audio")).cloned().collect()
+    }
+
+    async fn until(&self, what: &str, f: impl Fn(&Self) -> bool) {
+        for _ in 0..500 {
+            if f(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {what}: {:?}", self.seen.lock().unwrap());
+    }
+
+    async fn phone(&self, dir: &std::path::Path, roles: Roles) -> Arc<NurVoiceCore> {
+        let core = phone(dir);
+        let ticket = PairingTicket { roles, ..ticket_of(self.port, TOKEN) };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        core
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_recording_goes_only_through_a_router_that_says_it_keeps_audio_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    // an older router says that it uses no service, and does not know the mark
+    let router = Silent::start(Roles::ROUTER, serde_json::json!({"external_processor": false})).await;
+    let core = router.phone(dir.path(), Roles::ROUTER).await;
+    let kept = core.set_recording_share(memo(&core, dir.path(), "geheim"), Some(false)).unwrap().recording;
+    let item = core.queue(false).unwrap()[0].id;
+    for _ in 0..2 {
+        let e = core.clone().upload_now(item).await.unwrap_err();
+        assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+    }
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let wifi = || NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+    assert!(core.next_transfers(wifi(), vec![], 10).unwrap().is_empty());
+    assert!(router.posts().is_empty());
+    // the same router after its update
+    router.health.lock().unwrap()["no_external"] = true.into();
+    let running = tokio::spawn(core.clone().upload_now(item));
+    router.until("upload", |r| r.posts().iter().any(|(t, _)| t.contains("geheim"))).await;
+    let (text, _) = router.posts().remove(0);
+    assert!(text.to_ascii_lowercase().contains("nurvoice-wants: no-external") && text.contains("name=\"no_external\""));
+    assert!(!text.contains(&kept), "it is not told which recording this is");
+    running.abort();
+    router.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeping_a_recording_back_ends_its_upload_and_the_next_one_carries_the_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = Roles::ROUTER;
+    let router = Silent::start(roles, serde_json::json!({"no_external": true})).await;
+    let core = router.phone(dir.path(), roles).await;
+    let marked = |text: &str| text.to_ascii_lowercase().contains("nurvoice-wants: no-external");
+
+    // under way
+    let id = memo(&core, dir.path(), "unterwegs");
+    let item = core.queue(false).unwrap().remove(0);
+    let running = tokio::spawn(core.clone().upload_now(item.id));
+    router.until("upload", |r| r.posts().iter().any(|(t, _)| t.contains("unterwegs"))).await;
+    assert!(!marked(&router.posts()[0].0));
+    core.set_recording_share(id, Some(false)).unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap().unwrap_err();
+    assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+    router.until("end of the upload", |r| r.posts()[0].1).await;
+    let cancelled = format!("DELETE /v1/jobs/{}", item.job);
+    router.until("cancel", |r| r.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+    let again = core.queue(false).unwrap().remove(0);
+    assert_eq!((again.id, again.stage, again.sent), (item.id, QueueStage::Recorded, 0));
+    assert_ne!(again.job, item.job, "nothing of the old job is taken for the result");
+    let running = tokio::spawn(core.clone().upload_now(item.id));
+    router.until("second upload", |r| r.posts().len() == 2).await;
+    assert!(marked(&router.posts()[1].0));
+    running.abort();
+    core.cancel(item.id).unwrap();
+
+    // being prepared: the way is still looked for
+    let id = memo(&core, dir.path(), "vorbereitet");
+    let item = core.queue(false).unwrap().remove(0).id;
+    core.clone().suspend().await;
+    *router.delay.lock().unwrap() = Duration::from_millis(400);
+    let running = tokio::spawn(core.clone().upload_now(item));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    core.set_recording_share(id, Some(false)).unwrap();
+    // it goes with the mark or not at all
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    running.abort();
+    assert!(router.posts()[2..].iter().all(|(t, _)| marked(t)), "{:?}", router.posts());
+    core.cancel(item).unwrap();
+    *router.delay.lock().unwrap() = Duration::ZERO;
+
+    // handed to the background session: the app is told what to cancel
+    let id = memo(&core, dir.path(), "hintergrund");
+    let wifi = || NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+    core.clone().connect(vec![]).await.unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let up = |all: Vec<TransferRequest>| all.into_iter().find(|t| t.purpose == TransferPurpose::Transcription);
+    let first = up(core.next_transfers(wifi(), vec![], 10).unwrap()).unwrap();
+    let flight = vec![first.transfer_id.clone()];
+    assert!(core.revoked_transfers(flight.clone()).unwrap().is_empty());
+    core.set_recording_share(id, Some(false)).unwrap();
+    assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+    assert!(up(core.next_transfers(wifi(), flight.clone(), 10).unwrap()).is_none(), "not beside the old one");
+    assert!(core.transfer_failed(flight[0].clone(), "cancelled".into(), false).unwrap().is_none());
+    let second = up(core.next_transfers(wifi(), vec![], 10).unwrap()).unwrap();
+    let header = |t: &TransferRequest| t.headers.iter().any(|h| h.name.eq_ignore_ascii_case("nurvoice-wants") && h.value == "no-external");
+    assert!(!header(&first) && header(&second));
+    assert!(core.revoked_transfers(flight).unwrap().is_empty(), "the new one may run");
+    router.task.abort();
+}

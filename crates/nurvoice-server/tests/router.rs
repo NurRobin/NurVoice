@@ -179,26 +179,89 @@ async fn a_gespraech_goes_to_a_node_with_speaker_separation_and_health_shows_the
     assert!(h.hosts.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn audio_that_must_stay_on_own_machines_never_goes_to_an_external_service() {
+/// A node that hands audio to an external service.
+fn outside(engine: Arc<Fake>) -> Node {
     let mut cfg = NodeConfig::new(DeviceId::from_bytes([20; 16]), "outside", Roles::COMPUTE);
     cfg.external_processor = true;
+    Node::builder(cfg).tokens(Arc::new(client_tokens())).transcriber(engine).build()
+}
+
+/// `node` as an older version that does not know the mark: it reports, true or
+/// not, that it uses no external service.
+async fn older(node: &FakeNode) -> (NodeEntry, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let mut health = serde_json::to_value(node.node.health()).unwrap();
+    health.as_object_mut().unwrap().remove("no_external");
+    health["external_processor"] = false.into();
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(move || async move { axum::Json(health) }))
+        .fallback_service(node.node.router());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = node.target();
+    target.urls = vec![format!("http://{}", l.local_addr().unwrap())];
+    let entry = NodeEntry { name: "older".into(), link: Link::Remote { target, foreign_token: None } };
+    (entry, tokio::spawn(nurvoice_net::server::serve_tcp(l, nurvoice_node::NetHandler::for_router(app))))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_that_must_stay_on_own_machines_never_goes_to_an_external_service() {
     let engine = Fake::new("outside");
-    let outside = Node::builder(cfg).tokens(Arc::new(client_tokens())).transcriber(engine.clone()).build();
-    let entry = || NodeEntry { name: "outside".into(), link: Link::Local(outside.clone()) };
+    let external = outside(engine.clone());
+    let entry = || NodeEntry { name: "outside".into(), link: Link::Local(external.clone()) };
     let inside = FakeNode::start(Fake::new("inside"), 10).await;
-    let both = router_server(vec![entry(), inside.entry()], quick()).await;
+    let old = FakeNode::start(Fake::new("old"), 11).await;
+    let (old_entry, old_task) = older(&old).await;
+    let both = router_server(vec![entry(), old_entry, inside.entry()], quick()).await;
     let text = [("response_format", "text")];
     assert_eq!(upload(&both.route, Some(PHONE), &text, b"a").await.text(), "outside: a\n");
     let wants = [(WANTS_HEADER, format!("{WANTS_SPEAKERS}, {WANTS_NO_EXTERNAL}"))];
-    assert_eq!(upload_with(&both.route, Some(PHONE), &text, b"b", &wants).await.text(), "inside: b\n");
+    let marked = [("response_format", "text"), ("no_external", "true")];
+    assert_eq!(upload_with(&both.route, Some(PHONE), &marked, b"b", &wants).await.text(), "inside: b\n");
     let h: Health = serde_json::from_slice(&get(&both.route, "/health", Some(PHONE)).await.body).unwrap();
-    assert_eq!((h.external_processor, h.external()), (Some(false), true), "the router keeps to it, one of its nodes is external");
-    // with nobody else the job is not done at all
+    assert!(h.takes_no_external(), "the router says that it keeps to it");
+    assert!(!h.hosts[0].health.as_ref().unwrap().takes_no_external());
+    // with only an external and an older node left the job is not done at all
     inside.kill();
-    let r = upload_with(&both.route, Some(PHONE), &text, b"c", &wants).await;
+    let r = upload_with(&both.route, Some(PHONE), &marked, b"c", &wants).await;
     assert!(!r.status.is_success(), "{}", r.text());
+    // the external node itself turns down what reaches it past the header
+    let r = upload(&both.route, Some(PHONE), &marked, b"d").await;
+    assert!(!r.text().contains("outside"), "{}", r.text());
     assert_eq!(engine.started(), ["a"]);
+    old_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_router_behind_a_router_hears_that_audio_must_stay_on_own_machines() {
+    let engine = Fake::new("outside");
+    let external = NodeEntry { name: "outside".into(), link: Link::Local(outside(engine.clone())) };
+    let inside = FakeNode::start(Fake::new("inside"), 10).await;
+    // a server that computes itself and spreads jobs over other nodes too
+    let own = Fake::new("inner");
+    let node = Node::builder(NodeConfig::new(DeviceId::from_bytes([9; 16]), "inner", Roles::ROUTER | Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(own.clone())
+        .build();
+    let inner = router_server_of(node, vec![external, inside.entry()], quick()).await;
+    // the outer router knows the inner one as its only node
+    let behind = |h: Health| h.hosts.len() == 2 && h.takes_no_external();
+    let health = |r: Reply| serde_json::from_slice::<Health>(&r.body).unwrap();
+    assert!(behind(health(get(&inner.route, "/health", Some(PHONE)).await)));
+    let target = nurvoice_net::route::NodeTarget {
+        device: DeviceId::from_bytes([9; 16]),
+        token: DESK.into(),
+        urls: vec![format!("http://{}:{}", inner.route.host, inner.route.port)],
+        tls_sha256: None,
+        iroh: None,
+    };
+    let outer = router_server(vec![NodeEntry { name: "inner".into(), link: Link::Remote { target, foreign_token: None } }], quick()).await;
+    let marked = [("response_format", "text"), ("no_external", "true")];
+    let wants = [(WANTS_HEADER, WANTS_NO_EXTERNAL.to_string())];
+    let r = upload_with(&outer.route, Some(PHONE), &marked, b"b", &wants).await;
+    assert_eq!(r.text(), "inside: b\n");
+    assert!(engine.started().is_empty() && own.started().is_empty());
+    // unmarked audio takes the first node behind it as ever
+    let r = upload(&outer.route, Some(PHONE), &[("response_format", "text")], b"a").await;
+    assert_eq!(r.text(), "outside: a\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -767,6 +767,11 @@ uint64_t uniffi_nurvoice_mobile_fn_method_nurvoicecore_refresh_jobs(uint64_t ptr
 RustBuffer uniffi_nurvoice_mobile_fn_method_nurvoicecore_retry(uint64_t ptr, int64_t item, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_FN_METHOD_NURVOICECORE_REVOKED_TRANSFERS
+#define UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_FN_METHOD_NURVOICECORE_REVOKED_TRANSFERS
+RustBuffer uniffi_nurvoice_mobile_fn_method_nurvoicecore_revoked_transfers(uint64_t ptr, RustBuffer in_flight, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_FN_METHOD_NURVOICECORE_SET_URGENT
 #define UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_FN_METHOD_NURVOICECORE_SET_URGENT
 RustBuffer uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_urgent(uint64_t ptr, int64_t item, int8_t urgent, RustCallStatus *_Nonnull out_status
@@ -1664,6 +1669,12 @@ uint16_t uniffi_nurvoice_mobile_checksum_method_nurvoicecore_refresh_jobs(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_CHECKSUM_METHOD_NURVOICECORE_RETRY
 #define UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_CHECKSUM_METHOD_NURVOICECORE_RETRY
 uint16_t uniffi_nurvoice_mobile_checksum_method_nurvoicecore_retry(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_CHECKSUM_METHOD_NURVOICECORE_REVOKED_TRANSFERS
+#define UNIFFI_FFIDEF_UNIFFI_NURVOICE_MOBILE_CHECKSUM_METHOD_NURVOICECORE_REVOKED_TRANSFERS
+uint16_t uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers(void
     
 );
 #endif

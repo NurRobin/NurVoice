@@ -158,9 +158,10 @@ pub(crate) struct NodeStat {
     pub bound: bool,
     /// The node has no device list (a headless server, an older version).
     pub no_list: bool,
-    /// Whether it hands audio to an external service, as it says itself.
+    /// It said that it keeps a recording of this phone from every external
+    /// service (`Health::takes_no_external`). `false` until it was asked.
     #[serde(default)]
-    pub external: Option<bool>,
+    pub no_external: bool,
 }
 
 impl NodeStat {
@@ -429,29 +430,38 @@ impl NurVoiceCore {
 
     /// Whether the audio of `recording` may go to `node`. One that is kept on
     /// this phone goes only to the user's own machines and only to be
-    /// transcribed: not to the cloud, not to someone else's machine and to
-    /// none that hands it on outside. A router has to say that it does not.
+    /// transcribed: not to the cloud, not to someone else's machine, and only
+    /// to one that said it keeps such audio inside. An older one does not.
     pub(crate) fn may_compute(r: &Replica<SqliteStore>, recording: &str, node: &str) -> bool {
         if !Self::is_kept(r, recording) {
             return true;
         }
-        let external = stats_in(r).nodes.get(node).and_then(|s| s.external);
-        Self::compute_nodes_in(r).iter().any(|n| {
-            n.device == node
-                && n.own
-                && if n.roles.contains(Roles::ROUTER) { external == Some(false) } else { external != Some(true) }
-        })
+        stats_in(r).nodes.get(node).is_some_and(|s| s.no_external)
+            && Self::compute_nodes_in(r).iter().any(|n| n.device == node && n.own)
     }
 
     pub(crate) fn is_kept(r: &Replica<SqliteStore>, recording: &str) -> bool {
         nurvoice_proto::sync::Uid::parse(recording).is_ok_and(|id| r.is_kept_local(&id))
     }
 
-    /// Whether any paired machine may ever take the audio of `recording`.
-    pub(crate) fn has_place_for(r: &Replica<SqliteStore>, recording: &str) -> bool {
-        Self::has_own_place(r)
-            && (!Self::is_kept(r, recording)
-                || Self::compute_nodes_in(r).iter().any(|n| Self::may_compute(r, recording, &n.device)))
+    /// The own machines that may turn out to take a kept recording: those
+    /// that have not said yet that they do.
+    fn unasked_nodes(r: &Replica<SqliteStore>) -> Vec<String> {
+        let stats = stats_in(r);
+        Self::compute_nodes_in(r)
+            .into_iter()
+            .filter(|n| n.own && !stats.nodes.get(&n.device).is_some_and(|s| s.no_external))
+            .map(|n| n.device)
+            .collect()
+    }
+
+    /// Asks the own machines that have not said it yet whether they keep
+    /// audio inside, for a kept recording that needs a place now.
+    pub(crate) async fn ask_no_external(&self) {
+        let nodes = Self::unasked_nodes(&self.lock());
+        for node in nodes {
+            self.probe_node(node, Vec::new()).await;
+        }
     }
 
     /// The best place for an item from what is kept: its id and the
@@ -472,7 +482,8 @@ impl NurVoiceCore {
             if Self::may_compute(r, &it.recording, &node) {
                 return true;
             }
-            // kept on this phone since it was placed there
+            // kept on this phone since it was placed there, or the machine
+            // took it back
             self.unplace(r, it, &node);
         }
         let Some((id, finish)) = self.choose_cached(r, it) else {
@@ -629,11 +640,7 @@ impl NurVoiceCore {
                         let model = health.model.as_ref().map(|m| m.name.clone()).unwrap_or_default();
                         st.speeds = vec![NodeSpeed::assumed(model, true)];
                     }
-                    st.external = if link.info.roles.contains(&crate::types::Role::Router) {
-                        health.external_processor
-                    } else {
-                        Some(health.external())
-                    };
+                    st.no_external = health.takes_no_external();
                     st.health_ms = now;
                     st.ok_ms = now;
                     st.paths.entry(kind.clone()).or_default().note_latency(rtt, now);

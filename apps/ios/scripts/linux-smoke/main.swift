@@ -203,6 +203,7 @@ do {
     check(true, "an unknown device has no rules")
 }
 _ = try core.setDeviceRules(device: me.id, shareNew: true, receive: nil)
+check(try core.revokedTransfers(inFlight: ["up:1"]).isEmpty, "nothing to cancel")
 check(linked?.summary.share.recording == pcRec && linked?.summary.share.madeHere == true, "a row says where it comes from")
 core.setSwarmObserver(observer: nil)
 

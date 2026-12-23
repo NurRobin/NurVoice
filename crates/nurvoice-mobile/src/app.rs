@@ -119,6 +119,10 @@ pub struct NurVoiceCore {
     /// a sync uploads audio by the same rules as the background session.
     pub(crate) conditions: Mutex<Option<NetworkConditions>>,
     pub(crate) watching: crate::swarm::Watching,
+    /// Counts the times uploads were taken back, for those that run here.
+    pub(crate) recalls: tokio::sync::watch::Sender<u64>,
+    /// Background uploads the app has to cancel, by transfer id.
+    pub(crate) revoked: Mutex<BTreeSet<String>>,
 }
 
 pub(crate) fn storage(e: impl std::fmt::Display) -> MobileError {
@@ -1408,6 +1412,8 @@ impl NurVoiceCore {
             blob_retry: Mutex::new(HashMap::new()),
             conditions: Mutex::new(None),
             watching: Default::default(),
+            recalls: tokio::sync::watch::Sender::new(0),
+            revoked: Mutex::default(),
         };
         core.move_secrets()?;
         core.finish_renewal()?;

@@ -839,7 +839,7 @@ impl Router {
         attempts: &Attempts,
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<(Rank, Candidate)> {
-        if sender.no_external && h.external() {
+        if sender.no_external && !h.takes_no_external() {
             return None;
         }
         let sent = match pick {
@@ -1012,11 +1012,16 @@ impl Router {
         } else {
             upload.body_telling(body_sent.clone())
         };
-        let req = Request::post(TRANSCRIPTIONS)
+        let mut req = Request::post(TRANSCRIPTIONS)
             .header(CONTENT_TYPE, upload.content_type())
-            .header(ATTEMPT_HEADER, target.attempt.to_string())
-            .body(body)
-            .expect("static request");
+            .header(ATTEMPT_HEADER, target.attempt.to_string());
+        // the node may be a router itself and picks before it reads the form
+        for (wanted, what) in [(sender.speakers, WANTS_SPEAKERS), (sender.no_external, WANTS_NO_EXTERNAL)] {
+            if wanted {
+                req = req.header(WANTS_HEADER, what);
+            }
+        }
+        let req = req.body(body).expect("static request");
         // the client's upload and the node's answer have separate limits:
         // a slow client is no reason to give up on the node. The node's
         // limit starts once it has the whole body, not when the client is
