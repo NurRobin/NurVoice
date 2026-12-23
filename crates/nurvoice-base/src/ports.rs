@@ -213,14 +213,24 @@ pub trait Notifier: Send {
     fn notify(&self, summary: &str, body: &str);
 }
 
+/// One utilization sample from the past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuPast {
+    pub age: std::time::Duration,
+    pub util_pct: u32,
+    /// NurVoice was using the GPU: a high value does not show foreign load.
+    pub own: bool,
+}
+
 /// Evidence available only when deciding whether to start a queued job.
 #[derive(Debug)]
 pub enum GpuReading {
     Unmetered,
     /// A current reading, but no driver history. Observe from now on.
     Current(GpuSample),
-    /// Utilization samples from the driver, each with its age.
-    History(GpuSample, Vec<(std::time::Duration, u32)>),
+    /// Utilization samples from the driver, newest first. A single one is only
+    /// load to remember, not a history.
+    History(GpuSample, Vec<GpuPast>),
     /// A rate counter needs two collections, without blocking the control loop.
     Priming,
     /// A counter baseline expired. Unlike ordinary priming this breaks continuity.
