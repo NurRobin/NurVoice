@@ -539,15 +539,19 @@ impl NurVoiceCore {
         body: OpBody,
     ) -> Result<nurvoice_proto::sync::Op, MobileError> {
         let mut r = self.lock();
+        Self::writable(&r, recording)?;
         let op = r.record(recording, body, now_ms()).map_err(storage)?;
         Self::refresh(&r, [recording])?;
         Ok(op)
     }
 
-    fn known(&self, recording: Uid) -> Result<RecordingState, MobileError> {
-        self.lock()
-            .recording(recording)
+    /// The state of a recording that takes changes. A purged one takes none,
+    /// and neither does the id a recording had before it was shared or kept
+    /// back.
+    pub(crate) fn writable(r: &Replica<SqliteStore>, recording: Uid) -> Result<RecordingState, MobileError> {
+        r.recording(recording)
             .map_err(storage)?
+            .filter(|s| !s.is_purged())
             .ok_or_else(|| MobileError::NotFound {
                 message: format!("recording {recording}"),
             })
@@ -1775,9 +1779,13 @@ impl NurVoiceCore {
         offset_ms: i64,
     ) -> Result<AudioAdded, MobileError> {
         let rec = uid(&recording)?;
-        self.known(rec)?;
+        Self::writable(&self.lock(), rec)?;
         let src = PathBuf::from(&path);
         let (hash, size) = upload::hash_file(&src).map_err(storage)?;
+        // asked again, and locked until the track is there: the file is not
+        // touched for a recording that went meanwhile
+        let mut r = self.lock();
+        Self::writable(&r, rec)?;
         let dst = self
             .dirs
             .audio
@@ -1795,7 +1803,6 @@ impl NurVoiceCore {
             size,
             mime: mime.clone(),
         };
-        let mut r = self.lock();
         let (track, _) = r
             .add_track(rec, blob, role, offset_ms, now_ms())
             .map_err(storage)?;
@@ -1863,12 +1870,7 @@ impl NurVoiceCore {
     ) -> Result<Option<String>, MobileError> {
         let rec = uid(&recording)?;
         let mut r = self.lock();
-        let s = r
-            .recording(rec)
-            .map_err(storage)?
-            .ok_or_else(|| MobileError::NotFound {
-                message: format!("recording {rec}"),
-            })?;
+        let s = Self::writable(&r, rec)?;
         if s.is_deleted() || s.transcripts.values().any(|t| t.model != PREVIEW_MODEL) {
             return Ok(None);
         }
@@ -1940,6 +1942,7 @@ impl NurVoiceCore {
     ) -> Result<(), MobileError> {
         let rec = uid(&recording)?;
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.resolve_notes(rec, notes, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }
@@ -1981,6 +1984,7 @@ impl NurVoiceCore {
             return Err(invalid("empty tag"));
         }
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.add_tag(rec, &tag, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }
@@ -1988,6 +1992,7 @@ impl NurVoiceCore {
     pub fn remove_tag(&self, recording: String, tag: String) -> Result<(), MobileError> {
         let rec = uid(&recording)?;
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.remove_tag(rec, &tag, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }
@@ -1996,6 +2001,7 @@ impl NurVoiceCore {
     pub fn delete_recording(&self, recording: String) -> Result<(), MobileError> {
         let rec = uid(&recording)?;
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.delete(rec, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }
@@ -2003,6 +2009,7 @@ impl NurVoiceCore {
     pub fn restore_recording(&self, recording: String) -> Result<(), MobileError> {
         let rec = uid(&recording)?;
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.restore(rec, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }
@@ -2011,6 +2018,7 @@ impl NurVoiceCore {
     pub fn purge_recording(&self, recording: String) -> Result<(), MobileError> {
         let rec = uid(&recording)?;
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.purge(rec, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }
@@ -2255,8 +2263,9 @@ impl NurVoiceCore {
 
     /// Marks a recording's audio as "keep on this device" (never freed).
     pub fn set_keep_audio(&self, recording: String, keep: bool) -> Result<(), MobileError> {
-        uid(&recording)?;
+        let rec = uid(&recording)?;
         let r = self.lock();
+        Self::writable(&r, rec)?;
         conn(&r)
             .execute(
                 "UPDATE m_audio SET keep = ?2 WHERE recording = ?1",
@@ -2379,6 +2388,7 @@ impl NurVoiceCore {
         let rec = uid(recording)?;
         let value = value.filter(|v| !v.is_empty());
         let mut r = self.lock();
+        Self::writable(&r, rec)?;
         r.set_field(rec, field, value, now_ms()).map_err(storage)?;
         Self::refresh(&r, [rec])
     }

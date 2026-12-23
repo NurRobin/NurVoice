@@ -1182,12 +1182,7 @@ impl NurVoiceCore {
     ) -> Result<Vec<QueueItem>, MobileError> {
         let rec = uid(&recording)?;
         let r = self.lock();
-        let s = r
-            .recording(rec)
-            .map_err(storage)?
-            .ok_or_else(|| MobileError::NotFound {
-                message: format!("recording {recording}"),
-            })?;
+        let s = Self::writable(&r, rec)?;
         let db = conn(&r);
         let now = now_ms() as i64;
         let kind = s.created.as_ref().map(|c| crate::app::kind_str(c.kind));
@@ -1872,8 +1867,12 @@ impl NurVoiceCore {
             if let (true, Some(link), Ok(job)) = (sent, link, JobId::parse(&it.job)) {
                 Self::cancel_on(link, job, r.device());
             }
-            for transfer in ["up", "bup"].map(|kind| format!("{kind}:{id}")) {
-                if self.planned.knows(&transfer) || sent {
+            // only the one that runs: a mark for the other way would meet the
+            // next upload of this item
+            let way = if it.via == Some(Via::Bridge) { "bup" } else { "up" };
+            for kind in ["up", "bup"] {
+                let transfer = format!("{kind}:{id}");
+                if (sent && kind == way) || self.planned.knows(&transfer) {
                     self.revoked.lock().unwrap_or_else(|e| e.into_inner()).insert(transfer);
                 }
             }

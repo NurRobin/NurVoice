@@ -1084,3 +1084,146 @@ async fn keeping_a_recording_back_ends_its_upload_and_the_next_one_carries_the_m
     assert!(core.revoked_transfers(flight).unwrap().is_empty(), "the new one may run");
     router.task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_phone_keeps_its_rules_under_the_new_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    core.set_device_rules(core.device_id(), Some(false), Some(false)).unwrap();
+    let rules = |core: &NurVoiceCore| {
+        let row = rule_of(core, &core.device_id());
+        (row.share_new, row.receive)
+    };
+    // on the same phone, whose key is still there
+    core.rotate_device_id().unwrap();
+    assert_eq!(rules(&core), (Some(false), Some(false)));
+    memo(&core, dir.path(), "nach dem Restore");
+    drop(core);
+
+    // on another phone: the keychain stayed behind, so key and tokens are new
+    let core = phone_with(dir.path(), MemorySecrets::new());
+    core.rotate_device_id().unwrap();
+    memo(&core, dir.path(), "vor dem Koppeln");
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    // the app syncs before it trades the list
+    core.clone().sync_now().await.unwrap();
+    core.clone().sync_devices().await.unwrap();
+    memo(&core, dir.path(), "nach dem Koppeln");
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(rules(&core), (Some(false), Some(false)));
+    assert!(pc.replica.lock().unwrap().recordings().unwrap().is_empty());
+    assert_eq!(pc.book.live_record(&DeviceId::parse(&core.device_id()).unwrap()).unwrap().shares_new(), Some(false));
+    // and only the user takes it back
+    core.set_device_rules(core.device_id(), Some(true), None).unwrap();
+    core.rotate_device_id().unwrap();
+    assert_eq!(rules(&core), (Some(true), Some(false)));
+    pc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_id_from_before_a_move_takes_no_more_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    core.set_device_rules(core.device_id(), Some(false), None).unwrap();
+    let kept = memo(&core, dir.path(), "eins");
+    let shared = core.set_recording_share(kept.clone(), Some(true)).unwrap().recording;
+    let back = core.set_recording_share(shared.clone(), Some(false)).unwrap().recording;
+    let last = core.set_recording_share(back.clone(), Some(true)).unwrap().recording;
+    let before = shared_log(dir.path());
+
+    let piece = dir.path().join("zwei.m4a");
+    for old in [&kept, &shared, &back] {
+        std::fs::write(&piece, b"zweites Stueck").unwrap();
+        let gone = |what: &str, r: Result<(), MobileError>| assert!(matches!(r, Err(MobileError::NotFound { .. })), "{what}: {r:?}");
+        let path = piece.to_string_lossy().into_owned();
+        gone("audio", core.add_audio(old.clone(), path, "audio/mp4".into(), TrackRole::Mic, 5000).map(drop));
+        assert_eq!(std::fs::read(&piece).unwrap(), b"zweites Stueck", "the piece is still the app's");
+        gone("marker", core.add_marker(old.clone(), 5, None).map(drop));
+        gone("title", core.set_title(old.clone(), Some("x".into())));
+        gone("notes", core.resolve_notes(old.clone(), Some("x".into())));
+        gone("tag", core.add_tag(old.clone(), "x".into()));
+        gone("tag", core.remove_tag(old.clone(), "x".into()));
+        gone("preview", core.add_preview_transcript(old.clone(), "x".into(), vec![], None).map(drop));
+        gone("job", core.enqueue_transcription(old.clone(), false, None).map(drop));
+        gone("keep", core.set_keep_audio(old.clone(), true));
+        gone("trash", core.delete_recording(old.clone()));
+        gone("trash", core.restore_recording(old.clone()));
+        gone("purge", core.purge_recording(old.clone()));
+    }
+    assert_eq!(shared_log(dir.path()), before);
+    core.clone().sync_now().await.unwrap();
+    {
+        let there = pc.replica.lock().unwrap();
+        assert_eq!(there.pending_count().unwrap(), 0);
+        assert_eq!(there.recording(nurvoice_proto::sync::Uid::parse(&last).unwrap()).unwrap().unwrap().title(), Some("eins"));
+    }
+    // the piece goes to the recording as it is now
+    core.add_audio(last.clone(), piece.to_string_lossy().into_owned(), "audio/mp4".into(), TrackRole::Mic, 5000).unwrap();
+    assert_eq!(core.recording(last).unwrap().unwrap().tracks.len(), 2);
+    pc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_an_upload_back_marks_only_the_way_it_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = Silent::start(Roles::ROUTER, serde_json::json!({"no_external": true})).await;
+    let core = router.phone(dir.path(), Roles::ROUTER).await;
+    let id = memo(&core, dir.path(), "hintergrund");
+    let wifi = NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+    core.clone().connect(vec![]).await.unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let all = core.next_transfers(wifi, vec![], 10).unwrap();
+    let first = all.into_iter().find(|t| t.purpose == TransferPurpose::Transcription).unwrap().transfer_id;
+    core.set_recording_share(id, Some(false)).unwrap();
+    let item = first.strip_prefix("up:").unwrap();
+    let both = vec![first.clone(), format!("bup:{item}")];
+    // the job may go over the bridge next, and that upload is allowed
+    assert_eq!(core.revoked_transfers(both.clone()).unwrap(), [first.clone()]);
+    core.transfer_failed(first, "cancelled".into(), false).unwrap();
+    assert!(core.revoked_transfers(both).unwrap().is_empty());
+    router.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_moves_back_and_forth_with_what_others_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let mut id = memo(&core, dir.path(), "hin und her");
+    core.clone().sync_now().await.unwrap();
+    {
+        let mut r = pc.replica.lock().unwrap();
+        let u = nurvoice_proto::sync::Uid::parse(&id).unwrap();
+        r.set_field(u, nurvoice_proto::sync::Field::UserNotes, Some("vom PC".into()), now_ms()).unwrap();
+        r.add_tag(u, "arbeit", now_ms()).unwrap();
+        r.add_tag(u, "weg", now_ms()).unwrap();
+        r.remove_tag(u, "weg", now_ms()).unwrap();
+        r.delete(u, now_ms()).unwrap();
+        r.restore(u, now_ms()).unwrap();
+    }
+    core.clone().sync_now().await.unwrap();
+    for share in [false, true, false, true] {
+        id = core.set_recording_share(id, Some(share)).unwrap().recording;
+        let d = core.recording(id.clone()).unwrap().unwrap();
+        assert_eq!((d.summary.title.as_deref(), d.notes.as_deref()), (Some("hin und her"), Some("vom PC")));
+        assert_eq!(d.summary.tags, ["arbeit"]);
+        assert!(!d.summary.deleted && d.summary.audio_on_device);
+    }
+    core.clone().sync_now().await.unwrap();
+    let there = pc.replica.lock().unwrap();
+    let state = there.recording(nurvoice_proto::sync::Uid::parse(&id).unwrap()).unwrap().unwrap();
+    assert_eq!((state.title(), state.notes()), (Some("hin und her"), Some("vom PC")));
+    assert_eq!(there.pending_count().unwrap(), 0);
+    pc.task.abort();
+}

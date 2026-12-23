@@ -1093,9 +1093,14 @@ fn a_recording_moves_between_the_logs_with_all_it_has() {
     assert_eq!(content(&phone.recording(shared).unwrap().unwrap()), before);
     assert!(phone.blob_shared(&blob.hash).unwrap());
     assert_eq!(phone.blob_state(&blob.hash).unwrap(), Some(BlobState::Evicted), "the bytes did not come back by it");
+    // a late write under the old uid stays out of the shared log
+    phone.set_field(id, Field::UserTitle, Some("zu spät".into()), T + 6).unwrap();
     sync(&mut phone, &mut pc, 500);
     assert_eq!(content(&pc.recording(shared).unwrap().unwrap()), before);
     assert!(pc.recording(id).unwrap().is_none() && pc.missing_blobs().unwrap() == [blob.clone()]);
+    assert_eq!(pc.pending_count().unwrap(), 0);
+    let (sent, _) = phone.ops_since(&VersionVector::default(), None).unwrap();
+    assert!(sent.iter().all(|o| o.recording != id && !o.origin().is_local_shadow()));
 
     // edited at the other device, then kept back: gone there, whole here
     pc.set_field(shared, Field::UserTitle, Some("vom PC".into()), T + 10).unwrap();

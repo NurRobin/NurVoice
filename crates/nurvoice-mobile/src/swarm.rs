@@ -341,6 +341,10 @@ impl NurVoiceCore {
             }
             None => d,
         };
+        // until the first change or exchange writes them to the list
+        let (share_new, receive) = own_rules(&r);
+        let others = list.live_records().filter(|o| !receive && o.id != r.device() && o.has_archive());
+        let pending: Vec<String> = others.map(|o| o.id.to_string()).collect();
         let me = SwarmDevice {
             id: r.device().to_string(),
             name: Self::device_name_in(&r),
@@ -349,11 +353,10 @@ impl NurVoiceCore {
             profile: Some("mobile".into()),
             tasks: vec!["record".into(), "collection".into()],
             reachable: Some(true),
-            // until the first change or exchange writes them to the list
-            share_new: Some(true),
-            receive: Some(true),
+            share_new: Some(share_new),
+            receive: Some(receive),
             share_new_status: Some(RuleStatus { effective: true, pending_devices: vec![] }),
-            receive_status: Some(RuleStatus { effective: true, pending_devices: vec![] }),
+            receive_status: Some(RuleStatus { effective: pending.is_empty(), pending_devices: pending }),
             editable: true,
             ..Default::default()
         };

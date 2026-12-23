@@ -37,6 +37,10 @@ use crate::store;
 use rusqlite::OptionalExtension;
 
 pub(crate) const KV_LIST: &str = "device_list";
+/// The rules of this phone (`share_new`, `receive`) beside the list: the
+/// entry they are signed in belongs to an id, and a phone restored from a
+/// backup takes another one, on a new phone with another key.
+const KV_OWN_RULES: &str = "own_rules";
 const KV_NAME: &str = "device_name";
 const DEFAULT_NAME: &str = "iphone";
 
@@ -61,7 +65,16 @@ pub(crate) fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, Mobil
 pub(crate) fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
     let all: Vec<&DeviceRecord> = list.records().collect();
     let json = serde_json::to_string(&all).map_err(storage)?;
-    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)
+    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)?;
+    if let Some(own) = list.get(&r.device()).and_then(rules_in) {
+        let own = serde_json::to_string(&own).map_err(storage)?;
+        store::kv_set(conn(r), KV_OWN_RULES, Some(&own)).map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn rules_in(entry: &DeviceRecord) -> Option<(bool, bool)> {
+    entry.shares_new().zip(entry.receives())
 }
 
 /// The role of a live device on the phone's list.
@@ -79,11 +92,19 @@ pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
 }
 
 /// What this phone does with recordings: whether new ones are shared, and
-/// whether it takes in what others share. Yes to both until something else
-/// is known; no to both when the list cannot be read.
+/// whether it takes in what others share. Under a new id, what held under the
+/// last one; yes to both until something else is known; no to both when that
+/// cannot be read.
 pub(crate) fn own_rules(r: &Replica<SqliteStore>) -> (bool, bool) {
-    match checked_list(r) {
-        Ok(list) => list.get(&r.device()).map_or((true, true), |me| (me.shares_new() != Some(false), me.receives() != Some(false))),
+    let read = || -> Result<Option<(bool, bool)>, MobileError> {
+        if let Some(own) = checked_list(r)?.get(&r.device()).and_then(rules_in) {
+            return Ok(Some(own));
+        }
+        let kept = store::kv_get(conn(r), KV_OWN_RULES).map_err(storage)?;
+        kept.map(|json| serde_json::from_str(&json).map_err(storage)).transpose()
+    };
+    match read() {
+        Ok(own) => own.unwrap_or((true, true)),
         Err(e) => {
             log::error!("sharing rules: {e}; nothing is shared or taken in");
             (false, false)
@@ -277,7 +298,8 @@ impl NurVoiceCore {
         let kind = Self::device_kind_in(r).map(|k| DeviceProfile::kind_task(&k));
         let tasks: Vec<&str> = ["record", "collection"].into_iter().chain(kind.as_deref()).collect();
         list.describe(me, &key, "mobile", &tasks).map_err(|e| invalid(format!("device profile: {e:?}")))?;
-        list.init_rules(me, &key, true, true)
+        let (share_new, receive) = own_rules(r);
+        list.init_rules(me, &key, share_new, receive)
             .and_then(|()| list.confirm_rules(me, &key))
             .map_err(|e| invalid(format!("device rules: {e:?}")))?;
         Ok((me, key))

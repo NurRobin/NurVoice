@@ -426,13 +426,15 @@ impl<S: Store> Replica<S> {
         self.local_only.contains(recording)
     }
 
-    /// The origin this device stamps `recording` with.
-    fn origin_for(&self, recording: Uid) -> DeviceId {
-        if self.local_only.contains(&recording) {
-            self.device().local_shadow()
-        } else {
-            self.device()
-        }
+    /// The origin this device stamps `recording` with. A uid purged in the
+    /// shadow log stays there for good: a late op of it in the shared log
+    /// would tell the others of it and wait at them for a purge that is not
+    /// theirs to see.
+    fn origin_for(&self, recording: Uid) -> Result<DeviceId, S::Error> {
+        let kept = self.local_only.contains(&recording)
+            || (self.store.state(recording)?.is_some_and(|s| s.is_purged())
+                && self.purge_of(recording)?.is_some_and(|p| p.origin().is_local_shadow()));
+        Ok(if kept { self.device().local_shadow() } else { self.device() })
     }
 
     /// True when the first op of `recording` came from this device (shared
@@ -509,7 +511,7 @@ impl<S: Store> Replica<S> {
         floor: Option<Hlc>,
     ) -> Result<Op, S::Error> {
         self.atomically(|r| {
-            let origin = r.origin_for(recording);
+            let origin = r.origin_for(recording)?;
             let seq = r.store.version_vector()?.get(&origin) + 1;
             let mut hlc = r.clock.now(wall_ms);
             hlc.device = origin;
