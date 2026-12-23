@@ -134,6 +134,11 @@ xcrun simctl shutdown "$iphone"
 
 start "$ipad"
 shot "$ipad" ipad-22-hochformat schwarm light
+# the app has one state for tab, page and sheets, so it has one window
+if [ "$(cat "$(xcrun simctl get_app_container "$ipad" "$bundle" data)/tmp/several-windows")" != false ]; then
+    echo "the app opens several windows on the iPad" >&2
+    exit 1
+fi
 shot "$ipad" ipad-23-hochformat-fern schwarmFern dark
 # simctl cannot turn a device; the Simulator's menu can
 open -a Simulator --args -CurrentDeviceUDID "$ipad"

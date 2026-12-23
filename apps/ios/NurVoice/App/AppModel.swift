@@ -1381,6 +1381,9 @@ extension AppModel {
 
     /// Selects the tab, path and sheet of a scene once at launch.
     func openSample(_ sample: SampleData) {
+        // read by scripts/shots.sh
+        try? "\(UIApplication.shared.supportsMultipleScenes)"
+            .write(to: FileManager.default.temporaryDirectory.appendingPathComponent("several-windows"), atomically: true, encoding: .utf8)
         showSample(sample)
         switch sample {
         case .sammlung, .unterwegs, .offline: tab = .collection
