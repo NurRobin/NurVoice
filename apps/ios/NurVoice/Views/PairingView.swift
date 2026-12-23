@@ -44,6 +44,10 @@ struct PairingView: View {
     /// The lamp where the last attempt failed.
     @State private var fehlerBei: ModemLampen.Stand?
     @State private var pairing = false
+    /// The PC turned the code down, maybe because this device was removed:
+    /// a new identity lets it in with the same code.
+    @State private var erneuerbar = false
+    @State private var erneuern = false
     @State private var details = false
     @State private var eingeben = false
     @State private var kameraVerweigert = false
@@ -79,6 +83,12 @@ struct PairingView: View {
         .safeAreaInset(edge: .bottom) { unten }
         .background(T.canvas)
         .interactiveDismissDisabled(pairing)
+        .alert("Renew this device?", isPresented: $erneuern) {
+            Button("Cancel", role: .cancel) {}
+            Button("Renew", role: .destructive) { erneuere() }
+        } message: {
+            Text("\(model.schwarm.first(where: \.local)?.name ?? UIDevice.current.name) gets a new identity and has to be paired again. The recordings stay.")
+        }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button(role: .close) { dismiss() }
@@ -102,6 +112,10 @@ struct PairingView: View {
             if SampleData.active == .scannen {
                 kameraVerweigert = false
                 kameraAus = .nurVollbild
+            }
+            if SampleData.active == .koppelnEntfernt, preview == nil {
+                preview = SampleData.node
+                gescheitert(MobileError.CodeRejected(renew: true))
             }
             if SampleData.active == .koppeln, preview == nil {
                 preview = SampleData.node
@@ -128,7 +142,7 @@ struct PairingView: View {
 
     private static var ersterSchritt: Schritt {
         #if DEBUG
-        if SampleData.active == .koppeln { return .vergleichen }
+        if SampleData.active == .koppeln || SampleData.active == .koppelnEntfernt { return .vergleichen }
         if SampleData.active == .gekoppelt { return .fertig }
         if SampleData.active == .zuordnung { return .zuordnung }
         #endif
@@ -344,12 +358,18 @@ struct PairingView: View {
             case .scannen:
                 EmptyView()
             case .vergleichen:
-                Taste(pairing ? String(localized: "pairing …") : String(localized: "pair"), art: .primary, breit: true,
-                      hoehe: 47) { pair() }
-                    .disabled(pairing)
-                Button("code doesn’t match") { verwerfen() }
-                    .buttonStyle(.textknopf(.warnung))
-                    .disabled(pairing)
+                if erneuerbar {
+                    Taste(String(localized: "renew device"), art: .primary, breit: true, hoehe: 47) { erneuern = true }
+                    Button("scan again") { zurueck() }
+                        .buttonStyle(.textknopf)
+                } else {
+                    Taste(pairing ? String(localized: "pairing …") : String(localized: "pair"), art: .primary, breit: true,
+                          hoehe: 47) { pair() }
+                        .disabled(pairing)
+                    Button("code doesn’t match") { verwerfen() }
+                        .buttonStyle(.textknopf(.warnung))
+                        .disabled(pairing)
+                }
             case .zuordnung:
                 Taste(pairing ? String(localized: "pairing …") : String(localized: "continue"), art: .primary, breit: true,
                       hoehe: 47) { antworten() }
@@ -419,12 +439,46 @@ struct PairingView: View {
 
     /// The codes differ: nothing is paired, back to scanning.
     private func verwerfen() {
+        zurueck(String(localized: "Not paired: the code doesn’t match. Scan the QR code directly at the PC again."))
+        melde(.fehler)
+    }
+
+    /// Back to scanning; the code on the table is done with.
+    private func zurueck(_ grund: String? = nil) {
         preview = nil
         code = ""
-        error = String(localized: "Not paired: the code doesn’t match. Scan the QR code directly at the PC again.")
-        fehlerBei = .code
-        melde(.fehler)
+        erneuerbar = false
+        error = grund
+        fehlerBei = grund == nil ? nil : .code
         weiter(.scannen)
+    }
+
+    private func gescheitert(_ e: Error) {
+        if case MobileError.CodeRejected(let renew) = e {
+            // no use to send the same code again as it is
+            guard renew else { return zurueck(userMessage(e)) }
+            erneuerbar = true
+        }
+        error = userMessage(e)
+        fehlerBei = .link
+    }
+
+    /// A new identity, then the same code once more: a PC does not use up
+    /// the code of a removed device.
+    private func erneuere() {
+        pairing = true
+        erneuerbar = false
+        error = nil
+        Task {
+            if let grund = await model.erneuereGeraet() {
+                pairing = false
+                erneuerbar = true
+                error = grund
+                melde(.fehler)
+            } else {
+                pair()
+            }
+        }
     }
 
     private func pair() {
@@ -445,8 +499,7 @@ struct PairingView: View {
                     weiter(.zuordnung)
                 }
             case .failure(let e):
-                error = userMessage(e)
-                fehlerBei = .link
+                gescheitert(e)
                 melde(.fehler)
             }
         }
@@ -554,7 +607,10 @@ struct QRScannerView: UIViewControllerRepresentable {
             // beside another app, on the iPads that can
             if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
             let output = AVCaptureMetadataOutput()
-            guard session.canAddOutput(output) else { return }
+            guard session.canAddOutput(output) else {
+                onAusfall?(.keine)
+                return
+            }
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: .main)
             output.metadataObjectTypes = [.qr]
@@ -565,6 +621,9 @@ struct QRScannerView: UIViewControllerRepresentable {
             preview = layer
             drehe(layer, camera)
             beobachteAusfall()
+            // an earlier scanner of this sheet may have reported a failure;
+            // one that still holds comes again with the start
+            onAusfall?(nil)
             let s = SessionRef(session: session)
             Self.sessionQueue.async { s.session.startRunning() }
         }

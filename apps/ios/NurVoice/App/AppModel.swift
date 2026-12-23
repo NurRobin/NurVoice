@@ -1476,7 +1476,7 @@ extension AppModel {
         case .stand, .standweg, .standprueft:
             tab = .collection
             collectionPath = [.stand]
-        case .koppeln, .gekoppelt, .zuordnung, .scannen: showPairing = true
+        case .koppeln, .koppelnEntfernt, .gekoppelt, .zuordnung, .scannen: showPairing = true
         case .zuordnungBlatt: showOwnership = true
         case .detail, .jog, .scheibezu, .detailvorab, .detailwartet, .export:
             tab = .collection

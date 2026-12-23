@@ -535,6 +535,18 @@ impl NurVoiceCore {
     }
 
     /// The paired nodes known as the user's own: the only ones the list is traded with.
+    /// Whether the user's devices may have removed this phone: one it is
+    /// paired with no longer takes its token, or it knows them from before
+    /// and is paired with none.
+    pub(crate) fn may_be_removed(&self) -> Result<bool, MobileError> {
+        if self.swarm_sync().failures.iter().any(|f| f.block == Some(BlockReason::TokenInvalid)) {
+            return Ok(true);
+        }
+        let r = self.lock();
+        let known = checked_list(&r)?.records().any(|d| d.id != r.device());
+        Ok(known && Self::own_paired_devices(&r).is_empty())
+    }
+
     pub(crate) fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
         Self::paired_devices(r).into_iter().filter(|n| Self::is_own_node(r, n)).collect()
     }

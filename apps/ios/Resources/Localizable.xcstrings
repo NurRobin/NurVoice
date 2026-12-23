@@ -9232,6 +9232,36 @@
           }
         }
       }
+    },
+    "Code expired, already used, or this device was removed there." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Code abgelaufen, schon benutzt oder dieses Gerät wurde dort entfernt."
+          }
+        }
+      }
+    },
+    "Code expired or already used." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Code abgelaufen oder schon benutzt."
+          }
+        }
+      }
+    },
+    "scan again" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "neu scannen"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

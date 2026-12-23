@@ -8209,6 +8209,14 @@ enum MobileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case Secrets(message: String
     )
+    /**
+     * The node turned the pairing code down: expired, used already, or this
+     * phone was removed there. `renew`: a device that knew this phone
+     * may no longer do so, and [`NurVoiceCore::renew_device`] may be what
+     * helps; the same code still works after it.
+     */
+    case CodeRejected(renew: Bool
+    )
 
     
 
@@ -8271,6 +8279,9 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
             )
         case 11: return .Secrets(
             message: try FfiConverterString.read(from: &buf)
+            )
+        case 12: return .CodeRejected(
+            renew: try FfiConverterBool.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -8339,6 +8350,11 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
         case let .Secrets(message):
             writeInt(&buf, Int32(11))
             FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .CodeRejected(renew):
+            writeInt(&buf, Int32(12))
+            FfiConverterBool.write(renew, into: &buf)
             
         }
     }

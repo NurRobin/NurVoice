@@ -121,6 +121,13 @@ pub enum MobileError {
     Secrets {
         message: String,
     },
+    /// The node turned the pairing code down: expired, used already, or this
+    /// phone was removed there. `renew`: a device that knew this phone
+    /// may no longer do so, and [`NurVoiceCore::renew_device`] may be what
+    /// helps; the same code still works after it.
+    CodeRejected {
+        renew: bool,
+    },
 }
 
 impl std::fmt::Display for MobileError {
@@ -137,6 +144,7 @@ impl std::fmt::Display for MobileError {
             MobileError::Forbidden { message } => write!(f, "not allowed: {message}"),
             MobileError::Unavailable { message } => write!(f, "not available: {message}"),
             MobileError::Secrets { message } => write!(f, "secret store: {message}"),
+            MobileError::CodeRejected { .. } => f.write_str("the node turned the pairing code down"),
         }
     }
 }

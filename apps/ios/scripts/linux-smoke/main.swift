@@ -207,6 +207,8 @@ check(failed("failed", .tokenInvalid).line == "Atelier no longer knows this devi
 check(failed("failed", .fingerprintMismatch).line == "Atelier: Wrong certificate", "another certificate")
 check(failed("failed", nil, 500).line == "Atelier answered with error 500", "an error of the PC")
 check(failed("failed", nil, 200).line == "Atelier: storage error: full", "anything else in the core's words")
+check(MobileError.CodeRejected(renew: true).userMessage == "Code expired, already used, or this device was removed there."
+      && MobileError.CodeRejected(renew: false).userMessage == "Code expired or already used.", "a code turned down, in the app's words")
 check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
 let rules = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
 check(!rules.shareNew && rules.receive && rules.shareNewStatus?.effective == true, "its own rule holds at once")

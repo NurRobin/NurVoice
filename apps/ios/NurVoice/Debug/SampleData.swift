@@ -23,6 +23,7 @@ struct FilmFlimmern: View {
 ///
 ///   erststart   no PC paired: the modem says "KEIN PC_"
 ///   koppeln     pairing sheet at "compare the code"
+///   koppelnEntfernt  the same after the PC turned the code down: this device was removed there
 ///   scannen     pairing sheet at "scan the code", the camera off because of a second window (iPad)
 ///   gekoppelt   pairing sheet after the link: "LINK OK", all lamps lit
 ///   start       paired, idle recorder (solo)
@@ -88,7 +89,7 @@ struct FilmFlimmern: View {
 ///   schwarmAufnahme, schwarmEmpfangen  a recording of this device, one of another
 ///   schwarmLaden   its audio is being fetched so that it can be kept here
 enum SampleData: String {
-    case tasteGedrueckt, erststart, koppeln, scannen, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
+    case tasteGedrueckt, erststart, koppeln, koppelnEntfernt, scannen, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
@@ -186,7 +187,7 @@ enum SampleData: String {
         return ([.vorab, .pcfertig, .detailvorab, .detailwartet].contains(self)) && !Self.pcDa
     }
 
-    var paired: Bool { self != .erststart && self != .koppeln && self != .scannen && self != .gekoppelt && self != .zuordnung }
+    var paired: Bool { self != .erststart && self != .koppeln && self != .koppelnEntfernt && self != .scannen && self != .gekoppelt && self != .zuordnung }
     var recording: Bool {
         [.aufnahme, .sammlung, .gehalten, .gespraechlaeuft, .gespraechFehler].contains(self)
             || (self == .stadiumAblauf && Self.filmSchritt == 0)

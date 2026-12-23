@@ -116,6 +116,8 @@ scenes() {
     shot "$d" "$p-26-entfernt" schwarmEntfernt light
     shot "$d" "$p-27-entfernt-englisch" schwarmEntfernt dark en
     shot "$d" "$p-28-scannen" scannen light
+    shot "$d" "$p-30-koppeln-entfernt" koppelnEntfernt light
+    shot "$d" "$p-31-koppeln-entfernt-englisch" koppelnEntfernt dark en
     shot "$d" "$p-29-gross-entfernt" schwarmEntfernt light de accessibility-large
     shot "$d" "$p-02-ende" schwarmUnten light
     shot "$d" "$p-07-server" schwarmServer dark

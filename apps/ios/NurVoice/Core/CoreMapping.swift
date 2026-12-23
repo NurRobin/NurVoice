@@ -138,6 +138,8 @@ extension MobileError {
         case .Forbidden: tr("Only the device itself can change that.")
         case .Unavailable: tr("Not available yet.")
         case .Secrets(let m): tr("The keychain cannot be read (%@). Unlock the iPhone and try again.", m)
+        case .CodeRejected(let renew):
+            renew ? tr("Code expired, already used, or this device was removed there.") : tr("Code expired or already used.")
         }
     }
 }
