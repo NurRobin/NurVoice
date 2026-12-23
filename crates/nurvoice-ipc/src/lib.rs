@@ -96,8 +96,8 @@ fn connect_stream(addr: &str) -> io::Result<Stream> {
     Stream::connect(name(addr)?)
 }
 
-/// Der Besitzer bestätigt die Erneuerung. Keine neue IPC-Nachricht:
-/// der HTTP-Aufruf läuft ausschließlich auf dem lokalen Socket.
+/// The owner confirms a new device identity: an HTTP call on the local
+/// socket, no IPC message.
 pub fn request_renewal(addr: &str) -> io::Result<()> {
     let mut stream = connect_stream(addr)?;
     check_owner(&stream)?;

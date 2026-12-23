@@ -133,7 +133,7 @@ pub(crate) struct NodeStat {
     pub health_ms: u64,
     /// Last time the node answered, and last time it failed.
     pub ok_ms: u64,
-    // Der Listenabgleich darf die Bewertung für Aufträge nicht verändern.
+    // The list exchange must not change how a node is rated for jobs.
     #[serde(default)]
     pub list_ok_ms: u64,
     #[serde(default)]

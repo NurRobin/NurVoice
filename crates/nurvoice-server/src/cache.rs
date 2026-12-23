@@ -332,8 +332,8 @@ impl Cache {
         Ok(())
     }
 
-    /// Die Gerätedatei ist maßgeblich. Den Cache-Eintrag vorbereiten,
-    /// aber vor dem atomaren Dateitausch weder veröffentlichen noch committen.
+    /// Adds a member together with `persist`, which writes the device file:
+    /// nothing is visible or committed here unless that succeeded.
     pub(crate) fn with_new_member(&self, device: DeviceId, name: &str,
         persist: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut st = self.lock();
@@ -343,8 +343,8 @@ impl Cache {
         save_member(&tx, &device, &member)?;
         persist()?;
         if let Err(e) = tx.commit() {
-            // Die Kopplung ist bereits gespeichert. Beim Start stellt die
-            // Gerätedatei diese abgeleitete Cache-Zeile wieder her.
+            // The device file has the pairing; the next start adds this
+            // row from it.
             log::warn!("cache membership not persisted: {e}");
         }
         st.members.insert(device, member);

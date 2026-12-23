@@ -876,8 +876,8 @@ impl<S: Store> Replica<S> {
         })
     }
 
-    /// Anders als bei einer wiederhergestellten Sicherung ist das vorhandene
-    /// Log vollständig. Die alte Sequenz bleibt unverändert öffentlich.
+    /// A new identity over a complete log (unlike a restored backup): the old
+    /// sequence stays as it is.
     pub fn renew_identity(&mut self, device: DeviceId) -> Result<(), S::Error> {
         self.atomically(|r| { r.clock.device = device; Ok(()) })
     }

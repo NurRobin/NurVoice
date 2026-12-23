@@ -20,7 +20,7 @@ use crate::testers::TesterTable;
 #[derive(Default)]
 pub struct ConfigTokens {
     pub(crate) revoked: std::sync::Arc<HashSet<DeviceId>>,
-    // Auch geklonte HTTP-Handler und Router können weiter schreiben.
+    // Held as long as any clone of the handlers may still write.
     pub(crate) data_lock: Option<crate::app::DataLock>,
     by_hash: HashMap<BlobHash, ClientInfo>,
     admins: HashSet<String>,
@@ -216,8 +216,8 @@ impl ConfigTokens {
         self.admins.contains(client_id)
     }
 
-    /// Ein altes Token mit expliziter Gerätebindung darf einen späteren
-    /// Widerruf weder über HTTP noch über den Brückennachweis umgehen.
+    /// A configured token that names a device ends with the removal of that
+    /// device, for requests and for the bridge proof.
     fn configured(&self, client: &ClientInfo) -> Option<ClientInfo> {
         if let Some(id) = client.device
             && (self.revoked.contains(&id) || self.paired.as_ref().and_then(|p| p.swarm.get()).is_some_and(|s| !s.permits_existing(id)))

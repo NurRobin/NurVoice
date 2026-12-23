@@ -74,9 +74,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Eine bewusst angeforderte neue Geräteidentität. Erst beim Start vor
-/// allen Listenern übernehmen: insbesondere iroh muss denselben Schlüssel
-/// wie die Liste verwenden. Nach einem Abbruch dieselbe Erneuerung beenden.
+/// A requested new device identity. It is taken over at the next start before
+/// any listener opens, since iroh and the device list share the key. After an
+/// abort the next start finishes the same renewal.
 pub struct Renewal {
     pub old: nurvoice_proto::sync::DeviceId,
     pub new: nurvoice_proto::sync::DeviceId,

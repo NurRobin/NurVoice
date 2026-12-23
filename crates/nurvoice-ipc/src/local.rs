@@ -1,5 +1,5 @@
-//! Ein HTTP-Aufruf pro Verbindung auf dem Besitzersocket. Die erste Zeile
-//! trennt ihn von bestehenden JSON-Clients, auch auf der Windows-Pipe.
+//! One HTTP call per connection on the owner's socket. The first line tells
+//! it from the JSON clients, also on the Windows pipe.
 use serde_json::{Value, json};
 use std::io::{BufRead, Read, Write};
 

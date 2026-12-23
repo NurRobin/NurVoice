@@ -197,8 +197,8 @@ pub struct Admission {
     pub sig: [u8; 64],
 }
 
-/// Selbstbeschreibung, unabhängig von Origin und vom veränderlichen Body.
-/// Nur zur Anzeige: weder eine Berechtigung noch eine Vertrauensentscheidung.
+/// What a device says of itself, signed apart from [`Origin`] and the body.
+/// For display only: it grants nothing and nothing is trusted on it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeviceProfile {
     pub profile: String,
@@ -313,8 +313,8 @@ impl DeviceRecord {
         })
     }
 
-    /// Kein Archivverkehr mit einem reinen Router oder Rechenknoten.
-    /// Fehlende Metadaten von Bestandsgeräten ändern die v1-Rolle nicht.
+    /// Whether archive data goes there: not to a pure router or compute node.
+    /// A device without a profile is judged by its role alone.
     pub fn has_archive(&self) -> bool {
         self.is_live() && self.body.role.syncs()
             && !self.profile.as_ref().is_some_and(|p| matches!(p.profile.as_str(), "gateway" | "gpu"))
@@ -389,7 +389,7 @@ impl DeviceRecord {
             self.origin = o.origin.clone();
             self.admission = o_adm;
         }
-        // Ältere Leser geben das Profil nicht zurück. Das löscht es nicht.
+        // an older reader does not send the profile back, which removes nothing
         if let Some(p) = &o.profile
             && self.profile.as_ref().is_none_or(|old| (old.revision, old.sig) < (p.revision, p.sig))
         {
@@ -650,7 +650,7 @@ impl DeviceList {
             report.rejected += 1;
             return Entry::Other;
         }
-        // Ein falscher Zusatz darf weder den Eintrag noch einen Grabstein verwerfen.
+        // a bad profile is dropped alone, not the entry or its tombstone
         rec.profile = rec.profile.filter(|p| p.valid(rec.id, &rec.key));
         let now = from.map(|(_, n)| n);
         if let Some(now) = now {
@@ -720,8 +720,8 @@ impl DeviceList {
         report
     }
 
-    /// Bewusster Neueintritt: Die alte Identität bleibt gesperrt. Weder
-    /// ihre Aufnahmebestätigung noch ihre Signatur geht auf die neue über.
+    /// Replaces this device's identity. The old one gets a tombstone; none of its
+    /// countersignatures carry over.
     pub fn replace_self(&mut self, old: DeviceId, previous: &SigningKey, new: DeviceId, key: &SigningKey, now: u64) -> Result<(), WriteError> {
         if self.live(&new).is_some_and(|r| r.key == key.verifying_key().to_bytes()) && self.live(&old).is_none() {
             return Ok(());
@@ -738,8 +738,8 @@ impl DeviceList {
         Ok(())
     }
 
-    /// Vor dem Verbrauch eines Einmalcodes: alles, was aus der lokalen
-    /// Liste und dem gescannten Ticket bereits feststeht.
+    /// What this list and the scanned ticket already rule out, to be checked
+    /// before the one-time code is spent.
     pub fn check_pairing(&self, me: DeviceId, issuer: DeviceId, key: Option<[u8;32]>) -> Result<(), &'static str> {
         if issuer == me { return Err("cannot pair this device with itself"); }
         if [me, issuer].iter().any(|id| self.get(id).is_some_and(|r| !r.is_live())) {
@@ -753,8 +753,8 @@ impl DeviceList {
         Ok(())
     }
 
-    /// Nur der selbst signierte Anfang und das separat signierte Profil
-    /// des direkt gekoppelten Ausstellers sind durch den Scan belegt.
+    /// Takes in the issuer of a scanned ticket: only the start and the profile
+    /// it signed itself.
     pub fn accept_issuer(&mut self, me: DeviceId, key: &SigningKey, issuer: &DeviceRecord) -> Result<(), WriteError> {
         self.check_signer(me, key)?;
         let invalid = WriteError::Rejected(Reject::BadSignature);
@@ -873,7 +873,7 @@ impl DeviceList {
         if r.rejected > 0 { Err(WriteError::Rejected(Reject::ListFull)) } else { Ok(r) }
     }
 
-    /// Die Revision steigt nur bei geänderten Fähigkeiten, unabhängig von der Uhr.
+    /// Signs the profile of `id`. The revision grows only with a change.
     pub fn describe(&mut self, id: DeviceId, key: &SigningKey, profile: &str, tasks: &[&str]) -> Result<MergeReport, WriteError> {
         self.check_signer(id, key)?;
         let mut rec = self.live(&id).ok_or(WriteError::Unknown)?.clone();
@@ -1001,8 +1001,8 @@ pub struct AcceptRequest {
     pub ticket: String,
 }
 
-/// Der direkt gescannte Aussteller belegt seinen Schlüssel auch ohne iroh.
-/// Die Antwort gilt nur für die konkrete Einlösung und deren Empfänger.
+/// The issuer's proof of its key in the answer to a redeemed code, for a route
+/// without iroh. Bound to that one redemption by the client's signature.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct IssuerProof {
     pub record: DeviceRecord,
