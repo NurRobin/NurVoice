@@ -37,6 +37,10 @@ use crate::store;
 use rusqlite::OptionalExtension;
 
 pub(crate) const KV_LIST: &str = "device_list";
+/// The rules of this phone (`share_new`, `receive`) beside the list: the
+/// entry they are signed in belongs to an id, and a phone restored from a
+/// backup takes another one, on a new phone with another key.
+const KV_OWN_RULES: &str = "own_rules";
 const KV_NAME: &str = "device_name";
 const DEFAULT_NAME: &str = "iphone";
 
@@ -58,10 +62,19 @@ pub(crate) fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, Mobil
     Ok(list)
 }
 
-fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
+pub(crate) fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
     let all: Vec<&DeviceRecord> = list.records().collect();
     let json = serde_json::to_string(&all).map_err(storage)?;
-    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)
+    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)?;
+    if let Some(own) = list.get(&r.device()).and_then(rules_in) {
+        let own = serde_json::to_string(&own).map_err(storage)?;
+        store::kv_set(conn(r), KV_OWN_RULES, Some(&own)).map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn rules_in(entry: &DeviceRecord) -> Option<(bool, bool)> {
+    entry.shares_new().zip(entry.receives())
 }
 
 /// The role of a live device on the phone's list.
@@ -76,6 +89,32 @@ pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
     let Ok(list) = checked_list(r) else { return false };
     is_own_node(r, &id.to_string()) && matches!(store::kv_get(conn(r), &format!("pair_issuer:{id}")), Ok(None))
         && list.get(&id).is_none_or(DeviceRecord::has_archive)
+}
+
+/// What this phone does with recordings: whether new ones are shared, and
+/// whether it takes in what others share. Under a new id, what held under the
+/// last one; yes to both until something else is known; no to both when that
+/// cannot be read.
+pub(crate) fn own_rules(r: &Replica<SqliteStore>) -> (bool, bool) {
+    let read = || -> Result<Option<(bool, bool)>, MobileError> {
+        if let Some(own) = checked_list(r)?.get(&r.device()).and_then(rules_in) {
+            return Ok(Some(own));
+        }
+        let kept = store::kv_get(conn(r), KV_OWN_RULES).map_err(storage)?;
+        kept.map(|json| serde_json::from_str(&json).map_err(storage)).transpose()
+    };
+    match read() {
+        Ok(own) => own.unwrap_or((true, true)),
+        Err(e) => {
+            log::error!("sharing rules: {e}; nothing is shared or taken in");
+            (false, false)
+        }
+    }
+}
+
+/// Whether recordings may be handed to the node `id` now.
+pub(crate) fn may_give_to(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
+    takes_archive_in(r, id) && checked_list(r).is_ok_and(|list| list.may_receive(Some(id)))
 }
 
 /// Whether the phone may talk to `node` about the device list: a paired
@@ -212,7 +251,7 @@ impl NurVoiceCore {
         if t.model == crate::app::PREVIEW_MODEL {
             return None;
         }
-        if t.hlc.device != r.device() {
+        if t.hlc.device != r.device() && !t.hlc.device.is_local_shadow() {
             return self.device_name_of(r, t.hlc.device);
         }
         conn(r)
@@ -236,7 +275,7 @@ impl NurVoiceCore {
 
     /// This phone's id and key as the list knows it, with its own entry on
     /// `list` (signed; written only when it is missing or the name changed).
-    fn me_in(
+    pub(crate) fn me_in(
         &self,
         r: &Replica<SqliteStore>,
         list: &mut DeviceList,
@@ -259,6 +298,10 @@ impl NurVoiceCore {
         let kind = Self::device_kind_in(r).map(|k| DeviceProfile::kind_task(&k));
         let tasks: Vec<&str> = ["record", "collection"].into_iter().chain(kind.as_deref()).collect();
         list.describe(me, &key, "mobile", &tasks).map_err(|e| invalid(format!("device profile: {e:?}")))?;
+        let (share_new, receive) = own_rules(r);
+        list.init_rules(me, &key, share_new, receive)
+            .and_then(|()| list.confirm_rules(me, &key))
+            .map_err(|e| invalid(format!("device rules: {e:?}")))?;
         Ok((me, key))
     }
 
@@ -320,6 +363,7 @@ impl NurVoiceCore {
         }
         let was_bound = place::stats_in(&self.lock()).nodes.get(node).is_some_and(|s| s.bound);
         let mut rounds = if was_bound { 1 } else { 2 };
+        let mut confirmed = false;
         let mut dead = Vec::new();
         while rounds > 0 {
             rounds -= 1;
@@ -396,6 +440,16 @@ impl NurVoiceCore {
                     if vouch(&mut list) {
                         let again = list.merge_from(Some(node_id), answer.records);
                         report.removed.extend(again.removed);
+                    }
+                    // the node told of rules this phone did not know: one more
+                    // exchange hands it the confirmation
+                    let seen = |l: &DeviceList| l.get(&me).and_then(|r| r.rules_seen.clone());
+                    let before = seen(&list);
+                    if let Some(k) = &key {
+                        let _ = list.confirm_rules(me, k);
+                    }
+                    if seen(&list) != before && !std::mem::replace(&mut confirmed, true) {
+                        rounds = rounds.max(1);
                     }
                     if save_list(&r, &list).is_err() {
                         return Contact::Unreachable;
@@ -1189,5 +1243,44 @@ mod tests {
         // its row on: the job waits for its route, not for a pairing
         core.set_node_enabled(NODE.to_string(), true).unwrap();
         assert_ne!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::NotPaired));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_recording_is_computed_only_on_own_machines_that_hand_nothing_on() {
+        use nurvoice_proto::placement::CandidateKind;
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        core.store_pairing(&review_ticket(), None).unwrap();
+        core.set_node_own(NODE.to_string(), true).unwrap();
+        let mut it = queued(&core, dir.path());
+        let node = NODE.to_string();
+        let says = |yes| place::with_stats(&core.lock(), |s| s.nodes.entry(node.clone()).or_default().no_external = yes);
+        let may = |rec: &str, node: &str| NurVoiceCore::may_compute(&core.lock(), rec, node);
+        assert!(may(&it.recording, crate::place::CLOUD_NODE) && may(&it.recording, &node), "a shared one goes anywhere");
+
+        // placed at the cloud, then kept here: it goes away from there
+        NurVoiceCore::set_item_node(&core.lock(), it.id, Some(crate::place::CLOUD_NODE));
+        let kept = core.set_recording_share(it.recording.clone(), Some(false)).unwrap().recording;
+        it = core.queue(false).unwrap().remove(0);
+        assert_eq!(it.recording, kept);
+        {
+            let r = core.lock();
+            // no way to the node now: nothing takes it, and not the cloud either
+            assert!(!core.place_item(&r, &mut it) && NurVoiceCore::item_node(&r, it.id).is_none());
+            let req = r.is_kept_local(&nurvoice_proto::sync::Uid::parse(&kept).unwrap());
+            assert!(req);
+        }
+        assert!(!may(&kept, crate::place::CLOUD_NODE));
+        assert!(!may(&kept, &node), "it never said that it keeps audio inside");
+        assert!(matches!(core.clone().upload_now(it.id).await, Err(MobileError::Unavailable { .. })));
+        says(true);
+        assert!(may(&kept, &node));
+        // someone else's machine does not, whatever it says
+        core.set_node_own(node.clone(), false).unwrap();
+        core.set_node_enabled(node.clone(), true).unwrap();
+        assert!(!may(&kept, &node));
+        let wifi = crate::NetworkConditions { network: crate::NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+        assert_eq!(core.evaluate_queue(wifi).unwrap()[0].blocked, Some(crate::BlockReason::NotPaired));
+        assert_eq!(core.candidates_in(&core.lock(), 0, false, now_ms()).iter().map(|c| c.kind).collect::<Vec<_>>(), [CandidateKind::Foreign]);
     }
 }

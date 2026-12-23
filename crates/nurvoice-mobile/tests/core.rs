@@ -1626,6 +1626,36 @@ async fn audio_is_found_after_the_data_directory_moved() {
     srv.task.abort();
 }
 
+/// The session still has the upload from before the recording was kept here
+/// when the app sends it in the foreground: that answer counts, the old one
+/// does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreground_upload_counts_beside_one_that_was_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = tempfile::tempdir().unwrap();
+    let core = open(dir.path());
+    let srv = server(DeviceId::parse(&core.device_id()).unwrap()).await;
+    core.clone().pair_own(ticket(srv.port, None), vec![]).await.unwrap();
+    core.clone().connect(vec![]).await.unwrap();
+    let file = audio_file(inbox.path(), "a.m4a", "bleibt hier");
+    let rec = core
+        .import_audio(file, "audio/mp4".into(), RecordingKind::Memo, 1_000, 2_000, None, None)
+        .unwrap();
+    let old = core.next_transfers(wifi(), vec![], 4).unwrap().remove(0);
+    let answer = run(&old).await;
+    core.set_recording_share(rec, Some(false)).unwrap();
+    core.clone().connect(vec![]).await.unwrap();
+
+    let sent = core.clone().upload_now(old.item_id.unwrap()).await.unwrap();
+    assert!(sent.stage >= QueueStage::Waiting, "{sent:?}");
+    let flight = vec![old.transfer_id.clone()];
+    assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+    assert!(core.transfer_finished(old.transfer_id, answer).unwrap().item.is_none());
+    let now = core.queue(false).unwrap().remove(0);
+    assert_eq!((now.job, now.stage), (sent.job, sent.stage));
+    srv.task.abort();
+}
+
 /// Six imports at once: each pump plans at most `limit` transfers, and two
 /// pumps may run at once, each listing the session's tasks before the
 /// other started its own. Every item gets planned, none twice, without a

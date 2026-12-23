@@ -257,7 +257,10 @@ pub struct NodeSettings {
     /// What this PC gives to the user's other devices: `blacklist` (the
     /// default) offers every recording but those marked local, `whitelist`
     /// only those marked shared. Each recording can be marked at any time
-    /// (`nurvoicectl share`); the mode decides for new ones.
+    /// (`nurvoicectl share`); the mode decides for new ones. It starts the
+    /// rule of this device in the device list, which decides from then on and
+    /// which the app and, to be stricter, the other devices change; a new
+    /// value here is taken over at the next start.
     pub share: Option<ShareMode>,
     /// Own jobs (recordings, dictations) go to the fastest of this PC and
     /// its peers, by their measured speed. Unset: on whenever peers exist;

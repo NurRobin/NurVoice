@@ -172,8 +172,8 @@ pub struct RecordingShare {
     /// The recording's id for the next call; a change may give it a new one.
     pub recording: String,
     pub shared: Option<bool>,
-    /// The mark of this one recording; `None` follows the default it was
-    /// made under.
+    /// The mark of this one recording; `None`: it is as the rule for new ones
+    /// had it.
     pub override_shared: Option<bool>,
     /// It can be changed on this device now.
     pub editable: bool,
@@ -186,7 +186,7 @@ pub struct RecordingShare {
 }
 
 /// The body of a share change. `shared` has to be there; `null` drops the
-/// recording's own mark.
+/// recording's own mark, and it goes by the rule for new ones as it is now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharePut {

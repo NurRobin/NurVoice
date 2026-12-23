@@ -381,6 +381,12 @@ impl<S: Store> Replica<S> {
         self.store.blob_users(hash)
     }
 
+    /// Whether a recording that is not kept local names the blob: only then
+    /// may its bytes go to another device, or be taken from one.
+    pub fn blob_shared(&self, hash: &BlobHash) -> Result<bool, S::Error> {
+        self.store.blob_shared(hash)
+    }
+
     /// The bytes of a blob are stored on this device now.
     pub fn blob_stored(&mut self, hash: &BlobHash) -> Result<(), S::Error> {
         self.store.set_blob_state(hash, Some(BlobState::Present))
@@ -420,13 +426,15 @@ impl<S: Store> Replica<S> {
         self.local_only.contains(recording)
     }
 
-    /// The origin this device stamps `recording` with.
-    fn origin_for(&self, recording: Uid) -> DeviceId {
-        if self.local_only.contains(&recording) {
-            self.device().local_shadow()
-        } else {
-            self.device()
-        }
+    /// The origin this device stamps `recording` with. A uid purged in the
+    /// shadow log stays there for good: a late op of it in the shared log
+    /// would tell the others of it and wait at them for a purge that is not
+    /// theirs to see.
+    fn origin_for(&self, recording: Uid) -> Result<DeviceId, S::Error> {
+        let kept = self.local_only.contains(&recording)
+            || (self.store.state(recording)?.is_some_and(|s| s.is_purged())
+                && self.purge_of(recording)?.is_some_and(|p| p.origin().is_local_shadow()));
+        Ok(if kept { self.device().local_shadow() } else { self.device() })
     }
 
     /// True when the first op of `recording` came from this device (shared
@@ -439,6 +447,49 @@ impl<S: Store> Replica<S> {
             .iter()
             .find(|o| matches!(o.body, OpBody::RecordingCreated { .. }))
             .is_some_and(|o| o.origin() == me || o.origin().is_local_shadow()))
+    }
+
+    /// Moves a recording made here between the shared and the shadow log:
+    /// its content is stated anew under a fresh uid, with fresh stamps in
+    /// the old order, and the old uid is purged in the log it was in. For a
+    /// shared one that purge reaches the other devices; the fresh copy never
+    /// does. `also` runs in the same transaction, for the owner's own tables.
+    /// `None`: not made here, purged, or in that log already.
+    pub fn move_recording(
+        &mut self,
+        recording: Uid,
+        local: bool,
+        wall_ms: u64,
+        also: impl FnOnce(&mut S, Uid) -> Result<(), S::Error>,
+    ) -> Result<Option<Uid>, S::Error> {
+        let mut ops = self.store.ops_of(recording)?;
+        let was_local = |o: &Op| o.origin().is_local_shadow();
+        if !self.made_here(recording)?
+            || ops.iter().any(|o| o.body == OpBody::Purged)
+            || ops.iter().all(was_local) == local
+        {
+            return Ok(None);
+        }
+        ops.sort_by_key(|o| o.hlc);
+        let fresh = Uid::new();
+        let (shared, shadow) = (self.device(), self.device().local_shadow());
+        let (from, to) = if local { (shared, shadow) } else { (shadow, shared) };
+        self.atomically(|r| {
+            let logs = r.store.version_vector()?;
+            let mut renamed = BTreeMap::new();
+            for (seq, op) in (logs.get(&to) + 1..).zip(ops) {
+                let hlc = Hlc { device: to, ..r.clock.now(wall_ms) };
+                let body = rename_stamps(op.body, &renamed);
+                renamed.insert(op.hlc, hlc);
+                r.apply_new(&Op { seq, hlc, recording: fresh, body })?;
+            }
+            let hlc = Hlc { device: from, ..r.clock.now(wall_ms) };
+            r.apply_new(&Op { seq: logs.get(&from) + 1, hlc, recording, body: OpBody::Purged })?;
+            also(&mut r.store, fresh)
+        })?;
+        self.keep_local(recording, false);
+        self.keep_local(fresh, local);
+        Ok(Some(fresh))
     }
 
     // --- local changes -------------------------------------------------------
@@ -460,7 +511,7 @@ impl<S: Store> Replica<S> {
         floor: Option<Hlc>,
     ) -> Result<Op, S::Error> {
         self.atomically(|r| {
-            let origin = r.origin_for(recording);
+            let origin = r.origin_for(recording)?;
             let seq = r.store.version_vector()?.get(&origin) + 1;
             let mut hlc = r.clock.now(wall_ms);
             hlc.device = origin;

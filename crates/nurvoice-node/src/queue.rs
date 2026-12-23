@@ -207,6 +207,8 @@ pub(crate) struct Queue {
     keep_finished_ms: u64,
     poll_hint_s: u32,
     foreign_active_jobs: usize,
+    /// The engine hands audio to an external service.
+    external_processor: bool,
     state: Mutex<State>,
     /// Network requests use the configured model even when a local
     /// retranscription has temporarily loaded a different child.
@@ -255,6 +257,7 @@ impl Queue {
         rt: tokio::runtime::Handle,
     ) -> Self {
         Self {
+            external_processor: cfg.external_processor,
             identity,
             concurrency: cfg.concurrency.max(1),
             max_queued: cfg.max_queued,
@@ -315,6 +318,11 @@ impl Queue {
     ) -> Result<(Job, bool), ApiError> {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
+        if sub.request.no_external && self.external_processor {
+            // busy, not wrong: another node of the user can take it
+            return Err(ApiError::new(ErrorCode::Busy, "this node uses an external service")
+                .with_param(nurvoice_proto::api::form::NO_EXTERNAL));
+        }
         let own = sub.client.as_ref().is_none_or(|c| c.own);
         if sub.class == JobClass::Urgent && sub.client.as_ref().is_some_and(|c| c.limits.no_urgent) {
             sub.class = JobClass::Own;

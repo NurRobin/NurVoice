@@ -872,6 +872,7 @@ mod tests {
             protocol: 1,
             version: "0.1.0".into(),
             external_processor: None,
+            no_external: None,
             roles: Roles::COMPUTE,
             device,
             own: None,

@@ -113,6 +113,10 @@ pub const DEVICE_HEADER: &str = "NurVoice-Device";
 pub const WANTS_HEADER: &str = "NurVoice-Wants";
 /// [`WANTS_HEADER`]: a node with speaker separation if there is one.
 pub const WANTS_SPEAKERS: &str = "speakers";
+/// [`WANTS_HEADER`]: the audio must not reach an external service
+/// (`TranscriptionRequest::no_external`). A router that knows this says so in
+/// its `/health` (`no_external`).
+pub const WANTS_NO_EXTERNAL: &str = "no-external";
 /// Standard `Retry-After` (seconds) on 202 / 429 / 503.
 pub const RETRY_AFTER: &str = "Retry-After";
 

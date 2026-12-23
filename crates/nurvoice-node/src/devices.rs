@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use nurvoice_proto::api::{ApiError, ErrorCode};
 use nurvoice_proto::devices::{
-    BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, IntroduceAnswer, NewDevice, WriteError,
+    BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, IntroduceAnswer, NewDevice, RuleError, WriteError,
 };
 use nurvoice_proto::grant::SigningKey;
 use nurvoice_proto::swarm;
@@ -116,7 +116,7 @@ impl DeviceRows for MemoryRows {
 /// The node's copy of the device list.
 pub struct DeviceBook {
     contacts: Arc<Contacts>,
-    revocations: tokio::sync::watch::Sender<()>,
+    changes: tokio::sync::watch::Sender<()>,
     // Removed devices whose tokens could not be struck yet; the next change
     // tries again. The removal itself is stored and already counts.
     cleanup: Mutex<std::collections::BTreeSet<DeviceId>>,
@@ -205,7 +205,7 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        let book = Self { contacts: Arc::default(), me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
+        let book = Self { contacts: Arc::default(), me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), changes: tokio::sync::watch::channel(()).0 };
         book.migrate()?;
         Ok(book)
     }
@@ -229,16 +229,16 @@ impl DeviceBook {
         self.commit(&mut current, l).map_err(|e| e.message)
     }
 
-    /// Changes whenever a device was removed (after it was stored).
-    pub fn revocations(&self) -> tokio::sync::watch::Receiver<()> {
-        self.revocations.subscribe()
+    /// Changes whenever the list did (after it was stored).
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Ends when `device` is removed. Subscribes before the first look, so a
     /// removal in between is not missed. Never ends without a device.
     pub async fn wait_removed(book: Option<&Self>, device: Option<DeviceId>) {
         let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
-        let mut changes = book.revocations();
+        let mut changes = book.changes();
         while !book.is_removed(&id) && changes.changed().await.is_ok() {}
     }
 
@@ -274,23 +274,53 @@ impl DeviceBook {
             .filter(|r| r.id == self.me || list.is_listed(&r.id))
             .map(|r| {
                 let (reachable, last_seen_ms) = if r.id == self.me { (Some(true), None) } else { self.contacts.state(&r.id) };
-                swarm::Device { reachable, last_seen_ms, ..swarm::Device::of(r, self.me) }
+                let mut d = swarm::Device { reachable, last_seen_ms, editable: list.rules_editable(self.me, r.id), ..swarm::Device::of(r, self.me) };
+                if let Some(rules) = list.rules_of(r.id) {
+                    (d.share_new, d.receive) = (Some(rules.share_new), Some(rules.receive));
+                    (d.share_new_status, d.receive_status) = (rules.share_new_status, rules.receive_status);
+                }
+                d
             })
             .collect();
         rows.sort_by_key(|r| !r.local);
         rows
     }
 
-    /// Changes the rules of a device. No device enforces them yet, so
-    /// nothing is taken: a rule somebody relies on must not only be stored.
+    /// Changes the rules of a device: this one's both ways, another one's
+    /// only to `false`. The others hear of it with the next list exchange.
     pub fn set_rules(&self, id: DeviceId, patch: swarm::RulesPatch) -> Result<swarm::Rules, ApiError> {
-        if patch.is_empty() {
-            return Err(ApiError::new(ErrorCode::BadRequest, "share_new or receive is missing"));
+        let mut current = self.lock();
+        let mut l = current.clone();
+        l.set_rules(self.me, &self.key, id, patch).map_err(|e| match e {
+            RuleError::Empty => ApiError::new(ErrorCode::BadRequest, "share_new or receive is missing"),
+            RuleError::Unknown => ApiError::new(ErrorCode::NotFound, "no such device"),
+            RuleError::Forbidden => ApiError::new(ErrorCode::Forbidden, "only the device itself allows this"),
+            RuleError::Unavailable => ApiError::new(ErrorCode::Busy, "the device has no rules"),
+        })?;
+        self.commit(&mut current, l).map_err(|_| ApiError::new(ErrorCode::Busy, "the rules could not be stored"))?;
+        current.rules_of(id).ok_or_else(|| internal("rules went missing"))
+    }
+
+    /// The first rules of this device; nothing when it has some.
+    pub fn init_rules(&self, share_new: bool) -> Result<(), ApiError> {
+        let mut current = self.lock();
+        let mut l = current.clone();
+        if l.live(&self.me).is_none() {
+            return Ok(());
         }
-        if !self.view().iter().any(|d| d.id == id.to_string()) {
-            return Err(ApiError::new(ErrorCode::NotFound, "no such device"));
-        }
-        Err(ApiError::new(ErrorCode::Busy, "sharing rules are not available yet"))
+        l.init_rules(self.me, &self.key, share_new, true).map_err(write_error)?;
+        self.commit(&mut current, l)
+    }
+
+    /// Whether recordings may be handed to the device `id`; `None` is one
+    /// nobody knows. Asked again before every piece that goes out.
+    pub fn may_receive(&self, id: Option<DeviceId>) -> bool {
+        self.lock().may_receive(id)
+    }
+
+    /// Whether this device takes in what others share.
+    pub fn receives(&self) -> bool {
+        self.may_receive(Some(self.me))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DeviceList> {
@@ -348,7 +378,10 @@ impl DeviceBook {
         let changed = *current != candidate.next;
         *current = candidate.next;
         drop(current);
-        if changed { self.contacts.changed(); }
+        if changed {
+            self.changes.send_replace(());
+            self.contacts.changed();
+        }
         Ok(value)
     }
 
@@ -361,17 +394,21 @@ impl DeviceBook {
 
     /// Stores `next`, then makes it visible. When storing fails nothing
     /// changed, and the same change may be tried again.
-    fn commit(&self, current: &mut DeviceList, next: DeviceList) -> Result<(), ApiError> {
+    fn commit(&self, current: &mut DeviceList, mut next: DeviceList) -> Result<(), ApiError> {
+        if next.live(&self.me).is_some()
+            && let Err(e) = next.confirm_rules(self.me, &self.key)
+        {
+            log::warn!("device list: the rules are not confirmed: {e:?}");
+        }
         let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
         if *current != next {
             self.rows.save(&next.message(self.me).records).map_err(internal)?;
-            let count = cleanup.len();
             cleanup.extend(next.records()
                 .filter(|r| !r.is_live() && current.get(&r.id).is_none_or(DeviceRecord::is_live))
                 .map(|r| r.id));
             *current = next;
             for id in cleanup.iter() { self.contacts.forget(id); }
-            if cleanup.len() != count { self.revocations.send_replace(()); }
+            self.changes.send_replace(());
             self.contacts.changed();
         }
         let mut result = Ok(());
@@ -586,8 +623,9 @@ impl DeviceBook {
 
     /// The answer of `peer` to our own list message: joined only when the
     /// peer is an own device of the list (live, full role) and the message
-    /// says it is that device. Not when this node is removed itself.
-    pub fn absorb(&self, peer: ListPeer, msg: DevicesMessage) -> Result<(), ApiError> {
+    /// says it is that device. Not when this node is removed itself. `true`:
+    /// this node confirmed rules it did not know, which the peer has to hear.
+    pub fn absorb(&self, peer: ListPeer, msg: DevicesMessage) -> Result<bool, ApiError> {
         let mut current = self.lock();
         let mut l = current.clone();
         if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
@@ -598,7 +636,10 @@ impl DeviceBook {
         }
         l.merge_from(Some(msg.device), msg.records);
         self.sign_own_start(&mut l)?;
-        self.commit(&mut current, l)
+        let confirmed = |l: &DeviceList| l.get(&self.me).and_then(|r| r.rules_seen.clone());
+        let before = confirmed(&current);
+        self.commit(&mut current, l)?;
+        Ok(before != confirmed(&current))
     }
 
     /// Whether the list knows anything of `peer`: an entry for the device,

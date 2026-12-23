@@ -125,8 +125,32 @@ async fn gateway_owner_can_remove_a_device_without_a_cache() {
             assert_eq!(response.status(), status, "{body}");
         }
     };
+    // an older app has no rules
     patch(r#"{"receive":false}"#, None, 503).await;
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let exchange = |list: &nurvoice_proto::devices::DeviceList| {
+        post(&s, "/v1/devices", Peer::network(), Some(token), serde_json::to_value(list.message(id)).unwrap(), 200)
+    };
+    let known = |answer: Value| {
+        let m: nurvoice_proto::devices::DevicesMessage = serde_json::from_value(answer).unwrap();
+        nurvoice_proto::devices::DeviceList::from_records(m.records)
+    };
+    let mut list = known(exchange(&Default::default()).await);
+    list.init_rules(id, &key, true, true).unwrap();
+    exchange(&list).await;
     patch(r#"{"receive":false}"#, Some("static"), 403).await;
+    patch(r#"{"receive":false}"#, None, 200).await;
+    patch(r#"{"receive":true}"#, None, 403).await;
+    patch(r#"{"share_new":false,"receive":true}"#, None, 403).await;
+    let row = |v: Value| v["devices"].as_array().unwrap().iter().find(|d| d["id"] == id.to_string()).unwrap().clone();
+    let phone = row(local_request(&s, "GET", "/local/v1/devices", None, 200).await);
+    assert_eq!((&phone["share_new"], &phone["receive"], &phone["editable"]), (&json!(true), &json!(false), &json!(true)));
+    // the device hears of it and is the only one who can take it back
+    let mut list = known(exchange(&Default::default()).await);
+    assert_eq!(list.live(&id).unwrap().receives(), Some(false));
+    list.set_rules(id, &key, id, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    exchange(&list).await;
+    assert_eq!(row(local_request(&s, "GET", "/local/v1/devices", None, 200).await)["receive"], json!(true));
     patch("{}", None, 400).await;
     patch(r#"{"tasks":[]}"#, None, 400).await;
     assert!(!devices.to_string().contains("ticket"));
@@ -196,6 +220,40 @@ async fn removal_also_revokes_explicitly_bound_client_tokens() {
         s.tokens.authenticate("static").is_none(),
         "Explizit gebundener Altzugang weiterhin gültig"
     );
+}
+
+/// A machine that runs the gateway's jobs as a client may be anybody's: audio
+/// kept on the phone goes there only once it is on the device list.
+#[tokio::test]
+async fn a_joined_pc_takes_kept_audio_only_as_an_own_device() {
+    use common::FOREIGN;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&dir);
+    let desk = FakeNode::start(Fake::new("desk"), 23).await;
+    cfg.router.nodes.push(
+        toml::from_str(&format!("name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{FOREIGN}'", desk.device, desk.addr)).unwrap(),
+    );
+    let s = build(&cfg, None).unwrap();
+    let upload = || {
+        let (ct, body) = common::multipart(&[("no_external", "true")], b"privat");
+        let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+            .extension(Peer::network())
+            .header("content-type", ct)
+            .header("NurVoice-Wants", "no-external")
+            .body(Body::from(body))
+            .unwrap();
+        s.app.clone().oneshot(req)
+    };
+    let health = || local_request(&s, "GET", "/health", Some("static"), 200);
+    assert_eq!(health().await["no_external"], json!(false));
+    assert_eq!(upload().await.unwrap().status(), 503);
+    assert!(desk.engine.started().is_empty());
+    pair_device(&s, desk.device, 23).await;
+    assert_eq!(health().await["no_external"], json!(true));
+    assert_eq!(upload().await.unwrap().status(), 200);
+    assert_eq!(desk.engine.started(), ["privat"]);
+    local_request(&s, "DELETE", &format!("/local/v1/devices/{}", desk.device), None, 200).await;
+    assert_eq!(upload().await.unwrap().status(), 503);
 }
 
 #[tokio::test]

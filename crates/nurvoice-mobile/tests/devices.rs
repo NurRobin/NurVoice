@@ -144,6 +144,10 @@ async fn pc_on(seed: u8, name: &'static str, l: TcpListener) -> Pc {
 fn phone(dir: &std::path::Path) -> Arc<NurVoiceCore> {
     let secrets = MemorySecrets::new();
     secrets.set(IROH_KEY.into(), PHONE_KEY.to_vec()).unwrap();
+    phone_with(dir, secrets)
+}
+
+fn phone_with(dir: &std::path::Path, secrets: Arc<MemorySecrets>) -> Arc<NurVoiceCore> {
     NurVoiceCore::open_with_secrets(
         CoreConfig {
             data_dir: dir.to_string_lossy().into_owned(),
@@ -659,25 +663,219 @@ async fn contact_kind_and_sync_state_reach_the_app_and_its_observer() {
     assert!(failed.last_ok_ms >= fine.last_ok_ms, "the last good time stays");
 }
 
+fn everything() -> ListFilter {
+    ListFilter { inbox_only: false, project: None, tag: None, kind: None, trash: false, limit: 0, offset: 0 }
+}
+
+/// A memo with a title and audio, queued for transcription.
+fn memo(core: &NurVoiceCore, dir: &std::path::Path, title: &str) -> String {
+    let id = core.create_recording(RecordingKind::Memo, 1_000, 1_000, None).unwrap();
+    let file = dir.join("take.m4a");
+    std::fs::write(&file, title).unwrap();
+    core.add_audio(id.clone(), file.to_string_lossy().into_owned(), "audio/mp4".into(), TrackRole::Mic, 0).unwrap();
+    core.set_title(id.clone(), Some(title.into())).unwrap();
+    core.enqueue_transcription(id.clone(), false, None).unwrap();
+    id
+}
+
+/// What the shared log of the phone holds, as another device would get it.
+fn shared_log(dir: &std::path::Path) -> String {
+    let replica = Replica::open(nurvoice_sync::SqliteStore::open(&dir.join("nurvoice.db")).unwrap()).unwrap();
+    let (ops, _) = replica.ops_since(&Default::default(), None).unwrap();
+    serde_json::to_string(&ops).unwrap()
+}
+
+fn rule_of(core: &NurVoiceCore, id: &str) -> SwarmDevice {
+    core.swarm_devices().unwrap().into_iter().find(|d| d.id == id).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn rules_and_marks_are_refused_until_a_device_enforces_them() {
+async fn the_rule_decides_about_new_recordings_and_the_mark_about_each_one() {
     let dir = tempfile::tempdir().unwrap();
     let core = phone(dir.path());
     let me = core.device_id();
-    let row = &core.swarm_devices().unwrap()[0];
-    assert!(row.share_new.is_none() && row.receive.is_none() && row.share_new_status.is_none() && !row.editable);
-    assert!(matches!(core.set_device_rules(me.clone(), Some(false), None), Err(MobileError::Unavailable { .. })));
+    let row = rule_of(&core, &me);
+    assert_eq!((row.share_new, row.receive, row.editable), (Some(true), Some(true), true), "a new device shares and receives");
     assert!(matches!(core.set_device_rules(me.clone(), None, None), Err(MobileError::InvalidInput { .. })));
     assert!(matches!(core.set_device_rules(PC.to_string(), None, Some(false)), Err(MobileError::NotFound { .. })));
 
-    let mine = core.create_recording(RecordingKind::Memo, 1, 1, None).unwrap();
-    let share = core.recording_share(mine.clone()).unwrap();
-    assert_eq!((share.recording.as_str(), share.origin.as_deref()), (mine.as_str(), Some(me.as_str())));
-    assert!(share.made_here && share.shared.is_none() && !share.editable && share.origin_name.is_none());
-    assert_eq!(core.set_recording_share(mine.clone(), None).unwrap(), share, "it has no mark to drop");
-    assert!(matches!(core.set_recording_share(mine, Some(false)), Err(MobileError::Unavailable { .. })));
+    let before = memo(&core, dir.path(), "davor");
+    let rules = core.set_device_rules(me.clone(), Some(false), None).unwrap();
+    assert!(!rules.share_new && rules.receive && rules.share_new_status.unwrap().effective);
+    let kept = memo(&core, dir.path(), "geheim");
+    let share = |id: &str| core.recording_share(id.into()).unwrap();
+    assert_eq!((share(&before).shared, share(&before).override_shared), (Some(true), None), "the rule is for new ones");
+    let s = share(&kept);
+    assert_eq!((s.shared, s.override_shared, s.made_here, s.editable), (Some(false), None, true, true));
+    assert_eq!((s.origin.as_deref(), s.origin_name), (Some(me.as_str()), None));
+    assert_eq!(core.set_recording_share(kept.clone(), None).unwrap().recording, kept, "it is as the rule has it");
+    // edits stay here too, and after a restart
+    drop(core);
+    let core = phone(dir.path());
+    core.set_notes(kept.clone(), Some("geheime Notiz".into())).unwrap();
+    assert!(!shared_log(dir.path()).contains("geheim") && shared_log(dir.path()).contains("davor"));
+    assert_eq!(rule_of(&core, &me).share_new, Some(false));
+
+    // shared afterwards: under a new id with all it has, the queue goes along
+    let out = core.set_recording_share(kept.clone(), Some(true)).unwrap();
+    assert_ne!(out.recording, kept);
+    assert_eq!((out.shared, out.override_shared), (Some(true), Some(true)));
+    assert!(core.recording(kept.clone()).unwrap().is_none());
+    let d = core.recording(out.recording.clone()).unwrap().unwrap();
+    assert_eq!((d.summary.title.as_deref(), d.notes.as_deref()), (Some("geheim"), Some("geheime Notiz")));
+    assert!(d.summary.audio_on_device && d.tracks[0].local_path.is_some());
+    assert_eq!(core.search("geheime".into(), 5, false).unwrap()[0].recording.id, out.recording);
+    assert!(core.queue(true).unwrap().iter().any(|i| i.recording == out.recording));
+    assert!(core.queue(true).unwrap().iter().all(|i| i.recording != kept));
+    assert_eq!(core.recordings(everything()).unwrap().len(), 2);
+    assert!(shared_log(dir.path()).contains("geheime Notiz"));
+
+    // and back: the shared log keeps nothing of it
+    let back = core.set_recording_share(out.recording.clone(), Some(false)).unwrap();
+    assert_eq!((back.shared, back.override_shared), (Some(false), Some(false)));
+    assert!(!shared_log(dir.path()).contains("geheim"));
+    // without a mark it goes by the rule as it is now
+    core.set_device_rules(me, Some(true), None).unwrap();
+    assert_eq!(core.recording_share(back.recording.clone()).unwrap().shared, Some(false), "loosening releases nothing by itself");
+    let free = core.set_recording_share(back.recording, None).unwrap();
+    assert_eq!((free.shared, free.override_shared), (Some(true), None));
+
+    // the other copies go when it is kept back: not without the audio here
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE m_audio SET path = NULL WHERE recording = ?1", [&free.recording]).unwrap();
+    drop(db);
+    let core = phone(dir.path());
+    assert!(matches!(core.set_recording_share(free.recording.clone(), Some(false)), Err(MobileError::Unavailable { .. })));
+    assert_eq!(core.recording_share(free.recording).unwrap().shared, Some(true));
     let unknown = nurvoice_proto::sync::Uid::new().to_string();
     assert!(matches!(core.recording_share(unknown), Err(MobileError::NotFound { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_cannot_be_read_shares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    core.set_device_rules(core.device_id(), None, Some(false)).unwrap();
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE m_kv SET value = '[{' WHERE key = 'device_list'", []).unwrap();
+    drop(db);
+    let core = phone(dir.path());
+    let id = core.create_recording(RecordingKind::Memo, 1, 1, None).unwrap();
+    assert_eq!(core.recording_share(id).unwrap().shared, Some(false));
+    assert!(core.set_device_rules(core.device_id(), Some(true), None).is_err() && core.swarm_devices().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_directions_stop_at_the_phone_and_only_what_is_shared_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    pc.book.describe_self("desktop", &["collection"]).unwrap();
+    pc.book.init_rules(true).unwrap();
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let me = DeviceId::parse(&core.device_id()).unwrap();
+    let at_pc = |id: &str| {
+        let r = pc.replica.lock().unwrap();
+        r.recording(nurvoice_proto::sync::Uid::parse(id).unwrap()).unwrap().filter(|s| !s.is_purged()).is_some()
+    };
+    let made_at_pc = || pc.replica.lock().unwrap().create_recording(RecordingKind::Memo, 1, 1, None, now_ms()).unwrap().0.to_string();
+
+    let shared = memo(&core, dir.path(), "offen");
+    let kept = core.set_recording_share(memo(&core, dir.path(), "geheim"), Some(false)).unwrap().recording;
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!((r.blobs_uploaded, r.blobs_unavailable), (1, 0), "{r:?}");
+    assert!(at_pc(&shared) && !at_pc(&kept));
+    let all = {
+        let pc = pc.replica.lock().unwrap();
+        serde_json::to_string(&pc.ops_since(&Default::default(), None).unwrap().0).unwrap()
+    };
+    assert!(!all.contains(&kept) && !all.contains("geheim"));
+
+    // the PC is to receive nothing: the phone hands it nothing, and still gets what the PC makes
+    core.set_device_rules(PC.to_string(), None, Some(false)).unwrap();
+    assert!(matches!(core.set_device_rules(PC.to_string(), None, Some(true)), Err(MobileError::Forbidden { .. })));
+    assert!(rule_of(&core, &PC.to_string()).receive_status.unwrap().effective, "nobody but this phone hands it anything");
+    let second = memo(&core, dir.path(), "zweite");
+    let theirs = made_at_pc();
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!((r.sent_ops, r.blobs_uploaded), (0, 0), "{r:?}");
+    assert!(!at_pc(&second) && core.recording(theirs).unwrap().is_some());
+    core.clone().sync_devices().await.unwrap();
+    assert!(!pc.book.receives(), "the PC heard of it");
+    // the PC allows it again: what was held back follows
+    pc.book.set_rules(PC, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(at_pc(&second));
+
+    // the phone receives nothing: it goes on handing over, gets nothing and keeps what it has
+    let have = core.recordings(everything()).unwrap().len();
+    pc.book.set_rules(me, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    let theirs = made_at_pc();
+    let third = memo(&core, dir.path(), "dritte");
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!(r.received_ops, 0, "the PC knows, the phone does not yet: {r:?}");
+    assert!(at_pc(&third) && r.blobs_uploaded > 0, "{r:?}");
+    core.clone().sync_devices().await.unwrap();
+    let mine = rule_of(&core, &me.to_string());
+    assert_eq!((mine.receive, mine.editable), (Some(false), true));
+    assert!(pc.book.view().iter().all(|d| d.receive_status.as_ref().is_none_or(|s| s.effective)), "both confirmed");
+    assert_eq!(core.recordings(everything()).unwrap().len(), have + 1);
+    core.set_device_rules(me.to_string(), None, Some(true)).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(core.recording(theirs).unwrap().is_some(), "what it missed comes now");
+
+    // its own rule holds at once, also against a PC that does not know it (or is too old to)
+    core.set_device_rules(me.to_string(), None, Some(false)).unwrap();
+    let (theirs, fourth) = (made_at_pc(), memo(&core, dir.path(), "vierte"));
+    assert!(pc.book.may_receive(Some(me)));
+    let r = core.clone().sync_now().await.unwrap();
+    assert!(r.received_ops == 0 && at_pc(&fourth) && core.recording(theirs).unwrap().is_none(), "{r:?}");
+    pc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_the_node_still_waits_for_is_not_sent_once_its_recording_is_kept_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = MemorySecrets::new();
+    secrets.set(IROH_KEY.into(), PHONE_KEY.to_vec()).unwrap();
+    let core = phone_with(dir.path(), secrets.clone());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let on = |network| NetworkConditions { network, expensive: false, constrained: false, low_power: false };
+    core.set_upload_rules(UploadRules { wifi_only: true, ..core.upload_rules() }).unwrap();
+    let id = memo(&core, dir.path(), "spaeter");
+    core.evaluate_queue(on(NetworkKind::Cellular)).unwrap();
+    assert_eq!(core.clone().sync_now().await.unwrap().blobs_uploaded, 0, "not over the mobile network");
+    let blobs = |core: &NurVoiceCore| {
+        let all = core.next_transfers(on(NetworkKind::Wifi), vec![], 10).unwrap();
+        all.into_iter().filter(|t| t.purpose == TransferPurpose::BlobChunk).collect::<Vec<_>>()
+    };
+    let planned = blobs(&core);
+    assert_eq!(std::fs::read(planned[0].body_file.as_ref().unwrap()).unwrap(), b"spaeter");
+
+    // the app starts again with the recording kept back meanwhile
+    let kept = core.set_recording_share(id, Some(false)).unwrap().recording;
+    drop(core);
+    let core = phone_with(dir.path(), secrets);
+    core.clone().connect(vec![]).await.unwrap();
+    assert!(blobs(&core).is_empty());
+    // a piece that was under way does not make the node's copy count
+    let late = TransferResponse { status: 204, headers: vec![], body: None, body_file: None };
+    core.transfer_finished(planned[0].transfer_id.clone(), late).unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(core.storage_overview().unwrap().only_here_bytes, 7);
+    assert!(core.recording(kept).unwrap().unwrap().summary.audio_on_device);
+    pc.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -696,7 +894,7 @@ async fn a_received_recording_names_the_device_that_made_it() {
         .create_recording(RecordingKind::Memo, 1, 1, None, now_ms())
         .unwrap();
     core.clone().sync_now().await.unwrap();
-    let all = ListFilter { inbox_only: false, project: None, tag: None, kind: None, trash: false, limit: 0, offset: 0 };
+    let all = everything();
     let share = core.recordings(all.clone()).unwrap().remove(0).share;
     assert_eq!((share.recording.clone(), share.origin.clone()), (theirs.to_string(), Some(PC.to_string())));
     assert_eq!((share.shared, share.made_here, share.origin_name.as_deref()), (Some(true), false, Some("desk")));
@@ -710,4 +908,525 @@ async fn a_received_recording_names_the_device_that_made_it() {
     drop(db);
     assert_eq!(phone(dir.path()).recordings(all).unwrap()[0].share, share);
     pc.task.abort();
+}
+
+/// A machine that answers `/health` with what a test says and takes uploads
+/// without ever answering them, until the phone lets go.
+struct Silent {
+    port: u16,
+    /// Head and, once it is there whole, body of every request but `/health`.
+    seen: Arc<Mutex<Vec<(String, bool)>>>,
+    health: Arc<Mutex<serde_json::Value>>,
+    delay: Arc<Mutex<Duration>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Silent {
+    async fn start(roles: Roles, more: serde_json::Value) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut said = serde_json::json!({
+            "protocol": nurvoice_proto::PROTOCOL_VERSION, "version": "0", "roles": roles, "device": PC, "own": true,
+        });
+        said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, health, delay) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(said)), Arc::new(Mutex::new(Duration::ZERO)));
+        let (log, says, wait) = (seen.clone(), health.clone(), delay.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (log, says, wait) = (log.clone(), says.clone(), wait.clone());
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    if buf.starts_with(b"GET /health") {
+                        let d = *wait.lock().unwrap();
+                        tokio::time::sleep(d).await;
+                        let body = says.lock().unwrap().to_string();
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                        let _ = sock.write_all((head + &body).as_bytes()).await;
+                        return;
+                    }
+                    let at = {
+                        let mut log = log.lock().unwrap();
+                        log.push((String::from_utf8_lossy(&buf).into_owned(), false));
+                        log.len() - 1
+                    };
+                    // no answer: only the end of the connection is of interest
+                    while let Ok(n) = sock.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        log.lock().unwrap()[at].0.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                    log.lock().unwrap()[at].1 = true;
+                });
+            }
+        });
+        Self { port, seen, health, delay, task }
+    }
+
+    fn posts(&self) -> Vec<(String, bool)> {
+        self.seen.lock().unwrap().iter().filter(|(t, _)| t.starts_with("POST /v1/audio")).cloned().collect()
+    }
+
+    async fn until(&self, what: &str, f: impl Fn(&Self) -> bool) {
+        for _ in 0..500 {
+            if f(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no {what}: {:?}", self.seen.lock().unwrap());
+    }
+
+    async fn phone(&self, dir: &std::path::Path, roles: Roles) -> Arc<NurVoiceCore> {
+        let core = phone(dir);
+        let ticket = PairingTicket { roles, ..ticket_of(self.port, TOKEN) };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        core
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_recording_goes_only_through_a_router_that_says_it_keeps_audio_inside() {
+    let dir = tempfile::tempdir().unwrap();
+    // an older router says that it uses no service, and does not know the mark
+    let router = Silent::start(Roles::ROUTER, serde_json::json!({"external_processor": false})).await;
+    let core = router.phone(dir.path(), Roles::ROUTER).await;
+    let kept = core.set_recording_share(memo(&core, dir.path(), "geheim"), Some(false)).unwrap().recording;
+    let item = core.queue(false).unwrap()[0].id;
+    for _ in 0..2 {
+        let e = core.clone().upload_now(item).await.unwrap_err();
+        assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+    }
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let wifi = || NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+    assert!(core.next_transfers(wifi(), vec![], 10).unwrap().is_empty());
+    assert!(router.posts().is_empty());
+    // the same router after its update
+    router.health.lock().unwrap()["no_external"] = true.into();
+    let running = tokio::spawn(core.clone().upload_now(item));
+    router.until("upload", |r| r.posts().iter().any(|(t, _)| t.contains("geheim"))).await;
+    let (text, _) = router.posts().remove(0);
+    assert!(text.to_ascii_lowercase().contains("nurvoice-wants: no-external") && text.contains("name=\"no_external\""));
+    assert!(!text.contains(&kept), "it is not told which recording this is");
+    running.abort();
+    router.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeping_a_recording_back_ends_its_upload_and_the_next_one_carries_the_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let roles = Roles::ROUTER;
+    let router = Silent::start(roles, serde_json::json!({"no_external": true})).await;
+    let core = router.phone(dir.path(), roles).await;
+    let marked = |text: &str| text.to_ascii_lowercase().contains("nurvoice-wants: no-external");
+
+    // under way
+    let id = memo(&core, dir.path(), "unterwegs");
+    let item = core.queue(false).unwrap().remove(0);
+    let running = tokio::spawn(core.clone().upload_now(item.id));
+    router.until("upload", |r| r.posts().iter().any(|(t, _)| t.contains("unterwegs"))).await;
+    assert!(!marked(&router.posts()[0].0));
+    core.set_recording_share(id, Some(false)).unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap().unwrap_err();
+    assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+    router.until("end of the upload", |r| r.posts()[0].1).await;
+    let cancelled = format!("DELETE /v1/jobs/{}", item.job);
+    router.until("cancel", |r| r.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+    let again = core.queue(false).unwrap().remove(0);
+    assert_eq!((again.id, again.stage, again.sent), (item.id, QueueStage::Recorded, 0));
+    assert_ne!(again.job, item.job, "nothing of the old job is taken for the result");
+    let running = tokio::spawn(core.clone().upload_now(item.id));
+    router.until("second upload", |r| r.posts().len() == 2).await;
+    assert!(marked(&router.posts()[1].0));
+    running.abort();
+    core.cancel(item.id).unwrap();
+
+    // being prepared: the way is still looked for
+    let id = memo(&core, dir.path(), "vorbereitet");
+    let item = core.queue(false).unwrap().remove(0).id;
+    core.clone().suspend().await;
+    *router.delay.lock().unwrap() = Duration::from_millis(400);
+    let running = tokio::spawn(core.clone().upload_now(item));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    core.set_recording_share(id, Some(false)).unwrap();
+    // it goes with the mark or not at all
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    running.abort();
+    assert!(router.posts()[2..].iter().all(|(t, _)| marked(t)), "{:?}", router.posts());
+    core.cancel(item).unwrap();
+    *router.delay.lock().unwrap() = Duration::ZERO;
+
+    // handed to the background session: the app is told what to cancel
+    let id = memo(&core, dir.path(), "hintergrund");
+    let wifi = || NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+    core.clone().connect(vec![]).await.unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let up = |all: Vec<TransferRequest>| all.into_iter().find(|t| t.purpose == TransferPurpose::Transcription);
+    let first = up(core.next_transfers(wifi(), vec![], 10).unwrap()).unwrap();
+    let flight = vec![first.transfer_id.clone()];
+    assert!(core.revoked_transfers(flight.clone()).unwrap().is_empty());
+    core.set_recording_share(id, Some(false)).unwrap();
+    assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+    assert!(up(core.next_transfers(wifi(), flight.clone(), 10).unwrap()).is_none(), "not beside the old one");
+    assert!(core.transfer_failed(flight[0].clone(), "cancelled".into(), false).unwrap().is_none());
+    let second = up(core.next_transfers(wifi(), vec![], 10).unwrap()).unwrap();
+    let header = |t: &TransferRequest| t.headers.iter().any(|h| h.name.eq_ignore_ascii_case("nurvoice-wants") && h.value == "no-external");
+    assert!(!header(&first) && header(&second));
+    assert!(core.revoked_transfers(flight).unwrap().is_empty(), "the new one may run");
+    router.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_phone_keeps_its_rules_under_the_new_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    core.set_device_rules(core.device_id(), Some(false), Some(false)).unwrap();
+    let rules = |core: &NurVoiceCore| {
+        let row = rule_of(core, &core.device_id());
+        (row.share_new, row.receive)
+    };
+    // on the same phone, whose key is still there
+    core.rotate_device_id().unwrap();
+    assert_eq!(rules(&core), (Some(false), Some(false)));
+    memo(&core, dir.path(), "nach dem Restore");
+    drop(core);
+
+    // on another phone: the keychain stayed behind, so key and tokens are new
+    let core = phone_with(dir.path(), MemorySecrets::new());
+    core.rotate_device_id().unwrap();
+    memo(&core, dir.path(), "vor dem Koppeln");
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    // the app syncs before it trades the list
+    core.clone().sync_now().await.unwrap();
+    core.clone().sync_devices().await.unwrap();
+    memo(&core, dir.path(), "nach dem Koppeln");
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(rules(&core), (Some(false), Some(false)));
+    assert!(pc.replica.lock().unwrap().recordings().unwrap().is_empty());
+    assert_eq!(pc.book.live_record(&DeviceId::parse(&core.device_id()).unwrap()).unwrap().shares_new(), Some(false));
+    // and only the user takes it back
+    core.set_device_rules(core.device_id(), Some(true), None).unwrap();
+    core.rotate_device_id().unwrap();
+    assert_eq!(rules(&core), (Some(true), Some(false)));
+    pc.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_id_from_before_a_move_takes_no_more_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    core.set_device_rules(core.device_id(), Some(false), None).unwrap();
+    let kept = memo(&core, dir.path(), "eins");
+    let shared = core.set_recording_share(kept.clone(), Some(true)).unwrap().recording;
+    let back = core.set_recording_share(shared.clone(), Some(false)).unwrap().recording;
+    let last = core.set_recording_share(back.clone(), Some(true)).unwrap().recording;
+    let before = shared_log(dir.path());
+
+    let piece = dir.path().join("zwei.m4a");
+    for old in [&kept, &shared, &back] {
+        std::fs::write(&piece, b"zweites Stueck").unwrap();
+        let gone = |what: &str, r: Result<(), MobileError>| assert!(matches!(r, Err(MobileError::NotFound { .. })), "{what}: {r:?}");
+        let path = piece.to_string_lossy().into_owned();
+        gone("audio", core.add_audio(old.clone(), path, "audio/mp4".into(), TrackRole::Mic, 5000).map(drop));
+        assert_eq!(std::fs::read(&piece).unwrap(), b"zweites Stueck", "the piece is still the app's");
+        gone("marker", core.add_marker(old.clone(), 5, None).map(drop));
+        gone("title", core.set_title(old.clone(), Some("x".into())));
+        gone("notes", core.resolve_notes(old.clone(), Some("x".into())));
+        gone("tag", core.add_tag(old.clone(), "x".into()));
+        gone("tag", core.remove_tag(old.clone(), "x".into()));
+        gone("preview", core.add_preview_transcript(old.clone(), "x".into(), vec![], None).map(drop));
+        gone("job", core.enqueue_transcription(old.clone(), false, None).map(drop));
+        gone("keep", core.set_keep_audio(old.clone(), true));
+        gone("trash", core.delete_recording(old.clone()));
+        gone("trash", core.restore_recording(old.clone()));
+        gone("purge", core.purge_recording(old.clone()));
+    }
+    assert_eq!(shared_log(dir.path()), before);
+    core.clone().sync_now().await.unwrap();
+    {
+        let there = pc.replica.lock().unwrap();
+        assert_eq!(there.pending_count().unwrap(), 0);
+        assert_eq!(there.recording(nurvoice_proto::sync::Uid::parse(&last).unwrap()).unwrap().unwrap().title(), Some("eins"));
+    }
+    // the piece goes to the recording as it is now
+    core.add_audio(last.clone(), piece.to_string_lossy().into_owned(), "audio/mp4".into(), TrackRole::Mic, 5000).unwrap();
+    assert_eq!(core.recording(last).unwrap().unwrap().tracks.len(), 2);
+    pc.task.abort();
+}
+
+const WIFI: NetworkConditions = NetworkConditions { network: NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+
+/// The background upload the core plans next.
+fn upload(core: &NurVoiceCore, in_flight: &[String]) -> Option<TransferRequest> {
+    let all = core.next_transfers(WIFI, in_flight.to_vec(), 10).unwrap();
+    all.into_iter().find(|t| t.purpose == TransferPurpose::Transcription)
+}
+
+fn no_external(t: &TransferRequest) -> bool {
+    t.headers.iter().any(|h| h.name.eq_ignore_ascii_case("nurvoice-wants") && h.value == "no-external")
+}
+
+fn busy() -> TransferResponse {
+    let body = br#"{"error":{"code":"busy","message":"busy","type":"server_error"}}"#;
+    TransferResponse { status: 503, headers: vec![], body: Some(body.to_vec()), body_file: None }
+}
+
+/// A retry waits in the background session with a start time. The item says
+/// recorded then, even while bytes flow, and the app may have been relaunched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_that_waits_in_the_session_is_taken_back() {
+    for relaunch in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let router = Silent::start(Roles::ROUTER, serde_json::json!({"no_external": true})).await;
+        let secrets = MemorySecrets::new();
+        let mut core = phone_with(dir.path(), secrets.clone());
+        let ticket = PairingTicket { roles: Roles::ROUTER, ..ticket_of(router.port, TOKEN) };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        let id = memo(&core, dir.path(), "wartet");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap();
+        core.transfer_finished(first.transfer_id, busy()).unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let retry = upload(&core, &[]).unwrap();
+        assert!(retry.not_before_ms.is_some() && !no_external(&retry));
+        let flight = vec![retry.transfer_id.clone()];
+        if relaunch {
+            drop(core);
+            core = phone_with(dir.path(), secrets.clone());
+            core.clone().connect(vec![]).await.unwrap();
+            assert!(upload(&core, &flight).is_none());
+        }
+        let before = core.queue(false).unwrap().remove(0);
+        core.upload_started(before.id, WIFI);
+        assert_eq!(before.stage, QueueStage::Recorded);
+        core.set_recording_share(id, Some(false)).unwrap();
+        let cancelled = format!("DELETE /v1/jobs/{}", before.job);
+        router.until("cancel", |r| r.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+        assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight, "relaunch: {relaunch}");
+        if relaunch {
+            // ended before the app cancelled it
+            drop(core);
+            core = phone_with(dir.path(), secrets);
+            assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+        }
+        assert!(upload(&core, &flight).is_none(), "not beside the old one");
+        let late = core.transfer_finished(flight[0].clone(), busy()).unwrap();
+        assert!(late.item.is_none(), "{late:?}");
+        assert_eq!(core.queue(false).unwrap()[0].retry_at_ms, None);
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        assert!(no_external(&upload(&core, &[]).unwrap()));
+        assert!(core.revoked_transfers(flight).unwrap().is_empty());
+        router.task.abort();
+    }
+}
+
+/// The session has no task any more, or the app cancelled it, which it does
+/// not report: the next upload is allowed and its answer counts, over
+/// whichever way it goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_an_upload_back_does_not_meet_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = Silent::start(Roles::ROUTER, serde_json::json!({"no_external": true})).await;
+    let core = router.phone(dir.path(), Roles::ROUTER).await;
+    let id = memo(&core, dir.path(), "hintergrund");
+    core.clone().connect(vec![]).await.unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let first = upload(&core, &[]).unwrap().transfer_id;
+    core.set_recording_share(id, Some(false)).unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let next = upload(&core, &[]).expect("planned anew");
+    assert!(no_external(&next));
+    let both = vec![first.clone(), first.replace("up:", "bup:")];
+    assert!(core.revoked_transfers(both).unwrap().is_empty());
+    let out = core.transfer_finished(next.transfer_id, busy()).unwrap();
+    assert!(out.item.unwrap().retry_at_ms.is_some());
+    router.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recording_moves_back_and_forth_with_what_others_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let mut id = memo(&core, dir.path(), "hin und her");
+    core.clone().sync_now().await.unwrap();
+    {
+        let mut r = pc.replica.lock().unwrap();
+        let u = nurvoice_proto::sync::Uid::parse(&id).unwrap();
+        r.set_field(u, nurvoice_proto::sync::Field::UserNotes, Some("vom PC".into()), now_ms()).unwrap();
+        r.add_tag(u, "arbeit", now_ms()).unwrap();
+        r.add_tag(u, "weg", now_ms()).unwrap();
+        r.remove_tag(u, "weg", now_ms()).unwrap();
+        r.delete(u, now_ms()).unwrap();
+        r.restore(u, now_ms()).unwrap();
+    }
+    core.clone().sync_now().await.unwrap();
+    for share in [false, true, false, true] {
+        id = core.set_recording_share(id, Some(share)).unwrap().recording;
+        let d = core.recording(id.clone()).unwrap().unwrap();
+        assert_eq!((d.summary.title.as_deref(), d.notes.as_deref()), (Some("hin und her"), Some("vom PC")));
+        assert_eq!(d.summary.tags, ["arbeit"]);
+        assert!(!d.summary.deleted && d.summary.audio_on_device);
+    }
+    core.clone().sync_now().await.unwrap();
+    let there = pc.replica.lock().unwrap();
+    let state = there.recording(nurvoice_proto::sync::Uid::parse(&id).unwrap()).unwrap().unwrap();
+    assert_eq!((state.title(), state.notes()), (Some("hin und her"), Some("vom PC")));
+    assert_eq!(there.pending_count().unwrap(), 0);
+    pc.task.abort();
+}
+
+/// The node ran the job and files its transcript in the archive, as a PC does.
+fn transcribed_on(pc: &Pc, rec: &str, job: &str) {
+    use nurvoice_proto::sync::{OpBody, Uid};
+    let job = nurvoice_proto::api::JobId::parse(job).unwrap();
+    let u = Uid::parse(rec).unwrap();
+    let mut r = pc.replica.lock().unwrap();
+    let tracks = r.recording(u).unwrap().unwrap().tracks.keys().copied().collect();
+    let body = OpBody::TranscriptAdded {
+        transcript: nurvoice_sync::job_uid(Uid::from_bytes(*job.as_bytes()), "transcript"),
+        model: "large-v3".into(),
+        language: None,
+        tracks,
+        text: "Hallo".into(),
+        segments: vec![],
+        elapsed_ms: None,
+    };
+    r.record(u, body, now_ms()).unwrap();
+}
+
+/// The answer to an upload was lost and the retry sits in the background
+/// session when the result comes with the archive, or when the app has sent
+/// the job itself meanwhile: the retry is taken back all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_is_taken_back_after_its_job_got_through_another_way() {
+    for by_sync in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = phone(dir.path());
+        let pc = pc().await;
+        core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        list_the_phone(&pc, &core);
+        core.clone().sync_devices().await.unwrap();
+        let id = memo(&core, dir.path(), "wiederholt");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().sync_now().await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap();
+        core.transfer_finished(first.transfer_id, busy()).unwrap();
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let retry = upload(&core, &[]).unwrap();
+        assert!(retry.not_before_ms.is_some() && !no_external(&retry));
+        let flight = vec![retry.transfer_id.clone()];
+        let item = core.queue(false).unwrap().remove(0);
+        let stage = if by_sync {
+            transcribed_on(&pc, &id, &item.job);
+            core.clone().sync_now().await.unwrap();
+            core.evaluate_queue(WIFI).unwrap();
+            QueueStage::Transcribed
+        } else {
+            core.clone().upload_now(item.id).await.unwrap();
+            QueueStage::Waiting
+        };
+        assert_eq!(core.queue(true).unwrap()[0].stage, stage);
+        core.set_recording_share(id, Some(false)).unwrap();
+        assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight, "{stage:?}");
+        assert!(!std::path::Path::new(retry.body_file.as_ref().unwrap()).exists());
+        let now = core.queue(true).unwrap().remove(0);
+        assert_eq!((now.stage, &now.job), (stage, &item.job), "the job itself stays as it is");
+        if !by_sync {
+            let done = core.clone().poll_result(item.id, 10).await.unwrap().item.unwrap();
+            // what the node's stand-in engine answers
+            assert_eq!((done.stage, done.detail.as_deref()), (QueueStage::Failed, Some("unused")), "the awaited result still counts");
+        }
+        pc.task.abort();
+    }
+}
+
+/// The PC has the audio but drops off the network before it answers, so the
+/// job goes on to a machine that is not the user's. The result comes with the
+/// archive while that one is still getting the audio.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_to_a_foreign_machine_ends_after_the_transcript_came_by_sync() {
+    for background in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let core = phone(dir.path());
+        let pc = pc().await;
+        core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        let other = DeviceId::from_bytes([77; 16]);
+        let foreign = Silent::start(Roles::COMPUTE, serde_json::json!({"device": other, "own": false})).await;
+        let ticket = PairingTicket { roles: Roles::COMPUTE, ..ticket_for(other, "fremd", foreign.port, "x") };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(other.to_string(), false).unwrap();
+        let id = memo(&core, dir.path(), "unterwegs");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap();
+        assert!(first.url.contains(&pc.port.to_string()));
+        core.set_node_enabled(other.to_string(), true).unwrap();
+        pc.task.abort();
+        let _ = pc.task.await;
+        core.transfer_failed(first.transfer_id, "timed out".into(), false).unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let item = core.queue(false).unwrap().remove(0);
+        let (mut planned, mut running) = (None, None);
+        if background {
+            let up = upload(&core, &[]).unwrap();
+            assert!(up.url.contains(&foreign.port.to_string()));
+            planned = Some(up);
+        } else {
+            running = Some(tokio::spawn(core.clone().upload_now(item.id)));
+            foreign.until("upload", |f| f.posts().iter().any(|(t, _)| t.contains("unterwegs"))).await;
+        }
+
+        let pc = pc_on(9, "desk", TcpListener::bind(("127.0.0.1", pc.port)).await.unwrap()).await;
+        list_the_phone(&pc, &core);
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().sync_now().await.unwrap();
+        transcribed_on(&pc, &id, &item.job);
+        core.clone().sync_now().await.unwrap();
+        core.evaluate_queue(WIFI).unwrap();
+        assert_eq!(core.queue(true).unwrap()[0].stage, QueueStage::Transcribed);
+        core.set_recording_share(id, Some(false)).unwrap();
+        if let Some(up) = planned {
+            let flight = vec![up.transfer_id];
+            assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight);
+            assert!(!std::path::Path::new(&up.body_file.unwrap()).exists());
+        }
+        if let Some(running) = running {
+            let e = tokio::time::timeout(Duration::from_secs(5), running).await.expect("the upload ends").unwrap().unwrap_err();
+            assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+            foreign.until("end of the upload", |f| f.posts()[0].1).await;
+        }
+        let cancelled = format!("DELETE /v1/jobs/{}", item.job);
+        foreign.until("cancel", |f| f.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+        assert!(core.queue(false).unwrap().is_empty(), "nothing is sent again");
+        pc.task.abort();
+        foreign.task.abort();
+    }
 }

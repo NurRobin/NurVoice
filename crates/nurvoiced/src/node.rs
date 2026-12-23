@@ -582,6 +582,14 @@ impl SqlRows {
                 "INSERT INTO device_list (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = ?2",
                 params![r.id.to_string(), serde_json::to_string(r)?],
             )?;
+            // an older version rewrites the list without the rules
+            if r.rules.is_some() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value)
+                     SELECT ?1, ?2 FROM sync_meta WHERE key = 'device' AND value = ?3",
+                    params![crate::sync::OWN_RULES, serde_json::to_string(r)?, r.id.to_string()],
+                )?;
+            }
         }
         Ok(())
     }
@@ -598,11 +606,21 @@ impl nurvoice_node::DeviceRows for SqlRows {
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = db.prepare("SELECT json FROM device_list").map_err(|e| e.to_string())?;
         let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut out: Vec<nurvoice_proto::devices::DeviceRecord> = Vec::new();
         for j in rows {
             // an entry that cannot be read may be a removal
             let json = j.map_err(|e| e.to_string())?;
             out.push(serde_json::from_str(&json).map_err(|e| e.to_string())?);
+        }
+        let own: Option<String> = db
+            .query_row("SELECT value FROM meta WHERE key = ?1", [crate::sync::OWN_RULES], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(own) = own {
+            let own: nurvoice_proto::devices::DeviceRecord = serde_json::from_str(&own).map_err(|e| e.to_string())?;
+            for r in out.iter_mut().filter(|r| r.id == own.id && r.key == own.key && r.rules.is_none()) {
+                r.rules = own.rules.clone();
+            }
         }
         Ok(out)
     }
@@ -1635,11 +1653,14 @@ impl NodeHost {
             let handle = rt.handle().clone();
             rt.block_on(async move {
                 let on_remote: OnRemote = {
-                    let daemon = daemon.clone();
+                    let (daemon, net) = (daemon.clone(), net2.clone());
                     Arc::new(move |changes: &[RemoteChange]| {
                         if let Some(d) = &daemon {
                             d.synced(changes.to_vec());
                         }
+                        // the other peers get it (or lose it) from here; a round
+                        // that brings nothing new ends this
+                        net.sync_now();
                     })
                 };
                 let started = async {
@@ -1773,6 +1794,15 @@ impl NodeHost {
                     let lists = book2.clone().map(|book| ListLink { book, key: signing2.clone(), idents });
                     tokio::spawn(peer_sync(root.clone(), watch, peers, timing, p2p.clone(), on_remote, net2.clone(), lists));
                 }
+                if let Some(book) = &book2 {
+                    // a rule, a removal or a new device goes on to the others
+                    let (mut changes, net) = (book.changes(), net2.clone());
+                    tokio::spawn(async move {
+                        while changes.changed().await.is_ok() {
+                            net.sync_now();
+                        }
+                    });
+                }
                 let _ = stop_rx.await;
                 if let Some(p) = p2p {
                     p.close().await;
@@ -1791,7 +1821,33 @@ impl NodeHost {
         if let Err(e) = host.announce_self() {
             log::warn!("node: writing the own entry of the device list: {e}");
         }
+        if let Err(e) = host.take_over_share(opts.settings.share.unwrap_or_default()) {
+            log::warn!("node: the sharing rule of this device: {e:#}");
+        }
         Ok(host)
+    }
+
+    /// `node.share` of the configuration as this device's own rule: the
+    /// first one, and again whenever the configuration changed since. Only a
+    /// value known to be stricter before loosens the rule.
+    fn take_over_share(&self, configured: crate::config::ShareMode) -> Result<()> {
+        use crate::config::ShareMode;
+        use crate::sync::{SHARE_APPLIED, share_word};
+        let Some(book) = &self.book else { return Ok(()) };
+        let shares = configured == ShareMode::Blacklist;
+        let db = open_db(&self.root)?;
+        let applied: Option<String> =
+            db.query_row("SELECT value FROM meta WHERE key = ?1", [SHARE_APPLIED], |r| r.get(0)).optional()?;
+        let failed = |e: ApiError| anyhow!("{}", e.message);
+        book.init_rules(shares).map_err(failed)?;
+        if applied.as_deref() == Some(share_word(configured)) || book.live_record(&book.device()).is_none() {
+            return Ok(());
+        }
+        if !shares || applied.is_some() {
+            book.set_rules(book.device(), swarm::RulesPatch { share_new: Some(shares), receive: None }).map_err(failed)?;
+        }
+        db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [SHARE_APPLIED, share_word(configured)])?;
+        Ok(())
     }
 
     /// What the node's connections do (home network, relay, bridge, push, peers).
@@ -2215,6 +2271,15 @@ impl ListLink {
             _ => true,
         }
     }
+
+    /// Whether this node waits there for ops of others.
+    fn waits_at(&self, i: usize) -> bool {
+        self.syncs_with(i) && self.book.receives()
+    }
+
+    fn directions(&self, i: usize) -> crate::sync::Directions {
+        crate::sync::Directions { give: self.book.may_receive(self.device(i)), take: self.book.receives() }
+    }
 }
 
 /// Syncs with the configured peers after local changes: waits for a change,
@@ -2305,7 +2370,10 @@ async fn peer_sync(
                     log::debug!("device list with {}: {e:#}", p.route);
                 }
             }
-            let r = crate::sync::sync_with(&archive, &client, p).await;
+            let r = match &lists {
+                Some(l) => crate::sync::sync_within(&archive, &client, p, &|| l.directions(i)).await,
+                None => crate::sync::sync_with(&archive, &client, p).await,
+            };
             let device = lists.as_ref().and_then(|l| l.device(i));
             if let (Some(l), Some(id)) = (&lists, device) {
                 note_contact(l.book.contacts(), id, &r);
@@ -2330,7 +2398,9 @@ async fn peer_sync(
                     if !r.changes.is_empty() {
                         on_remote(&r.changes);
                     }
-                    if waiter.as_ref().is_none_or(|w| w.is_finished()) {
+                    if lists.as_ref().is_some_and(|l| !l.waits_at(i)) {
+                        if let Some(w) = waiter.take() { w.abort(); }
+                    } else if waiter.as_ref().is_none_or(|w| w.is_finished()) {
                         *waiter = Some(tokio::spawn(wait_at_peer(
                             archive.clone(),
                             client.clone(),
@@ -2410,7 +2480,7 @@ async fn wait_at_peer(
     let state = || crate::sync::on_archive(&archive, |a| a.version_vector().map(|v| (a.device(), v)));
     let mut pace = PollPace::default();
     loop {
-        if list.as_ref().is_some_and(|(l, i)| !l.syncs_with(*i)) {
+        if list.as_ref().is_some_and(|(l, i)| !l.waits_at(*i)) {
             return;
         }
         let (device, have) = match state().await {

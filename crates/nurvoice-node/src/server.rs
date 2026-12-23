@@ -200,6 +200,7 @@ impl Shared {
             version: s.cfg.version.clone(),
             roles,
             external_processor: s.cfg.external_processor.then_some(true),
+            no_external: Some(true),
             device: Some(s.identity.device()),
             own: None,
             former_devices: s.identity.former(),
@@ -719,7 +720,8 @@ where
 fn router(shared: Arc<Shared>) -> Router {
     let upload_limit = DefaultBodyLimit::max(shared.cfg.max_upload_bytes);
     let sync_limit = DefaultBodyLimit::max(shared.cfg.max_sync_bytes);
-    let sync_limit_small = DefaultBodyLimit::max(256 * 1024);
+    // a full device list, each entry with rules and confirmations
+    let list_limit = DefaultBodyLimit::max(1 << 20);
     Router::new()
         .route(HEALTH, get(health))
         .route(TRANSCRIPTIONS, post(transcriptions).layer(upload_limit))
@@ -736,7 +738,7 @@ fn router(shared: Arc<Shared>) -> Router {
                 .head(replica::head_blob)
                 .put(replica::put_blob),
         )
-        .route(DEVICES, post(crate::devices::post_devices).layer(sync_limit_small))
+        .route(DEVICES, post(crate::devices::post_devices).layer(list_limit))
         .route(PAIR_INTRODUCE, post(crate::devices::post_introduce).layer(DefaultBodyLimit::max(4096)))
         .route(
             PUSH,

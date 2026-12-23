@@ -177,7 +177,7 @@ check(linked?.tracks.first?.localPath.map { FileManager.default.fileExists(atPat
 check(linked?.markers.first?.atMs == 5_500, "marker moved by the offset")
 check(try core.recording(id: take) == nil || core.recording(id: take)?.summary.deleted == true, "take purged")
 
-// the own devices: an observer written in Swift, and what no device enforces yet
+// the own devices: an observer written in Swift, the rules and the share of one recording
 final class SwarmWatcher: SwarmObserver, @unchecked Sendable {
     let changed = DispatchSemaphore(value: 0)
     func swarmChanged() { changed.signal() }
@@ -187,20 +187,29 @@ core.setSwarmObserver(observer: watcher)
 try core.setDeviceKind(kind: "iphone")
 check(watcher.changed.wait(timeout: .now() + 5) == .success, "the observer hears of a change")
 let me = try core.swarmDevices()[0]
-check(me.local && me.kind == "iphone" && me.shareNew == nil && me.receive == nil && !me.editable, "this phone, rules unknown")
-check(me.member.presence == .online && me.member.summary == "iPhone · records" && !me.member.canChange(.shareNew),
+check(me.local && me.kind == "iphone" && me.shareNew == true && me.receive == true && me.editable, "this phone shares and receives")
+check(me.member.presence == .online && me.member.summary == "iPhone · records" && me.member.canChange(.shareNew),
       "the row of this phone")
 check(SwarmMember.all(listed: [me], devices: try core.devices(), nodes: [], route: false).map(\.id) == [me.id],
       "a device is one row")
 check(SwarmSyncFailure(device: "a", name: "Atelier", reason: "unreachable", message: "", atMs: 0).line == "Atelier not reachable",
       "a failed exchange names the device")
 check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
+let rules = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
+check(!rules.shareNew && rules.receive && rules.shareNewStatus?.effective == true, "its own rule holds at once")
+let kept = try core.createRecording(kind: .memo, startedMs: 1, durationMs: 1, source: nil)
+check(try core.recordingShare(recording: kept).shared == false, "a new recording stays here")
+let released = try core.setRecordingShare(recording: kept, shared: true)
+check(released.shared == true && released.recording != kept, "released under a new id")
+check(try core.recording(id: kept) == nil && core.recording(id: released.recording) != nil, "the old id is gone")
 do {
-    _ = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
-    check(false, "a rule nobody enforces is refused")
-} catch MobileError.Unavailable {
-    check(true, "a rule nobody enforces is refused")
+    _ = try core.setDeviceRules(device: "00000000-0000-4000-8000-000000000001", shareNew: false, receive: nil)
+    check(false, "an unknown device has no rules")
+} catch MobileError.NotFound {
+    check(true, "an unknown device has no rules")
 }
+_ = try core.setDeviceRules(device: me.id, shareNew: true, receive: nil)
+check(try core.revokedTransfers(inFlight: ["up:1"]).isEmpty, "nothing to cancel")
 check(linked?.summary.share.recording == pcRec && linked?.summary.share.madeHere == true, "a row says where it comes from")
 core.setSwarmObserver(observer: nil)
 

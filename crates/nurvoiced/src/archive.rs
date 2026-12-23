@@ -2107,6 +2107,13 @@ mod tests {
         let r2 = a.reserve_recording(Kind::Snippet, 1, &[]).unwrap();
         assert!(a.share_of(r2.id).unwrap().1);
         assert!(!lock(&a.replica).is_kept_local(&crate::sync::synced_uid(&a.db, r2.id).unwrap().unwrap()));
+        // the audio goes to a peer only while the rule is known
+        assert!(a.may_place(r2.id) && !a.may_place(r.id));
+        a.configure_sharing(None);
+        assert!(!a.may_place(r2.id));
+        a.set_share_mode(crate::config::ShareMode::Blacklist);
+        a.db.execute("INSERT INTO device_list (id, json) VALUES (?1, '{')", [a.device().to_string()]).unwrap();
+        assert!(!a.may_place(r2.id) && a.share_mode().is_none());
         std::fs::remove_dir_all(dir).ok();
     }
 
