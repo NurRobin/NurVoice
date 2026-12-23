@@ -45,7 +45,7 @@ pub(crate) fn list_in(r: &Replica<SqliteStore>) -> DeviceList {
     checked_list(r).unwrap_or_default()
 }
 
-/// Für Freigaben und Listenänderungen ist ein Lesefehler keine leere Liste.
+/// A list that cannot be read is an error here, not an empty list.
 pub(crate) fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, MobileError> {
     let Some(json) = store::kv_get(conn(r), KV_LIST).map_err(storage)? else {
         return Ok(DeviceList::new());
@@ -101,7 +101,7 @@ pub(crate) fn is_own_node(r: &Replica<SqliteStore>, node: &str) -> bool {
         == Some(true)
 }
 
-/// Nur eigene Geräte. Unbekannte Werte sind keine Erlaubnis.
+/// One of the user's own devices. `None` is unknown, never a permission.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct SwarmDevice {
     pub id: String,
@@ -287,12 +287,13 @@ impl NurVoiceCore {
         store::kv_set(conn(r), &pending, None).map_err(storage)
     }
 
-    /// Die neue Schlüsselhälfte bleibt im Schlüsselbund. Ein Abbruch
-    /// zwischen Listenwechsel und Schlüsselwechsel ist wiederholbar.
+    /// The new key waits in the secret store, so a renewal cut off between the
+    /// change of the list and that of the key is finished at the next open.
     pub(crate) fn finish_renewal(&self) -> Result<(), MobileError> {
         let Some(pending) = store::kv_get(conn(&self.lock()), "identity_change").map_err(storage)? else { return Ok(()) };
-        // Die Bindung entsteht schon beim Einlösen, vor der UI-Antwort.
-        // Ein als fremd ausgestellter Clientzugang ist davon unabhängig.
+        // A pairing is bound to the old identity when its code is redeemed,
+        // before the user says whose node it is. A client token issued as
+        // foreign is bound to no device and stays.
         let nodes = {
             let r = self.lock();
             let mut query = conn(&r).prepare("SELECT device FROM m_nodes WHERE claims_own = 1 OR (own = 1 AND claims_own IS NULL)
@@ -559,8 +560,8 @@ impl NurVoiceCore {
 
 #[uniffi::export]
 impl NurVoiceCore {
-    /// Nur nach bewusster Bestätigung auf diesem Gerät. Die App hält
-    /// währenddessen ihre Übertragungen an. Danach mit neuem Code koppeln.
+    /// Gives this phone a new device id and key, after the user confirmed it.
+    /// Transfers are suspended meanwhile; own nodes are paired again after it.
     pub async fn renew_device(self: Arc<Self>, confirm: bool) -> Result<String, MobileError> {
         if !confirm { return Err(invalid("device renewal requires confirmation")); }
         self.clone().suspend().await;
@@ -584,8 +585,8 @@ impl NurVoiceCore {
         Ok(self.device_id())
     }
 
-    /// Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
-    /// weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
+    /// What is kept here; no network. Unlike [`Self::devices`] without foreign
+    /// machines and pairings the user has not confirmed.
     pub fn swarm_devices(&self) -> Result<Vec<SwarmDevice>, MobileError> {
         let r = self.lock();
         let list = checked_list(&r)?;
@@ -614,7 +615,7 @@ impl NurVoiceCore {
         Ok(devices)
     }
 
-    /// Ein Abgleich auf Anforderung, ohne periodische Abfragen.
+    /// One list exchange, then [`Self::swarm_devices`].
     pub async fn refresh_swarm_devices(self: Arc<Self>) -> Result<Vec<SwarmDevice>, MobileError> {
         self.clone().sync_devices().await?;
         self.swarm_devices()
@@ -788,8 +789,8 @@ impl NurVoiceCore {
             .spawn(async move {
                 this.learn_unknown_owners().await;
                 let mut nodes = Self::own_paired_devices(&this.lock());
-                // Zuerst das neue Gerät aufnehmen. So bekommen die bisherigen
-                // Knoten seinen Eintrag noch in derselben Benutzeraktion.
+                // The new device first, so the others get its entry in the
+                // same call.
                 if let Some(i) = nodes.iter().position(|n| n == &device) {
                     this.exchange_nodes(vec![nodes.swap_remove(i)]).await;
                 }
@@ -801,7 +802,7 @@ impl NurVoiceCore {
                 if list.live(&new).and_then(|r| r.profile.as_ref())
                     .is_some_and(|p| matches!(p.profile.as_str(), "gateway" | "gpu" | "home"))
                 {
-                    // Ein Server übernimmt keine Auftragsziele per Fernzugriff.
+                    // A server takes no job targets from another device.
                     return IntroduceReport::default();
                 }
                 let name_of = |id: DeviceId| {
@@ -902,6 +903,7 @@ mod tests {
             pairing_code: None,
             tls_sha256: None,
             iroh: None,
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         };
@@ -951,6 +953,7 @@ mod tests {
             pairing_code: None,
             tls_sha256: None,
             iroh: None,
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         };
@@ -979,6 +982,7 @@ mod tests {
             pairing_code: None,
             tls_sha256: None,
             iroh: None,
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         };
@@ -1015,6 +1019,7 @@ mod tests {
             pairing_code: None,
             tls_sha256: None,
             iroh: None,
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         }

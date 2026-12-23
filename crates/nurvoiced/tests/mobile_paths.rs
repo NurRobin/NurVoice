@@ -333,7 +333,7 @@ async fn a_removed_phone_can_explicitly_return_with_a_new_identity_and_its_archi
     assert!(pc.devices().unwrap().is_removed(&old));
 }
 
-/// Ein echter lokaler HTTP-Aufruf, ohne einen System-Socket anzufassen.
+/// A real HTTP call as the local owner, without a system socket.
 async fn server_device_ticket(handler: nurvoice_node::NetHandler) -> String {
     use nurvoice_net::server::{Framing, serve_connection};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -751,82 +751,101 @@ async fn the_fallback_relays_come_in_when_the_primary_relay_goes_away_later() {
     p.close().await;
 }
 
-fn review_desks(a: &Path, b: &Path) -> (NodeHost, NodeHost) {
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// A node the others reach over pinned HTTPS at `port`.
+fn issuer(root: &Path, port: u16) -> NodeHost {
     nurvoice_connect::install_crypto();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let first = start(
-        a,
-        NodeSettings {
-            tls_bind: vec![format!("127.0.0.1:{port}")],
-            urls: vec![format!("https://127.0.0.1:{port}")],
-            ..node("desk")
-        },
-        None,
-    );
-    let second = start(b, node("laptop"), None);
-    (first, second)
+    let https = NodeSettings {
+        tls_bind: vec![format!("127.0.0.1:{port}")],
+        urls: vec![format!("https://127.0.0.1:{port}")],
+        ..node("desk")
+    };
+    start(root, https, None)
+}
+
+fn two_desks(a: &Path, b: &Path) -> (NodeHost, NodeHost) {
+    let first = issuer(a, free_port());
+    (first, start(b, node("laptop"), None))
+}
+
+fn code(h: &NodeHost, name: &str, own: bool) -> String {
+    h.pair(name, own, PAIRING_VALID_DEFAULT).unwrap().0.to_uri()
+}
+
+fn id_of(h: &NodeHost) -> nurvoice_proto::sync::DeviceId {
+    h.devices().unwrap().device()
+}
+
+fn lists(h: &NodeHost, other: &NodeHost) -> bool {
+    h.devices().unwrap().snapshot().is_listed(&id_of(other))
+}
+
+/// Makes every insert into `table` fail while it exists.
+struct Broken(rusqlite::Connection);
+
+impl Broken {
+    fn table(root: &Path, table: &str) -> Self {
+        let db = rusqlite::Connection::open(root.join("nurvoice.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER broken BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'io failed'); END;"
+        ))
+        .unwrap();
+        Self(db)
+    }
+
+    fn repair(self) {
+        self.0.execute_batch("DROP TRIGGER broken").unwrap();
+    }
 }
 
 #[test]
-fn review_foreign_pair_peer() {
+fn a_client_code_brings_a_token_without_a_sync_peer() {
+    use nurvoice_node::TokenStore;
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (first, second) = review_desks(a.path(), b.path());
-    let ticket = first
-        .pair("automation", false, PAIRING_VALID_DEFAULT)
-        .unwrap()
-        .0
-        .to_uri();
-    let peer = second
-        .redeem_peer(&ticket)
-        .expect("Client-Token ohne Schwarmbindung");
+    let (first, second) = two_desks(a.path(), b.path());
+    let ticket = code(&first, "automation", false);
+    let peer = second.redeem_peer(&ticket).unwrap();
     assert!(peer.device.is_none());
+    assert!(!first.tokens().authenticate(&peer.token).unwrap().own);
+    assert!(!lists(&first, &second) && !lists(&second, &first));
+    // the token was handed over: the code is spent for this node as well
+    assert!(second.redeem_peer(&ticket).is_err());
+    assert!(first.tokens().authenticate(&peer.token).is_some());
 }
 
 #[test]
-fn review_recover_interrupted_pairing() {
+fn the_same_ticket_finishes_a_pairing_that_could_not_be_stored() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (first, second) = review_desks(a.path(), b.path());
-    let ticket = first
-        .pair("laptop", true, PAIRING_VALID_DEFAULT)
-        .unwrap()
-        .0
-        .to_uri();
-    let db = rusqlite::Connection::open(b.path().join("nurvoice.db")).unwrap();
-    db.execute_batch("CREATE TRIGGER stop_save BEFORE INSERT ON linked_peers BEGIN SELECT RAISE(FAIL,'io failed'); END;").unwrap();
+    let port = free_port();
+    let first = issuer(a.path(), port);
+    let second = start(b.path(), node("laptop"), None);
+    let ticket = code(&first, "laptop", true);
+    let broken = Broken::table(b.path(), "linked_peers");
     let err = second.redeem_peer(&ticket).unwrap_err();
     assert!(format!("{err:#}").contains("io failed"), "{err:#}");
-    db.execute_batch("DROP TRIGGER stop_save").unwrap();
+    assert!(lists(&first, &second), "the issuer took the device in");
+    assert!(!lists(&second, &first), "no half pairing here");
+    // the attempt outlives both processes
+    drop((first, second));
+    broken.repair();
+    let first = issuer(a.path(), port);
+    let second = start(b.path(), node("laptop"), None);
+    let peer = second.redeem_peer(&ticket).unwrap();
+    assert_eq!(peer.device, Some(id_of(&first)));
+    assert!(lists(&first, &second) && lists(&second, &first));
     assert_eq!(first.tokens().list().unwrap().len(), 1);
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM linked_peers", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    assert!(
-        second
-            .devices()
-            .unwrap()
-            .snapshot()
-            .is_listed(&first.devices().unwrap().device())
-    );
-    second
-        .redeem_peer(&ticket)
-        .expect("Erneuter Versuch nach lokalem Fehler");
+    assert!(second.redeem_peer(&ticket).is_err(), "finished: the code is spent");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_renewal_before_confirmation() {
-    let (a, b, data) = (
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-        tempfile::tempdir().unwrap(),
-    );
-    let (pc, _unused) = review_desks(a.path(), b.path());
+async fn a_renewal_drops_a_pairing_the_user_has_not_confirmed() {
+    let (a, b, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let pc = issuer(a.path(), free_port());
+    let other = issuer(b.path(), free_port());
     let core = NurVoiceCore::open_with_secrets(
         CoreConfig {
             data_dir: data.path().to_string_lossy().into_owned(),
@@ -840,121 +859,151 @@ async fn review_renewal_before_confirmation() {
     )
     .unwrap();
     let old = core.device_id();
-    let ticket = pc
-        .pair("phone", true, PAIRING_VALID_DEFAULT)
-        .unwrap()
-        .0
-        .to_uri();
-    let p = core.clone().pair(ticket, vec![]).await.unwrap();
+    core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap();
+    let foreign = core.clone().pair(code(&other, "phone", false), vec![]).await.unwrap();
     core.set_device_name("Telefon".into()).unwrap();
-    let new = core.clone().renew_device(true).await.unwrap();
-    assert_ne!(old, new);
+    assert_ne!(core.clone().renew_device(true).await.unwrap(), old);
     assert_eq!(core.device_name(), "Telefon");
-    if !core.paired_nodes().unwrap().is_empty() {
-        core.set_node_own(p.device, true).unwrap();
-        let report = core.clone().sync_devices().await.unwrap();
-        panic!(
-            "Kopplung der alten ID übernommen, erreicht: {}",
-            report.reached
-        );
-    }
+    let left: Vec<String> = core.paired_nodes().unwrap().into_iter().map(|n| n.device).collect();
+    assert_eq!(left, [foreign.device], "bound to the old identity, or a client of someone else's");
+    // the new identity pairs like any device
+    let again = core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap();
+    core.set_node_own(again.device, true).unwrap();
+    assert_eq!(core.clone().sync_devices().await.unwrap().reached, 1);
 }
 
 #[test]
-fn review_removed_issuer() {
+fn a_removed_desktop_issues_and_honours_no_own_codes() {
     use nurvoice_node::TokenStore;
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (first, second) = review_desks(a.path(), b.path());
-    let id = first.devices().unwrap().device();
-    let via = tempfile::tempdir().unwrap();
-    let third = start(via.path(), node("third"), None);
-    let link = third
-        .redeem_peer(
-            &first
-                .pair("third", true, PAIRING_VALID_DEFAULT)
-                .unwrap()
-                .0
-                .to_uri(),
-        )
-        .unwrap();
+    let (a, b, c) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let first = issuer(a.path(), port);
+    let second = start(b.path(), node("laptop"), None);
+    let third = start(c.path(), node("third"), None);
+    let link = third.redeem_peer(&code(&first, "third", true)).unwrap();
+    let before = code(&first, "laptop", true);
     let client = first.tokens().authenticate(&link.token).unwrap();
-    third.remove_device(id).unwrap();
-    let peer = third.devices().unwrap();
-    first
-        .devices()
-        .unwrap()
-        .exchange(&client, peer.snapshot().message(peer.device()))
-        .unwrap();
+    third.remove_device(id_of(&first)).unwrap();
+    let list = third.devices().unwrap().snapshot().message(id_of(&third));
+    first.devices().unwrap().exchange(&client, list).unwrap();
     assert!(first.devices().unwrap().removed_self());
-    if let Ok((ticket, _)) = first.pair("laptop", true, PAIRING_VALID_DEFAULT) {
-        if let Ok(peer) = second.redeem_peer(&ticket.to_uri()) {
-            let c = first.tokens().authenticate(&peer.token).unwrap();
-            assert!(
-                !c.own || !first.devices().unwrap().may_sync(&c),
-                "Entfernter Aussteller erteilt ein eigenes Sync-Token"
-            );
-        }
+
+    assert!(first.pair("laptop", true, PAIRING_VALID_DEFAULT).is_err());
+    assert!(second.redeem_peer(&before).is_err(), "issued before the removal");
+    // a client that sends no proof (an older app) gets none either
+    let t: nurvoice_proto::pairing::PairingTicket = before.parse().unwrap();
+    assert!(first.tokens().redeem(t.pairing_code.as_deref().unwrap()).unwrap().is_none());
+    assert!(first.tokens().list().unwrap().iter().all(|p| p.name != "laptop"));
+    let foreign = second.redeem_peer(&code(&first, "automation", false)).unwrap();
+    assert!(!first.tokens().authenticate(&foreign.token).unwrap().own);
+
+    first.request_renewal().unwrap();
+    drop(first);
+    let first = issuer(a.path(), port);
+    assert!(first.tokens().authenticate(&foreign.token).is_some(), "a client is no device");
+    let peer = second.redeem_peer(&code(&first, "laptop", true)).unwrap();
+    assert!(first.tokens().authenticate(&peer.token).unwrap().own);
+}
+
+#[test]
+fn a_failed_pairing_keeps_the_previous_token() {
+    use nurvoice_node::TokenStore;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (first, second) = two_desks(a.path(), b.path());
+    let old = first.tokens().add("laptop", true, Some(nurvoice_proto::sync::DeviceId::new())).unwrap();
+    let ticket = code(&first, "laptop", true);
+    // the list entry fails, then the token after it
+    for table in ["device_list", "paired_clients"] {
+        let broken = Broken::table(a.path(), table);
+        assert!(second.redeem_peer(&ticket).is_err());
+        assert!(first.tokens().authenticate(&old).is_some(), "{table}");
+        assert!(!lists(&first, &second) && !lists(&second, &first), "{table}");
+        broken.repair();
+    }
+    let peer = second.redeem_peer(&ticket).unwrap();
+    assert!(first.tokens().authenticate(&old).is_none());
+    assert!(first.tokens().authenticate(&peer.token).is_some());
+}
+
+#[test]
+fn another_device_key_is_found_before_the_code_is_spent() {
+    use nurvoice_proto::devices::{DeviceRole, NewDevice};
+    let (a, b, c) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (first, second) = two_desks(a.path(), b.path());
+    let ticket = code(&first, "laptop", true);
+    let t: nurvoice_proto::pairing::PairingTicket = ticket.parse().unwrap();
+    assert!(t.iroh.is_none() && t.device_key.is_some());
+    let other = NewDevice {
+        id: t.device,
+        key: nurvoice_proto::grant::SigningKey::from_bytes(&[13; 32]).verifying_key().to_bytes(),
+        name: "earlier".into(),
+        role: DeviceRole::Full,
+        ticket: String::new(),
+    };
+    second.devices().unwrap().announce(other, 100).unwrap();
+    let err = second.redeem_peer(&ticket).unwrap_err();
+    assert!(err.to_string().contains("key"), "{err:#}");
+    assert!(!lists(&first, &second) && first.tokens().list().unwrap().is_empty());
+    let third = start(c.path(), node("third"), None);
+    assert!(third.redeem_peer(&ticket).is_ok(), "the code was not spent");
+}
+
+/// A request body fed by the test.
+struct Fed(tokio::sync::mpsc::Receiver<bytes::Bytes>);
+
+impl hyper::body::Body for Fed {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, std::io::Error>>> {
+        self.0.poll_recv(cx).map(|b| b.map(|b| Ok(hyper::body::Frame::data(b))))
     }
 }
 
-#[test]
-fn review_adopt_error_replaces_previous_token() {
-    use nurvoice_node::TokenStore;
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (first, second) = review_desks(a.path(), b.path());
-    let old = first
-        .tokens()
-        .add("laptop", true, Some(nurvoice_proto::sync::DeviceId::new()))
+async fn send<B>(ticket: &nurvoice_proto::pairing::PairingTicket, path: &str, kind: &str, token: &str, body: B) -> (u16, bytes::Bytes)
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<nurvoice_net::BoxError>,
+{
+    use http_body_util::BodyExt;
+    let route = nurvoice_net::client::TcpRoute::parse(&ticket.addrs[0], ticket.tls_sha256).unwrap();
+    let req = hyper::Request::post(path)
+        .header("content-type", kind)
+        .header("authorization", format!("Bearer {token}"))
+        .body(body)
         .unwrap();
-    let db = rusqlite::Connection::open(a.path().join("nurvoice.db")).unwrap();
-    let ticket = first
-        .pair("laptop", true, PAIRING_VALID_DEFAULT)
-        .unwrap()
-        .0
-        .to_uri();
-    db.execute_batch("CREATE TRIGGER stop_adopt BEFORE INSERT ON device_list BEGIN SELECT RAISE(FAIL,'io failed'); END;").unwrap();
-    assert!(second.redeem_peer(&ticket).is_err());
-    db.execute_batch("DROP TRIGGER stop_adopt").unwrap();
-    let old_ok = first.tokens().authenticate(&old).is_some();
-    let retry_ok = second.redeem_peer(&ticket).is_ok();
-    assert_eq!((old_ok, retry_ok), (true, true));
+    let r = route.send(req).await.unwrap();
+    (r.status().as_u16(), r.into_body().collect().await.unwrap().to_bytes())
 }
 
-#[test]
-fn review_tls_issuer_key_conflict() {
-    use nurvoice_proto::devices::{DeviceRole, NewDevice};
-    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (issuer, client) = review_desks(a.path(), b.path());
-    let t = issuer
-        .pair("laptop", true, PAIRING_VALID_DEFAULT)
-        .unwrap()
-        .0;
-    assert!(t.iroh.is_none() && t.tls_sha256.is_some());
-    let old = nurvoice_proto::grant::SigningKey::from_bytes(&[13; 32]);
-    client
-        .devices()
-        .unwrap()
-        .announce(
-            NewDevice {
-                id: t.device,
-                key: old.verifying_key().to_bytes(),
-                name: "vorher".into(),
-                role: DeviceRole::Full,
-                ticket: String::new(),
-            },
-            100,
-        )
-        .unwrap();
-    let err = client.redeem_peer(&t.to_uri()).unwrap_err();
-    assert!(err.to_string().contains("device list refused") || err.to_string().contains("key"), "{err:#}");
-    let registered = issuer
-        .devices()
-        .unwrap()
-        .snapshot()
-        .is_listed(&client.devices().unwrap().device());
-    assert_eq!(
-        (registered, issuer.tokens().list().unwrap().len()),
-        (false, 0),
-        "Lokale Ablehnung, aber beim Aussteller eingetragen"
-    );
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dictation_ends_when_its_phone_is_removed() {
+    use nurvoice_proto::devices::RedeemProof;
+    let a = tempfile::tempdir().unwrap();
+    let desk = issuer(a.path(), free_port());
+    let phone = nurvoice_proto::sync::DeviceId::new();
+    let key = nurvoice_proto::grant::SigningKey::from_bytes(&[21; 32]);
+    let ticket: nurvoice_proto::pairing::PairingTicket = code(&desk, "phone", true).parse().unwrap();
+    let code = ticket.pairing_code.clone().unwrap();
+    let proof = RedeemProof::sign(&key, phone, ticket.device, &code);
+    let body = serde_json::json!({"code": code, "proof": proof}).to_string();
+    let (status, answer) = send(&ticket, "/v1/pair/redeem", "application/json", "", nurvoice_net::full(body)).await;
+    assert_eq!(status, 200);
+    let token = serde_json::from_slice::<nurvoice_proto::pairing::RedeemAnswer>(&answer).unwrap().token;
+    // the body never ends: only the removal ends the request
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let running = tokio::spawn(async move {
+        send(&ticket, "/v1/dictation", "audio/wav", &token, Fed(rx)).await
+    });
+    // the second frame leaves the channel only when the first was sent on
+    for _ in 0..3 {
+        tx.send(bytes::Bytes::from_static(b"RIFF")).await.unwrap();
+    }
+    assert!(!running.is_finished());
+    desk.remove_device(phone).unwrap();
+    let (status, _) = tokio::time::timeout(Duration::from_secs(10), running).await.unwrap().unwrap();
+    assert_eq!(status, 401);
 }

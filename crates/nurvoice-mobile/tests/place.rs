@@ -102,6 +102,7 @@ fn ticket(p: &Peer, roles: Roles) -> String {
         pairing_code: None,
         tls_sha256: None,
         iroh: None,
+        device_key: None,
         bridge_key: None,
         connect_url: None,
     }

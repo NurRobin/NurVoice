@@ -653,8 +653,8 @@ impl NurVoiceCore {
         b.extend_from_slice(&secret.to_bytes());
         b.extend_from_slice(code.trim().as_bytes());
         let attempt = BlobHash::of(&b).to_string();
-        // Ein nicht lesbarer Schlüssel darf nicht wie ein Client ohne
-        // Unterstützung für Gerätenachweise erscheinen.
+        // A key that cannot be read must not look like a client that has no
+        // device proof.
         let key = nurvoice_net::keys::signing_key(&secret);
         let proof = nurvoice_proto::devices::RedeemProof::sign(&key, self.lock().device(), t.device, code);
         let redeemed = selector.redeem_as_proved(&target, code, &attempt, proof.clone(), &found).await;
@@ -716,7 +716,7 @@ impl NurVoiceCore {
     }
 
     fn check_ticket(r: &Replica<SqliteStore>, t: &PairingTicket) -> Result<(), MobileError> {
-        crate::devices::checked_list(r)?.check_pairing(r.device(), t.device, t.iroh.as_ref().map(|i| i.endpoint_id)).map_err(invalid)?;
+        crate::devices::checked_list(r)?.check_pairing(r.device(), t.device, t.issuer_key()).map_err(invalid)?;
         // A code for a device that is paired already may renew its token and
         // addresses, but not swap its keys: whoever knows the device id (it
         // is announced in the home network) could otherwise put a node of
@@ -748,8 +748,8 @@ impl NurVoiceCore {
         let now = now_ms();
         let r = self.lock();
         Self::check_ticket(&r, t)?;
-        // Bis zur ausdrücklichen Bestätigung nur lokal vormerken, nicht
-        // in die replizierte Liste übernehmen.
+        // Only noted here until the user says the node is their own; it does
+        // not enter the replicated list before.
         let json = issuer.map(serde_json::to_string).transpose().map_err(storage)?;
         store::kv_set(conn(&r), &format!("pair_issuer:{}", t.device), json.as_deref()).map_err(storage)?;
         self.secrets

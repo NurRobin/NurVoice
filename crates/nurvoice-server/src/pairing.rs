@@ -1,5 +1,5 @@
 //! Gateway pairing: outbound credentials are private, inbound ones are hashes.
-//! Nur ein ausdrücklich eigener Code nimmt ein Gerät in die Liste auf.
+//! Only a code issued with `own` takes a device into the list.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -404,7 +404,7 @@ async fn devices(
 ) -> Result<Json<serde_json::Value>, Failure> {
     let book = device_book(&s)?;
     let list = book.snapshot();
-    // Nur Anzeigedaten, insbesondere keine Tickets oder Schlüssel.
+    // For display: no tickets, no keys.
     let rows: Vec<_> = list
         .live_records()
         .filter(|r| r.id == book.device() || list.is_listed(&r.id))
@@ -538,6 +538,9 @@ async fn pair(
         ));
     }
     let expires_at = unix_now() + valid_for_secs;
+    if req.own {
+        ticket.device_key = s.clients.swarm.get().and_then(|swarm| swarm.device_key());
+    }
     ticket.pairing_code = Some(
         s.clients
             .offer(name, expires_at, req.own)
@@ -613,6 +616,7 @@ mod tests {
             tls_sha256: Some(cert.fingerprint()),
             pairing_code: Some("one-time-code".into()),
             token: String::new(),
+            device_key: None,
             bridge_key: None,
             connect_url: None,
             iroh: None,

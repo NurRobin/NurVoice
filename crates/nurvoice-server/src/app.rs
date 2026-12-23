@@ -308,8 +308,8 @@ fn notify_config(n: &crate::config::NotifySection) -> Result<nurvoice_node::Noti
     })
 }
 
-/// Die Sperrdatei bleibt im Datenverzeichnis (auch auf einem Volume).
-/// Die Sperre gehört dem offenen Handle, nicht der Existenz der Datei.
+/// One server per data directory. The lock belongs to the open file, not to
+/// its existence, so a leftover `server.lock` blocks nothing.
 pub struct DataLock {
     root: std::path::PathBuf,
     _file: std::fs::File,
@@ -722,9 +722,8 @@ async fn swarm_remove(
     let removed = if let Some(swarm) = s.tokens.paired.as_ref().and_then(|clients| clients.swarm.get())
         && swarm.book.live_record(&device).is_some()
     {
-        // Ein bisheriger Cache-Admin darf keine signierten Löschungen für
-        // den gesamten Verbund ausstellen. Niemals nur den Cache leeren
-        // und bei einem gekoppelten Gerät trotzdem Erfolg melden.
+        // A cache admin may not remove a device from the whole list, and
+        // dropping only the cache member must not look like it did.
         if !matches!(caller, Caller::Local) {
             return Err(Failure::new(ErrorCode::Forbidden, "paired devices require the local socket"));
         }
@@ -922,6 +921,7 @@ pub fn ticket_for_token(
         pairing_code: None,
         tls_sha256,
         iroh,
+        device_key: None,
         bridge_key: match cfg.bridge_url() {
             Some(_) => Some(
                 nurvoice_node::bridge::worker::load_or_create_key(&cfg.bridge_key_path())?.public(),

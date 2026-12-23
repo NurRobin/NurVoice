@@ -350,6 +350,7 @@ async fn an_introduction_never_follows_the_addresses_of_the_request() {
         pairing_code: Some("a-code".into()),
         tls_sha256: None,
         iroh: None,
+        device_key: None,
         bridge_key: None,
         connect_url: None,
     };

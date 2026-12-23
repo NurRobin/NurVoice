@@ -54,7 +54,8 @@ pub trait DeviceRows: Send + Sync + 'static {
 
 /// What the list needs of the token table.
 pub trait Introductions: Send + Sync + 'static {
-    /// Bestands-Tokens für die API sind nicht zwangsläufig Listenkopplungen.
+    /// Whether the token of `client` counts as a pairing for the list; not
+    /// every API token does.
     fn allows_list(&self, _client: &ClientInfo) -> bool {
         true
     }
@@ -113,7 +114,8 @@ impl DeviceRows for MemoryRows {
 /// The node's copy of the device list.
 pub struct DeviceBook {
     revocations: tokio::sync::watch::Sender<()>,
-    // Nur die Bereinigung bereits dauerhaft widerrufener Tokens ist wiederholbar.
+    // Removed devices whose tokens could not be struck yet; the next change
+    // tries again. The removal itself is stored and already counts.
     cleanup: Mutex<std::collections::BTreeSet<DeviceId>>,
     me: DeviceId,
     /// This node's device key: it countersigns the devices it takes in.
@@ -145,18 +147,25 @@ pub fn introduced_name(rec: &DeviceRecord) -> String {
     format!("{} {}", rec.body.name, short(&rec.id))
 }
 
-/// Eine noch nicht sichtbare Kopplung. Der Aufrufer speichert die Zeilen
-/// in derselben Transaktion wie das Token bzw. den Zugang zum Aussteller.
+/// A pairing that is not visible yet. The caller stores the records in one
+/// transaction with the token or the way to the issuer.
 pub struct Enrollment<'a> {
     book: &'a DeviceBook,
     next: DeviceList,
 }
 
 impl Enrollment<'_> {
+    /// Whether this node itself is on the list and not removed.
     pub fn active(&self) -> bool { self.next.live(&self.book.me).is_some() }
+
+    /// Whether `id` is live with `key`.
+    pub fn matches(&self, id: DeviceId, key: [u8;32]) -> bool {
+        self.next.live(&id).is_some_and(|r| r.key == key)
+    }
 
     pub fn records(&self) -> Vec<DeviceRecord> { self.next.records().cloned().collect() }
 
+    /// Lists a device that proved its key, countersigned by this node.
     pub fn adopt(&mut self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
         let me = self.book.me;
         let l = &mut self.next;
@@ -174,6 +183,8 @@ impl Enrollment<'_> {
         Ok(())
     }
 
+    /// Takes in the issuer a ticket was scanned from, over its pinned route.
+    /// No other entry, countersignature or tombstone of the answer counts.
     pub fn accept(&mut self, issuer: DeviceId, client: &nurvoice_proto::devices::RedeemProof,
         proof: &nurvoice_proto::devices::IssuerProof) -> Result<(), ApiError> {
         if !self.active() || client.device != self.book.me || !proof.verify(issuer, client) {
@@ -215,18 +226,21 @@ impl DeviceBook {
         self.commit(&mut current, l).map_err(|e| e.message)
     }
 
+    /// Changes whenever a device was removed (after it was stored).
     pub fn revocations(&self) -> tokio::sync::watch::Receiver<()> {
         self.revocations.subscribe()
     }
 
-    /// Abonnieren vor dem ersten Lesen: ein Widerruf zwischen Anmeldung
-    /// und Upload darf nicht verloren gehen. Ungebundene Clients warten nie.
+    /// Ends when `device` is removed. Subscribes before the first look, so a
+    /// removal in between is not missed. Never ends without a device.
     pub async fn wait_removed(book: Option<&Self>, device: Option<DeviceId>) {
         let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
         let mut changes = book.revocations();
         while !book.is_removed(&id) && changes.changed().await.is_ok() {}
     }
 
+    /// Runs `work` for `caller` and ends it when the caller's device is
+    /// removed meanwhile.
     pub async fn while_authorized<T>(book: Option<&Self>, caller: &crate::Caller,
         work: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
         let Some(id) = caller.client().and_then(|c| c.device) else { return work.await };
@@ -289,6 +303,8 @@ impl DeviceBook {
         }
     }
 
+    /// Runs `persist` on a copy of the list, which becomes visible only when
+    /// it returns `Ok`. The list stays locked meanwhile.
     pub fn enroll<T, E>(&self, persist: impl FnOnce(&mut Enrollment<'_>) -> Result<T,E>) -> Result<T,E> {
         let mut current = self.lock();
         let mut candidate = Enrollment { book: self, next: current.clone() };
@@ -304,8 +320,8 @@ impl DeviceBook {
         })
     }
 
-    /// Solange das Speichern fehlschlägt, sehen auch Wiederholungen noch
-    /// den unveränderten Stand. Die Sperre umfasst Lesen, Schreiben und Tausch.
+    /// Stores `next`, then makes it visible. When storing fails nothing
+    /// changed, and the same change may be tried again.
     fn commit(&self, current: &mut DeviceList, next: DeviceList) -> Result<(), ApiError> {
         let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
         if *current != next {
@@ -354,7 +370,7 @@ impl DeviceBook {
         self.commit(&mut current, l)
     }
 
-    /// Signiert nur die eigenen Fähigkeiten. Das Profil vergibt keine Rechte.
+    /// Writes this node's signed profile. It is for display and grants nothing.
     pub fn describe_self(&self, profile: &str, tasks: &[&str]) -> Result<(), ApiError> {
         let mut current = self.lock();
         let mut l = current.clone();
@@ -382,7 +398,7 @@ impl DeviceBook {
         self.commit(&mut current, l)
     }
 
-    /// Lokaler Besitzerbefehl. Die eigene Identität bleibt erhalten.
+    /// [`Self::remove`] for any device but this one.
     pub fn remove_other(&self, id: DeviceId) -> Result<(), ApiError> {
         if id == self.me {
             return Err(ApiError::new(ErrorCode::BadRequest, "cannot remove this device locally"));
@@ -520,20 +536,6 @@ impl DeviceBook {
         self.sign_own_start(&mut l)?;
         self.commit(&mut current, l)?;
         Ok(current.message(self.me))
-    }
-
-    /// Nur für den lokal gescannten, gepinnten Aussteller. Keine fremden
-    /// Einträge, Gegenzeichnungen oder Grabsteine aus der Antwort übernehmen.
-    pub fn pair_issuer(
-        &self,
-        issuer: DeviceId,
-        client: &nurvoice_proto::devices::RedeemProof,
-        proof: &nurvoice_proto::devices::IssuerProof,
-    ) -> Result<(), ApiError> {
-        self.enroll(|change| {
-            change.accept(issuer, client, proof)?;
-            self.rows.save(&change.records()).map_err(internal)
-        })
     }
 
     pub fn issuer_proof(&self, client: &nurvoice_proto::devices::RedeemProof) -> Option<Box<nurvoice_proto::devices::IssuerProof>> {
