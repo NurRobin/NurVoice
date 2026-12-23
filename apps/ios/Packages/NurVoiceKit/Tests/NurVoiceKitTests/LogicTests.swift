@@ -186,12 +186,17 @@ import FoundationNetworking
         #expect(!TransferID("res:7")!.isUpload)
         #expect(TransferID("blob:\(hash):0")!.isUpload)
         #expect(TransferID("res:3")?.item == 3)
+        // planned again after the recording was kept on this phone
+        #expect(TransferID("up:7:2") == .upload(item: 7))
+        #expect(TransferID("bup:7:1") == .bridgeUpload(item: 7))
+        #expect(TransferID("bwait:7") == .bridgeResult(item: 7))
     }
 
     @Test func foreignTaskDescriptionsAreIgnored() {
         #expect(TransferID("") == nil)
         #expect(TransferID("up:") == nil)
         #expect(TransferID("up:x") == nil)
+        #expect(TransferID("up:7:") == nil && TransferID("up:7:x") == nil && TransferID("up:7:1:1") == nil)
         #expect(TransferID("dl:XYZ") == nil)
         #expect(TransferID("dl:\(hash.uppercased())") == nil)
         #expect(TransferID("blob:\(hash)") == nil)

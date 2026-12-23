@@ -163,7 +163,7 @@ fn phone_with(dir: &std::path::Path, secrets: Arc<MemorySecrets>) -> Arc<NurVoic
             connect_url: None,
             relay_urls: vec![],
             iroh_enabled: false,
-            bridge_enabled: false,
+            bridge_enabled: true,
         },
         secrets,
     )
@@ -1089,7 +1089,8 @@ async fn keeping_a_recording_back_ends_its_upload_and_the_next_one_carries_the_m
     let second = up(core.next_transfers(wifi(), vec![], 10).unwrap()).unwrap();
     let header = |t: &TransferRequest| t.headers.iter().any(|h| h.name.eq_ignore_ascii_case("nurvoice-wants") && h.value == "no-external");
     assert!(!header(&first) && header(&second));
-    assert!(core.revoked_transfers(flight).unwrap().is_empty(), "the new one may run");
+    assert!(core.revoked_transfers(vec![second.transfer_id]).unwrap().is_empty(), "the new one may run");
+    assert_eq!(core.revoked_transfers(flight.clone()).unwrap(), flight, "the old one never");
     router.task.abort();
 }
 
@@ -1241,15 +1242,16 @@ async fn a_retry_that_waits_in_the_session_is_taken_back() {
         assert_eq!(core.queue(false).unwrap()[0].retry_at_ms, None);
         core.clone().connect(vec![]).await.unwrap();
         core.clone().place_jobs(vec![]).await.unwrap();
-        assert!(no_external(&upload(&core, &[]).unwrap()));
-        assert!(core.revoked_transfers(flight).unwrap().is_empty());
+        let next = upload(&core, &[]).unwrap();
+        assert!(no_external(&next));
+        assert!(core.revoked_transfers(vec![next.transfer_id]).unwrap().is_empty());
         router.task.abort();
     }
 }
 
-/// The session has no task any more, or the app cancelled it, which it does
-/// not report: the next upload is allowed and its answer counts, over
-/// whichever way it goes.
+/// The session does not name the old upload, because it was just started: the
+/// next one is planned beside it. The old one still ends, the next one runs
+/// and its answer counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn taking_an_upload_back_does_not_meet_the_next_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -1263,11 +1265,114 @@ async fn taking_an_upload_back_does_not_meet_the_next_one() {
     core.clone().place_jobs(vec![]).await.unwrap();
     let next = upload(&core, &[]).expect("planned anew");
     assert!(no_external(&next));
-    let both = vec![first.clone(), first.replace("up:", "bup:")];
-    assert!(core.revoked_transfers(both).unwrap().is_empty());
+    assert_ne!(next.transfer_id, first);
+    let both = vec![first.clone(), next.transfer_id.clone(), first.replace("up:", "bup:")];
+    assert_eq!(core.revoked_transfers(both).unwrap(), [first.clone(), first.replace("up:", "bup:")]);
+    let late = core.transfer_finished(first, busy()).unwrap();
+    assert!(late.item.is_none(), "{late:?}");
     let out = core.transfer_finished(next.transfer_id, busy()).unwrap();
     assert!(out.item.unwrap().retry_at_ms.is_some());
     router.task.abort();
+}
+
+/// The answer of a node that took a job or has done it.
+fn report(job: &str, state: &str) -> TransferResponse {
+    let mut body = serde_json::json!({"id": job, "state": state, "class": "own", "created_ms": 1});
+    if state == "done" {
+        body["result"] = serde_json::json!({"text": "Hallo", "language": "de", "duration": 1.0, "segments": []});
+    }
+    TransferResponse { status: 200, headers: vec![], body: Some(body.to_string().into_bytes()), body_file: None }
+}
+
+/// The audio is at the node and the job waits there. A router may still hand
+/// it to any machine and a node with an external service would send it out;
+/// one of the user's own that keeps audio inside may finish it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_is_taken_back_from_where_it_could_still_go_out() {
+    let inside = serde_json::json!({"no_external": true});
+    let outside = serde_json::json!({"no_external": true, "external_processor": true});
+    for (roles, health, stays) in [(Roles::ROUTER, inside.clone(), false), (Roles::COMPUTE, outside.clone(), false), (Roles::COMPUTE, inside, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Silent::start(roles, health.clone()).await;
+        let core = node.phone(dir.path(), roles).await;
+        let id = memo(&core, dir.path(), "wartet dort");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap().transfer_id;
+        let item = core.queue(false).unwrap().remove(0);
+        let taken = core.transfer_finished(first, report(&item.job, "queued")).unwrap();
+        assert_eq!(taken.item.unwrap().stage, QueueStage::Waiting);
+        let poll = vec![taken.follow_up[0].transfer_id.clone()];
+        assert!(core.revoked_transfers(poll.clone()).unwrap().is_empty());
+
+        let kept = core.set_recording_share(id, Some(false)).unwrap().recording;
+        assert_eq!(core.revoked_transfers(poll.clone()).unwrap(), poll);
+        assert!(core.next_transfers(WIFI, poll.clone(), 10).unwrap().is_empty(), "not beside the old one");
+        let cancelled = format!("DELETE /v1/jobs/{}", item.job);
+        let is_cancelled = |n: &Silent| n.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled));
+        let now = core.queue(false).unwrap().remove(0);
+        if stays {
+            assert_eq!((now.stage, &now.job), (QueueStage::Waiting, &item.job));
+            let again = core.next_transfers(WIFI, vec![], 10).unwrap().remove(0);
+            assert_eq!(again.purpose, TransferPurpose::JobResult);
+            assert!(core.revoked_transfers(vec![again.transfer_id.clone()]).unwrap().is_empty());
+            let done = core.transfer_finished(again.transfer_id, report(&item.job, "done")).unwrap().item.unwrap();
+            assert_eq!(done.stage, QueueStage::Transcribed);
+            assert_eq!(core.recording(kept).unwrap().unwrap().transcript.map(|t| t.text).as_deref(), Some("Hallo"));
+            assert!(!is_cancelled(&node), "it may finish there");
+        } else {
+            node.until("cancel", is_cancelled).await;
+            assert_eq!(now.stage, QueueStage::Recorded);
+            assert_ne!(now.job, item.job);
+            // the old job got through all the same: nobody waits for it any more
+            let late = core.transfer_finished(poll[0].clone(), report(&item.job, "done")).unwrap();
+            assert!(late.item.is_none() && core.queue(false).unwrap()[0].stage == QueueStage::Recorded, "{late:?}");
+            core.clone().place_jobs(vec![]).await.unwrap();
+            let next = upload(&core, &[]);
+            assert_eq!(next.is_some(), roles == Roles::ROUTER, "never to the external service");
+            assert!(next.is_none_or(|t| no_external(&t)));
+        }
+        node.task.abort();
+    }
+}
+
+/// A job sent through the bridge may still lie in the node's mailbox, which
+/// only the node can empty. It is cancelled at the node, which turns it down
+/// when it comes. A server runs such a job itself, though it is a router too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_sent_through_the_bridge_is_cancelled_at_a_node_with_an_external_service() {
+    for external in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let roles = Roles::COMPUTE | Roles::ROUTER;
+        let node = Silent::start(roles, serde_json::json!({"no_external": true, "external_processor": external})).await;
+        let core = phone(dir.path());
+        let ticket = PairingTicket { roles, bridge_key: Some([5; 32]), ..ticket_of(node.port, TOKEN) };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        core.set_connect_url(Some("https://connect.example".into()));
+        let id = memo(&core, dir.path(), "im Postfach");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        core.clone().suspend().await;
+        let first = core.next_transfers(WIFI, vec![], 10).unwrap().remove(0);
+        assert_eq!(first.purpose, TransferPurpose::BridgeUpload);
+        let item = core.queue(false).unwrap().remove(0);
+        let stored = TransferResponse { status: 201, headers: vec![], body: None, body_file: None };
+        let sent = core.transfer_finished(first.transfer_id, stored).unwrap().item.unwrap();
+        assert_eq!((sent.stage, sent.via), (QueueStage::Waiting, Some(Via::Bridge)));
+        core.clone().connect(vec![]).await.unwrap();
+        core.set_recording_share(id, Some(false)).unwrap();
+        let now = core.queue(false).unwrap().remove(0);
+        if external {
+            let cancelled = format!("DELETE /v1/jobs/{}", item.job);
+            node.until("cancel", |n| n.seen.lock().unwrap().iter().any(|(t, _)| t.starts_with(&cancelled))).await;
+            assert_eq!((now.stage, now.via), (QueueStage::Recorded, None));
+            assert_ne!(now.job, item.job);
+        } else {
+            assert_eq!((now.stage, now.job), (QueueStage::Waiting, item.job));
+        }
+        node.task.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

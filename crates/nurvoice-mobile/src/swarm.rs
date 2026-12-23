@@ -557,7 +557,7 @@ impl NurVoiceCore {
                 // no node has the audio under the new id (any more)
                 db.execute("UPDATE m_audio SET recording = ?2, sent = 0, on_node = 0 WHERE recording = ?1", [&recording, &fresh])?;
                 db.execute(
-                    "UPDATE m_queue SET recording = ?2, revoked = revoked OR ?3 WHERE recording = ?1",
+                    "UPDATE m_queue SET recording = ?2, revoked = revoked + ?3 WHERE recording = ?1",
                     params![recording, fresh, !share],
                 )?;
                 db.execute("UPDATE m_fts SET uid = ?2 WHERE uid = ?1", [&recording, &fresh])?;

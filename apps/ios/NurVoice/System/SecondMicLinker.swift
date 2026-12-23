@@ -75,8 +75,9 @@ final class SecondMicLinker {
 
     private func attach(_ take: SecondMic.Pending.Take, to m: SecondMic.Match, core: NurVoiceCore) -> Bool {
         guard let d = try? core.recording(id: take.recording) else { return false }
-        // the user keeps this take on the phone; the PC's conversation is shared
-        guard d.summary.share.overrideShared != false else { return false }
+        // the take stays on this phone, by its mark or by the rule it was made
+        // under; the PC's conversation is shared
+        guard d.summary.share.shared == true else { return false }
         // already gone (purged elsewhere): nothing left to link
         let tracks = d.tracks.filter { $0.localPath != nil }
         guard !tracks.isEmpty, tracks.count == d.tracks.count else { return false }

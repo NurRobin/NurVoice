@@ -147,8 +147,8 @@ const MIGRATIONS: &[&str] = &[
     // The mark of one recording: 1 shared, 0 kept here, NULL as the rule
     // for new ones had it. Whether it is kept here says `origin`.
     "ALTER TABLE m_recordings ADD COLUMN share INTEGER;",
-    // 1 while every background upload of the item is from before its
-    // recording was kept here; 0 again with the next one that is planned.
+    // How often the recording was kept here since the item exists: a
+    // transfer planned before the last time is taken back.
     "ALTER TABLE m_queue ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;",
 ];
 

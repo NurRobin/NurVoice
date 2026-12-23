@@ -1048,11 +1048,16 @@ final class AppModel {
             secondMic.replace(recording: recording, with: neu)
         }
         reloadAll()
+        // also when the app is left right after: an upload in the background
+        // session goes on without the app
+        let zeit = HintergrundAufgabe()
+        zeit.beginne(name: "share")
         Task {
             await transfers.endRevoked()
             await pump()
             // the others get it, or lose their copy, with the next exchange
             if route != nil { await syncNow(quiet: true) }
+            zeit.beende()
         }
     }
 

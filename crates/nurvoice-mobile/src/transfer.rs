@@ -17,6 +17,10 @@
 //! | `blob:<hash>:<start>` | one piece of a resumable blob upload |
 //! | `dl:<hash>` | audio download |
 //!
+//! The transfers of an item end with `:<n>` once its recording was kept on
+//! this phone, `n` times so far: those with a smaller number were meant for
+//! the job as it was before and are taken back.
+//!
 //! When the app is in the foreground, [`NurVoiceCore::upload_now`] and
 //! [`NurVoiceCore::poll_result`] do the same over any route, iroh included,
 //! and [`NurVoiceCore::fetch_audio`] brings a recording's audio to play.
@@ -97,14 +101,22 @@ impl Planned {
     }
 }
 
-/// The queue item a transfer id belongs to (`up`, `res`, `bup`, `bres`).
+/// The queue item a transfer id belongs to (`up`, `res`, `bup`, `bres`,
+/// `bwait`).
 fn item_of(transfer_id: &str) -> Option<i64> {
-    let (kind, rest) = transfer_id.split_once(':')?;
-    if matches!(kind, "up" | "res" | "bup" | "bres" | "bwait") {
-        rest.parse().ok()
-    } else {
-        None
+    parts_of(transfer_id).map(|(item, _)| item)
+}
+
+/// The queue item of a transfer id and how often its recording had been kept
+/// here when the transfer was planned.
+fn parts_of(transfer_id: &str) -> Option<(i64, i64)> {
+    let mut parts = transfer_id.split(':');
+    if !matches!(parts.next()?, "up" | "res" | "bup" | "bres" | "bwait") {
+        return None;
     }
+    let item = parts.next()?.parse().ok()?;
+    let kept = parts.next().map_or(Some(0), |n| n.parse().ok())?;
+    parts.next().is_none().then_some((item, kept))
 }
 
 /// Largest audio file [`NurVoiceCore::fetch_audio`] takes (many hours of
@@ -390,21 +402,21 @@ impl NurVoiceCore {
 
     fn result_poll(
         &self,
+        r: &Replica<SqliteStore>,
         base: &str,
         pin: Option<String>,
         token: &str,
-        device: &str,
         it: &QueueItem,
         not_before: Option<u64>,
     ) -> Option<TransferRequest> {
         let job = JobId::parse(&it.job).ok()?;
         Some(TransferRequest {
-            transfer_id: format!("res:{}", it.id),
+            transfer_id: Self::transfer_id(r, "res", it.id),
             purpose: TransferPurpose::JobResult,
             item_id: Some(it.id),
             method: "GET".into(),
             url: format!("{base}{}", job_result_path(&job, MAX_WAIT_SECS)),
-            headers: Self::auth_headers(token, device),
+            headers: Self::auth_headers(token, &r.device().to_string()),
             body_file: None,
             pinned_sha256: pin,
             not_before_ms: not_before,
@@ -467,7 +479,7 @@ impl NurVoiceCore {
     ) -> Result<TransferRequest, MobileError> {
         let mailbox = bridge_mailbox(&self.reply()?.public());
         Ok(TransferRequest {
-            transfer_id: format!("bres:{}", it.id),
+            transfer_id: Self::transfer_id(r, "bres", it.id),
             purpose: TransferPurpose::BridgeResult,
             item_id: Some(it.id),
             method: "GET".into(),
@@ -497,7 +509,7 @@ impl NurVoiceCore {
     ) -> Result<TransferRequest, MobileError> {
         let mailbox = bridge_mailbox(&self.reply()?.public());
         Ok(TransferRequest {
-            transfer_id: format!("bwait:{}", it.id),
+            transfer_id: Self::transfer_id(r, "bwait", it.id),
             purpose: TransferPurpose::BridgeResult,
             item_id: Some(it.id),
             method: "GET".into(),
@@ -634,7 +646,7 @@ impl NurVoiceCore {
                 _ => match ticket {
                     Some(t) => self
                         .result_base_of(r, &t.device.to_string())
-                        .and_then(|(b, pin)| self.result_poll(&b, pin, &t.token, &device, it, None)),
+                        .and_then(|(b, pin)| self.result_poll(r, &b, pin, &t.token, it, None)),
                     None => None,
                 },
             });
@@ -679,7 +691,7 @@ impl NurVoiceCore {
             it.origin = Some(ticket.name.clone());
             it.blocked = None;
             return Ok(Some(TransferRequest {
-                transfer_id: format!("up:{}", it.id),
+                transfer_id: Self::transfer_id(r, "up", it.id),
                 purpose: TransferPurpose::Transcription,
                 item_id: Some(it.id),
                 method: "POST".into(),
@@ -720,7 +732,7 @@ impl NurVoiceCore {
             it.origin = Some(ticket.name.clone());
             it.blocked = None;
             return Ok(Some(TransferRequest {
-                transfer_id: format!("bup:{}", it.id),
+                transfer_id: Self::transfer_id(r, "bup", it.id),
                 purpose: TransferPurpose::BridgeUpload,
                 item_id: Some(it.id),
                 method: "PUT".into(),
@@ -803,7 +815,7 @@ impl NurVoiceCore {
         it.origin = Some(crate::cloud::CLOUD_ORIGIN.into());
         it.blocked = None;
         Ok(TransferRequest {
-            transfer_id: format!("bup:{}", it.id),
+            transfer_id: Self::transfer_id(r, "bup", it.id),
             purpose: TransferPurpose::BridgeUpload,
             item_id: Some(it.id),
             method: "PUT".into(),
@@ -1115,10 +1127,10 @@ impl NurVoiceCore {
                     return Ok(None);
                 };
                 self.result_poll(
+                    r,
                     &base,
                     pin,
                     &t.token,
-                    &r.device().to_string(),
                     it,
                     not_before,
                 )
@@ -1511,10 +1523,6 @@ impl NurVoiceCore {
             if planned.is_some() && needs_upload(before.stage) {
                 // An earliestBeginDate is not evidence that any bytes moved.
                 Timing::planned(self.upload_station(it.via, Some(&conditions))).save(conn(&r), it.id);
-                // none from before is left, and this one may run
-                conn(&r)
-                    .execute("UPDATE m_queue SET revoked = 0 WHERE id = ?1", [it.id])
-                    .map_err(storage)?;
             }
             out.extend(planned);
         }
@@ -1527,7 +1535,7 @@ impl NurVoiceCore {
     }
 
     /// The transfers among `in_flight` (the session's `taskDescription`s) the
-    /// app has to cancel now: uploads of a recording that is kept on this
+    /// app has to cancel now: those of a recording that is kept on this
     /// phone since they were planned, also by an earlier run of the app. Ask
     /// after every [`Self::set_recording_share`] and before every
     /// [`Self::next_transfers`], which plans their jobs anew once the tasks
@@ -1539,7 +1547,7 @@ impl NurVoiceCore {
             let audio = id.strip_prefix("blob:").and_then(|rest| rest.split(':').next()).and_then(|h| BlobHash::parse(h).ok());
             let kept = match audio {
                 Some(hash) => !r.blob_shared(&hash).map_err(storage)?,
-                None => Self::is_revoked(&r, &id)?,
+                None => Self::is_revoked(&r, &id),
             };
             if kept {
                 out.push(id);
@@ -1555,7 +1563,7 @@ impl NurVoiceCore {
         response: TransferResponse,
     ) -> Result<TransferOutcome, MobileError> {
         self.planned.done(&transfer_id);
-        if Self::is_revoked(&self.lock(), &transfer_id)? {
+        if Self::is_revoked(&self.lock(), &transfer_id) {
             return Ok(TransferOutcome { item: None, follow_up: Vec::new(), notice: None, sync_suggested: false });
         }
         let out = self.take_answer(transfer_id, response)?;
@@ -1572,7 +1580,7 @@ impl NurVoiceCore {
         pin_mismatch: bool,
     ) -> Result<Option<QueueItem>, MobileError> {
         self.planned.done(&transfer_id);
-        if Self::is_revoked(&self.lock(), &transfer_id)? {
+        if Self::is_revoked(&self.lock(), &transfer_id) {
             return Ok(None);
         }
         self.take_failure(transfer_id, error, pin_mismatch)
@@ -1798,11 +1806,12 @@ impl NurVoiceCore {
         }
     }
 
-    /// The uploads of a recording that is kept on this phone from now on end:
-    /// they were meant for any place and did not carry the mark. An item can
-    /// have one at any stage, because its result may come another way first.
-    /// A job that still has to travel goes back to be placed again, under a
-    /// new id, so that nothing of the old one is taken for its result.
+    /// The transfers of a recording that is kept on this phone from now on
+    /// end: they were meant for any place and did not carry the mark. An item
+    /// can have an upload at any stage, because its result may come another
+    /// way first. A job goes back to be placed again unless it is done or
+    /// [stays](Self::job_stays) where it is; under a new id, so that nothing
+    /// of the old one is taken for its result.
     pub(crate) fn recall(&self, r: &Replica<SqliteStore>, recording: &str) -> Result<(), MobileError> {
         let ids: Vec<i64> = {
             let mut st = conn(r).prepare("SELECT id FROM m_queue WHERE recording = ?1").map_err(storage)?;
@@ -1810,26 +1819,24 @@ impl NurVoiceCore {
         };
         for id in ids {
             let mut it = Self::item_in(r, id)?;
-            let again = needs_upload(it.stage);
+            let again = queue::is_open(it.stage) && !(awaiting_result(it.stage) && Self::job_stays(r, &it));
             let body = format!("{}.multipart", it.job);
             // the body goes with the answer: while it is there, a node may be
             // getting a job whose result nobody waits for any more
             let unanswered = !awaiting_result(it.stage) && self.staging(&body).exists();
             // a retry given to the session with a start time may be under way
-            // while the item still says recorded
-            let link = self.link_of_item(r, id).filter(|_| it.via == Some(Via::Direct) && (again || unanswered));
+            // while the item still says recorded. A job sent through the
+            // bridge is cancelled too: the node turns it down when it comes.
+            let link = self.link_of_item(r, id).filter(|_| it.via.is_some() && (again || unanswered));
             if let (Some(link), Ok(job)) = (link, JobId::parse(&it.job)) {
                 Self::cancel_on(link, job, r.device());
             }
             self.remove_staging(&body);
             self.remove_staging(&format!("{}.nvb", it.job));
+            self.planned.forget_item(id);
             if !again {
-                // a poll for the result goes on
-                self.planned.done(&format!("up:{id}"));
-                self.planned.done(&format!("bup:{id}"));
                 continue;
             }
-            self.planned.forget_item(id);
             Self::set_item_node(r, id, None);
             it.job = JobId::new().to_string();
             conn(r)
@@ -1837,11 +1844,29 @@ impl NurVoiceCore {
                 .map_err(storage)?;
             it.stage = QueueStage::Recorded;
             (it.sent, it.via, it.origin, it.retry_at_ms, it.blocked) = (0, None, None, None, None);
+            (it.position, it.progress, it.wait_reason) = (None, None, None);
             it.node_confirmed = false;
             Self::save_item(r, &it)?;
         }
         self.recalls.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// Whether a job whose audio has arrived may end where it is although its
+    /// recording is kept here now. At one of the user's own machines that
+    /// keeps audio inside, yes; a router may still hand it to any other,
+    /// except what came through the bridge, which it runs itself. The cloud
+    /// has the audio already, taking the job back would change nothing.
+    fn job_stays(r: &Replica<SqliteStore>, it: &QueueItem) -> bool {
+        let Some(node) = Self::item_node(r, it.id).or_else(|| Self::active_device_in(r)) else {
+            return false;
+        };
+        let handed_on = || {
+            let nodes = Self::compute_nodes_in(r);
+            it.via != Some(Via::Bridge)
+                && nodes.iter().any(|n| n.device == node && n.roles.contains(nurvoice_proto::api::Roles::ROUTER))
+        };
+        node == crate::place::CLOUD_NODE || (Self::may_compute(r, &it.recording, &node) && !handed_on())
     }
 
     /// The kept way to the node that has, or is getting, an item's job.
@@ -1865,25 +1890,37 @@ impl NurVoiceCore {
         });
     }
 
-    /// Whether `transfer` of the background session is an upload from before
-    /// its recording was kept here: it has to end, and its answer means
-    /// nothing.
-    fn is_revoked(r: &Replica<SqliteStore>, transfer: &str) -> Result<bool, MobileError> {
-        let Some(item) = item_of(transfer).filter(|_| transfer.starts_with("up:") || transfer.starts_with("bup:")) else {
-            return Ok(false);
-        };
-        Ok(conn(r)
+    /// The id of a transfer of `item` planned now.
+    fn transfer_id(r: &Replica<SqliteStore>, kind: &str, item: i64) -> String {
+        match Self::times_kept(r, item) {
+            0 => format!("{kind}:{item}"),
+            n => format!("{kind}:{item}:{n}"),
+        }
+    }
+
+    /// How often the recording of an item was kept on this phone afterwards.
+    fn times_kept(r: &Replica<SqliteStore>, item: i64) -> i64 {
+        conn(r)
             .query_row("SELECT revoked FROM m_queue WHERE id = ?1", [item], |row| row.get(0))
             .optional()
-            .map_err(storage)?
-            .unwrap_or(false))
+            .unwrap_or_else(|e| {
+                log::warn!("queue item {item}: {e}");
+                None
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether `transfer` is from before its recording was kept here: it has
+    /// to end, and its answer means nothing.
+    fn is_revoked(r: &Replica<SqliteStore>, transfer: &str) -> bool {
+        parts_of(transfer).is_some_and(|(item, kept)| kept < Self::times_kept(r, item))
     }
 
     async fn upload_now_inner(&self, item: i64) -> Result<QueueItem, MobileError> {
         let link = self.link_for_item(item).await?;
         // The body is written without the database locked. What it says has
         // to be true when it is sent: checked again right before.
-        let (it, req, mp, name) = loop {
+        let (it, req, mp, name, transfer) = loop {
             let (it, req, f, audio) = {
                 let r = self.lock();
                 let it = Self::item_in(&r, item)?;
@@ -1921,7 +1958,7 @@ impl NurVoiceCore {
             let mut timing = Timing::planned(start);
             update(conn(&r), &up.recording, |t| timing.start(t, start));
             timing.save(conn(&r), item);
-            break (it, req, mp, name);
+            break (it, req, mp, name, Self::transfer_id(&r, "up", item));
         };
         let device = self.device_id();
         let mut extra = vec![(IDEMPOTENCY_KEY, it.job.clone()), (DEVICE_HEADER, device)];
@@ -1929,18 +1966,19 @@ impl NurVoiceCore {
             extra.push((WANTS_HEADER, w));
         }
         let sending = link.post_file(TRANSCRIPTIONS, &mp.content_type, &extra, self.staging(&name));
+        let taken_back = || MobileError::Unavailable {
+            message: "the recording is kept on this phone now; it is placed again".into(),
+        };
         let sent = tokio::select! {
             biased;
-            _ = self.recalled(item, &it.recording) => {
-                // dropped with the connection: the node never has all of it
-                return Err(MobileError::Unavailable {
-                    message: "the recording is kept on this phone now; it is placed again".into(),
-                });
-            }
+            // dropped with the connection: the node never has all of it
+            _ = self.recalled(item, &it.recording) => return Err(taken_back()),
             sent = sending => sent,
         };
-        // this answer is taken even while the session still has a revoked upload
-        self.planned.done(&format!("up:{item}"));
+        self.planned.done(&transfer);
+        if Self::is_revoked(&self.lock(), &transfer) {
+            return Err(taken_back());
+        }
         let response = match sent {
             Ok(a) => TransferResponse {
                 status: a.status.as_u16(),
@@ -1954,11 +1992,11 @@ impl NurVoiceCore {
             },
             Err(e) => {
                 self.remove_staging(&name);
-                self.take_failure(format!("up:{item}"), e.to_string(), false)?;
+                self.take_failure(transfer, e.to_string(), false)?;
                 return Err(e);
             }
         };
-        let out = self.take_answer(format!("up:{item}"), response)?;
+        let out = self.take_answer(transfer, response)?;
         self.planned.add(&out.follow_up, now_ms());
         out.item.ok_or_else(|| MobileError::NotFound {
             message: format!("queue item {item}"),
@@ -2077,9 +2115,11 @@ impl NurVoiceCore {
 
     async fn poll_inner(&self, item: i64, wait_s: u32) -> Result<TransferOutcome, MobileError> {
         let link = self.link_for_item(item).await?;
-        let it = Self::item_in(&self.lock(), item)?;
-        let job = JobId::parse(&it.job).map_err(invalid)?;
-        let device = self.lock().device();
+        let (job, transfer, device) = {
+            let r = self.lock();
+            let job = JobId::parse(&Self::item_in(&r, item)?.job).map_err(invalid)?;
+            (job, Self::transfer_id(&r, "res", item), r.device())
+        };
         let a = link
             .json(Method::GET, &job_result_path(&job, wait_s), device, None)
             .await?;
@@ -2093,7 +2133,7 @@ impl NurVoiceCore {
             body: Some(a.body.to_vec()),
             body_file: None,
         };
-        let mut out = self.transfer_finished(format!("res:{item}"), response)?;
+        let mut out = self.transfer_finished(transfer, response)?;
         // the foreground caller polls itself
         out.follow_up.clear();
         Ok(out)
@@ -2122,7 +2162,7 @@ impl NurVoiceCore {
             *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(BlockReason::FingerprintMismatch);
         }
-        let id: i64 = rest.parse().map_err(invalid)?;
+        let id = item_of(&transfer_id).ok_or_else(|| invalid(format!("unknown transfer {transfer_id}")))?;
         let r = self.lock();
         let mut it = Self::item_in(&r, id)?;
         if matches!(it.stage, QueueStage::Cancelled | QueueStage::Transcribed | QueueStage::Summarized) {
@@ -2184,7 +2224,7 @@ impl NurVoiceCore {
         let retry_after = header_u64(&response.headers, RETRY_AFTER);
         match kind {
             "up" | "res" | "bup" | "bres" | "bwait" => {
-                let id: i64 = rest.parse().map_err(invalid)?;
+                let id = item_of(&transfer_id).ok_or_else(|| invalid(format!("unknown transfer {transfer_id}")))?;
                 let body = match body_of(&response) {
                     Ok(b) => b,
                     // nothing a result can be: handled as one that does not open

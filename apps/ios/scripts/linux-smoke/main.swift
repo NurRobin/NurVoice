@@ -181,6 +181,22 @@ check(linked?.tracks.count == 1 && linked?.tracks.first?.role == .phone, "phone 
 check(linked?.tracks.first?.offsetMs == 1_500, "offset from the two start times")
 check(linked?.tracks.first?.localPath.map { FileManager.default.fileExists(atPath: $0) } == true, "audio kept")
 check(linked?.markers.first?.atMs == 5_500, "marker moved by the offset")
+// a take made while new content stays here has no mark of its own and joins nothing either
+let ownId = try core.swarmDevices()[0].id
+_ = try core.setDeviceRules(device: ownId, shareNew: false, receive: nil)
+let localTake = try core.createRecording(kind: .meeting, startedMs: pcStart + 2_000, durationMs: 100_000, source: "ios")
+let localFile = dir.appendingPathComponent("local-take.m4a")
+try Data("bleibt am handy".utf8).write(to: localFile)
+_ = try core.addAudio(recording: localTake, path: localFile.path, mime: "audio/mp4", role: .mic, offsetMs: 0)
+let localShare = try core.recordingShare(recording: localTake)
+check(localShare.shared == false && localShare.overrideShared == nil, "kept by the rule, without a mark")
+linker.remember(recording: localTake, startedMs: pcStart + 2_000, durationMs: 100_000)
+check(linker.link() == 0 && linker.pendingCount == 1, "a take the rule keeps here is not handed to the PC")
+check(try core.recording(id: pcRec)?.tracks.count == 1, "the PC recording is as before")
+let freedTake = try core.setRecordingShare(recording: localTake, shared: true).recording
+linker.replace(recording: localTake, with: freedTake)
+check(linker.link() == 1 && linker.pendingCount == 0, "released by hand it is")
+_ = try core.setDeviceRules(device: ownId, shareNew: true, receive: nil)
 check(try core.recording(id: sharedTake) == nil || core.recording(id: sharedTake)?.summary.deleted == true, "take purged")
 
 // the own devices: an observer written in Swift, the rules and the share of one recording

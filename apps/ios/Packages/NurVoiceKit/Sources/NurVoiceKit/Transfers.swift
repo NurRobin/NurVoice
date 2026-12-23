@@ -17,8 +17,11 @@ public enum TransferID: Equatable, Sendable {
         let kind = text[..<colon]
         let rest = text[text.index(after: colon)...]
         switch kind {
-        case "up", "res", "bup", "bres":
-            guard let item = Int64(rest) else { return nil }
+        case "up", "res", "bup", "bres", "bwait":
+            // ":<n>" follows once the recording was kept on this phone; only
+            // the core reads it
+            let parts = rest.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let item = Int64(parts[0]), parts.count == 1 || UInt64(parts[1]) != nil else { return nil }
             switch kind {
             case "up": self = .upload(item: item)
             case "res": self = .result(item: item)
@@ -72,9 +75,8 @@ public enum TransferID: Equatable, Sendable {
 }
 
 /// Session tasks that were cancelled because their recording stays on this
-/// phone. Until the session has let go of one it still counts as in flight:
-/// the next upload of the job has the same transfer id, and the answer of the
-/// old one would be taken for its own.
+/// phone. Until the session has let go of one it still counts as in flight, so
+/// that the job is not sent a second time beside it.
 public struct RevokedTransfers: Sendable {
     public struct Entry: Sendable, Equatable {
         public var task: Int

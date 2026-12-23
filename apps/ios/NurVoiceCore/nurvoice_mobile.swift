@@ -1401,7 +1401,7 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     
     /**
      * The transfers among `in_flight` (the session's `taskDescription`s) the
-     * app has to cancel now: uploads of a recording that is kept on this
+     * app has to cancel now: those of a recording that is kept on this
      * phone since they were planned, also by an earlier run of the app. Ask
      * after every [`Self::set_recording_share`] and before every
      * [`Self::next_transfers`], which plans their jobs anew once the tasks
@@ -2849,7 +2849,7 @@ open func retry(item: Int64)throws  -> QueueItem  {
     
     /**
      * The transfers among `in_flight` (the session's `taskDescription`s) the
-     * app has to cancel now: uploads of a recording that is kept on this
+     * app has to cancel now: those of a recording that is kept on this
      * phone since they were planned, also by an earlier run of the app. Ask
      * after every [`Self::set_recording_share`] and before every
      * [`Self::next_transfers`], which plans their jobs anew once the tasks
@@ -11087,7 +11087,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_retry() != 17484) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers() != 32691) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers() != 2262) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_urgent() != 24838) {
