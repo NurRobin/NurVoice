@@ -188,6 +188,12 @@ try core.setDeviceKind(kind: "iphone")
 check(watcher.changed.wait(timeout: .now() + 5) == .success, "the observer hears of a change")
 let me = try core.swarmDevices()[0]
 check(me.local && me.kind == "iphone" && me.shareNew == nil && me.receive == nil && !me.editable, "this phone, rules unknown")
+check(me.member.presence == .online && me.member.summary == "iPhone · records" && !me.member.canChange(.shareNew),
+      "the row of this phone")
+check(SwarmMember.all(listed: [me], devices: try core.devices(), nodes: [], route: false).map(\.id) == [me.id],
+      "a device is one row")
+check(SwarmSyncFailure(device: "a", name: "Atelier", reason: "unreachable", message: "", atMs: 0).line == "Atelier not reachable",
+      "a failed exchange names the device")
 check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
 do {
     _ = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)

@@ -36,6 +36,18 @@ extension AppModel {
         CloudLine(state: cloud.state, enabled: cloud.enabled, attestSupported: cloudAttestSupported)
     }
 
+    /// Why the cloud may be used here.
+    var cloudAccess: CloudAccess {
+        CloudAccess(entitled: store.entitled, grantClass: cloud.grantClass, hasApproval: cloud.processor != nil,
+                    testFlight: ausTestFlight)
+    }
+
+    /// The switch cannot be turned on: no subscription, or the cloud does not
+    /// work here at all. One that is on stays the user's to turn off.
+    var cloudGesperrt: Bool {
+        cloudLine.kind == .unavailable || !cloud.enabled && cloudAccess == .none
+    }
+
     /// With no PC paired and the cloud on, the cloud is the way jobs take:
     /// the record screen and "status." name it instead of "no pc".
     var cloudIstWeg: Bool { nodes.isEmpty && cloudOffered && cloud.enabled && cloudLine.kind != .unavailable }
@@ -125,15 +137,18 @@ extension AppModel {
 
     /// The subscription the store offers, when the cloud is on and there is
     /// something to buy: no subscription is active and the approval has
-    /// named its processor (the purchase text says who computes).
+    /// named its processor (the purchase text says who computes). Without
+    /// any access the purchase comes first; who computes is then asked
+    /// before anything is sent (`nachKauf`).
     var kaufAngebot: SubscriptionTerms? {
-        guard cloudOffered, cloud.enabled, cloud.processor != nil, cloudLine.canBuy else { return nil }
+        guard cloudOffered else { return nil }
+        guard cloudAccess == .none || cloud.enabled && cloud.processor != nil && cloudLine.canBuy else { return nil }
         return store.terms.first
     }
 
     /// The cloud row shows the subscription: bought, or to buy.
     var abonnementZeile: SubscriptionTerms? {
-        guard cloudOffered, cloud.enabled, cloudLine.isOn else { return nil }
+        guard cloudOffered, cloudAccess == .none || cloud.enabled && cloudLine.isOn else { return nil }
         return store.terms.first
     }
 
@@ -184,6 +199,10 @@ extension AppModel {
 
     /// Wires the store: loads its products and watches its updates.
     func startStore() {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        if cloudOffered { Task { ausTestFlight = await SubscriptionStore.fromTestFlight() } }
         guard store.offered else { return }
         store.onChange = { [weak self] in await self?.storeChanged() }
         store.observe()

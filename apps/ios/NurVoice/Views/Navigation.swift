@@ -18,9 +18,12 @@ extension AppModel {
     /// The levels above `ziel` in the settings' stack.
     func krumen(einstellungen ziel: EinstellungsZiel) -> [Krume] {
         let i = settingsPath.lastIndex(of: ziel) ?? settingsPath.count
-        var k = [Krume(String(localized: "settings")) { AppModel.shared.settingsPath = [] }]
+        var k = [Krume(String(localized: "settings")) { AppModel.shared.zurWurzel(.settings) }]
         for (j, z) in settingsPath.prefix(i).enumerated() {
-            k.append(Krume(name(z)) { AppModel.shared.settingsPath = Array(AppModel.shared.settingsPath.prefix(j + 1)) })
+            k.append(Krume(name(z)) {
+                AppModel.shared.settingsPath = Array(AppModel.shared.settingsPath.prefix(j + 1))
+                if j == 0, ziel == .geraet(AppModel.shared.geraetAuswahl ?? "") { AppModel.shared.geraetAuswahl = nil }
+            })
         }
         return k
     }
@@ -41,7 +44,8 @@ extension AppModel {
     private func name(_ z: EinstellungsZiel) -> String {
         switch z {
         case .seite(let s): "\(s.nummer) \(s.titel)"
-        case .geraet(let device): allNodes.first { $0.device == device }?.name ?? "pc"
+        case .geraet(let id): geraet(id)?.name ?? allNodes.first { $0.device == id }?.name ?? "pc"
+        case .verbindung: String(localized: "connection")
         case .konflikte: String(localized: "conflicts")
         }
     }
@@ -50,7 +54,9 @@ extension AppModel {
     func zurWurzel(_ tab: AppTab) {
         switch tab {
         case .collection: collectionPath = []
-        case .settings: settingsPath = []
+        case .settings:
+            settingsPath = []
+            geraetAuswahl = nil
         case .search: suchPfad = []
         case .record: break
         }

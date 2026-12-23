@@ -95,8 +95,16 @@ public struct Optionen<Wert: Hashable>: View {
                 .frame(minHeight: T.treffer)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WahlStyle())
         }
+    }
+}
+
+/// An option as it is, also while the choice is disabled: what is chosen
+/// stays readable, only the tap does nothing.
+private struct WahlStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.6 : 1)
     }
 }
 

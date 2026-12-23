@@ -72,12 +72,26 @@ struct FilmFlimmern: View {
 ///                  one off) and the cloud on with its number
 ///   zuordnung      the pairing question: my pc or someone else's machine, preselected by the node's word
 ///   zuordnungBlatt the start sheet for paired PCs not asked about yet: one preselected, one open
+///
+/// The own devices (`SchwarmBeispiele`), on iPhone and iPad:
+///   schwarm        seven devices and the cloud; schwarmUnten the same scrolled to the end
+///   schwarmEinzeln this device alone, the cloud without a subscription
+///   schwarmFehler  eight devices, the last exchange failed
+///   schwarmAlt     one device that says nothing about sharing
+///   schwarmFern    another device, both rules locked; schwarmEigen this one
+///   schwarmServer  a server with three tasks
+///   schwarmAusstehend  a restriction not confirmed yet
+///   schwarmEntfernen, schwarmErneuern  the two questions
+///   schwarmListe   the collection with the sharing signs
+///   schwarmAufnahme, schwarmEmpfangen  a recording of this device, one of another
 enum SampleData: String {
     case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
          detail, einstellungen, geraete, aufnahmeseite, uebertragung, aktivitaet, widgets, detailwartet, standweg, standprueft, unterwegs, offline, erweitert,
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
-         cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung, zuordnungBlatt
+         cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung, zuordnungBlatt,
+         schwarm, schwarmUnten, schwarmEinzeln, schwarmFehler, schwarmAlt, schwarmFern, schwarmEigen, schwarmServer,
+         schwarmAusstehend, schwarmEntfernen, schwarmErneuern, schwarmListe, schwarmAufnahme, schwarmEmpfangen
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 
@@ -218,6 +232,7 @@ enum SampleData: String {
                                        freeIntro: (1, .month))
 
     var cloud: CloudSnapshot {
+        if istSchwarm { return schwarmCloud }
         guard nurCloud || self == .verteilung else { return CloudSnapshot() }
         let until = Int64(Date().addingTimeInterval(24 * 86_400).timeIntervalSince1970)
         return CloudSnapshot(enabled: true, state: .valid(expiresAt: until), grantClass: self == .cloudabo || self == .cloudprobe ? "trial" : "beta",
@@ -225,6 +240,7 @@ enum SampleData: String {
     }
 
     var nodes: [PairedNode] {
+        if istSchwarm { return schwarmNodes }
         guard paired, !nurCloud else { return [] }
         if self == .verteilung { return [Self.node, Self.gaming, Self.laptop, Self.nas, Self.tester, Self.fremd] }
         if self == .zuordnungBlatt {
@@ -264,13 +280,14 @@ enum SampleData: String {
     var mitWeg: Bool { self == .unterwegs || self == .offline }
 
     var route: RouteInfo? {
-        guard paired, self != .standweg else { return nil }
+        guard paired, self != .standweg, self != .schwarmEinzeln else { return nil }
         return RouteInfo(path: .homeNetwork, irohDirect: nil, route: "https://192.0.2.20:7473", baseUrl: "https://192.0.2.20:7473",
-                         pinnedSha256: nil, nodeName: "werkstatt-pc", roles: [.collection, .compute], queueLen: 0,
+                         pinnedSha256: nil, nodeName: istSchwarm ? "Atelier" : "werkstatt-pc", roles: [.collection, .compute], queueLen: 0,
                          busy: false, model: "whisper turbo q8", speakers: true, hosts: [], checkedMs: Self.ms(daysAgo: 0, 14, 30), tried: [])
     }
 
     var recordings: [RecordingSummary] {
+        if istSchwarm { return schwarmAufnahmen }
         guard paired else { return [] }
         return [
             Self.summary("r-vermieter", .memo, Self.ms(daysAgo: 0, 13, 5), 18_000, title: nil,
@@ -295,6 +312,7 @@ enum SampleData: String {
     }
 
     var queue: [QueueItem] {
+        if istSchwarm { return [] }
         guard paired else { return [] }
         if self == .cloudprobe {
             let tag = UInt64(Date().addingTimeInterval(24 * 3600).timeIntervalSince1970 * 1000)
@@ -346,6 +364,7 @@ enum SampleData: String {
     /// The opened recording of the `detail` scene, with two transcript
     /// versions, one mark and a summary.
     func detail(_ id: String) -> RecordingDetail? {
+        if istSchwarm { return schwarmDetail(id) }
         if mitErgebnis, id == "r-vermieter" { return Self.vermieter(vorab: nurVorab, ohneText: ohneText) }
         guard [.detail, .sammlung, .stand, .jog, .scheibezu, .detailvorab, .detailwartet, .export].contains(self),
               var s = recordings.first(where: { $0.id == id }) else { return nil }

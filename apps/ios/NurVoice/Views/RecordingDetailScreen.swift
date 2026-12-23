@@ -103,6 +103,7 @@ struct RecordingDetailScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     header(d)
+                    FreigabeZeile(share: d.summary.share)
                     Optionen(String(localized: "View"), auswahl: $pane, optionen: panes(d))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 12)
@@ -123,6 +124,8 @@ struct RecordingDetailScreen: View {
                 }
                 .padding(.horizontal, T.Raum.rand)
                 .padding(.bottom, 24)
+                .frame(maxWidth: T.Raum.spalte + 2 * T.Raum.rand)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .onScrollPhaseChange { _, phase in
@@ -474,7 +477,7 @@ struct RecordingDetailScreen: View {
                 detail = probe
                 player.zeigeProbe(durationMs: probe.summary.durationMs,
                                   wellen: SampleData.wellen(dauerMs: probe.summary.durationMs),
-                                  positionMs: 72_000, lines: probe.transcript?.lines ?? [])
+                                  positionMs: min(72_000, probe.summary.durationMs / 3), lines: probe.transcript?.lines ?? [])
             } else if probe.transcripts.map(\.id) != detail?.transcripts.map(\.id) {
                 if rollt { aufgeschoben = probe } else { await anwenden(probe) }
             }
@@ -855,6 +858,43 @@ private struct TagEditor: View {
 
 // MARK: - player
 
+/// Whether the other devices get this recording. The device that made it
+/// decides; on every other one the row only says where it came from.
+private struct FreigabeZeile: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let share: RecordingShare
+
+    var body: some View {
+        if let mark = model.freigabe(share) {
+            EZeile(String(localized: "sharing of a recording")) {
+                if share.editable {
+                    Optionen(String(localized: "sharing of a recording"), auswahl: Binding(
+                        get: { share.shared ?? false },
+                        set: { an in if an != share.shared { model.teile(share.recording, an) } }
+                    ), optionen: [(false, String(localized: "local")), (true, String(localized: "shared"))])
+                    .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
+                } else {
+                    HStack(spacing: 8) {
+                        if !share.madeHere {
+                            Image(systemName: "lock")
+                                .font(.footnote.weight(.light))
+                                .foregroundStyle(T.muted)
+                        }
+                        Beschriftung(mark == .local ? String(localized: "local") : String(localized: "shared"), farbe: T.muted)
+                        if case .received(let name?) = mark {
+                            Text("from \(name)").nvStil(.fein).foregroundStyle(T.muted)
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(mark.spoken)
+                }
+            }
+            .padding(.top, 6)
+        }
+    }
+}
+
 /// The player on paper at the bottom: the level timeline as scrubber with
 /// playhead and marks, position and remaining time in Doto, the disc with
 /// the round skip keys beside it, and COPY. The disc is the recorder's disc as a jog wheel: turned it moves
@@ -949,6 +989,8 @@ private struct PlayerBar: View {
         .padding(.horizontal, T.Raum.rand)
         .padding(.top, 14)
         .padding(.bottom, 6)
+        .frame(maxWidth: T.Raum.spalte + 2 * T.Raum.rand)
+        .frame(maxWidth: .infinity)
         .background(T.paper)
         .overlay(alignment: .top) { Linie() }
         .haptik(.erfolg, trigger: kopiert)

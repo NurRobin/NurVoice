@@ -303,9 +303,39 @@
     "%lld waiting for the iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%lld warten aufs iPhone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld warten aufs iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld warten aufs iPhone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld waiting for the iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld waiting for the iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -427,9 +457,39 @@
     "1 waiting for the iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "1 wartet aufs iPhone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "1 wartet aufs iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "1 wartet aufs iPhone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "1 waiting for the iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "1 waiting for the iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -619,9 +679,39 @@
     "Audio on the iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio auf dem iPhone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio auf dem iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio auf dem iPhone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio on the iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio on the iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -938,9 +1028,39 @@
     "Could not start – see iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Konnte nicht starten – siehe iPhone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Konnte nicht starten – siehe iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Konnte nicht starten – siehe iPhone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Could not start – see iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Could not start – see iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -1162,9 +1282,39 @@
     "Helps to set up the encrypted iroh connection when iPhone and PC can’t reach each other directly. It only forwards encrypted packets." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Hilft beim Aufbau der verschlüsselten iroh-Verbindung, wenn iPhone und PC sich nicht direkt erreichen. Es leitet nur verschlüsselte Pakete weiter."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Hilft beim Aufbau der verschlüsselten iroh-Verbindung, wenn iPad und PC sich nicht direkt erreichen. Es leitet nur verschlüsselte Pakete weiter."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Hilft beim Aufbau der verschlüsselten iroh-Verbindung, wenn iPhone und PC sich nicht direkt erreichen. Es leitet nur verschlüsselte Pakete weiter."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Helps to set up the encrypted iroh connection when iPad and PC can’t reach each other directly. It only forwards encrypted packets."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Helps to set up the encrypted iroh connection when iPhone and PC can’t reach each other directly. It only forwards encrypted packets."
+                }
+              }
+            }
           }
         }
       }
@@ -1172,9 +1322,39 @@
     "Home network: iPhone and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Heimnetz: iPhone und PC im selben Netz. Adresse: über eine eingetragene URL. Direkt: verschlüsselte iroh-Verbindung von Gerät zu Gerät. Relay: dieselbe Verbindung, über ein Relay vermittelt. Brücke: abgelegt bei Connect, der PC holt ab. Verschlüsselt sind alle Wege."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Heimnetz: iPad und PC im selben Netz. Adresse: über eine eingetragene URL. Direkt: verschlüsselte iroh-Verbindung von Gerät zu Gerät. Relay: dieselbe Verbindung, über ein Relay vermittelt. Brücke: abgelegt bei Connect, der PC holt ab. Verschlüsselt sind alle Wege."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Heimnetz: iPhone und PC im selben Netz. Adresse: über eine eingetragene URL. Direkt: verschlüsselte iroh-Verbindung von Gerät zu Gerät. Relay: dieselbe Verbindung, über ein Relay vermittelt. Brücke: abgelegt bei Connect, der PC holt ab. Verschlüsselt sind alle Wege."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Home network: iPad and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Home network: iPhone and PC on the same network. Address: via an entered URL. Direct: encrypted iroh connection from device to device. Relay: the same connection, brokered by a relay. Bridge: left at Connect, the PC picks it up. All ways are encrypted."
+                }
+              }
+            }
           }
         }
       }
@@ -1182,9 +1362,39 @@
     "If no direct way to the PC works, the iPhone leaves the recording at Connect, and the PC picks it up there. It is end-to-end encrypted as on every way; Connect only sees encrypted data." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Geht kein direkter Weg zum PC, legt das iPhone die Aufnahme über Connect ab, und der PC holt sie dort. Sie ist Ende-zu-Ende-verschlüsselt wie auf jedem Weg; Connect sieht nur verschlüsselte Daten."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Geht kein direkter Weg zum PC, legt das iPad die Aufnahme über Connect ab, und der PC holt sie dort. Sie ist Ende-zu-Ende-verschlüsselt wie auf jedem Weg; Connect sieht nur verschlüsselte Daten."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Geht kein direkter Weg zum PC, legt das iPhone die Aufnahme über Connect ab, und der PC holt sie dort. Sie ist Ende-zu-Ende-verschlüsselt wie auf jedem Weg; Connect sieht nur verschlüsselte Daten."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "If no direct way to the PC works, the iPad leaves the recording at Connect, and the PC picks it up there. It is end-to-end encrypted as on every way; Connect only sees encrypted data."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "If no direct way to the PC works, the iPhone leaves the recording at Connect, and the PC picks it up there. It is end-to-end encrypted as on every way; Connect only sees encrypted data."
+                }
+              }
+            }
           }
         }
       }
@@ -1283,9 +1493,39 @@
     "Keep audio on the iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio auf dem iPhone behalten"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio auf dem iPad behalten"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio auf dem iPhone behalten"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Keep audio on the iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Keep audio on the iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -1472,13 +1712,76 @@
         }
       }
     },
-    "Microphone" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Mikrofon" } } } },
-    "Phone" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Handy" } } } },
-    "Cloud" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Wolke" } } } },
-    "PC" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "PC" } } } },
-    "Not started" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Noch nicht begonnen" } } } },
-    "Active" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Aktiv" } } } },
-    "Error" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Fehler" } } } },
+    "Microphone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mikrofon"
+          }
+        }
+      }
+    },
+    "Phone" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Handy"
+          }
+        }
+      }
+    },
+    "Cloud" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wolke"
+          }
+        }
+      }
+    },
+    "PC" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PC"
+          }
+        }
+      }
+    },
+    "Not started" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch nicht begonnen"
+          }
+        }
+      }
+    },
+    "Active" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aktiv"
+          }
+        }
+      }
+    },
+    "Error" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fehler"
+          }
+        }
+      }
+    },
     "NV_JOB_FAILED" : {
       "comment" : "Push from NurVoice Connect (loc-key) and local notice: a transcription failed.",
       "extractionState" : "manual",
@@ -1813,9 +2116,39 @@
     "NurVoice Connect steps in when iPhone and PC don’t find each other directly: wake-ups, relay and the bridge. Without an entry, the server the PC handed over when pairing applies. If you host it yourself, enter your address here." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "NurVoice Connect vermittelt, wenn iPhone und PC sich nicht direkt finden: Weckrufe, Relay und die Brücke. Ohne Eintrag gilt der Server, den der PC beim Koppeln mitgegeben hat. Wer selbst hostet, trägt hier seine Adresse ein."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "NurVoice Connect vermittelt, wenn iPad und PC sich nicht direkt finden: Weckrufe, Relay und die Brücke. Ohne Eintrag gilt der Server, den der PC beim Koppeln mitgegeben hat. Wer selbst hostet, trägt hier seine Adresse ein."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "NurVoice Connect vermittelt, wenn iPhone und PC sich nicht direkt finden: Weckrufe, Relay und die Brücke. Ohne Eintrag gilt der Server, den der PC beim Koppeln mitgegeben hat. Wer selbst hostet, trägt hier seine Adresse ein."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "NurVoice Connect steps in when iPad and PC don’t find each other directly: wake-ups, relay and the bridge. Without an entry, the server the PC handed over when pairing applies. If you host it yourself, enter your address here."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "NurVoice Connect steps in when iPhone and PC don’t find each other directly: wake-ups, relay and the bridge. Without an entry, the server the PC handed over when pairing applies. If you host it yourself, enter your address here."
+                }
+              }
+            }
           }
         }
       }
@@ -1995,9 +2328,39 @@
     "Open NurVoice on the iPhone, then it works from here." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Öffne NurVoice auf dem iPhone, dann geht es von hier."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Öffne NurVoice auf dem iPad, dann geht es von hier."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Öffne NurVoice auf dem iPhone, dann geht es von hier."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Open NurVoice on the iPad, then it works from here."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Open NurVoice on the iPhone, then it works from here."
+                }
+              }
+            }
           }
         }
       }
@@ -2273,9 +2636,39 @@
     "Record on the iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Auf dem iPhone aufnehmen"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Auf dem iPad aufnehmen"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Auf dem iPhone aufnehmen"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Record on the iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Record on the iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -2334,9 +2727,39 @@
     "Recording (started on the iPhone)" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nimmt auf (vom iPhone gestartet)"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Nimmt auf (vom iPad gestartet)"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Nimmt auf (vom iPhone gestartet)"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Recording (started on the iPad)"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Recording (started on the iPhone)"
+                }
+              }
+            }
           }
         }
       }
@@ -2515,9 +2938,39 @@
     "Right after recording, the iPhone writes a quick draft itself. The more accurate version from the PC replaces it as soon as it arrives. Nothing leaves the iPhone for this." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Gleich nach der Aufnahme schreibt das iPhone selbst einen schnellen Entwurf. Die genauere Fassung vom PC ersetzt ihn, sobald sie da ist. Nichts verlässt dafür das iPhone."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Gleich nach der Aufnahme schreibt das iPad selbst einen schnellen Entwurf. Die genauere Fassung vom PC ersetzt ihn, sobald sie da ist. Nichts verlässt dafür das iPad."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Gleich nach der Aufnahme schreibt das iPhone selbst einen schnellen Entwurf. Die genauere Fassung vom PC ersetzt ihn, sobald sie da ist. Nichts verlässt dafür das iPhone."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Right after recording, the iPad writes a quick draft itself. The more accurate version from the PC replaces it as soon as it arrives. Nothing leaves the iPad for this."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Right after recording, the iPhone writes a quick draft itself. The more accurate version from the PC replaces it as soon as it arrives. Nothing leaves the iPhone for this."
+                }
+              }
+            }
           }
         }
       }
@@ -3023,9 +3476,39 @@
     "The PC’s fingerprint from pairing. The iPhone only talks to the PC that shows it." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Der Fingerabdruck des PCs aus dem Koppeln. Das iPhone spricht nur mit dem PC, der ihn vorzeigt."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Der Fingerabdruck des PCs aus dem Koppeln. Das iPad spricht nur mit dem PC, der ihn vorzeigt."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Der Fingerabdruck des PCs aus dem Koppeln. Das iPhone spricht nur mit dem PC, der ihn vorzeigt."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The PC’s fingerprint from pairing. The iPad only talks to the PC that shows it."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The PC’s fingerprint from pairing. The iPhone only talks to the PC that shows it."
+                }
+              }
+            }
           }
         }
       }
@@ -3053,9 +3536,39 @@
     "The audio is now on the iPhone." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Audio ist jetzt auf dem iPhone."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio ist jetzt auf dem iPad."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Audio ist jetzt auf dem iPhone."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The audio is now on the iPad."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The audio is now on the iPhone."
+                }
+              }
+            }
           }
         }
       }
@@ -3073,9 +3586,39 @@
     "The iPhone becomes a microphone at the PC: what you say, the PC transcribes right away, directly into its clipboard if you like." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Das iPhone wird zum Mikrofon am PC: Was du sprichst, schreibt der PC sofort ab, auf Wunsch direkt in seine Zwischenablage."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Das iPad wird zum Mikrofon am PC: Was du sprichst, schreibt der PC sofort ab, auf Wunsch direkt in seine Zwischenablage."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Das iPhone wird zum Mikrofon am PC: Was du sprichst, schreibt der PC sofort ab, auf Wunsch direkt in seine Zwischenablage."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The iPad becomes a microphone at the PC: what you say, the PC transcribes right away, directly into its clipboard if you like."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The iPhone becomes a microphone at the PC: what you say, the PC transcribes right away, directly into its clipboard if you like."
+                }
+              }
+            }
           }
         }
       }
@@ -3083,9 +3626,39 @@
     "The iPhone records a second track for a conversation the PC records. Both tracks are transcribed together." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Das iPhone nimmt als zweite Spur zu einem Gespräch auf, das der PC aufnimmt. Beide Spuren werden zusammen abgeschrieben."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Das iPad nimmt als zweite Spur zu einem Gespräch auf, das der PC aufnimmt. Beide Spuren werden zusammen abgeschrieben."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Das iPhone nimmt als zweite Spur zu einem Gespräch auf, das der PC aufnimmt. Beide Spuren werden zusammen abgeschrieben."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The iPad records a second track for a conversation the PC records. Both tracks are transcribed together."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The iPhone records a second track for a conversation the PC records. Both tracks are transcribed together."
+                }
+              }
+            }
           }
         }
       }
@@ -3094,9 +3667,39 @@
       "extractionState" : "manual",
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Der Schlüsselbund ist nicht lesbar (%@). Entsperre das iPhone und versuche es erneut."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Der Schlüsselbund ist nicht lesbar (%@). Entsperre das iPad und versuche es erneut."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Der Schlüsselbund ist nicht lesbar (%@). Entsperre das iPhone und versuche es erneut."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The keychain cannot be read (%@). Unlock the iPad and try again."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The keychain cannot be read (%@). Unlock the iPhone and try again."
+                }
+              }
+            }
           }
         }
       }
@@ -3104,9 +3707,39 @@
     "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPhone sends nothing to outside services for this." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Überblick, Aufgaben und offene Fragen schreibt das Sprachmodell auf deinem PC. Ob und mit welchem Modell, stellst du am PC ein. Das iPhone schickt dafür nichts an fremde Dienste."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Überblick, Aufgaben und offene Fragen schreibt das Sprachmodell auf deinem PC. Ob und mit welchem Modell, stellst du am PC ein. Das iPad schickt dafür nichts an fremde Dienste."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Überblick, Aufgaben und offene Fragen schreibt das Sprachmodell auf deinem PC. Ob und mit welchem Modell, stellst du am PC ein. Das iPhone schickt dafür nichts an fremde Dienste."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPad sends nothing to outside services for this."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The language model on your PC writes the overview, tasks and open questions. Whether, and with which model, you set on the PC. The iPhone sends nothing to outside services for this."
+                }
+              }
+            }
           }
         }
       }
@@ -3599,7 +4232,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "aktiver pc"
+            "value" : "aktiver PC"
           }
         }
       }
@@ -4149,26 +4782,6 @@
         }
       }
     },
-    "opens processing settings" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "öffnet die einstellungen zur verarbeitung"
-          }
-        }
-      }
-    },
-    "processing" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "verarbeitung"
-          }
-        }
-      }
-    },
     "devices" : {
       "localizations" : {
         "de" : {
@@ -4434,9 +5047,39 @@
     "iPhone is recording" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "iPhone nimmt auf"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "iPad nimmt auf"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "iPhone nimmt auf"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "iPad is recording"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "iPhone is recording"
+                }
+              }
+            }
           }
         }
       }
@@ -4514,9 +5157,39 @@
     "iphone only" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nur iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "nur ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "nur iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "ipad only"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "iphone only"
+                }
+              }
+            }
           }
         }
       }
@@ -4575,9 +5248,39 @@
     "keep audio on the iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "audio auf dem iphone behalten"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "audio auf dem ipad behalten"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "audio auf dem iphone behalten"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "keep audio on the ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "keep audio on the iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -4628,16 +5331,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "zuletzt %@"
-          }
-        }
-      }
-    },
-    "last: %llu received · %llu sent · %u audio" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "zuletzt: %llu empfangen · %llu gesendet · %u audio"
           }
         }
       }
@@ -5212,9 +5905,39 @@
     "on the iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "auf dem iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "auf dem ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "auf dem iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "on the ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "on the iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -5252,9 +5975,39 @@
     "only on the iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nur auf dem iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "nur auf dem ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "nur auf dem iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "only on the ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "only on the iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -5262,9 +6015,39 @@
     "only on this iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "nur auf diesem iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "nur auf diesem ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "nur auf diesem iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "only on this ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "only on this iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -5545,9 +6328,39 @@
     "preview from the iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "vorab vom iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "vorab vom ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "vorab vom iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "preview from the ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "preview from the iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -5555,9 +6368,39 @@
     "preview transcript on the iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "vorab-transkript auf dem iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "vorab-transkript auf dem ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "vorab-transkript auf dem iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "preview transcript on the ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "preview transcript on the iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -5887,9 +6730,39 @@
     "saved on the iPhone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "auf dem iPhone gesichert"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "auf dem iPad gesichert"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "auf dem iPhone gesichert"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "saved on the iPad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "saved on the iPhone"
+                }
+              }
+            }
           }
         }
       }
@@ -6225,16 +7098,6 @@
         }
       }
     },
-    "synchronize" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "abgleichen"
-          }
-        }
-      }
-    },
     "system settings" : {
       "localizations" : {
         "de" : {
@@ -6348,9 +7211,39 @@
     "this iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "dieses iphone"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "dieses ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "dieses iphone"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "this ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "this iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -6673,9 +7566,39 @@
     "what leaves the iphone" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "was das iphone verlässt"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "was das ipad verlässt"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "was das iphone verlässt"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "what leaves the ipad"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "what leaves the iphone"
+                }
+              }
+            }
           }
         }
       }
@@ -6784,9 +7707,39 @@
     "texts in the iphone backup" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "texte im iphone-backup"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "texte im ipad-backup"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "texte im iphone-backup"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "texts in the ipad backup"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "texts in the iphone backup"
+                }
+              }
+            }
           }
         }
       }
@@ -6794,9 +7747,39 @@
     "Texts in the iPhone backup" : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Texte im iPhone-Backup"
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Texte im iPad-Backup"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Texte im iPhone-Backup"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Texts in the iPad backup"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Texts in the iPhone backup"
+                }
+              }
+            }
           }
         }
       }
@@ -6804,9 +7787,39 @@
     "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPhone encrypted and waits at the go-between for up to 72 hours, stored in plain text nowhere. While it is processed, the machine sees sound and text in its memory. The result waits encrypted at the go-between for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "In der Testphase gratis, später kostet es. In der Beta steht der Rechner beim Entwickler zu Hause. Der Ton verlässt dieses iPhone verschlüsselt und liegt höchstens 72 Stunden beim Vermittler, nirgends im Klartext gespeichert. Während der Verarbeitung sieht der Rechner Ton und Text im Arbeitsspeicher. Das Ergebnis liegt höchstens 72 Stunden verschlüsselt beim Vermittler, bis das iPhone es abholt. Texte liegen nur auf deinen Geräten. Mit dem Einschalten stimmst du zu."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "In der Testphase gratis, später kostet es. In der Beta steht der Rechner beim Entwickler zu Hause. Der Ton verlässt dieses iPad verschlüsselt und liegt höchstens 72 Stunden beim Vermittler, nirgends im Klartext gespeichert. Während der Verarbeitung sieht der Rechner Ton und Text im Arbeitsspeicher. Das Ergebnis liegt höchstens 72 Stunden verschlüsselt beim Vermittler, bis das iPad es abholt. Texte liegen nur auf deinen Geräten. Mit dem Einschalten stimmst du zu."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "In der Testphase gratis, später kostet es. In der Beta steht der Rechner beim Entwickler zu Hause. Der Ton verlässt dieses iPhone verschlüsselt und liegt höchstens 72 Stunden beim Vermittler, nirgends im Klartext gespeichert. Während der Verarbeitung sieht der Rechner Ton und Text im Arbeitsspeicher. Das Ergebnis liegt höchstens 72 Stunden verschlüsselt beim Vermittler, bis das iPhone es abholt. Texte liegen nur auf deinen Geräten. Mit dem Einschalten stimmst du zu."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPad encrypted and waits at the go-between for up to 72 hours, stored in plain text nowhere. While it is processed, the machine sees sound and text in its memory. The result waits encrypted at the go-between for up to 72 hours until the iPad picks it up. Texts stay on your devices only. Turning it on is your consent."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Free in the test phase, it costs later. During the beta the machine stands at the developer’s home. The audio leaves this iPhone encrypted and waits at the go-between for up to 72 hours, stored in plain text nowhere. While it is processed, the machine sees sound and text in its memory. The result waits encrypted at the go-between for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent."
+                }
+              }
+            }
           }
         }
       }
@@ -6814,9 +7827,39 @@
     "Puts only the text database into the iPhone backup, never audio or keys. After a restore this iPhone gets a new device id and has to be paired with the PC again." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nimmt nur die Text-Datenbank ins iPhone-Backup auf, nie Ton oder Schlüssel. Nach einer Wiederherstellung bekommt dieses iPhone eine neue Geräte-Id und muss neu mit dem PC gekoppelt werden."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Nimmt nur die Text-Datenbank ins iPad-Backup auf, nie Ton oder Schlüssel. Nach einer Wiederherstellung bekommt dieses iPad eine neue Geräte-Id und muss neu mit dem PC gekoppelt werden."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Nimmt nur die Text-Datenbank ins iPhone-Backup auf, nie Ton oder Schlüssel. Nach einer Wiederherstellung bekommt dieses iPhone eine neue Geräte-Id und muss neu mit dem PC gekoppelt werden."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Puts only the text database into the iPad backup, never audio or keys. After a restore this iPad gets a new device id and has to be paired with the PC again."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Puts only the text database into the iPhone backup, never audio or keys. After a restore this iPhone gets a new device id and has to be paired with the PC again."
+                }
+              }
+            }
           }
         }
       }
@@ -6944,9 +7987,39 @@
     "The cloud is blocked for this iPhone." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Die Cloud ist für dieses iPhone gesperrt."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Die Cloud ist für dieses iPad gesperrt."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Die Cloud ist für dieses iPhone gesperrt."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The cloud is blocked for this iPad."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "The cloud is blocked for this iPhone."
+                }
+              }
+            }
           }
         }
       }
@@ -7304,9 +8377,39 @@
     "%@ processes the audio. It is not stored there; sound and text are only in memory while it is processed. The audio leaves this iPhone encrypted and waits at the go-between for up to 72 hours. The result waits there encrypted for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent." : {
       "localizations" : {
         "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "%@ verarbeitet den Ton. Er wird dort nicht gespeichert; Ton und Text liegen nur im Arbeitsspeicher, solange verarbeitet wird. Der Ton verlässt dieses iPhone verschlüsselt und wartet höchstens 72 Stunden beim Vermittler. Das Ergebnis wartet dort verschlüsselt höchstens 72 Stunden, bis das iPhone es abholt. Texte bleiben nur auf deinen Geräten. Einschalten ist deine Zustimmung."
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%@ verarbeitet den Ton. Er wird dort nicht gespeichert; Ton und Text liegen nur im Arbeitsspeicher, solange verarbeitet wird. Der Ton verlässt dieses iPad verschlüsselt und wartet höchstens 72 Stunden beim Vermittler. Das Ergebnis wartet dort verschlüsselt höchstens 72 Stunden, bis das iPad es abholt. Texte bleiben nur auf deinen Geräten. Einschalten ist deine Zustimmung."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%@ verarbeitet den Ton. Er wird dort nicht gespeichert; Ton und Text liegen nur im Arbeitsspeicher, solange verarbeitet wird. Der Ton verlässt dieses iPhone verschlüsselt und wartet höchstens 72 Stunden beim Vermittler. Das Ergebnis wartet dort verschlüsselt höchstens 72 Stunden, bis das iPhone es abholt. Texte bleiben nur auf deinen Geräten. Einschalten ist deine Zustimmung."
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "device" : {
+              "ipad" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%@ processes the audio. It is not stored there; sound and text are only in memory while it is processed. The audio leaves this iPad encrypted and waits at the go-between for up to 72 hours. The result waits there encrypted for up to 72 hours until the iPad picks it up. Texts stay on your devices only. Turning it on is your consent."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%@ processes the audio. It is not stored there; sound and text are only in memory while it is processed. The audio leaves this iPhone encrypted and waits at the go-between for up to 72 hours. The result waits there encrypted for up to 72 hours until the iPhone picks it up. Texts stay on your devices only. Turning it on is your consent."
+                }
+              }
+            }
           }
         }
       }
@@ -7331,22 +8434,794 @@
         }
       }
     },
-    "computes only" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "rechnet nur" } } } },
-    "not paired" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "nicht gekoppelt" } } } },
-    "measuring…" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "misst…" } } } },
-    "1 min ≈ %@" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "1 min ≈ %@" } } } },
-    "%lld s" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld s" } } } },
-    "%lld min" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%lld min" } } } },
-    "Remove %@?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ entfernen?" } } } },
-    "whose machine?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "wessen rechner?" } } } },
-    "my pc" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "mein pc" } } } },
-    "someone else’s machine" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "fremder rechner" } } } },
-    "other machines" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "fremde rechner" } } } },
-    "continue" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "weiter" } } } },
-    "Make %@ my pc?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ zu meinem pc machen?" } } } },
-    "Make %@ someone else’s machine?" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "%@ zum fremden rechner machen?" } } } },
-    "assign pc" : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "pc zuordnen" } } } },
-    "Its operator sees sound and text while a job is processed." : { "localizations" : { "de" : { "stringUnit" : { "state" : "translated", "value" : "Sein Betreiber sieht Ton und Text, während ein Auftrag verarbeitet wird." } } } }
+    "computes only" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "rechnet nur"
+          }
+        }
+      }
+    },
+    "not paired" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht gekoppelt"
+          }
+        }
+      }
+    },
+    "measuring…" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "misst…"
+          }
+        }
+      }
+    },
+    "1 min ≈ %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 min ≈ %@"
+          }
+        }
+      }
+    },
+    "%lld s" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld s"
+          }
+        }
+      }
+    },
+    "%lld min" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld min"
+          }
+        }
+      }
+    },
+    "whose machine?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wessen rechner?"
+          }
+        }
+      }
+    },
+    "my pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mein pc"
+          }
+        }
+      }
+    },
+    "someone else’s machine" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fremder rechner"
+          }
+        }
+      }
+    },
+    "continue" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "weiter"
+          }
+        }
+      }
+    },
+    "Make %@ my pc?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ zu meinem pc machen?"
+          }
+        }
+      }
+    },
+    "Make %@ someone else’s machine?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ zum fremden rechner machen?"
+          }
+        }
+      }
+    },
+    "assign pc" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pc zuordnen"
+          }
+        }
+      }
+    },
+    "Its operator sees sound and text while a job is processed." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sein Betreiber sieht Ton und Text, während ein Auftrag verarbeitet wird."
+          }
+        }
+      }
+    },
+    "device" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gerät"
+          }
+        }
+      }
+    },
+    "Server" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server"
+          }
+        }
+      }
+    },
+    "records" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nimmt auf"
+          }
+        }
+      }
+    },
+    "transcribes" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transkribiert"
+          }
+        }
+      }
+    },
+    "transcribes externally" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "transkribiert extern"
+          }
+        }
+      }
+    },
+    "routes jobs" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "verteilt Aufträge"
+          }
+        }
+      }
+    },
+    "stores temporarily" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "speichert vorübergehend"
+          }
+        }
+      }
+    },
+    "stores recordings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "speichert Aufnahmen"
+          }
+        }
+      }
+    },
+    "shares new" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "teilt Neues"
+          }
+        }
+      }
+    },
+    "new stays local" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Neues bleibt lokal"
+          }
+        }
+      }
+    },
+    "receives" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "empfängt"
+          }
+        }
+      }
+    },
+    "receives nothing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "empfängt nichts"
+          }
+        }
+      }
+    },
+    "today, %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "heute, %@"
+          }
+        }
+      }
+    },
+    "yesterday, %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gestern, %@"
+          }
+        }
+      }
+    },
+    "local" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "lokal"
+          }
+        }
+      }
+    },
+    "shared" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "geteilt"
+          }
+        }
+      }
+    },
+    "from %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "von %@"
+          }
+        }
+      }
+    },
+    "subscribed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abo aktiv"
+          }
+        }
+      }
+    },
+    "trial" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Probe"
+          }
+        }
+      }
+    },
+    "no subscription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kein Abo"
+          }
+        }
+      }
+    },
+    "%@ not reachable" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ nicht erreichbar"
+          }
+        }
+      }
+    },
+    "with %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mit %@"
+          }
+        }
+      }
+    },
+    "add device" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gerät hinzufügen"
+          }
+        }
+      }
+    },
+    "my swarm" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mein Schwarm"
+          }
+        }
+      }
+    },
+    "this device" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "dieses Gerät"
+          }
+        }
+      }
+    },
+    "online" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "online"
+          }
+        }
+      }
+    },
+    "last online" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "zuletzt online"
+          }
+        }
+      }
+    },
+    "unknown" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "unbekannt"
+          }
+        }
+      }
+    },
+    "sharing unknown" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teilen unbekannt"
+          }
+        }
+      }
+    },
+    "sync pending" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgleich ausstehend"
+          }
+        }
+      }
+    },
+    "other people’s computers" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fremde Rechner"
+          }
+        }
+      }
+    },
+    "transcription only" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur Transkription"
+          }
+        }
+      }
+    },
+    "speed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tempo"
+          }
+        }
+      }
+    },
+    "Sync failed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgleich fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "Last sync: %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Letzter Abgleich: %@"
+          }
+        }
+      }
+    },
+    "syncing …" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abgleich läuft …"
+          }
+        }
+      }
+    },
+    "not synced yet" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "noch nicht abgeglichen"
+          }
+        }
+      }
+    },
+    "role" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aufgabe"
+          }
+        }
+      }
+    },
+    "sharing" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Teilen"
+          }
+        }
+      }
+    },
+    "swarm" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schwarm"
+          }
+        }
+      }
+    },
+    "new content" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "neue Inhalte"
+          }
+        }
+      }
+    },
+    "receive shared recordings" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geteiltes empfangen"
+          }
+        }
+      }
+    },
+    "unavailable" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nicht verfügbar"
+          }
+        }
+      }
+    },
+    "enable only on %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "nur auf %@ einschalten"
+          }
+        }
+      }
+    },
+    "Change failed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderung fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "Removal failed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entfernen fehlgeschlagen"
+          }
+        }
+      }
+    },
+    "connection" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verbindung"
+          }
+        }
+      }
+    },
+    "details" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Details"
+          }
+        }
+      }
+    },
+    "renew device" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gerät erneuern"
+          }
+        }
+      }
+    },
+    "Renew this device?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieses Gerät erneuern?"
+          }
+        }
+      }
+    },
+    "Renew" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erneuern"
+          }
+        }
+      }
+    },
+    "%@ gets a new identity and has to be paired again. The recordings stay." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ bekommt eine neue Identität und muss neu gekoppelt werden. Die Aufnahmen bleiben."
+          }
+        }
+      }
+    },
+    "Remove “%@” from the swarm?" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„%@“ aus dem Schwarm entfernen?"
+          }
+        }
+      }
+    },
+    "%@ will lose access to the swarm and stop syncing." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ verliert den Zugang zum Schwarm. Der Abgleich endet."
+          }
+        }
+      }
+    },
+    "Switch to local" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf lokal stellen"
+          }
+        }
+      }
+    },
+    "Switch to shared" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auf geteilt stellen"
+          }
+        }
+      }
+    },
+    "opens the devices" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "öffnet die Geräte"
+          }
+        }
+      }
+    },
+    "sharing of a recording" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Freigabe"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "sharing"
+          }
+        }
+      }
+    },
+    "%lld devices" : {
+      "localizations" : {
+        "de" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Gerät"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld Geräte"
+                }
+              }
+            }
+          }
+        },
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld device"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld devices"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   },
   "version" : "1.0"
 }

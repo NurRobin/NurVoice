@@ -180,6 +180,38 @@ extension DeviceInfo {
     var ownership: Ownership { Ownership(own: own) }
 }
 
+extension SwarmDevice {
+    var member: SwarmMember {
+        SwarmMember(id: id, name: name, local: local, kind: kind, profile: profile, tasks: tasks, reachable: reachable,
+                    lastSeenMs: lastSeenMs, shareNew: shareNew, receive: receive,
+                    sharePending: shareNewStatus.map { !$0.effective } ?? false,
+                    receivePending: receiveStatus.map { !$0.effective } ?? false, editable: editable)
+    }
+}
+
+extension SwarmMember {
+    /// The own devices for the page: the core's list, then own PCs the phone
+    /// is paired with that are not on it (an older version keeps no list).
+    static func all(listed: [SwarmDevice], devices: [DeviceInfo], nodes: [PairedNode], route: Bool) -> [SwarmMember] {
+        let known = Set(listed.map(\.id))
+        return listed.map(\.member) + devices.filter { $0.ownership == .mine && !known.contains($0.id) }.map { d in
+            let roles = nodes.first { $0.device == d.id }?.roles ?? []
+            var tasks: [String] = []
+            if roles.contains(.compute) { tasks.append("compute") }
+            if roles.contains(.router) { tasks.append("router") }
+            if roles.contains(.collection) { tasks.append("collection") }
+            return SwarmMember(id: d.id, name: d.name, tasks: tasks, reachable: d.active && route ? true : nil)
+        }
+    }
+}
+
+extension SwarmSyncFailure {
+    /// Who the exchange failed with.
+    var line: String {
+        reason == "unreachable" ? tr("%@ not reachable", name) : tr("with %@", name)
+    }
+}
+
 extension PairedNode {
     /// The PC only computes: no archive to sync with (shown before the
     /// pairing is confirmed).

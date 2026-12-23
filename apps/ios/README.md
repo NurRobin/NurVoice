@@ -39,6 +39,14 @@ open NurVoice.xcodeproj
 `aarch64-apple-ios-sim` itself. Rerun it after every change to
 `crates/nurvoice-mobile`; it also rewrites the bindings in `NurVoiceCore/`.
 
+### Pictures of the screens
+
+Debug builds show fixed sample data with the launch argument
+`-nvSample <scene>` (`NurVoice/Debug/SampleData.swift` lists the scenes).
+`scripts/shots.sh OUT_DIR` photographs the devices page, the collection and a
+recording that way on an iPhone and an iPad simulator, light and dark; the
+pull request check uploads them as `ios-screenshots`.
+
 ### Signing
 
 - Set `DEVELOPMENT_TEAM` (project build settings, or `xcodegen` after editing
