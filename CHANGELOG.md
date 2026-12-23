@@ -7,6 +7,7 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 ### Added
 
 - **Server**: `nurvoice-server` comes out of the CI. A lean build without the worker role (router, cache, collection; no recognition library, no libopus) as `nurvoice-server_*_amd64.deb` and `_arm64.deb` with the systemd unit and an example `server.toml`, plus `nurvoice-cli_*.deb` with `nurvoicectl` (the desktop package provides it itself). The Debian packages carry the revision `-1` from now on (`nurvoice_0.2.0-1_amd64.deb`); a desktop package without it does not provide `nurvoice-cli`, and apt asks to upgrade it before it installs the server. It runs on Debian 12 and newer, Ubuntu 22.04 and newer and Raspberry Pi OS. The container images come as `docker save` tarballs: lean for amd64 and arm64, full with the CPU worker for amd64 and, in releases, a full one for CPUs without AVX2 (`CPU_BASELINE=ivybridge`). The rolling release dev and every release draft carry them.
+- **Desktop**: the settings page "devices" shows all your own devices in one list, servers without a screen included: what each one does, whether it is online or when it last was, and whether it shares new recordings and receives shared ones. Every device has a page with its rules and its removal; guests have a section of their own. A failed sync says with whom. A recording shows whether it is shared; its sheet and the context menu of the list change that for recordings made on this computer.
 
 ### Removed
 

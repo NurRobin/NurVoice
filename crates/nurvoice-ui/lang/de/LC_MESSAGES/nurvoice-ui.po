@@ -1226,9 +1226,6 @@ msgstr "ABGELAUFEN"
 msgid "VALID FOR {}"
 msgstr "GÜLTIG NOCH {}"
 
-msgid "no paired devices"
-msgstr "keine gekoppelten geräte"
-
 msgid "UNPAIR NOW"
 msgstr "JETZT ENTKOPPELN"
 
@@ -1237,9 +1234,6 @@ msgstr "ENTKOPPELN"
 
 msgid "SYNC"
 msgstr "ABGLEICH"
-
-msgid "SYNCING …"
-msgstr "GLEICHT AB …"
 
 msgid "SYNC NOW"
 msgstr "JETZT ABGLEICHEN"
@@ -1252,3 +1246,167 @@ msgstr "läuft nicht"
 
 msgid "last recording timeline"
 msgstr "verlauf der letzten aufnahme"
+
+msgid "ADD DEVICE"
+msgstr "GERÄT HINZUFÜGEN"
+
+msgid "DEVICE"
+msgstr "GERÄT"
+
+msgid "Delete …"
+msgstr "Löschen …"
+
+msgid "GUEST ACCESS"
+msgstr "GASTZUGÄNGE"
+
+msgid "Keep on this device only"
+msgstr "Nur auf diesem Gerät behalten"
+
+msgid "LAST ONLINE"
+msgstr "ZULETZT ONLINE"
+
+msgid "LOCAL"
+msgstr "LOKAL"
+
+msgid "LOCKED"
+msgstr "GESPERRT"
+
+msgid "MY SWARM"
+msgstr "MEIN SCHWARM"
+
+msgid "NO"
+msgstr "NEIN"
+
+msgid "ONLINE"
+msgstr "ONLINE"
+
+msgid "OTHER PAIRINGS"
+msgstr "WEITERE KOPPLUNGEN"
+
+msgid "Open"
+msgstr "Öffnen"
+
+msgid "REMOVE"
+msgstr "ENTFERNEN"
+
+msgid "REMOVING …"
+msgstr "ENTFERNT …"
+
+msgid "ROLE"
+msgstr "AUFGABE"
+
+msgid "SHARED"
+msgstr "GETEILT"
+
+msgid "SHARING"
+msgstr "TEILEN"
+
+msgid "SWARM"
+msgstr "SCHWARM"
+
+msgid "Share with my devices"
+msgstr "Mit meinen Geräten teilen"
+
+msgid "Shared from {}"
+msgstr "Geteilt von {}"
+
+msgid "THIS DEVICE"
+msgstr "DIESES GERÄT"
+
+msgid "TRY AGAIN"
+msgstr "ERNEUT VERSUCHEN"
+
+msgid "UNAVAILABLE"
+msgstr "NICHT VERFÜGBAR"
+
+msgid "UNKNOWN"
+msgstr "UNBEKANNT"
+
+msgid "change failed"
+msgstr "änderung fehlgeschlagen"
+
+msgid "enable only on {}"
+msgstr "nur auf {} einschalten"
+
+msgid "from {}"
+msgstr "von {}"
+
+msgid "last online {}"
+msgstr "zuletzt online {}"
+
+msgid "local"
+msgstr "lokal"
+
+msgid "new content"
+msgstr "neue inhalte"
+
+msgid "new stays local"
+msgstr "neues bleibt lokal"
+
+msgid "not synced yet"
+msgstr "noch nicht abgeglichen"
+
+msgid "online"
+msgstr "online"
+
+msgid "pair."
+msgstr "koppeln."
+
+msgid "receive shared recordings"
+msgstr "geteiltes empfangen"
+
+msgid "receives"
+msgstr "empfängt"
+
+msgid "receives nothing"
+msgstr "empfängt nichts"
+
+msgid "removal failed"
+msgstr "entfernen fehlgeschlagen"
+
+msgid "remove “{}” from the swarm?"
+msgstr "„{}“ aus dem schwarm entfernen?"
+
+msgid "shared"
+msgstr "geteilt"
+
+msgid "shares new"
+msgstr "teilt neues"
+
+msgid "sharing"
+msgstr "freigabe"
+
+msgid "sharing unknown"
+msgstr "teilen unbekannt"
+
+msgid "sync failed"
+msgstr "abgleich fehlgeschlagen"
+
+msgid "sync pending: {}"
+msgstr "abgleich ausstehend: {}"
+
+msgid "this device"
+msgstr "dieses gerät"
+
+msgid "transcribes · no access"
+msgstr "transkribiert · kein zugang"
+
+msgid "unknown"
+msgstr "unbekannt"
+
+msgid "{n} DEVICE"
+msgid_plural "{n} DEVICES"
+msgstr[0] "{n} GERÄT"
+msgstr[1] "{n} GERÄTE"
+
+msgid "{} loses access to the swarm and stops syncing."
+msgstr "{} verliert den zugang zum schwarm. der abgleich endet."
+
+msgid "{} · last sync: {}"
+msgstr "{} · letzter abgleich: {}"
+
+msgid "SYNCING …"
+msgstr "GLEICHT AB …"
+
+msgid "unpairing failed"
+msgstr "entkoppeln fehlgeschlagen"

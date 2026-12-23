@@ -129,6 +129,8 @@ pub struct Paired {
     pub created_at: i64,
     /// Its last request with its token (Unix seconds), see `SeenBook`.
     pub last_seen: Option<i64>,
+    /// The entry of the device list the pairing is bound to.
+    pub device: Option<String>,
 }
 
 impl PairedTokens {
@@ -429,13 +431,13 @@ impl PairedTokens {
     pub fn list(&self) -> Result<Vec<Paired>> {
         let db = self.db();
         let mut st = db.prepare(
-            "SELECT c.name, c.own, c.created_at, s.last_seen FROM paired_clients c
+            "SELECT c.name, c.own, c.created_at, s.last_seen, c.device FROM paired_clients c
              LEFT JOIN paired_seen s ON s.name = c.name ORDER BY c.created_at, c.name",
         )?;
         let rows = st.query_map([], |r| {
             let name: String = r.get(0)?;
             let last_seen = self.seen.last_seen(&name, r.get(3)?);
-            Ok(Paired { name, own: r.get(1)?, created_at: r.get(2)?, last_seen })
+            Ok(Paired { name, own: r.get(1)?, created_at: r.get(2)?, last_seen, device: r.get(4)? })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

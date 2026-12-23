@@ -462,6 +462,9 @@ fn zeichne_liste(ui: &AppWindow, s: &State) {
             markiert: Some(r.id) == s.markiert,
             neu: neu.contains(&r.id),
             loeschbar: r.quelle.is_some(),
+            geteilt: geteilt(r),
+            teilbar: r.quelle.as_ref().and_then(|q| q.share.as_ref()).is_some_and(|f| f.editable),
+            von: von(r).into(),
         });
     }
     let gezeigt = zeilen.iter().filter(|z| !z.kopf).count();
@@ -488,6 +491,17 @@ fn zeichne_liste(ui: &AppWindow, s: &State) {
     ui.set_sort_text(sort_text(s.sort).into());
     ui.set_bereich(s.bereich.clone().into());
     ui.set_wartend(s.recs.iter().filter(|r| r.status == "queued").count() as i32);
+}
+
+/// Whether the other own devices get `r`: 1 yes, 0 no, -1 not known.
+fn geteilt(r: &Rec) -> i32 {
+    r.quelle.as_ref().and_then(|q| q.share.as_ref()?.shared).map_or(-1, i32::from)
+}
+
+/// The other device `r` was made on; "" for this one, or not known.
+fn von(r: &Rec) -> String {
+    let Some(f) = r.quelle.as_ref().and_then(|q| q.share.as_ref()).filter(|f| !f.made_here) else { return String::new() };
+    f.origin.as_deref().and_then(geraete::name_von).or_else(|| f.origin_name.clone()).unwrap_or_default()
 }
 
 /// Bars of the player: at most this many, so each one is as wide as the
@@ -522,6 +536,10 @@ fn zeichne_blatt(ui: &AppWindow, s: &State) {
     ui.set_d_meta(meta.join("   /   ").into());
     ui.set_d_art(r.kind.clone().into());
     ui.set_d_loeschbar(r.quelle.is_some());
+    ui.set_d_id(r.id as i32);
+    ui.set_d_geteilt(geteilt(r));
+    ui.set_d_teilbar(r.quelle.as_ref().and_then(|q| q.share.as_ref()).is_some_and(|f| f.editable));
+    ui.set_d_von(von(r).into());
     ui.set_d_zeige_titel(r.kind == "memo" || r.kind == "meeting");
     ui.set_d_ohne_titel(r.title.is_none());
     ui.set_d_titel(r.title.clone().unwrap_or_else(|| tr("untitled.").into()).into());
@@ -2429,7 +2447,8 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
     }
     // screenshot aid: NV_TASTEN=tab,tab,return types these keys, one every
     // 300 ms from NV_TASTEN_AB ms on (default 1500): tab, backtab, return,
-    // escape, space, up, down, or a single character
+    // escape, space, up, down, or a single character; "rechts:X:Y" clicks
+    // the right button there
     if let Ok(tasten) = std::env::var("NV_TASTEN") {
         let ab = std::env::var("NV_TASTEN_AB").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
         let folge: Vec<String> = tasten.split(',').filter(|t| !t.is_empty()).map(String::from).collect();
@@ -2438,6 +2457,14 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
             Timer::single_shot(Duration::from_millis(ab + 300 * i as u64), move || {
                 use slint::platform::{Key, WindowEvent};
                 let Some(ui) = w.upgrade() else { return };
+                if let Some((x, y)) = t.strip_prefix("rechts:").and_then(|p| p.split_once(':')) {
+                    let position = slint::LogicalPosition::new(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                    let button = slint::platform::PointerEventButton::Right;
+                    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+                    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+                    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                    return;
+                }
                 let text: SharedString = match t.as_str() {
                     "tab" => Key::Tab.into(),
                     "backtab" => Key::Backtab.into(),
@@ -2488,6 +2515,7 @@ fn texte_neu(ui: &AppWindow) {
         update::einst(ui, &e.cfg);
         daten::auffrischen_verlaesst(ui, &e.cfg);
     }
+    geraete::texte_neu(ui);
     ki::texte_neu(ui);
     assistent::texte_neu(ui);
     gespraech::texte_neu(ui);
@@ -2959,6 +2987,32 @@ fn main() {
         });
     }
     {
+        let w = ui.as_weak();
+        ui.on_freigeben(move |id, an| {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let r = DIENST.freigeben(id as i64, an);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let (Some(ui), Some((_, s))) = (w.upgrade(), UI_STATE.with(|u| u.borrow().clone())) else { return };
+                    let mut st = s.borrow_mut();
+                    match r {
+                        Ok(neu) => {
+                            // the event brings the row as well; it then changes nothing
+                            if let Some(q) = st.recs.iter_mut().find(|r| r.id == id as i64).and_then(|r| r.quelle.as_mut()) {
+                                q.share = Some(neu);
+                            }
+                            zeichne_liste(&ui, &st);
+                            if st.offen == Some(id as i64) {
+                                ui.set_d_geteilt(st.recs.iter().find(|r| r.id == id as i64).map_or(-1, geteilt));
+                            }
+                        }
+                        Err(e) => fehler(&ui, &st, &trf("sharing not changed: {error}", &[("error", &e)])),
+                    }
+                });
+            });
+        });
+    }
+    {
         let (w, s) = (ui.as_weak(), s.clone());
         ui.on_tags_setzen(move |text| {
             let Some(id) = s.borrow().offen else { return };
@@ -3272,6 +3326,7 @@ mod tests {
             meeting: None,
             tags: vec![],
             note: None,
+            share: None,
         }
     }
 

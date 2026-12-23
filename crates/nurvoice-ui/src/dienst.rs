@@ -19,7 +19,9 @@ use nurvoice_base::ipc::{
 use nurvoice_base::meeting::{AudioApp, MeetingDefaults, MeetingInfo, MeetingLevels, MeetingSource};
 use nurvoice_base::ports::InputDevice;
 use nurvoice_ipc::{Client, ClientError, Events};
-use serde::Deserialize;
+use nurvoice_proto::swarm::{self, Devices, RecordingShare, Rules, RulesPatch, SharePut};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
@@ -62,6 +64,10 @@ pub struct Aufnahme {
     /// Path of its note inside the note folder; None without one.
     #[serde(default)]
     pub note: Option<String>,
+    /// Where it comes from and whether the other own devices get it; None
+    /// from a daemon before that.
+    #[serde(default)]
+    pub share: Option<RecordingShare>,
 }
 
 /// A row of `Transcripts`: one transcription run of a recording.
@@ -209,6 +215,42 @@ impl Dienst {
             Response::Done => Ok(()),
             other => Err(unerwartet(other)),
         }
+    }
+
+    /// One call of the owner's HTTP API (`/local/v1`), on a connection of
+    /// its own. An error status is `ClientError::Daemon` with its text; a
+    /// daemon from before that API is `Io` with `Unsupported`.
+    fn lokal<T: DeserializeOwned>(&self, methode: &str, pfad: &str, body: Option<&impl Serialize>) -> Result<T> {
+        let body = body.map(|b| serde_json::to_value(b).expect("the bodies always serialize"));
+        let (status, v) = nurvoice_ipc::local_call(&self.addr, methode, pfad, body.as_ref()).map_err(ClientError::Io)?;
+        if status != 200 {
+            return Err(ClientError::Daemon(nurvoice_base::ipc::Error::failed(nurvoice_ipc::local_error(&v))));
+        }
+        serde_json::from_value(v).map_err(|e| ClientError::Protocol(e.to_string()))
+    }
+
+    /// The own devices, this one first. `fragen`: asks every device first
+    /// whether it is there, which may take some seconds.
+    pub fn schwarm(&self, fragen: bool) -> Result<Devices> {
+        if fragen {
+            self.lokal("POST", swarm::DEVICES_REFRESH, None::<&()>)
+        } else {
+            self.lokal("GET", swarm::DEVICES, None::<&()>)
+        }
+    }
+
+    pub fn regeln(&self, geraet: &str, neu: RulesPatch) -> Result<Rules> {
+        self.lokal("PATCH", &swarm::rules_path(geraet), Some(&neu))
+    }
+
+    /// Takes a device out of the swarm.
+    pub fn geraet_entfernen(&self, geraet: &str) -> Result<()> {
+        self.lokal::<serde_json::Value>("DELETE", &format!("{}/{geraet}", swarm::DEVICES), None::<&()>).map(|_| ())
+    }
+
+    /// Whether the other own devices get recording `id`.
+    pub fn freigeben(&self, id: i64, geteilt: bool) -> Result<RecordingShare> {
+        self.lokal("PUT", &swarm::share_path(&id.to_string()), Some(&SharePut { shared: Some(geteilt) }))
     }
 
     /// AI title and summary again, from the newest transcript.

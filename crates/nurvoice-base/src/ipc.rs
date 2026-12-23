@@ -357,6 +357,10 @@ pub struct PairedClient {
     /// so; None before the first one, or from a daemon before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<i64>,
+    /// Its id on the device list, when the pairing is bound to one of the
+    /// own devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// A row of `List` to page from: the next page starts after it.
@@ -1246,8 +1250,8 @@ mod tests {
                 ..Default::default()
             }),
             Response::PairedClients(vec![
-                PairedClient { name: "Phone".into(), own: true, created_at: 5, last_seen: Some(9) },
-                PairedClient { name: "Old".into(), own: false, created_at: 5, last_seen: None },
+                PairedClient { name: "Phone".into(), own: true, created_at: 5, last_seen: Some(9), device: Some("0b6c1f2e-5a51-4c7e-9a70-1d2f3a4b5c01".into()) },
+                PairedClient { name: "Old".into(), own: false, created_at: 5, last_seen: None, device: None },
             ]),
             Response::Status(StatusInfo {
                 net: Some(Box::new(NetStatus {

@@ -56,6 +56,7 @@ cargo clippy --workspace --exclude nurvoice-asr -- -D warnings
 | `tests/idle-measure.sh`, `tests/idle-ui.sh` | wakeups, CPU and memory while idle |
 | `tests/licenses-ui.sh` | screenshots of the model cards, the licenses page and the main window |
 | `tests/ui-pages.sh` | screenshots of every page, settings page and assistant step in English and German, at the app's own and its smallest size |
+| `tests/ui-swarm.sh` | the devices page and the sharing of recordings against a service that knows a whole swarm: screenshots of every state, and what the app asks for when it is used with the keyboard |
 | `tests/first-start.sh` | first start without a model, without keyboard access and without NVIDIA: daemon status, choice of the transcription build, screenshots |
 | `tests/e2e-onnx.sh`, `tests/e2e-gpu-idle.sh`, `tests/e2e-spool.sh` | ONNX models, a long note waiting for an idle GPU, recordings surviving a kill |
 | `tests/config-strict.sh` | a typo in `config.toml` shows up in `nurvoicectl status` while the service runs on; a wrong file at start restricts both the last good copy and the defaults; no loopback port for the node API by default |
