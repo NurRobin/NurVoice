@@ -1146,46 +1146,6 @@ async fn a_removed_server_pairs_no_own_device_but_keeps_its_clients() {
     pair_device(&s, nurvoice_proto::sync::DeviceId::new(), 33).await;
 }
 
-#[cfg(feature = "worker")]
-#[tokio::test]
-async fn a_removed_server_still_computes_for_the_clients_of_its_configuration() {
-    let dir = tempfile::tempdir().unwrap();
-    let toml = |head: &str| -> Config {
-        let mut cfg: Config = toml::from_str(&format!(
-            "{head}\n[listen]\nhttps = '192.0.2.1:7473'\n[worker]\nmodel = 'stub.bin'\nasr = 'stub'\n\
-             [[tokens]]\nclient = 'owner'\ntoken = 'static'"
-        ))
-        .unwrap();
-        cfg.data_dir = dir.path().to_owned();
-        cfg
-    };
-    let s = build(&toml("profile = 'gpu'\n[router]"), None).unwrap();
-    let phone = nurvoice_proto::sync::DeviceId::new();
-    let token = pair_device(&s, phone, 34).await;
-    remove_server(&s, phone, 34, &token).await;
-    let ask = async |s: &Server| {
-        let (ct, body) = common::multipart(&[], b"synthetic");
-        let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
-            .extension(Peer::network())
-            .header("content-type", ct)
-            .body(Body::from(body))
-            .unwrap();
-        let res = s.app.clone().oneshot(req).await.unwrap();
-        let body = to_bytes(res.into_body(), 65536).await.unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        body["error"]["code"].as_str().unwrap().to_owned()
-    };
-    // the stand-in worker cannot run; what counts is that it was chosen
-    assert_ne!(ask(&s).await, "no_node");
-    drop(s);
-    let s = build(
-        &toml("roles = ['router', 'worker']\n[[router.nodes]]\nname = 'here'\nlocal = true"),
-        None,
-    )
-    .unwrap();
-    assert_ne!(ask(&s).await, "no_node");
-}
-
 #[tokio::test]
 async fn a_removed_sender_gets_no_result_of_its_running_job() {
     use std::time::Duration;

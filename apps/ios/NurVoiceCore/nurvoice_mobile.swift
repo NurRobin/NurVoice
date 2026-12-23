@@ -1195,7 +1195,7 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func introduceNew(device: String) async throws  -> IntroduceReport
     
     /**
-     * Ein Abgleich auf Anforderung, ohne periodische Abfragen.
+     * One list exchange, then [`Self::swarm_devices`].
      */
     func refreshSwarmDevices() async throws  -> [SwarmDevice]
     
@@ -1208,8 +1208,8 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func removeDevice(device: String) async throws  -> RemoveReport
     
     /**
-     * Nur nach bewusster Bestätigung auf diesem Gerät. Die App hält
-     * währenddessen ihre Übertragungen an. Danach mit neuem Code koppeln.
+     * Gives this phone a new device id and key, after the user confirmed it.
+     * Transfers are suspended meanwhile; own nodes are paired again after it.
      */
     func renewDevice(confirm: Bool) async throws  -> String
     
@@ -1238,8 +1238,8 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func setNodeOwn(device: String, own: Bool) throws 
     
     /**
-     * Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
-     * weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
+     * What is kept here; no network. Unlike [`Self::devices`] without foreign
+     * machines and pairings the user has not confirmed.
      */
     func swarmDevices() throws  -> [SwarmDevice]
     
@@ -2311,7 +2311,7 @@ open func introduceNew(device: String)async throws  -> IntroduceReport  {
 }
     
     /**
-     * Ein Abgleich auf Anforderung, ohne periodische Abfragen.
+     * One list exchange, then [`Self::swarm_devices`].
      */
 open func refreshSwarmDevices()async throws  -> [SwarmDevice]  {
     return
@@ -2352,8 +2352,8 @@ open func removeDevice(device: String)async throws  -> RemoveReport  {
 }
     
     /**
-     * Nur nach bewusster Bestätigung auf diesem Gerät. Die App hält
-     * währenddessen ihre Übertragungen an. Danach mit neuem Code koppeln.
+     * Gives this phone a new device id and key, after the user confirmed it.
+     * Transfers are suspended meanwhile; own nodes are paired again after it.
      */
 open func renewDevice(confirm: Bool)async throws  -> String  {
     return
@@ -2419,8 +2419,8 @@ open func setNodeOwn(device: String, own: Bool)throws   {try rustCallWithError(F
 }
     
     /**
-     * Lokaler Stand ohne Netz. Anders als bei der Zielauswahl gehören
-     * weder fremde Rechenziele noch unbestätigte Kopplungen in die Liste.
+     * What is kept here; no network. Unlike [`Self::devices`] without foreign
+     * machines and pairings the user has not confirmed.
      */
 open func swarmDevices()throws  -> [SwarmDevice]  {
     return try  FfiConverterSequenceTypeSwarmDevice.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
@@ -5838,7 +5838,7 @@ public func FfiConverterTypeSummaryView_lower(_ value: SummaryView) -> RustBuffe
 
 
 /**
- * Nur eigene Geräte. Unbekannte Werte sind keine Erlaubnis.
+ * One of the user's own devices. `None` is unknown, never a permission.
  */
 public struct SwarmDevice: Equatable, Hashable {
     public var id: String
@@ -9997,13 +9997,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_introduce_new() != 283) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_refresh_swarm_devices() != 57293) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_refresh_swarm_devices() != 42725) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 47350) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_renew_device() != 14105) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_renew_device() != 44933) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_name() != 54673) {
@@ -10015,7 +10015,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_own() != 44251) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_swarm_devices() != 43356) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_swarm_devices() != 49768) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_sync_devices() != 43901) {
