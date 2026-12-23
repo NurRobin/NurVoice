@@ -295,6 +295,20 @@ async fn a_tombstone_from_a_peer_strikes_the_token_and_a_self_signed_rejoin_does
     assert!(book.snapshot().live(&victim.id).is_none(), "nothing lifts a removal");
 }
 
+/// 64 entries, each with rules and what it confirms of 64 others, are more
+/// than the 256 KiB an earlier version took.
+#[tokio::test]
+async fn a_full_list_with_every_restriction_fits_into_a_message() {
+    let (node, book, _) = setup();
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    book.announce(new_device(1, DeviceRole::Full), 100).unwrap();
+    let mut msg = serde_json::to_value(book.snapshot().message(DeviceId::from_bytes(PHONE))).unwrap();
+    for (size, status) in [(600 << 10, StatusCode::OK), (1100 << 10, StatusCode::PAYLOAD_TOO_LARGE)] {
+        msg["later"] = "x".repeat(size).into();
+        assert_eq!(call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &msg)).await.status, status);
+    }
+}
+
 #[tokio::test]
 async fn migration_a_token_from_before_the_list_is_bound_only_by_a_proof_of_its_device_key() {
     let (node, book, toks) = setup();

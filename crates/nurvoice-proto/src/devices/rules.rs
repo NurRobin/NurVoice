@@ -9,9 +9,10 @@
 //! the highest decision and, per author, the highest block, so a missing
 //! field, an old copy or the removal of the author lifts nothing.
 //!
-//! Each device also signs which rules it knows ([`RulesSeen`]). That is what
-//! [`DeviceList::rules_of`] calls a rule effective by: handing something on
-//! is no confirmation, and an older device never confirms.
+//! Each device also signs which restrictions it knows ([`RulesSeen`]). That is
+//! what [`DeviceList::rules_of`] calls a rule effective by: handing something
+//! on is no confirmation, and an older device never confirms. A rule that
+//! allows needs no confirmation and gets none, so the list stays small.
 
 use std::collections::BTreeSet;
 
@@ -163,7 +164,8 @@ impl Rules {
     }
 }
 
-/// Which rules of the others a device knows, signed by it.
+/// The rules of the devices with a restriction, as far as a device knows
+/// them, signed by it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RulesSeen {
     revision: u64,
@@ -278,17 +280,20 @@ impl DeviceList {
         Ok(())
     }
 
-    /// Signs which rules this device knows, when that changed. Call it before
+    /// Signs which restrictions this device knows, when that changed. Call it before
     /// the list is stored: a signed state is one this device keeps to.
     pub fn confirm_rules(&mut self, me: DeviceId, key: &SigningKey) -> Result<(), WriteError> {
         self.check_signer(me, key)?;
         let seen: BTreeMap<DeviceId, [Known; 2]> = self
             .live_records()
-            .filter_map(|r| r.rules.as_ref().map(|v| (r.id, [v.share_new.known(), v.receive.known()])))
+            .filter_map(|r| r.rules.as_ref().map(|v| (r.id, v)))
+            .filter(|(_, v)| !v.share_new.allows() || !v.receive.allows())
+            .map(|(id, v)| (id, [v.share_new.known(), v.receive.known()]))
             .collect();
         let r = self.records.get_mut(&me).filter(|r| r.is_live()).ok_or(WriteError::Unknown)?;
         let revision = match &r.rules_seen {
             Some(old) if old.seen == seen => return Ok(()),
+            None if seen.is_empty() => return Ok(()),
             old => old.as_ref().map_or(0, |o| o.revision).saturating_add(1),
         };
         let mut next = RulesSeen { revision, seen, sig: [0; 64] };
@@ -618,5 +623,29 @@ mod tests {
         list.merge_from(Some(a), theirs);
         restored.merge_from(Some(a), mine);
         assert!(!list.may_receive(Some(a)) && !restored.may_receive(Some(a)));
+    }
+
+    #[test]
+    fn only_restrictions_are_confirmed() {
+        let (mut list, peers) = group();
+        let known = |l: &DeviceList| -> Vec<usize> {
+            peers.iter().map(|p| l.get(&p.0).unwrap().rules_seen.as_ref().map_or(0, |s| s.seen.len())).collect()
+        };
+        assert_eq!(known(&list), [0, 0, 0], "a list where everybody shares does not grow with each pair");
+        let confirm = |l: &mut DeviceList| peers.iter().for_each(|p| l.confirm_rules(p.0, &p.1).unwrap());
+        let [(a, ka), (b, _), _] = &peers;
+        list.set_rules(*a, ka, *b, REFUSE).unwrap();
+        assert_eq!(pending(&list, *b).len(), 2);
+        confirm(&mut list);
+        assert_eq!(known(&list), [1, 1, 1]);
+        assert!(pending(&list, *b).is_empty());
+        // allowed and blocked again: the old confirmation does not count
+        let early = list.clone();
+        list.set_rules(*b, &peers[1].1, *b, RECEIVE).unwrap();
+        confirm(&mut list);
+        assert_eq!(known(&list), [0, 0, 0]);
+        list.set_rules(*a, ka, *b, REFUSE).unwrap();
+        list.merge_from(Some(*a), early.message(*a).records);
+        assert_eq!(pending(&list, *b).len(), 2);
     }
 }

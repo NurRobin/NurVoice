@@ -24,7 +24,9 @@
 //!   one, and an entry that took nobody in is no founder.
 //! - **Body** (name, role, ticket): last writer wins by `(updated, by)`;
 //!   `updated` is capped at the local clock plus [`FUTURE_SLACK_MS`] when it
-//!   arrives, so no writer can win for good with a time far ahead.
+//!   arrives, so no writer can win for good with a time far ahead. A capped
+//!   body that says what is stored here already changes nothing: its cap
+//!   moves with the clock, and each arrival would count as a change.
 //! - **Tombstone**: removes the device. It is signed by the removing device
 //!   over `(id, key, epoch, at, by)` and is taken when it arrives and the
 //!   signature holds, and then only by where it came from, never by a time its
@@ -283,7 +285,7 @@ pub struct DeviceRecord {
     /// What it shares and receives; none for an older device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Rules>,
-    /// The rules of all devices this one knows.
+    /// The restrictions of all devices, as far as this one knows them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_seen: Option<RulesSeen>,
 }
@@ -407,7 +409,7 @@ impl DeviceRecord {
     /// changes. The start (`added_at`, origin, admission) moves only to a
     /// better one; the starts of one `added_at` fill each other. `admitted`:
     /// the admission of `o` holds.
-    fn join(&mut self, o: &DeviceRecord, admitted: bool, now: Option<u64>) {
+    fn join(&mut self, o: &DeviceRecord, admitted: bool) {
         let o_adm = if admitted { o.admission } else { None };
         if o.added_at == self.added_at && !self.is_placeholder() {
             if self.origin.is_none() {
@@ -428,12 +430,8 @@ impl DeviceRecord {
         {
             self.profile = Some(p.clone());
         }
-        let mut body = o.body.clone();
-        if let Some(now) = now {
-            body.updated = body.updated.min(now.saturating_add(FUTURE_SLACK_MS));
-        }
-        if body.rank() > self.body.rank() {
-            self.body = body;
+        if o.body.rank() > self.body.rank() {
+            self.body = o.body.clone();
         }
     }
 
@@ -686,11 +684,18 @@ impl DeviceList {
         }
         // a bad profile is dropped alone, not the entry or its tombstone
         rec.profile = rec.profile.filter(|p| p.valid(rec.id, &rec.key));
-        let now = from.map(|(_, n)| n);
-        if let Some(now) = now {
-            rec.body.updated = rec.body.updated.min(now.saturating_add(FUTURE_SLACK_MS));
-        }
         let id = rec.id;
+        if let Some((_, now)) = from {
+            let cap = now.saturating_add(FUTURE_SLACK_MS);
+            if rec.body.updated > cap {
+                rec.body.updated = cap;
+                if let Some(mine) = self.records.get(&id)
+                    && (DeviceBody { updated: cap, ..mine.body.clone() }) == rec.body
+                {
+                    rec.body = mine.body.clone();
+                }
+            }
+        }
         let full = self.records.len() >= MAX_DEVICES;
         let existing = self.records.get(&id);
         if existing.is_some_and(|m| m.key != rec.key) {
@@ -719,7 +724,7 @@ impl DeviceList {
         }
         match self.records.get_mut(&id) {
             Some(mine) if !is_new => {
-                mine.join(&rec, admitted, now);
+                mine.join(&rec, admitted);
                 Entry::Other
             }
             Some(mine) => {
@@ -1348,6 +1353,33 @@ mod tests {
         real.announce_self(NewDevice { name: "b2".into(), ..b.clone() }, &bk, now + FUTURE_SLACK_MS + 1).unwrap();
         l.merge_at(None, real.records().cloned(), now + FUTURE_SLACK_MS + 2);
         assert_eq!((l.live(&b.id).unwrap().body.name.as_str(), l.role_of(&b.id)), ("b2", Some(DeviceRole::Full)));
+    }
+
+    #[test]
+    fn an_entry_from_a_clock_far_ahead_counts_as_a_change_only_once() {
+        let (mut l, a, ak) = own(1, 10);
+        let (b, bk) = dev(2, DeviceRole::Full);
+        l.announce(b.clone(), a.id, &ak, 11).unwrap();
+        l.announce_self(b.clone(), &bk, 12).unwrap();
+        let now = 1_000_000;
+        let ahead = |l: &DeviceList, name: &str, at: u64| {
+            let mut there = l.clone();
+            there.announce_self(NewDevice { name: name.into(), ..b.clone() }, &bk, at).unwrap();
+            there.message(b.id).records
+        };
+        let sent = ahead(&l, "neu", now + 3_600_000);
+        let take = |l: &mut DeviceList, records: &[DeviceRecord], at: u64| l.merge_at(Some(b.id), records.to_vec(), at).changed;
+        assert!(take(&mut l, &sent, now));
+        for later in [1, 1_000, 60_000] {
+            assert!(!take(&mut l, &sent, now + later), "{later} ms later");
+        }
+        // once the clocks agree on the stamp it is stored as it is
+        let mut then = l.clone();
+        assert!(take(&mut then, &sent, now + 3_600_000) && !take(&mut then, &sent, now + 3_600_001));
+        // something new in it still arrives, whatever its stamp
+        let again = ahead(&l, "noch neuer", now + 7_200_000);
+        assert!(take(&mut l, &again, now + 1_000));
+        assert_eq!(l.live(&b.id).unwrap().body.name, "noch neuer");
     }
 
     #[test]
