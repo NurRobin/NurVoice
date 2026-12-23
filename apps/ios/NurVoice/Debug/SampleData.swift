@@ -84,6 +84,7 @@ struct FilmFlimmern: View {
 ///   schwarmEntfernen, schwarmErneuern  the two questions
 ///   schwarmListe   the collection with the sharing signs
 ///   schwarmAufnahme, schwarmEmpfangen  a recording of this device, one of another
+///   schwarmLaden   its audio is being fetched so that it can be kept here
 enum SampleData: String {
     case tasteGedrueckt, erststart, koppeln, gekoppelt, start, gehalten, aufnahme, ergebnis, vorab, pcfertig, gespraech,
          gespraechlaeuft, einweisung, datenschutz, jog, scheibezu, detailvorab, export, sammlung, stand, geraet,
@@ -91,7 +92,8 @@ enum SampleData: String {
          stadiumVorschau, stadiumUpload, stadiumPC, stadiumFertig, stadiumFehler, stadiumAblauf, soloFehler, gespraechFehler,
          cloudgeraete, cloudwartet, cloudabo, cloudprobe, verteilung, zuordnung, zuordnungBlatt,
          schwarm, schwarmUnten, schwarmEinzeln, schwarmFehler, schwarmAlt, schwarmFern, schwarmEigen, schwarmServer,
-         schwarmAusstehend, schwarmEntfernen, schwarmErneuern, schwarmListe, schwarmAufnahme, schwarmEmpfangen
+         schwarmAusstehend, schwarmEntfernen, schwarmErneuern, schwarmListe, schwarmAufnahme, schwarmEmpfangen,
+         schwarmLaden
 
     static let active: SampleData? = UserDefaults.standard.string(forKey: "nvSample").flatMap(SampleData.init)
 

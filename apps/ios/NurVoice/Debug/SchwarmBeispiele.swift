@@ -28,18 +28,18 @@ extension SampleData {
             return [here] + SwarmMember.all(listed: [], devices: devices, nodes: nodes, route: route != nil)
         }
         let kiesel = Self.eigenes("s-kiesel", "Kiesel", "iphone", local: !Self.pad)
-        let folio = Self.eigenes("s-folio", "Folio", "ipad", seen: Self.pad ? nil : Self.ms(daysAgo: 0, 8, 15), local: Self.pad)
+        let folio = Self.eigenes("s-folio", "Folio", "ipad", local: Self.pad)
         let hier = Self.pad ? folio : kiesel
         if self == .schwarmEinzeln { return [hier] }
         var atelier = Self.eigenes("s-atelier", "Atelier", "pc")
-        if self == .schwarmAusstehend {
+        if self == .schwarmAusstehend || self == .schwarmFehler {
             atelier.shareNew = false
             atelier.sharePending = true
         }
-        var falter = Self.eigenes("s-falter", "Falter", "laptop")
+        var falter = Self.eigenes("s-falter", "Falter", "laptop", seen: Self.ms(daysAgo: 0, 8, 15))
         falter.shareNew = false
         falter.receive = false
-        var mohn = Self.eigenes("s-mohn", "Mohn", "iphone", seen: Self.damals)
+        var mohn = Self.eigenes("s-mohn", "Mohn", "iphone")
         if self == .schwarmAlt || self == .schwarmFehler {
             mohn.shareNew = nil
             mohn.receive = nil
@@ -51,9 +51,20 @@ extension SampleData {
                     Self.server("s-echo", "Echo", "gpu", ["compute"]),
                     Self.server("s-lotse", "Lotse", "gateway", ["router"]), mohn]
         if self == .schwarmFehler || self == .schwarmServer {
-            alle.append(Self.server("s-depot", "Depot", "home", ["compute", "router", "collection"]))
+            var depot = Self.server("s-depot", "Depot", "home", ["compute", "router", "collection"])
+            depot.reachable = false
+            depot.lastSeenMs = Self.damals
+            alle.append(depot)
         }
-        return alle
+        // like the core: contact is known only with the devices this one is paired with
+        let gekoppelt = Set(schwarmNodes.map(\.device))
+        return alle.map { m in
+            guard !m.local, !gekoppelt.contains(m.id) else { return m }
+            var m = m
+            m.reachable = nil
+            m.lastSeenMs = nil
+            return m
+        }
     }
 
     /// August 12, 2025, 17:40.
@@ -67,7 +78,7 @@ extension SampleData {
         let mobil = kind == "iphone" || kind == "ipad"
         return SwarmMember(id: id, name: name, local: local, kind: kind, profile: mobil ? "mobile" : "desktop",
                            tasks: mobil ? ["record", "collection"] : ["collection", "compute"],
-                           reachable: seen == nil ? true : nil, lastSeenMs: seen, shareNew: true, receive: true, editable: true)
+                           reachable: seen == nil, lastSeenMs: seen, shareNew: true, receive: true, editable: true)
     }
 
     private static func server(_ id: String, _ name: String, _ profile: String, _ tasks: [String]) -> SwarmMember {
@@ -76,17 +87,18 @@ extension SampleData {
 
     var schwarmAbgleich: SwarmSync {
         guard istSchwarm, self != .schwarmEinzeln else { return SwarmSync(running: false, lastOkMs: nil, failures: []) }
+        // those that are off are named, the others went through
+        let aus = schwarm.filter { $0.reachable == false }.map {
+            SwarmSyncFailure(device: $0.id, name: $0.name, reason: "unreachable", message: "no answer in time",
+                             atMs: Self.ms(daysAgo: 0, 10, 28))
+        }
         guard self == .schwarmFehler else {
-            // one that is off is named, the others went through
-            return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 10, 28), failures: [
-                SwarmSyncFailure(device: "s-mohn", name: "Mohn", reason: "unreachable", message: "no answer in time",
-                                 atMs: Self.ms(daysAgo: 0, 10, 28)),
-            ])
+            return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 10, 28), failures: aus)
         }
         return SwarmSync(running: false, lastOkMs: Self.ms(daysAgo: 0, 8, 15), failures: [
             SwarmSyncFailure(device: "s-atelier", name: "Atelier", reason: "failed", message: "HTTP 500",
                              atMs: Self.ms(daysAgo: 0, 8, 40)),
-        ])
+        ] + aus)
     }
 
     var offenesGeraet: String {
@@ -109,10 +121,20 @@ extension SampleData {
         var falter = Self.laptop
         falter.device = "s-falter"
         falter.name = "Falter"
+        func server(_ id: String, _ name: String, _ roles: [Role]) -> PairedNode {
+            var n = Self.nas
+            n.device = id
+            n.name = name
+            n.roles = roles
+            return n
+        }
         var nordlicht = Self.tester
         nordlicht.device = "s-nordlicht"
         nordlicht.name = "Nordlicht"
-        return [atelier, falter, nordlicht]
+        return [atelier, falter, server("s-echo", "Echo", [.compute]), server("s-lotse", "Lotse", [.router])]
+            + (self == .schwarmFehler || self == .schwarmServer
+                ? [server("s-depot", "Depot", [.compute, .router, .collection])] : [])
+            + [nordlicht]
     }
 
     // MARK: recordings

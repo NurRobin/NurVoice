@@ -29,11 +29,21 @@ struct GeraeteSeite: View {
         .background(T.paper)
         .seitenrahmen(Seite.geraete.titel)
         .task { await model.frageGeraete() }
-        // "online" ends some time after the last contact, which is no event:
-        // the page looks again when the next one runs out, and only then
-        .task(id: model.schwarm.compactMap(\.onlineUntil).min()) {
-            guard let bis = model.schwarm.compactMap(\.onlineUntil).min() else { return }
-            try? await Task.sleep(for: .seconds(max(1, bis.timeIntervalSinceNow + 1)))
+        .modifier(OnlineAblauf())
+    }
+}
+
+/// "Online" ends some time after the last contact, which is no event: the
+/// visible page looks again when the next one runs out, and only then. Each
+/// page needs it, a pushed one ends the tasks of the page below.
+private struct OnlineAblauf: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        let naechster = model.schwarm.compactMap(\.onlineUntil).min()
+        content.task(id: naechster) {
+            guard let naechster else { return }
+            try? await Task.sleep(for: .seconds(max(1, naechster.timeIntervalSinceNow + 1)))
             if !Task.isCancelled { model.ladeGeraete() }
         }
     }
@@ -133,8 +143,8 @@ private struct Praesenz: View {
     }
 }
 
-/// Both rules of a device in words, a yellow LED while a change is not
-/// confirmed everywhere.
+/// Both rules of a device in words, and which one is not confirmed
+/// everywhere yet.
 private struct RegelWorte: View {
     let m: SwarmMember
 
@@ -165,7 +175,12 @@ private struct RegelWorte: View {
             Text(text)
                 .nvStil(.fein)
                 .foregroundStyle(T.muted)
-            if offen { Led(.gelb, wort: String(localized: "sync pending")) }
+            if offen {
+                Led(.gelb).padding(.leading, 5)
+                Text("sync pending")
+                    .nvStil(.fein)
+                    .foregroundStyle(T.ink)
+            }
         }
     }
 }
@@ -502,7 +517,7 @@ private struct AbgleichKnopf: View {
     let titel: String
 
     var body: some View {
-        if model.syncing || model.schwarmAbgleich.running {
+        if model.gleichtAb || model.prueft || model.syncing || model.schwarmAbgleich.running {
             HStack(spacing: 10) {
                 Lauflicht()
                 Beschriftung(String(localized: "syncing …"), farbe: T.ink)
@@ -561,7 +576,9 @@ struct GeraetDetail: View {
 
     var body: some View {
         if let m = model.geraet(id) {
-            GeraetInhalt(m: m).seitenrahmen(m.name)
+            GeraetInhalt(m: m)
+                .seitenrahmen(m.name)
+                .modifier(OnlineAblauf())
         }
     }
 }
@@ -597,8 +614,8 @@ struct GeraetInhalt: View {
                 SeitenAbschnitt(String(localized: "sharing"))
                 neueInhalte
                 empfangen
-                if let node = model.nodes.first(where: { $0.device == m.id && $0.own == true }) { verbindung(node) }
             }
+            if let node = model.nodes.first(where: { $0.device == m.id && $0.own == true }) { verbindung(node) }
             SeitenAbschnitt(String(localized: "swarm"))
             mitgliedschaft
         }

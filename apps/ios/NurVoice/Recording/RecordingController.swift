@@ -157,6 +157,15 @@ final class RecordingController: RecordingCommandHandler {
         zuletzt = nil
     }
 
+    /// The core gave a recording another id: what was kept with the old one
+    /// goes on with the new one.
+    func ersetze(_ alt: String, durch neu: String) {
+        if zuletzt?.recording == alt { zuletzt?.recording = neu }
+        if activity.recording == alt { activity.recording = neu }
+        vorschau.rename(alt, to: neu)
+        store.replace(recording: alt, with: neu)
+    }
+
     private func speichereErgebnis() {
         #if DEBUG
         if SampleData.active != nil { return }
@@ -552,10 +561,10 @@ final class RecordingController: RecordingCommandHandler {
         let language = settings().language
         let outcome = await vorschau.run(recording: recording, transcribe: { analysis in
             try await PreviewTranscriber.transcribe(pieces: pieces, language: language, analysisChanged: analysis)
-        }, save: { lines in
+        }, save: { [vorschau] lines in
             guard !lines.isEmpty else { return false }
             // one atomic call in the core: stored only while no PC text exists
-            return try core.addPreviewTranscript(recording: recording,
+            return try core.addPreviewTranscript(recording: vorschau.current(recording),
                                                  text: lines.map(\.text).joined(separator: " "),
                                                  segments: lines.map(\.segment),
                                                  language: language) != nil

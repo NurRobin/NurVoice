@@ -147,3 +147,31 @@ import Testing
         #expect(CloudAccess.granted.word == nil)
     }
 }
+
+@Suite struct RevokedTransfersTests {
+    private func entry(_ task: Int, _ transfer: String, active: Bool = true) -> RevokedTransfers.Entry {
+        .init(task: task, transfer: transfer, active: active)
+    }
+
+    @Test func aCancelledUploadBlocksItsJobUntilTheSessionLetsGo() {
+        var revoked = RevokedTransfers()
+        let running = [entry(1, "up:7"), entry(2, "up:8"), entry(3, "res:9")]
+        let first = revoked.revoke(["up:7"], among: running)
+        #expect(first == [1])
+
+        // cancelled, but its answer can still come
+        let ending = [entry(1, "up:7", active: false), entry(2, "up:8"), entry(3, "res:9")]
+        #expect(revoked.inFlight(ending) == ["up:7", "up:8", "res:9"])
+        let second = revoked.revoke(["up:7"], among: ending)
+        #expect(second.isEmpty)
+
+        let ended = [1, 1, 2].map { revoked.ended($0) }
+        #expect(ended == [true, false, false])
+        #expect(revoked.inFlight([entry(2, "up:8")]) == ["up:8"])
+    }
+
+    @Test func aTaskCancelledByTheUserIsNotInFlight() {
+        let revoked = RevokedTransfers()
+        #expect(revoked.inFlight([entry(1, "up:7", active: false)]).isEmpty)
+    }
+}

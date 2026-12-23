@@ -248,6 +248,16 @@ private func waitTime(_ d: ActivationPacer.Decision) -> Double? {
         #expect(SecondMic.match(phoneStartMs: 0, phoneDurationMs: 0, candidates: [pc]) == nil)
     }
 
+    @Test func aTakeKeepsWaitingUnderItsNewId() {
+        var p = SecondMic.Pending(takes: [
+            .init(recording: "a", startedMs: 5, durationMs: 6, addedMs: 7),
+            .init(recording: "b", startedMs: 0, durationMs: 1, addedMs: 0),
+        ])
+        p.replace(recording: "a", with: "c")
+        #expect(p.takes == [.init(recording: "c", startedMs: 5, durationMs: 6, addedMs: 7),
+                            .init(recording: "b", startedMs: 0, durationMs: 1, addedMs: 0)])
+    }
+
     @Test func pendingExpires() throws {
         var p = SecondMic.Pending(takes: [
             .init(recording: "a", startedMs: 0, durationMs: 1, addedMs: 0),

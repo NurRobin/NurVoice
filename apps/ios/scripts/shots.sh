@@ -116,6 +116,7 @@ scenes() {
     shot "$d" "$p-02-ende" schwarmUnten light
     shot "$d" "$p-07-server" schwarmServer dark
     shot "$d" "$p-11-empfangen" schwarmEmpfangen light
+    shot "$d" "$p-25-laden" schwarmLaden dark
     shot "$d" "$p-13-erneuern" schwarmErneuern light
     shot "$d" "$p-14-ohne-regeln" schwarmAlt light
     shot "$d" "$p-15-englisch" schwarmFehler light en

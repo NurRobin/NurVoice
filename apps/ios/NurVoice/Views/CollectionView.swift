@@ -316,7 +316,11 @@ struct AufnahmeZeile: View {
                     .nvStil(.feinZeit)
                     .monospacedDigit()
                     .foregroundStyle(T.faint)
-                if let freigabe { FreigabeZeichen(freigabe) }
+                if model.holtAudio.contains(summary.id) {
+                    Lauflicht().frame(height: 15)
+                } else if let freigabe {
+                    FreigabeZeichen(freigabe)
+                }
             }
         } status: {
             if let item { WegStatus(item: item) }

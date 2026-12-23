@@ -876,7 +876,14 @@ private struct FreigabeZeile: View {
                     .nvStil(.textName)
                     .foregroundStyle(T.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if share.editable {
+                if model.holtAudio.contains(share.recording) {
+                    HStack(spacing: 10) {
+                        Lauflicht()
+                        Beschriftung(String(localized: "loading audio from the pc"), farbe: T.ink)
+                    }
+                    .frame(minHeight: T.treffer)
+                    .accessibilityElement(children: .combine)
+                } else if share.editable {
                     Optionen(String(localized: "sharing of a recording"), auswahl: Binding(
                         get: { share.shared ?? false },
                         set: { an in if an != share.shared { model.teile(share.recording, an) } }

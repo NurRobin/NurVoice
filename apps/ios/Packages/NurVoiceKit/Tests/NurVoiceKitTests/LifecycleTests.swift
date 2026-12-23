@@ -43,6 +43,33 @@ final class PreviewLifecycleTests: XCTestCase {
         XCTAssertTrue(life.failed.isEmpty)
     }
 
+    func testARunGoesOnUnderTheNewIdOfItsRecording() async {
+        let life = PreviewLifecycle()
+        var ended: [String] = []
+        life.station = { recording, outcome in if outcome != nil { ended.append(recording) } }
+        let seen = Seen()
+        var saved: String?
+        let outcome = await life.run(recording: "old") { analysis in
+            await analysis(true)
+            await life.rename("old", to: "new")
+            seen.analysis = await life.running
+            await analysis(false)
+            return ["text"]
+        } save: { _ in
+            saved = life.current("old")
+            return true
+        }
+        XCTAssertEqual(outcome, .saved)
+        XCTAssertEqual(seen.analysis, ["new"])
+        XCTAssertEqual(saved, "new")
+        XCTAssertEqual(ended, ["new"])
+        XCTAssertTrue(life.running.isEmpty)
+
+        _ = await life.run(recording: "new") { (_) -> [String] in throw Boom() } save: { _ in true }
+        life.rename("new", to: "newer")
+        XCTAssertEqual(life.failed, ["newer"])
+    }
+
     func testSignalResetsOnErrorAndMarksFailure() async {
         let life = PreviewLifecycle()
         let outcome = await life.run(recording: "r1") { (analysis) -> [String] in

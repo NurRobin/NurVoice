@@ -100,6 +100,13 @@ import Testing
         let (pending, unreadable) = store.pending()
         #expect(pending.map(\.id) == [a.id])
         #expect(pending.first == a)
+
+        a.recording = "old"
+        try store.save(a)
+        store.replace(recording: "other", with: "wrong")
+        store.replace(recording: "old", with: "new")
+        #expect(try store.load(a.id).recording == "new")
+        #expect(try store.load(b.id).recording == nil)
         #expect(unreadable.map(\.lastPathComponent) == [broken.lastPathComponent])
 
         a.urgent = true

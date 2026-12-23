@@ -168,6 +168,12 @@ _ = try core.addAudio(recording: take, path: takeFile.path, mime: "audio/mp4", r
 _ = try core.addMarker(recording: take, atMs: 4_000, label: "wichtig")
 linker.remember(recording: take, startedMs: pcStart + 1_500, durationMs: 110_000)
 check(linker.pendingCount == 1, "take waits for the PC recording")
+// kept on the phone by the user, it joins nothing; shared again it does
+let keptTake = try core.setRecordingShare(recording: take, shared: false).recording
+linker.replace(recording: take, with: keptTake)
+check(linker.link() == 0 && linker.pendingCount == 1, "a take kept on the phone is not handed to the PC")
+let sharedTake = try core.setRecordingShare(recording: keptTake, shared: true).recording
+linker.replace(recording: keptTake, with: sharedTake)
 check(linker.link() == 1, "take linked")
 check(linker.pendingCount == 0, "nothing left waiting")
 let linked = try core.recording(id: pcRec)
@@ -175,7 +181,7 @@ check(linked?.tracks.count == 1 && linked?.tracks.first?.role == .phone, "phone 
 check(linked?.tracks.first?.offsetMs == 1_500, "offset from the two start times")
 check(linked?.tracks.first?.localPath.map { FileManager.default.fileExists(atPath: $0) } == true, "audio kept")
 check(linked?.markers.first?.atMs == 5_500, "marker moved by the offset")
-check(try core.recording(id: take) == nil || core.recording(id: take)?.summary.deleted == true, "take purged")
+check(try core.recording(id: sharedTake) == nil || core.recording(id: sharedTake)?.summary.deleted == true, "take purged")
 
 // the own devices: an observer written in Swift, the rules and the share of one recording
 final class SwarmWatcher: SwarmObserver, @unchecked Sendable {

@@ -70,6 +70,10 @@ final class AppModel {
     private(set) var conflicts: [NoteConflict] = []
     private(set) var projects: [String] = []
     private(set) var syncing = false
+    /// The user's "sync now" is running, the search for the way included.
+    private(set) var gleichtAb = false
+    /// Recordings whose audio is being fetched so that they can be kept here.
+    private(set) var holtAudio: Set<String> = []
     private(set) var lastSync: SyncReport?
     /// The cloud switch and where the cloud stands (see `AppModel+Cloud`).
     private(set) var cloud = CloudSnapshot()
@@ -841,8 +845,10 @@ final class AppModel {
         }
     }
 
-    func syncNow(quiet: Bool = false) async {
-        guard let core, !syncing else { return }
+    /// False when it failed or another one is running.
+    @discardableResult
+    func syncNow(quiet: Bool = false) async -> Bool {
+        guard let core, !syncing else { return false }
         syncing = true
         defer { syncing = false }
         do {
@@ -863,8 +869,10 @@ final class AppModel {
                 case .synced: toast = String(localized: "Synced: \(s.receivedOps) received, \(s.sentOps) sent.")
                 }
             }
+            return true
         } catch {
             if !quiet { toast = userMessage(error) }
+            return false
         }
     }
 
@@ -938,24 +946,38 @@ final class AppModel {
         #if DEBUG
         if SampleData.active != nil { return nil }
         #endif
-        guard let core else { return nil }
+        guard let core else { return Self.archivZu }
         defer { ladeGeraete() }
         do {
             _ = try core.setDeviceRules(device: id, shareNew: rule == .shareNew ? an : nil,
                                         receive: rule == .receive ? an : nil)
-            return nil
         } catch {
             return userMessage(error)
         }
+        // the others hear of it now, also when the app is left right after
+        let zeit = HintergrundAufgabe()
+        zeit.beginne(name: "rules")
+        Task {
+            _ = try? await core.refreshSwarmDevices()
+            ladeGeraete()
+            zeit.beende()
+        }
+        return nil
     }
 
-    /// Finds the way and brings recordings and device list level.
+    private static var archivZu: String { String(localized: "Couldn’t open the archive") }
+
+    /// Finds the way and brings recordings and device list level. One at a time.
     func gleicheAb() async {
         #if DEBUG
         if SampleData.active != nil { return }
         #endif
+        guard !gleichtAb, !prueft, !syncing else { return }
+        gleichtAb = true
+        defer { gleichtAb = false }
         if route == nil { await connect() }
-        await syncNow(quiet: true)
+        // without the active PC the others still exchange the device list
+        if await !syncNow(quiet: true) { await frageGeraete() }
     }
 
     /// Reads the contacts anew from the paired devices, for the page that shows them.
@@ -980,18 +1002,58 @@ final class AppModel {
         #if DEBUG
         if SampleData.active != nil { return }
         #endif
-        perform { core in
-            let neu = try core.setRecordingShare(recording: recording, shared: shared).recording
-            guard neu != recording else { return }
+        guard let core, !holtAudio.contains(recording) else { return }
+        do {
+            try stelleUm(recording, shared, core)
+        } catch MobileError.Unavailable where !shared {
+            // the other copies go with it: the audio has to be here first
+            holtAudio.insert(recording)
+            Task {
+                do {
+                    try await holeAudio(recording, core)
+                    try stelleUm(recording, shared, core)
+                } catch {
+                    toast = String(localized: "The audio could not be loaded from the PC: \(userMessage(error))")
+                }
+                holtAudio.remove(recording)
+            }
+        } catch {
+            toast = userMessage(error)
+        }
+    }
+
+    private func stelleUm(_ recording: String, _ shared: Bool, _ core: NurVoiceCore) throws {
+        let neu = try core.setRecordingShare(recording: recording, shared: shared).recording
+        if neu != recording {
+            for item in queue where item.recording == recording { hochgeladen[item.id] = nil }
             collectionPath = collectionPath.map { $0 == .recording(recording) ? .recording(neu) : $0 }
             suchPfad = suchPfad.map { $0 == recording ? neu : $0 }
+            recorder.ersetze(recording, durch: neu)
+            secondMic.replace(recording: recording, with: neu)
+        }
+        reloadAll()
+        Task {
+            await transfers.endRevoked()
+            await pump()
+            // the others get it, or lose their copy, with the next exchange
+            if route != nil { await syncNow(quiet: true) }
+        }
+    }
+
+    /// Brings the audio of a recording onto this device.
+    private func holeAudio(_ recording: String, _ core: NurVoiceCore) async throws {
+        if core.route() == nil { await connect() }
+        for t in try core.recording(id: recording)?.tracks ?? [] where t.localPath == nil {
+            let file = try await core.fetchAudio(hash: t.hash, dir: PlayerModel.cacheDirectory.path, progress: nil)
+            _ = try core.adoptAudio(hash: t.hash, path: file)
         }
     }
 
     /// Gives this device a new identity, so that it can join again after it
     /// was removed. Its own pairings end; the recordings stay.
     func erneuereGeraet() async -> String? {
-        guard let core, !recorder.isRecording else { return nil }
+        guard let core else { return Self.archivZu }
+        guard !recorder.isRecording else { return String(localized: "A recording is running. Stop it first.") }
         do {
             _ = try await core.renewDevice(confirm: true)
         } catch {
@@ -1010,7 +1072,7 @@ final class AppModel {
         #if DEBUG
         if SampleData.active != nil { return nil }
         #endif
-        guard let core else { return nil }
+        guard let core else { return Self.archivZu }
         do {
             let report = try await core.removeDevice(device: id)
             // the removal is signed and kept here, but no other PC took it yet:
@@ -1349,6 +1411,7 @@ extension AppModel {
         geprueftMs = sample == .standweg ? nowMs() - 90_000 : nil
         if sample.mitWeg { abgebrochen = 7 }
         prueft = sample == .standprueft
+        if sample == .schwarmLaden { holtAudio = ["s-woche"] }
         if sample == .unterwegs { hochgeladen[1] = (4_300_000, 12_000_000) }
         if sample == .erweitert {
             pushStand = .abgelehnt("push gateway https://push.example.org is not allowed")
@@ -1414,9 +1477,9 @@ extension AppModel {
             tab = .settings
             settingsPath = [.seite(.geraete), .geraet(sample.offenesGeraet)]
         case .schwarmListe: tab = .collection
-        case .schwarmAufnahme, .schwarmEmpfangen:
+        case .schwarmAufnahme, .schwarmEmpfangen, .schwarmLaden:
             tab = .collection
-            collectionPath = [.recording(sample == .schwarmAufnahme ? "s-licht" : "s-aufbau")]
+            collectionPath = [.recording(sample == .schwarmAufnahme ? "s-licht" : sample == .schwarmLaden ? "s-woche" : "s-aufbau")]
         case .aufnahmeseite:
             tab = .settings
             settingsPath = [.seite(.aufnahme)]

@@ -71,6 +71,48 @@ public enum TransferID: Equatable, Sendable {
     }
 }
 
+/// Session tasks that were cancelled because their recording stays on this
+/// phone. Until the session has let go of one it still counts as in flight:
+/// the next upload of the job has the same transfer id, and the answer of the
+/// old one would be taken for its own.
+public struct RevokedTransfers: Sendable {
+    public struct Entry: Sendable, Equatable {
+        public var task: Int
+        public var transfer: String
+        /// Not cancelled and not finished.
+        public var active: Bool
+
+        public init(task: Int, transfer: String, active: Bool) {
+            self.task = task
+            self.transfer = transfer
+            self.active = active
+        }
+    }
+
+    private var tasks: Set<Int> = []
+
+    public init() {}
+
+    /// The tasks to cancel now, given the transfers the core takes back.
+    public mutating func revoke(_ transfers: [String], among entries: [Entry]) -> Set<Int> {
+        let named = Set(transfers)
+        let ending = Set(entries.filter { $0.active && named.contains($0.transfer) }.map(\.task))
+        tasks.formUnion(ending)
+        return ending
+    }
+
+    /// What the core has to take as still running.
+    public func inFlight(_ entries: [Entry]) -> [String] {
+        entries.filter { $0.active || tasks.contains($0.task) }.map(\.transfer)
+    }
+
+    /// The session let go of a task. True: it was one of these, so its job
+    /// can be planned anew.
+    public mutating func ended(_ task: Int) -> Bool {
+        tasks.remove(task) != nil
+    }
+}
+
 /// Parses a `Retry-After` value in seconds (the node never sends dates).
 public func retryAfterSeconds(_ value: String?) -> UInt32? {
     guard let v = value?.trimmingCharacters(in: .whitespaces), let n = UInt32(v) else { return nil }

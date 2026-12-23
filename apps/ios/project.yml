@@ -130,6 +130,10 @@ targets:
             CPTemplateApplicationSceneSessionRoleApplication:
               - UISceneConfigurationName: CarPlay
                 UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarPlaySceneDelegate
+        # CarPlay belongs to the iPhone. On the iPad the app has one window:
+        # tab, open page and sheets are one state for the whole app.
+        "UIApplicationSceneManifest~ipad":
+          UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         "UISupportedInterfaceOrientations~ipad":
           - UIInterfaceOrientationPortrait
