@@ -90,6 +90,7 @@ fn ticket_for(device: DeviceId, name: &str, port: u16, token: &str) -> PairingTi
         pairing_code: None,
         tls_sha256: None,
         iroh: None,
+        device_key: None,
         bridge_key: None,
         connect_url: None,
     }

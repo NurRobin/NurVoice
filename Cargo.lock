@@ -5764,6 +5764,7 @@ dependencies = [
 name = "nurvoice-ipc"
 version = "0.2.0"
 dependencies = [
+ "httparse",
  "interprocess",
  "libc",
  "log",
@@ -6022,6 +6023,7 @@ dependencies = [
  "nurvoice-platform",
  "nurvoice-processor",
  "nurvoice-proto",
+ "nurvoice-server",
  "nurvoice-sync",
  "regex",
  "rusqlite",

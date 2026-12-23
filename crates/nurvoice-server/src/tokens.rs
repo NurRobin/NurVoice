@@ -19,6 +19,9 @@ use crate::testers::TesterTable;
 
 #[derive(Default)]
 pub struct ConfigTokens {
+    pub(crate) revoked: std::sync::Arc<HashSet<DeviceId>>,
+    // Held as long as any clone of the handlers may still write.
+    pub(crate) data_lock: Option<crate::app::DataLock>,
     by_hash: HashMap<BlobHash, ClientInfo>,
     admins: HashSet<String>,
     testers: Option<Testers>,
@@ -213,12 +216,23 @@ impl ConfigTokens {
         self.admins.contains(client_id)
     }
 
+    /// A configured token that names a device ends with the removal of that
+    /// device, for requests and for the bridge proof.
+    fn configured(&self, client: &ClientInfo) -> Option<ClientInfo> {
+        if let Some(id) = client.device
+            && (self.revoked.contains(&id) || self.paired.as_ref().and_then(|p| p.swarm.get()).is_some_and(|s| !s.permits_existing(id)))
+        {
+            return None;
+        }
+        Some(client.clone())
+    }
+
     /// The paired devices of own clients: the swarm a cache waits for.
     /// Testers have no paired device and are never part of it.
     pub fn own_devices(&self) -> BTreeMap<DeviceId, String> {
         self.by_hash
             .values()
-            .filter(|c| c.own)
+            .filter(|c| c.own && self.configured(c).is_some())
             .filter_map(|c| c.device.map(|d| (d, c.id.clone())))
             .collect()
     }
@@ -228,17 +242,17 @@ impl TokenStore for ConfigTokens {
     fn authenticate(&self, token: &str) -> Option<ClientInfo> {
         self.refresh();
         let hash = BlobHash::of(token.as_bytes());
-        self.by_hash
-            .get(&hash)
-            .cloned()
-            .or_else(|| self.paired.as_ref()?.find(&mut |h| h == &hash.0))
+        if let Some(client) = self.by_hash.get(&hash) {
+            return self.configured(client);
+        }
+        self.paired.as_ref().and_then(|p| p.find(&mut |h| h == &hash.0))
             .or_else(|| self.tester(&hash))
     }
 
     fn find_by_token_hash(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
         self.refresh();
         if let Some((_, c)) = self.by_hash.iter().find(|(h, _)| proves(&h.0)) {
-            return Some(c.clone());
+            return self.configured(c);
         }
         if let Some(client) = self.paired.as_ref().and_then(|p| p.find(proves)) {
             return Some(client);

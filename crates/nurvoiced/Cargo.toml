@@ -43,6 +43,7 @@ http-body-util = "0.1"
 bytes = "1"
 
 [dev-dependencies]
+nurvoice-server = { path = "../nurvoice-server", default-features = false }
 # the phone's core and the Connect relay for the end-to-end path tests
 nurvoice-mobile = { path = "../nurvoice-mobile" }
 nurvoice-connect = { path = "../nurvoice-connect", default-features = false, features = ["relay", "bridge"] }

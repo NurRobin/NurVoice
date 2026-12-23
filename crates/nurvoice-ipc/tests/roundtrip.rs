@@ -92,6 +92,7 @@ impl Handler for Fake {
                 valid_for_secs: 600,
             }),
             Request::PairPeer { .. } => Response::Peer(nurvoice_base::ipc::PeerEntry {
+                device: None,
                 node: "desk".into(),
                 url: "https://192.0.2.20:7473".into(),
                 fingerprint: Some("ab".repeat(32)),
@@ -121,6 +122,25 @@ fn temp_addr(tag: &str) -> String {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.join("nurvoice.sock").to_string_lossy().into_owned()
+}
+
+impl nurvoice_ipc::LocalApi for Fake {
+    fn local(&self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+        assert_eq!((method,path), ("POST", "/local/v1/devices/renew"));
+        assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), json!({"confirm":true}));
+        (200, json!({"restart_required":true}))
+    }
+}
+
+#[test]
+fn renewal_uses_http_on_the_owner_socket_and_keeps_legacy_ipc() {
+    let addr = temp_addr("renew");
+    let fake = Arc::new(Fake::default());
+    Server::bind(&addr).unwrap().spawn_local(fake.clone()).unwrap();
+    nurvoice_ipc::request_renewal(&addr).unwrap();
+    assert!(fake.seen.lock().unwrap().is_empty());
+    assert_eq!(Client::connect_to(&addr).unwrap().ping().unwrap().pid,7);
+    remove_socket(&addr);
 }
 
 #[test]

@@ -876,6 +876,12 @@ impl<S: Store> Replica<S> {
         })
     }
 
+    /// A new identity over a complete log (unlike a restored backup): the old
+    /// sequence stays as it is.
+    pub fn renew_identity(&mut self, device: DeviceId) -> Result<(), S::Error> {
+        self.atomically(|r| { r.clock.device = device; Ok(()) })
+    }
+
     /// Compares incoming ops of the retired origin with the ones this
     /// replica made under it. At the first that differs, the log of that
     /// origin is cut there and what this replica made from there on is

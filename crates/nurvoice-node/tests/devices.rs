@@ -22,6 +22,7 @@ const PHONE: [u8; 16] = [1; 16];
 #[derive(Default)]
 struct Tokens {
     revoked: Mutex<Vec<DeviceId>>,
+    fail_once: Mutex<Option<DeviceId>>,
     offered: Mutex<Vec<(String, DeviceId, [u8; 32])>>,
     bound: Mutex<Vec<(String, DeviceId)>>,
     /// Devices this node holds a bound token of.
@@ -35,6 +36,7 @@ impl Introductions for Tokens {
     }
     fn revoke(&self, device: DeviceId) -> Result<usize, String> {
         self.revoked.lock().unwrap().push(device);
+        if self.fail_once.lock().unwrap().take() == Some(device) { return Err("locked".into()); }
         Ok(1)
     }
     fn bind_device(&self, client: &str, device: DeviceId) -> Result<(), String> {
@@ -84,6 +86,114 @@ fn new_device(seed: u8, role: DeviceRole) -> NewDevice {
 /// The local clock: removals that come straight from their signer must be current.
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+#[test]
+fn failed_storage_keeps_the_old_list_until_a_local_or_remote_retry_succeeds() {
+    use nurvoice_node::DeviceRows;
+    #[derive(Default)]
+    struct Rows(Mutex<bool>);
+    impl DeviceRows for Rows {
+        fn load(&self) -> Result<Vec<DeviceRecord>,String> { Ok(vec![]) }
+        fn save(&self, _: &[DeviceRecord]) -> Result<(),String> {
+            if *self.0.lock().unwrap() { Err("disk full".into()) } else { Ok(()) }
+        }
+    }
+    let rows = Arc::new(Rows::default());
+    let toks = Arc::new(Tokens::default());
+    let me = DeviceId::from_bytes(PC);
+    let book = DeviceBook::open(me,Arc::new(key(9)),rows.clone(),toks.clone()).unwrap();
+    book.announce_self(new_device(9, DeviceRole::Full),&key(9),1).unwrap();
+    for seed in [1,2,3] {
+        let d = new_device(seed,DeviceRole::Full);
+        book.announce(d.clone(),2).unwrap();
+        book.announce_self(d,&key(seed),3).unwrap();
+    }
+    let mut watch = book.revocations();
+    for seed in [2,3] {
+        let id = DeviceId::from_bytes([seed;16]);
+        let phone = DeviceId::from_bytes(PHONE);
+        let mut peer = book.snapshot();
+        peer.remove(id,&key(1),phone,4).unwrap();
+        let remove = || if seed == 2 { book.remove(id,&key(9),4) } else { book.absorb(ListPeer::Device(phone),peer.message(phone)) };
+        *rows.0.lock().unwrap() = true;
+        assert!(remove().is_err() && remove().is_err());
+        assert!(book.live_record(&id).is_some() && !watch.has_changed().unwrap());
+        assert!(!book.is_removed(&id) && book.peer_syncs(ListPeer::Device(id)));
+        assert!(!toks.revoked.lock().unwrap().contains(&id));
+        *rows.0.lock().unwrap() = false;
+        remove().unwrap();
+        assert!(book.is_removed(&id) && watch.has_changed().unwrap());
+        watch.mark_unchanged();
+        assert!(toks.revoked.lock().unwrap().contains(&id));
+    }
+}
+
+#[test]
+fn a_failed_token_cleanup_retries_even_with_an_unchanged_tombstone() {
+    let toks = Arc::new(Tokens::default());
+    let me = DeviceId::from_bytes(PC);
+    let book = DeviceBook::open(me,Arc::new(key(9)),Arc::new(MemoryRows::default()),toks.clone()).unwrap();
+    book.announce_self(new_device(9, DeviceRole::Full),&key(9),1).unwrap();
+    let id = DeviceId::from_bytes(PHONE);
+    book.adopt(new_device(1,DeviceRole::Full),2).unwrap();
+    *toks.fail_once.lock().unwrap() = Some(id);
+    assert!(book.remove(id,&key(9),3).is_err());
+    assert!(book.is_removed(&id));
+    book.remove(id,&key(9),3).unwrap();
+    assert_eq!(*toks.revoked.lock().unwrap(),[id,id]);
+}
+
+/// A phone that is removed in the middle of a transfer: what it still
+/// sends is not taken, and nothing more is handed to it.
+#[tokio::test]
+async fn a_removal_ends_the_running_transfers_of_the_device() {
+    use futures_util::StreamExt;
+    use nurvoice_proto::sync::BlobHash;
+    let hash = BlobHash::of(b"half and half");
+    let upload = multipart(&[], Some(&[b'a'; 4000]));
+    let cut = |all: Vec<u8>| {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (seen, reached) = tokio::sync::oneshot::channel::<()>();
+        let rest = all[all.len() / 2..].to_vec();
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(all[..all.len() / 2].to_vec())]);
+        let body = Body::from_stream(first.chain(futures_util::stream::once(async move {
+            let _ = seen.send(());
+            let _ = wait.await;
+            Ok(rest)
+        })));
+        (body, reached, go)
+    };
+    for path in ["/v1/audio/transcriptions", "blob"] {
+        let engine = Arc::new(Fake::default());
+        let (_, book, _) = setup();
+        let node = Node::builder(config())
+            .tokens(tokens())
+            .transcriber(engine.clone())
+            .sync(Arc::new(Echo))
+            .blobs(Arc::new(MemoryBlobs::new()))
+            .devices(book.clone())
+            .build();
+        book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+        book.adopt(new_device(1, DeviceRole::Full), 2).unwrap();
+        let (req, all) = if path == "blob" {
+            let r = Request::put(format!("/v1/blobs/{hash}")).header("upload-offset", 0).header("upload-length", 13);
+            (r, b"half and half".to_vec())
+        } else {
+            (Request::post(path).header("content-type", &upload.0), upload.1.clone())
+        };
+        let (body, reached, go) = cut(all);
+        let running = call(&node, From::Net(Some(OWN)), req.body(body).unwrap());
+        let remove = async {
+            reached.await.unwrap();
+            book.remove_other(DeviceId::from_bytes(PHONE)).unwrap();
+        };
+        let both = async { tokio::join!(running, remove).0 };
+        let r = tokio::time::timeout(Duration::from_secs(5), both).await.expect("ends without the rest");
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{path}");
+        assert!(go.send(()).is_err(), "{path}: the rest is not read");
+        assert!(engine.started().is_empty());
+    }
 }
 
 fn setup() -> (Node, Arc<DeviceBook>, Arc<Tokens>) {

@@ -16,6 +16,7 @@
 
 use std::future::Future;
 
+use nurvoice_proto::api::ErrorBody;
 use nurvoice_proto::devices::{AcceptRequest, DeviceList, DeviceRole, IntroduceAnswer, IntroduceRequest};
 use nurvoice_proto::endpoints::{PAIR_ACCEPT, PAIR_INTRODUCE};
 use nurvoice_proto::pairing::PairingTicket;
@@ -65,10 +66,13 @@ pub async fn introduce_pair(
     let answer: IntroduceAnswer = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let ticket = PairingTicket { pairing_code: Some(answer.code), token: String::new(), ..base };
     let req = serde_json::to_vec(&AcceptRequest { ticket: ticket.encode() }).map_err(|e| e.to_string())?;
-    let (status, _) = hop.post(target, PAIR_ACCEPT, req).await?;
+    let (status, body) = hop.post(target, PAIR_ACCEPT, req).await?;
     match status {
         200 | 204 => Ok(()),
-        s => Err(format!("the target answered {s}")),
+        s => Err(match serde_json::from_slice::<ErrorBody>(&body) {
+            Ok(b) => format!("the target answered {s}: {}", b.error.message),
+            Err(_) => format!("the target answered {s}"),
+        }),
     }
 }
 

@@ -799,6 +799,13 @@ async fn transcriptions(
     headers: HeaderMap,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, Failure> {
+    crate::DeviceBook::while_authorized(s.devices.as_deref(), &caller,
+        transcribe_authorized(&s, &caller, headers, multipart)).await
+}
+
+async fn transcribe_authorized(s: &Arc<Shared>, caller: &Caller, headers: HeaderMap,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<Response, Failure> {
     // everything that can turn the upload down without its body comes
     // first: the body is up to `max_upload_bytes` of memory
     if !s.has_engine {
@@ -808,7 +815,7 @@ async fn transcriptions(
         ));
     }
     let attempt = attempt_id(&headers)?;
-    let (limit, own_limit) = s.upload_limit(&caller);
+    let (limit, own_limit) = s.upload_limit(caller);
     let too_large = || Failure(crate::queue::too_large(own_limit));
     let declared = headers
         .get(CONTENT_LENGTH)
@@ -821,8 +828,8 @@ async fn transcriptions(
         .get(IDEMPOTENCY_KEY)
         .and_then(|k| k.to_str().ok())
         .and_then(|k| JobId::parse(k).ok());
-    s.queue.check_room(&caller, known.as_ref())?;
-    let _place = s.upload_place(&caller)?;
+    s.queue.check_room(caller, known.as_ref())?;
+    let _place = s.upload_place(caller)?;
     let mut mp = multipart.map_err(|e| bad_request(e.body_text()))?;
     let mut req = TranscriptionRequest::default();
     let mut audio = None;
@@ -872,13 +879,13 @@ async fn transcriptions(
         req.job_id = Some(key);
     }
     caller.restrict(&mut req)?;
-    let sub = Submission::from_caller(&caller, req.clone(), audio);
+    let sub = Submission::from_caller(caller, req.clone(), audio);
     let (job, new) = s.queue.submit(sub, attempt)?;
     // The upload took its time; the pairing may have been removed since
     // the token was looked at. Looked up once more with the job in the
     // queue: a removal before this moment is found here, one after it
     // finds the job and ends it.
-    if let Err(gone) = s.still_paired(&caller, &headers) {
+    if let Err(gone) = s.still_paired(caller, &headers) {
         if new {
             s.queue.forget_job(&job.id);
         }
@@ -896,7 +903,7 @@ async fn transcriptions(
         }
         return Ok(resp);
     }
-    let job = s.queue.wait(&job.id, &caller, None).await?;
+    let job = s.queue.wait(&job.id, caller, None).await?;
     final_response(job, &req)
 }
 
@@ -943,10 +950,9 @@ async fn get_job(
     let wait = query.wait
         .unwrap_or(0)
         .min(MAX_WAIT_SECS);
-    let mut job = s
-        .queue
-        .wait_for_change(&id, &caller, Some(Duration::from_secs(wait.into())), query.gpu)
-        .await?;
+    let mut job = crate::DeviceBook::while_authorized(s.devices.as_deref(), &caller, async {
+        Ok(s.queue.wait_for_change(&id, &caller, Some(Duration::from_secs(wait.into())), query.gpu).await?)
+    }).await?;
     if wait > 0 && !job.state.is_final() {
         // the client just waited; it may ask again right away
         job.retry_after_s = Some(0);

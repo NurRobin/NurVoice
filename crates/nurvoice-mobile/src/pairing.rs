@@ -83,6 +83,8 @@ pub fn same_keys(old: &PairingTicket, new: &PairingTicket) -> bool {
             &new.iroh.as_ref().map(|i| i.endpoint_id),
         )
         && kept(&old.bridge_key, &new.bridge_key)
+        // a node of an older version does not name its device key
+        && old.issuer_key().zip(new.issuer_key()).is_none_or(|(a, b)| a == b)
 }
 
 /// The ticket as `m_nodes` keeps it: without token and pairing code.
@@ -132,6 +134,7 @@ mod tests {
                 endpoint_id: [2; 32],
                 relays: vec![],
             }),
+            device_key: None,
             bridge_key: Some([3; 32]),
             connect_url: Some("https://connect.example.org".into()),
         }

@@ -54,6 +54,12 @@ pub trait DeviceRows: Send + Sync + 'static {
 
 /// What the list needs of the token table.
 pub trait Introductions: Send + Sync + 'static {
+    /// Whether the token of `client` counts as a pairing for the list; not
+    /// every API token does.
+    fn allows_list(&self, _client: &ClientInfo) -> bool {
+        true
+    }
+
     /// A one-time code for the device `target` (whose key is `key`), good
     /// for `valid_for`, to be redeemed under the client name `name` with a
     /// proof of that key.
@@ -107,6 +113,10 @@ impl DeviceRows for MemoryRows {
 
 /// The node's copy of the device list.
 pub struct DeviceBook {
+    revocations: tokio::sync::watch::Sender<()>,
+    // Removed devices whose tokens could not be struck yet; the next change
+    // tries again. The removal itself is stored and already counts.
+    cleanup: Mutex<std::collections::BTreeSet<DeviceId>>,
     me: DeviceId,
     /// This node's device key: it countersigns the devices it takes in.
     key: Arc<SigningKey>,
@@ -137,6 +147,53 @@ pub fn introduced_name(rec: &DeviceRecord) -> String {
     format!("{} {}", rec.body.name, short(&rec.id))
 }
 
+/// A pairing that is not visible yet. The caller stores the records in one
+/// transaction with the token or the way to the issuer.
+pub struct Enrollment<'a> {
+    book: &'a DeviceBook,
+    next: DeviceList,
+}
+
+impl Enrollment<'_> {
+    /// Whether this node itself is on the list and not removed.
+    pub fn active(&self) -> bool { self.next.live(&self.book.me).is_some() }
+
+    /// Whether `id` is live with `key`.
+    pub fn matches(&self, id: DeviceId, key: [u8;32]) -> bool {
+        self.next.live(&id).is_some_and(|r| r.key == key)
+    }
+
+    pub fn records(&self) -> Vec<DeviceRecord> { self.next.records().cloned().collect() }
+
+    /// Lists a device that proved its key, countersigned by this node.
+    pub fn adopt(&mut self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
+        let me = self.book.me;
+        let l = &mut self.next;
+        if l.live(&me).is_none() || d.id == me || l.records().any(|r| r.id != d.id && r.key == d.key) {
+            return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key already registered"));
+        }
+        if let Some(record) = l.get(&d.id) {
+            if !record.is_live() || record.key != d.key {
+                return Err(ApiError::new(ErrorCode::Forbidden, "device removed or key changed"));
+            }
+            l.countersign(d.id, me, &self.book.key).map_err(write_error)?;
+        } else {
+            l.announce(d, me, &self.book.key, now_ms).map_err(write_error)?;
+        }
+        Ok(())
+    }
+
+    /// Takes in the issuer a ticket was scanned from, over its pinned route.
+    /// No other entry, countersignature or tombstone of the answer counts.
+    pub fn accept(&mut self, issuer: DeviceId, client: &nurvoice_proto::devices::RedeemProof,
+        proof: &nurvoice_proto::devices::IssuerProof) -> Result<(), ApiError> {
+        if !self.active() || client.device != self.book.me || !proof.verify(issuer, client) {
+            return Err(ApiError::new(ErrorCode::Forbidden, "invalid device proof"));
+        }
+        self.next.accept_issuer(self.book.me, &self.book.key, &proof.record).map_err(write_error)
+    }
+}
+
 impl DeviceBook {
     pub fn open(
         me: DeviceId,
@@ -145,7 +202,7 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        let book = Self { me, key, list: Mutex::new(list), rows, tokens };
+        let book = Self { me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
         book.migrate()?;
         Ok(book)
     }
@@ -156,14 +213,44 @@ impl DeviceBook {
     /// start if that is missing.
     fn migrate(&self) -> Result<(), String> {
         let bound = self.tokens.bound_devices()?;
-        let mut l = self.lock();
+        let mut current = self.lock();
+        let mut l = current.clone();
         for d in bound.into_iter().filter(|d| *d != self.me) {
-            let open = l.live(&d).is_some_and(|r| r.origin_valid() && r.admission.is_none());
-            if open && let Ok(report) = l.countersign(d, self.me, &self.key) {
-                self.settle(&l, &report).map_err(|e| e.message)?;
+            if l.get(&d).is_some_and(|r| !r.is_live()) {
+                self.tokens.revoke(d)?;
+            } else if l.live(&d).is_some_and(|r| r.origin_valid() && r.admission.is_none()) {
+                let _ = l.countersign(d, self.me, &self.key);
             }
         }
-        self.sign_own_start(&mut l).map_err(|e| e.message)
+        self.sign_own_start(&mut l).map_err(|e| e.message)?;
+        self.commit(&mut current, l).map_err(|e| e.message)
+    }
+
+    /// Changes whenever a device was removed (after it was stored).
+    pub fn revocations(&self) -> tokio::sync::watch::Receiver<()> {
+        self.revocations.subscribe()
+    }
+
+    /// Ends when `device` is removed. Subscribes before the first look, so a
+    /// removal in between is not missed. Never ends without a device.
+    pub async fn wait_removed(book: Option<&Self>, device: Option<DeviceId>) {
+        let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
+        let mut changes = book.revocations();
+        while !book.is_removed(&id) && changes.changed().await.is_ok() {}
+    }
+
+    /// Runs `work` for `caller` and ends it when the caller's device is
+    /// removed meanwhile.
+    pub async fn while_authorized<T>(book: Option<&Self>, caller: &crate::Caller,
+        work: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+        let Some(id) = caller.client().and_then(|c| c.device) else { return work.await };
+        let Some(book) = book else { return work.await };
+        let denied = || Failure::new(ErrorCode::InvalidToken, "device removed");
+        tokio::select! {
+            biased;
+            _ = Self::wait_removed(Some(book), Some(id)) => Err(denied()),
+            result = work => if book.is_removed(&id) { Err(denied()) } else { result },
+        }
     }
 
     pub fn device(&self) -> DeviceId {
@@ -189,11 +276,19 @@ impl DeviceBook {
         l.get(&self.me).is_some() && l.live(&self.me).is_none()
     }
 
+    pub fn is_removed(&self, id: &DeviceId) -> bool {
+        self.lock().get(id).is_some_and(|r| !r.is_live())
+    }
+
+    pub fn has_removals(&self) -> bool {
+        self.lock().records().any(|r| !r.is_live())
+    }
+
     /// Whether the device `id` may take a token now: listed and not removed.
     /// A code bound to a removed device is worth nothing (rule c).
     pub fn may_redeem(&self, id: &DeviceId) -> bool {
         let l = self.lock();
-        l.is_listed(id) && l.role_of(id) == Some(DeviceRole::Full)
+        l.live(&self.me).is_some() && l.is_listed(id) && l.role_of(id) == Some(DeviceRole::Full)
     }
 
     /// Whether the device `id` with key `key` may take a token bound to its
@@ -201,38 +296,49 @@ impl DeviceBook {
     /// with that key. Never a removed device or another key.
     pub fn may_bind(&self, id: &DeviceId, key: &[u8; 32]) -> bool {
         let l = self.lock();
+        if *id == self.me || l.live(&self.me).is_none() { return false; }
         match l.get(id) {
-            None => true,
+            None => l.records().count() < nurvoice_proto::devices::MAX_DEVICES && !l.records().any(|r| r.key == *key),
             Some(r) => r.is_live() && r.key == *key,
         }
     }
 
-    /// Lists a device this node paired (a phone that proved its key when it
-    /// redeemed a code) as this node's own write, countersigned and unsigned
-    /// by the device until it signs its entry. An entry that is there stays
-    /// as it is, but gets the countersignature it lacks.
-    pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
-        let mut l = self.lock();
-        let report = if l.get(&d.id).is_some() {
-            l.countersign(d.id, self.me, &self.key).map_err(write_error)?
-        } else {
-            l.announce(d, self.me, &self.key, now_ms).map_err(write_error)?
-        };
-        self.settle(&l, &report)
+    /// Runs `persist` on a copy of the list, which becomes visible only when
+    /// it returns `Ok`. The list stays locked meanwhile.
+    pub fn enroll<T, E>(&self, persist: impl FnOnce(&mut Enrollment<'_>) -> Result<T,E>) -> Result<T,E> {
+        let mut current = self.lock();
+        let mut candidate = Enrollment { book: self, next: current.clone() };
+        let value = persist(&mut candidate)?;
+        *current = candidate.next;
+        Ok(value)
     }
 
-    /// Persists and applies the consequences of a merge. Called with the
-    /// list lock held.
-    fn settle(&self, list: &DeviceList, report: &nurvoice_proto::devices::MergeReport) -> Result<(), ApiError> {
-        if report.changed {
-            let all: Vec<DeviceRecord> = list.records().cloned().collect();
-            self.rows.save(&all).map_err(internal)?;
+    pub fn adopt(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
+        self.enroll(|change| {
+            change.adopt(d, now_ms)?;
+            self.rows.save(&change.records()).map_err(internal)
+        })
+    }
+
+    /// Stores `next`, then makes it visible. When storing fails nothing
+    /// changed, and the same change may be tried again.
+    fn commit(&self, current: &mut DeviceList, next: DeviceList) -> Result<(), ApiError> {
+        let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != next {
+            self.rows.save(&next.message(self.me).records).map_err(internal)?;
+            let count = cleanup.len();
+            cleanup.extend(next.records()
+                .filter(|r| !r.is_live() && current.get(&r.id).is_none_or(DeviceRecord::is_live))
+                .map(|r| r.id));
+            *current = next;
+            if cleanup.len() != count { self.revocations.send_replace(()); }
         }
-        for id in &report.removed {
-            let n = self.tokens.revoke(*id).map_err(internal)?;
-            log::info!("device {id} was removed from the list; {n} pairing(s) ended");
-        }
-        Ok(())
+        let mut result = Ok(());
+        cleanup.retain(|id| match self.tokens.revoke(*id) {
+            Ok(_) => false,
+            Err(e) => { result = Err(internal(e)); true }
+        });
+        result
     }
 
     /// A member that took this node in countersigned a start of the entry
@@ -241,14 +347,15 @@ impl DeviceBook {
     fn sign_own_start(&self, l: &mut DeviceList) -> Result<(), ApiError> {
         let Some(r) = l.live(&self.me).filter(|r| r.origin.is_none()) else { return Ok(()) };
         let d = NewDevice { id: self.me, key: self.key.verifying_key().to_bytes(), name: r.body.name.clone(), role: r.body.role, ticket: r.body.ticket.clone() };
-        let report = l.announce_self(d, &self.key, now_ms()).map_err(write_error)?;
-        self.settle(l, &report)
+        l.announce_self(d, &self.key, now_ms()).map_err(write_error)?;
+        Ok(())
     }
 
     /// Writes this node's own entry (name, role, ticket without token),
     /// signed with its device key.
     pub fn announce_self(&self, d: NewDevice, key: &SigningKey, now_ms: u64) -> Result<(), ApiError> {
-        let mut l = self.lock();
+        let mut current = self.lock();
+        let mut l = current.clone();
         match l.live(&d.id) {
             Some(r) if r.body.name == d.name && r.body.role == d.role && r.body.ticket == d.ticket && r.origin.is_some() => {
                 return Ok(());
@@ -259,23 +366,44 @@ impl DeviceBook {
             // removed: nothing lifts it, the device comes back under a new id
             return Ok(());
         }
-        let report = l.announce_self(d, key, now_ms).map_err(write_error)?;
-        self.settle(&l, &report)
+        l.announce_self(d, key, now_ms).map_err(write_error)?;
+        self.commit(&mut current, l)
+    }
+
+    /// Writes this node's signed profile. It is for display and grants nothing.
+    pub fn describe_self(&self, profile: &str, tasks: &[&str]) -> Result<(), ApiError> {
+        let mut current = self.lock();
+        let mut l = current.clone();
+        if l.live(&self.me).is_none() {
+            return Ok(());
+        }
+        l.describe(self.me, &self.key, profile, tasks).map_err(write_error)?;
+        self.commit(&mut current, l)
     }
 
     /// Adds or updates a device as this node's own write (a scan of it).
     pub fn announce(&self, d: NewDevice, now_ms: u64) -> Result<(), ApiError> {
-        let mut l = self.lock();
-        let report = l.announce(d, self.me, &self.key, now_ms).map_err(write_error)?;
-        self.settle(&l, &report)
+        let mut current = self.lock();
+        let mut l = current.clone();
+        l.announce(d, self.me, &self.key, now_ms).map_err(write_error)?;
+        self.commit(&mut current, l)
     }
 
     /// Removes a device, signed with this node's key: tombstone, and its
     /// token ends here at once.
     pub fn remove(&self, id: DeviceId, key: &SigningKey, now_ms: u64) -> Result<(), ApiError> {
-        let mut l = self.lock();
-        let report = l.remove(id, key, self.me, now_ms).map_err(write_error)?;
-        self.settle(&l, &report)
+        let mut current = self.lock();
+        let mut l = current.clone();
+        l.remove(id, key, self.me, now_ms).map_err(write_error)?;
+        self.commit(&mut current, l)
+    }
+
+    /// [`Self::remove`] for any device but this one.
+    pub fn remove_other(&self, id: DeviceId) -> Result<(), ApiError> {
+        if id == self.me {
+            return Err(ApiError::new(ErrorCode::BadRequest, "cannot remove this device locally"));
+        }
+        self.remove(id, &self.key, now_ms())
     }
 
     /// What a caller of the list or of an introduction must be: one of the
@@ -286,7 +414,7 @@ impl DeviceBook {
     }
 
     fn check_member_in(&self, l: &DeviceList, caller: &ClientInfo) -> Result<(), ApiError> {
-        if !caller.own {
+        if !caller.own || !self.tokens.allows_list(caller) {
             return Err(ApiError::new(ErrorCode::Forbidden, "this token may not use the device list"));
         }
         match caller.device {
@@ -310,6 +438,7 @@ impl DeviceBook {
     /// is turned away once a list exists.
     pub fn may_sync(&self, client: &ClientInfo) -> bool {
         let l = self.lock();
+        if l.get(&self.me).is_some_and(|r| !r.is_live()) { return false; }
         match client.device {
             Some(d) => l.get(&d).is_none() || l.role_of(&d) == Some(DeviceRole::Full),
             None => l.is_empty() || client.kind == PairKind::App,
@@ -357,8 +486,9 @@ impl DeviceBook {
 
     /// `POST /v1/devices`: joins the caller's list, answers the joined one.
     pub fn exchange(&self, caller: &ClientInfo, msg: DevicesMessage) -> Result<DevicesMessage, ApiError> {
-        let mut l = self.lock();
-        if caller.device.is_none() && caller.own && !l.is_empty() {
+        let mut current = self.lock();
+        let mut l = current.clone();
+        if caller.device.is_none() && caller.own && self.tokens.allows_list(caller) && !l.is_empty() {
             // a token from before the list: the device proves with its key
             // that the token is its own, on this node. Nothing of the message
             // is taken now, but the device itself: a live entry is bound as
@@ -381,11 +511,11 @@ impl DeviceBook {
             if l.get(&claimed).is_none() {
                 let rec = msg.records.iter().find(|r| r.id == claimed).expect("proved above");
                 let d = NewDevice { id: claimed, key: rec.key, name: rec.body.name.clone(), role: DeviceRole::Full, ticket: String::new() };
-                let report = l.announce(d, self.me, &self.key, now_ms()).map_err(write_error)?;
-                self.settle(&l, &report)?;
+                l.announce(d, self.me, &self.key, now_ms()).map_err(write_error)?;
             }
+            self.commit(&mut current, l)?;
             self.tokens.bind_device(&caller.id, claimed).map_err(internal)?;
-            return Ok(l.message(self.me));
+            return Ok(current.message(self.me));
         }
         self.check_member_in(&l, caller)?;
         // a device this node holds the token of: when its stored entry has no signed start
@@ -394,37 +524,40 @@ impl DeviceBook {
         // it; else an entry listed before countersignatures existed gets this node's
         if let Some(d) = caller.device {
             if let Some(start) = msg.records.iter().find(|r| r.id == d) {
-                let report = l.adopt_start(start, self.me, &self.key).unwrap_or_default();
-                self.settle(&l, &report)?;
+                let _ = l.adopt_start(start, self.me, &self.key);
             }
-            let report = l.countersign(d, self.me, &self.key).unwrap_or_default();
-            self.settle(&l, &report)?;
+            let _ = l.countersign(d, self.me, &self.key);
         }
-        let report = l.merge_from(caller.device, msg.records);
-        self.settle(&l, &report)?;
+        l.merge_from(caller.device, msg.records);
         // and once more for one whose first entry came with this message
         if let Some(d) = caller.device {
-            let report = l.countersign(d, self.me, &self.key).unwrap_or_default();
-            self.settle(&l, &report)?;
+            let _ = l.countersign(d, self.me, &self.key);
         }
         self.sign_own_start(&mut l)?;
-        Ok(l.message(self.me))
+        self.commit(&mut current, l)?;
+        Ok(current.message(self.me))
+    }
+
+    pub fn issuer_proof(&self, client: &nurvoice_proto::devices::RedeemProof) -> Option<Box<nurvoice_proto::devices::IssuerProof>> {
+        let record = self.live_record(&self.me)?;
+        Some(Box::new(nurvoice_proto::devices::IssuerProof::sign(&self.key, record, client)))
     }
 
     /// The answer of `peer` to our own list message: joined only when the
     /// peer is an own device of the list (live, full role) and the message
     /// says it is that device. Not when this node is removed itself.
     pub fn absorb(&self, peer: ListPeer, msg: DevicesMessage) -> Result<(), ApiError> {
-        let mut l = self.lock();
+        let mut current = self.lock();
+        let mut l = current.clone();
         if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
             return Err(ApiError::new(ErrorCode::Forbidden, "this device is removed"));
         }
         if peer_device_in(&l, peer) != Some(msg.device) {
             return Err(ApiError::new(ErrorCode::Forbidden, "the answer is not from a device of the list"));
         }
-        let report = l.merge_from(Some(msg.device), msg.records);
-        self.settle(&l, &report)?;
-        self.sign_own_start(&mut l)
+        l.merge_from(Some(msg.device), msg.records);
+        self.sign_own_start(&mut l)?;
+        self.commit(&mut current, l)
     }
 
     /// Whether the list knows anything of `peer`: an entry for the device,
@@ -454,7 +587,8 @@ impl DeviceBook {
         device: DeviceId,
         msg: DevicesMessage,
     ) -> Result<(), ApiError> {
-        let mut l = self.lock();
+        let mut current = self.lock();
+        let mut l = current.clone();
         if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
             return Err(ApiError::new(ErrorCode::Forbidden, "this device is removed"));
         }
@@ -476,9 +610,9 @@ impl DeviceBook {
         };
         // the one entry, as the device itself signed it
         let entry = DeviceRecord { admission: None, tomb: None, ..own.clone() };
-        let report = l.merge_from(Some(device), [entry]);
-        self.settle(&l, &report)?;
-        self.sign_own_start(&mut l)
+        l.merge_from(Some(device), [entry]);
+        self.sign_own_start(&mut l)?;
+        self.commit(&mut current, l)
     }
 
     /// Whether `key` is that of a live member of the list with the full role:

@@ -166,7 +166,7 @@ fn run() -> Result<()> {
             .with_node(node.clone())
             .with_hub(hub.clone()),
     );
-    server.spawn(daemon)?;
+    server.spawn_local(daemon)?;
 
     let sig_tx = tx.clone();
     signals.on_signal(move || {

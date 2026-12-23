@@ -139,6 +139,7 @@ fn ticket(port: u16, bridge_key: Option<[u8; 32]>) -> String {
         pairing_code: None,
         tls_sha256: None,
         iroh: None,
+        device_key: None,
         bridge_key,
         connect_url: None,
     }

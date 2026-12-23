@@ -58,7 +58,7 @@ use crate::sync::DeviceId;
 
 /// Most records a list holds; a write beyond it is turned down.
 pub const MAX_DEVICES: usize = 64;
-const MAX_NAME: usize = 100;
+pub const MAX_NAME: usize = 100;
 const MAX_TICKET: usize = 2048;
 /// How far ahead of the local clock the `updated` of an arriving body may be.
 pub const FUTURE_SLACK_MS: u64 = 5 * 60 * 1000;
@@ -197,6 +197,41 @@ pub struct Admission {
     pub sig: [u8; 64],
 }
 
+/// What a device says of itself, signed apart from [`Origin`] and the body.
+/// For display only: it grants nothing and nothing is trusted on it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub profile: String,
+    pub tasks: Vec<String>,
+    revision: u64,
+    #[serde(with = "hex_sig")]
+    sig: [u8; 64],
+}
+
+impl DeviceProfile {
+    fn message(&self, id: DeviceId, key: &[u8; 32]) -> Option<Vec<u8>> {
+        let mut m = b"nurvoice-device-profile-v1\0".to_vec();
+        m.extend_from_slice(id.as_bytes());
+        m.extend_from_slice(key);
+        m.extend_from_slice(&self.revision.to_be_bytes());
+        if self.revision == 0 || self.tasks.len() > 16 {
+            return None;
+        }
+        for field in std::iter::once(&self.profile).chain(&self.tasks) {
+            if field.is_empty() || field.len() > 32 || !field.bytes().all(|b| b.is_ascii_lowercase() || b"._-".contains(&b)) {
+                return None;
+            }
+            m.push(field.len() as u8);
+            m.extend_from_slice(field.as_bytes());
+        }
+        Some(m)
+    }
+
+    fn valid(&self, id: DeviceId, key: &[u8; 32]) -> bool {
+        self.message(id, key).is_some_and(|m| verify_message(key, &m, &self.sig))
+    }
+}
+
 /// One device of the list.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeviceRecord {
@@ -218,6 +253,8 @@ pub struct DeviceRecord {
     /// The removal that counts: the highest of those taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tomb: Option<Tomb>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<DeviceProfile>,
 }
 
 /// What a record is checked for before it joins a list.
@@ -276,6 +313,13 @@ impl DeviceRecord {
         })
     }
 
+    /// Whether archive data goes there: not to a pure router or compute node.
+    /// A device without a profile is judged by its role alone.
+    pub fn has_archive(&self) -> bool {
+        self.is_live() && self.body.role.syncs()
+            && !self.profile.as_ref().is_some_and(|p| matches!(p.profile.as_str(), "gateway" | "gpu"))
+    }
+
     /// Only a removal is known of this entry: no start of its own, no body.
     fn is_placeholder(&self) -> bool {
         self.added_at == 0 && self.origin.is_none() && self.admission.is_none()
@@ -315,6 +359,7 @@ impl DeviceRecord {
             origin: None,
             admission: None,
             tomb: Some(t),
+            profile: None,
         }
     }
 
@@ -343,6 +388,12 @@ impl DeviceRecord {
             self.added_at = o.added_at;
             self.origin = o.origin.clone();
             self.admission = o_adm;
+        }
+        // an older reader does not send the profile back, which removes nothing
+        if let Some(p) = &o.profile
+            && self.profile.as_ref().is_none_or(|old| (old.revision, old.sig) < (p.revision, p.sig))
+        {
+            self.profile = Some(p.clone());
         }
         let mut body = o.body.clone();
         if let Some(now) = now {
@@ -599,6 +650,8 @@ impl DeviceList {
             report.rejected += 1;
             return Entry::Other;
         }
+        // a bad profile is dropped alone, not the entry or its tombstone
+        rec.profile = rec.profile.filter(|p| p.valid(rec.id, &rec.key));
         let now = from.map(|(_, n)| n);
         if let Some(now) = now {
             rec.body.updated = rec.body.updated.min(now.saturating_add(FUTURE_SLACK_MS));
@@ -667,6 +720,55 @@ impl DeviceList {
         report
     }
 
+    /// Replaces this device's identity. The old one gets a tombstone; none of its
+    /// countersignatures carry over.
+    pub fn replace_self(&mut self, old: DeviceId, previous: &SigningKey, new: DeviceId, key: &SigningKey, now: u64) -> Result<(), WriteError> {
+        if self.live(&new).is_some_and(|r| r.key == key.verifying_key().to_bytes()) && self.live(&old).is_none() {
+            return Ok(());
+        }
+        let r = self.get(&old).ok_or(WriteError::Unknown)?;
+        let profile = r.profile.clone();
+        let d = NewDevice { id: new, key: key.verifying_key().to_bytes(), name: r.body.name.clone(), role: r.body.role, ticket: String::new() };
+        if r.is_live() { self.remove(old, previous, old, now)?; }
+        self.announce_self(d, key, now)?;
+        if let Some(profile) = profile {
+            let tasks: Vec<_> = profile.tasks.iter().map(String::as_str).collect();
+            self.describe(new, key, &profile.profile, &tasks)?;
+        }
+        Ok(())
+    }
+
+    /// What this list and the scanned ticket already rule out, to be checked
+    /// before the one-time code is spent.
+    pub fn check_pairing(&self, me: DeviceId, issuer: DeviceId, key: Option<[u8;32]>) -> Result<(), &'static str> {
+        if issuer == me { return Err("cannot pair this device with itself"); }
+        if [me, issuer].iter().any(|id| self.get(id).is_some_and(|r| !r.is_live())) {
+            return Err("a removed device needs a new identity before pairing again");
+        }
+        let needed = [me, issuer].iter().filter(|id| self.get(id).is_none()).count();
+        if self.records.len() + needed > MAX_DEVICES { return Err("device list full"); }
+        if let Some(key) = key && self.records().any(|r| (r.id == issuer) != (r.key == key)) {
+            return Err("device key belongs to a different identity");
+        }
+        Ok(())
+    }
+
+    /// Takes in the issuer of a scanned ticket: only the start and the profile
+    /// it signed itself.
+    pub fn accept_issuer(&mut self, me: DeviceId, key: &SigningKey, issuer: &DeviceRecord) -> Result<(), WriteError> {
+        self.check_signer(me, key)?;
+        let invalid = WriteError::Rejected(Reject::BadSignature);
+        self.check_pairing(me, issuer.id, Some(issuer.key)).map_err(|_| invalid)?;
+        if !issuer.is_live() || !issuer.origin_valid() { return Err(invalid); }
+        let mut entry = issuer.clone();
+        entry.admission = None;
+        entry.body = issuer.origin.as_ref().ok_or(invalid)?.body.clone();
+        if self.merge_from(Some(issuer.id), [entry]).rejected != 0 { return Err(invalid); }
+        self.adopt_start(issuer, me, key)?;
+        self.countersign(issuer.id, me, key)?;
+        Ok(())
+    }
+
     /// The key `by` signs with, when it is the key of its entry on the list.
     fn check_signer(&self, by: DeviceId, key: &SigningKey) -> Result<(), WriteError> {
         match self.records.get(&by) {
@@ -699,6 +801,7 @@ impl DeviceList {
             origin,
             admission,
             tomb: None,
+            profile: None,
         };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
@@ -764,10 +867,27 @@ impl DeviceList {
             let sig = sign_message(key, &origin_message(id, &key_bytes, added_at, &body));
             Origin { body: body.clone(), sig }
         });
-        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, tomb: None };
+        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, tomb: None, profile: None };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
         if r.rejected > 0 { Err(WriteError::Rejected(Reject::ListFull)) } else { Ok(r) }
+    }
+
+    /// Signs the profile of `id`. The revision grows only with a change.
+    pub fn describe(&mut self, id: DeviceId, key: &SigningKey, profile: &str, tasks: &[&str]) -> Result<MergeReport, WriteError> {
+        self.check_signer(id, key)?;
+        let mut rec = self.live(&id).ok_or(WriteError::Unknown)?.clone();
+        if rec.profile.as_ref().is_some_and(|p| p.profile == profile && p.tasks == tasks) {
+            return Ok(MergeReport::default());
+        }
+        let invalid = WriteError::Rejected(Reject::Malformed);
+        let revision = rec.profile.as_ref().map_or(0, |p| p.revision).checked_add(1).ok_or(invalid)?;
+        let mut p = DeviceProfile {
+            profile: profile.to_owned(), tasks: tasks.iter().map(|t| (*t).to_owned()).collect(), revision, sig: [0; 64],
+        };
+        p.sig = sign_message(key, &p.message(id, &rec.key).ok_or(invalid)?);
+        rec.profile = Some(p);
+        Ok(self.write(rec))
     }
 
     /// Removes a device, signed by `by` with `key`: the tombstone beats
@@ -881,6 +1001,35 @@ pub struct AcceptRequest {
     pub ticket: String,
 }
 
+/// The issuer's proof of its key in the answer to a redeemed code, for a route
+/// without iroh. Bound to that one redemption by the client's signature.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct IssuerProof {
+    pub record: DeviceRecord,
+    #[serde(with = "hex_sig")]
+    sig: [u8; 64],
+}
+
+impl IssuerProof {
+    fn message(record: &DeviceRecord, client: &RedeemProof) -> Vec<u8> {
+        let mut m = b"nurvoice-pair-issuer-v1\0".to_vec();
+        m.extend_from_slice(record.id.as_bytes());
+        m.extend_from_slice(&record.key);
+        m.extend_from_slice(&client.sig);
+        m
+    }
+
+    pub fn sign(key: &SigningKey, record: DeviceRecord, client: &RedeemProof) -> Self {
+        let sig = sign_message(key, &Self::message(&record, client));
+        Self { record, sig }
+    }
+
+    pub fn verify(&self, issuer: DeviceId, client: &RedeemProof) -> bool {
+        self.record.id == issuer && self.record.is_live() && self.record.origin_valid()
+            && verify_message(&self.record.key, &Self::message(&self.record, client), &self.sig)
+    }
+}
+
 /// The target's proof that it holds the device key a code is bound to.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RedeemProof {
@@ -935,6 +1084,33 @@ mod tests {
         let mut l = DeviceList::new();
         l.announce_self(d.clone(), &k, now).unwrap();
         (l, d, k)
+    }
+
+    #[test]
+    fn profile_is_independent_of_origin_and_survives_old_readers_and_replay() {
+        let (mut l, a, key) = own(1, 10);
+        let old = l.message(a.id);
+        l.describe(a.id, &key, "gateway", &["router"]).unwrap();
+        let first = l.message(a.id);
+        let mut legacy = serde_json::to_value(&first).unwrap();
+        legacy["records"][0].as_object_mut().unwrap().remove("profile");
+        assert_eq!(serde_json::from_value::<DevicesMessage>(legacy).unwrap(), old);
+        let mut replica = DeviceList::new();
+        replica.merge_from(Some(a.id), first.records.clone());
+        assert_eq!(l, replica);
+        l.describe(a.id, &key, "gpu", &["compute", "router"]).unwrap();
+        replica.merge_from(Some(a.id), l.message(a.id).records);
+        replica.merge_from(Some(a.id), old.records);
+        replica.merge_from(Some(a.id), first.records);
+        assert_eq!(replica, l);
+        assert!(replica.live(&a.id).unwrap().origin_valid());
+        let mut forged = l.message(a.id);
+        let p = forged.records[0].profile.as_mut().unwrap();
+        p.revision = u64::MAX;
+        p.tasks.clear();
+        replica.merge_from(Some(a.id), forged.records);
+        assert_eq!(replica, l);
+        assert!(!l.describe(a.id, &key, "gpu", &["compute", "router"]).unwrap().changed);
     }
 
     /// The local clock of the replicas in these tests; removals are stamped near it.
@@ -1284,7 +1460,7 @@ mod tests {
         // an entry with a start of its own and an old unsigned one: the signed start is taken
         let mut legacy = l0.clone();
         legacy.merge_entry(
-            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, tomb: None },
+            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, tomb: None, profile: None },
             None,
             false,
             &mut MergeReport::default(),

@@ -74,6 +74,58 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// A requested new device identity. It is taken over at the next start before
+/// any listener opens, since iroh and the device list share the key. After an
+/// abort the next start finishes the same renewal.
+pub struct Renewal {
+    pub old: nurvoice_proto::sync::DeviceId,
+    pub new: nurvoice_proto::sync::DeviceId,
+    pub key: SecretKey,
+}
+
+impl Renewal {
+    const FILE: &'static str = "pending-identity";
+
+    pub fn request(dir: &Path, old: nurvoice_proto::sync::DeviceId) -> io::Result<()> {
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITER.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(change) = Self::read(dir)? {
+            return if change.old == old {
+                Ok(())
+            } else {
+                Err(io::Error::other("different identity pending"))
+            };
+        }
+        let mut bytes = old.as_bytes().to_vec();
+        bytes.extend_from_slice(nurvoice_proto::sync::DeviceId::new().as_bytes());
+        bytes.extend_from_slice(&SecretKey::generate().to_bytes());
+        write_private(&dir.join(Self::FILE), &bytes)
+    }
+
+    pub fn read(dir: &Path) -> io::Result<Option<Self>> {
+        let path = dir.join(Self::FILE);
+        if path.is_symlink() {
+            return Err(io::Error::other("invalid renewal file"));
+        }
+        let data = match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() == 64 => bytes,
+            Ok(_) => return Err(io::Error::other("invalid pending device identity")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Self {
+            old: nurvoice_proto::sync::DeviceId::from_bytes(data[..16].try_into().unwrap()),
+            new: nurvoice_proto::sync::DeviceId::from_bytes(data[16..32].try_into().unwrap()),
+            key: SecretKey::from_bytes(data[32..].try_into().unwrap()),
+        }))
+    }
+
+    pub fn finish(self, dir: &Path) -> io::Result<()> {
+        write_private(&dir.join("iroh.key"), &self.key.to_bytes())?;
+        std::fs::remove_file(dir.join(Self::FILE))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

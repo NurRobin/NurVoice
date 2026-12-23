@@ -20,7 +20,10 @@ pub(super) fn socket() -> String {
 pub(super) fn option(args: &mut Vec<String>) -> Option<String> {
     let i = if args.first().is_some_and(|s| s == "--server") {
         0
-    } else if matches!(args.first()?.as_str(), "join" | "pair" | "transcribe") {
+    } else if matches!(
+        args.first()?.as_str(),
+        "join" | "pair" | "transcribe" | "renew-device"
+    ) {
         args.iter().position(|s| s == "--server")?
     } else {
         return None;
@@ -33,7 +36,8 @@ pub(super) fn option(args: &mut Vec<String>) -> Option<String> {
         }
     }
     if args.get(i).is_some_and(|s| {
-        !s.starts_with("--") && (i != 0 || !matches!(s.as_str(), "join" | "pair" | "transcribe"))
+        !s.starts_with("--")
+            && (i != 0 || !matches!(s.as_str(), "join" | "pair" | "transcribe" | "renew-device"))
     }) {
         Some(args.remove(i))
     } else {
@@ -254,6 +258,11 @@ fn read_ticket(interactive: bool) -> Result<String> {
 }
 
 fn call(path: &str, args: &[String]) -> Result<()> {
+    if args == ["renew-device", "--yes"] {
+        json_post(path, "/local/v1/devices/renew", json!({"confirm":true}))?;
+        println!("Restart nurvoice-server, then pair again with a fresh code.");
+        return Ok(());
+    }
     if args.first().is_some_and(|s| s == "join") {
         let ticket = match &args[1..] {
             [] => read_ticket(true)?,
@@ -267,13 +276,13 @@ fn call(path: &str, args: &[String]) -> Result<()> {
     match super::parse(args) {
         Some(Request::Pair {
             name,
-            own: false,
+            own,
             valid_for_secs,
         }) if args[0] == "pair" => {
             let reply = json_post(
                 path,
                 "/local/v1/pair",
-                json!({"name": name, "valid_for_secs": valid_for_secs}),
+                json!({"name": name, "valid_for_secs": valid_for_secs, "own": own}),
             )?;
             super::print_pairing(&serde_json::from_str(&reply)?);
             Ok(())
@@ -295,7 +304,7 @@ fn call(path: &str, args: &[String]) -> Result<()> {
                 args.iter().any(|a| a == "--json"),
             )
         }
-        _ => Err("expected join TICKET, pair NAME --client or transcribe FILE".into()),
+        _ => Err("expected join TICKET, pair NAME [--client] or transcribe FILE".into()),
     }
 }
 

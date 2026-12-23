@@ -29,6 +29,7 @@
 //! | 9 | bridge X25519 public key | 32 |
 //! | 10 | one-time pairing code | UTF-8 |
 //! | 11 | NurVoice Connect base URL (bridge, relay, push gateway) | UTF-8 |
+//! | 12 | device key (Ed25519), only in a ticket without tag 6, which is the same key | 32 |
 //!
 //! A reader from before tag 10 sees an empty token in a ticket with a
 //! pairing code and turns it down as one without a token.
@@ -75,6 +76,10 @@ pub struct PairingTicket {
     /// pins it instead of trusting a CA.
     pub tls_sha256: Option<[u8; 32]>,
     pub iroh: Option<IrohAddr>,
+    /// The node's device key when the ticket has no [`Self::iroh`] (whose
+    /// endpoint id is that key). A device that knows the node under another
+    /// key turns the ticket down before it spends the code.
+    pub device_key: Option<[u8; 32]>,
     /// X25519 public key the app encrypts to for the NurVoice Connect
     /// bridge ([`crate::connect::BridgeEnvelope`]).
     pub bridge_key: Option<[u8; 32]>,
@@ -85,6 +90,12 @@ pub struct PairingTicket {
 }
 
 impl PairingTicket {
+    /// The key the node says it holds; `None` in a ticket of an older node
+    /// without iroh.
+    pub fn issuer_key(&self) -> Option<[u8; 32]> {
+        self.iroh.as_ref().map(|i| i.endpoint_id).or(self.device_key)
+    }
+
     /// `NV1...`
     pub fn encode(&self) -> String {
         let mut b = Vec::with_capacity(128);
@@ -116,6 +127,9 @@ impl PairingTicket {
         }
         if let Some(u) = &self.connect_url {
             field(&mut b, 11, u.as_bytes());
+        }
+        if let Some(k) = self.device_key.as_ref().filter(|_| self.iroh.is_none()) {
+            field(&mut b, 12, k);
         }
         let crc = crc32(&b);
         b.extend_from_slice(&crc.to_le_bytes());
@@ -159,6 +173,7 @@ impl PairingTicket {
             pairing_code: None,
             tls_sha256: None,
             iroh: None,
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         };
@@ -197,6 +212,7 @@ impl PairingTicket {
                 9 => t.bridge_key = Some(arr32()?),
                 10 => t.pairing_code = Some(text()?),
                 11 => t.connect_url = Some(text()?),
+                12 => t.device_key = Some(arr32()?),
                 8 => {
                     t.roles = Roles(
                         *v.first()
@@ -251,6 +267,8 @@ pub struct RedeemAnswer {
     /// foreign client, a tester, is not). An older node does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<Box<crate::devices::IssuerProof>>,
 }
 
 impl std::str::FromStr for PairingTicket {
@@ -338,6 +356,7 @@ mod tests {
                     "https://relay2.example.org".into(),
                 ],
             }),
+            device_key: None,
             bridge_key: Some([0x11; 32]),
             connect_url: Some("https://connect.example.org".into()),
         }
@@ -379,6 +398,7 @@ mod tests {
             pairing_code: None,
             tls_sha256: None,
             iroh: None,
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         };
@@ -434,6 +454,17 @@ mod tests {
     }
 
     #[test]
+    fn the_device_key_travels_only_without_iroh() {
+        let mut t = full();
+        assert_eq!(t.issuer_key(), Some([7; 32]));
+        t.device_key = Some([7; 32]);
+        assert_eq!(t.encode(), full().encode(), "iroh names the key already");
+        t.iroh = None;
+        let back = PairingTicket::decode(&t.encode()).unwrap();
+        assert_eq!((back.issuer_key(), &back), (Some([7; 32]), &t));
+    }
+
+    #[test]
     fn a_pairing_code_leaves_the_token_field_empty() {
         let t = full();
         let back = PairingTicket::decode(&t.encode()).unwrap();
@@ -458,7 +489,7 @@ mod tests {
     fn redeem_bodies_are_snake_case_json() {
         let r: RedeemRequest = serde_json::from_str(r#"{"code":"abc"}"#).unwrap();
         assert_eq!(r.code, "abc");
-        let a = serde_json::to_string(&RedeemAnswer { token: "t".into(), own: None }).unwrap();
+        let a = serde_json::to_string(&RedeemAnswer { token: "t".into(), own: None, issuer: None }).unwrap();
         assert_eq!(a, r#"{"token":"t"}"#);
     }
 

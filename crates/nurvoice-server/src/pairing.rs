@@ -1,5 +1,5 @@
 //! Gateway pairing: outbound credentials are private, inbound ones are hashes.
-//! Neither direction enrolls a device in the archive's device list.
+//! Only a code issued with `own` takes a device into the list.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use axum::Json;
 use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::routing::post;
+use axum::routing::{delete, get, post};
 use nurvoice_base::ipc::PairingInfo;
 use nurvoice_net::client::{Client, Route, TcpRoute};
 use nurvoice_net::keys::write_private;
@@ -187,6 +187,7 @@ async fn join_node(path: &Path, me: DeviceId, text: &str) -> Result<()> {
 }
 
 struct Offer {
+    own: bool,
     name: String,
     until: u64,
     // Only the original attempt may recover a lost answer, by rotating its token.
@@ -201,6 +202,7 @@ struct Book {
 }
 
 pub(crate) struct Clients {
+    pub swarm: std::sync::OnceLock<crate::swarm::Swarm>,
     path: PathBuf,
     book: Mutex<Book>,
 }
@@ -208,6 +210,7 @@ pub(crate) struct Clients {
 impl Clients {
     pub fn new(dir: &Path) -> Self {
         Self {
+            swarm: Default::default(),
             path: dir.join("clients.toml"),
             book: Mutex::default(),
         }
@@ -224,6 +227,9 @@ impl Clients {
 
     pub fn find(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(client) = self.swarm.get().and_then(|swarm| swarm.find(proves)) {
+            return Some(client);
+        }
         self.refresh(&mut book).ok()?;
         // A replacement must not inherit the previous client's jobs.
         book.tokens
@@ -232,7 +238,7 @@ impl Clients {
             .map(|h| ClientInfo::foreign(format!("paired-{}", &h.to_string()[..32])))
     }
 
-    fn offer(&self, name: &str, until: u64) -> Result<String> {
+    fn offer(&self, name: &str, until: u64, own: bool) -> Result<String> {
         let code = new_token()?;
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
         let now = unix_now();
@@ -240,6 +246,7 @@ impl Clients {
         book.offers.insert(
             BlobHash::of(code.as_bytes()),
             Offer {
+                own,
                 name: name.into(),
                 until,
                 redeemed: None,
@@ -249,6 +256,12 @@ impl Clients {
     }
 
     fn redeem(&self, req: RedeemRequest, now: u64) -> Result<Option<RedeemAnswer>> {
+        if let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref())
+            && swarm.book.is_removed(&proof.device)
+            && proof.verify(swarm.book.device(), &req.code)
+        {
+            return Ok(None);
+        }
         let hash = BlobHash::of(req.code.trim().as_bytes());
         let attempt = req
             .attempt
@@ -257,29 +270,48 @@ impl Clients {
             .filter(|s| s.len() >= 32)
             .map(|s| BlobHash::of(s.as_bytes()));
         let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
-        if book.offers.get(&hash).is_none_or(|o| o.until <= now) {
-            return Ok(None);
-        }
-        let _guard = lock(&self.path)?;
-        self.refresh(&mut book)?;
-        let Book {
-            offers,
-            tokens,
-            seen,
-        } = &mut *book;
-        let offer = offers.get_mut(&hash).expect("checked under the same lock");
-        if let Some((id, previous)) = offer.redeemed
-            && (Some(id) != attempt || tokens.get(&offer.name) != Some(&previous))
-        {
-            return Ok(None);
-        }
         let token = new_token()?;
         let next = BlobHash::of(token.as_bytes());
-        let mut updated = tokens.clone();
-        updated.insert(offer.name.clone(), next);
-        write_private(&self.path, toml::to_string(&updated)?.as_bytes())?;
-        *tokens = updated;
-        *seen = None;
+        let Some(offer) = book.offers.get(&hash) else {
+            if let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref())
+                && swarm.introduced(proof, &req.code)
+                && swarm.bind("device", proof, &req.code, None, next)?
+            {
+                return Ok(Some(RedeemAnswer {
+                    token,
+                    own: Some(true),
+                    issuer: swarm.book.issuer_proof(proof),
+                }));
+            }
+            return Ok(None);
+        };
+        if offer.until <= now || offer.redeemed.is_some_and(|(id, _)| Some(id) != attempt) {
+            return Ok(None);
+        }
+        let own = offer.own;
+        let previous = offer.redeemed.map(|(_, h)| h);
+        let name = offer.name.clone();
+        if own {
+            let (Some(swarm), Some(proof)) = (self.swarm.get(), req.proof.as_ref()) else {
+                return Ok(None);
+            };
+            if !swarm.bind(&name, proof, &req.code, previous, next)? {
+                return Ok(None);
+            }
+        } else {
+            let _guard = lock(&self.path)?;
+            self.refresh(&mut book)?;
+            if previous.is_some_and(|h| book.tokens.get(&name) != Some(&h)) {
+                return Ok(None);
+            }
+            let mut updated = book.tokens.clone();
+            updated.insert(name, next);
+            write_private(&self.path, toml::to_string(&updated)?.as_bytes())?;
+            book.tokens = updated;
+            book.seen = None;
+        }
+        let offers = &mut book.offers;
+        let offer = offers.get_mut(&hash).expect("checked under the same lock");
         if let Some(id) = attempt {
             if offer.redeemed.is_none() {
                 offer.until = now + REDEEM_REPEAT_SECS;
@@ -290,7 +322,12 @@ impl Clients {
         }
         Ok(Some(RedeemAnswer {
             token,
-            own: Some(false),
+            own: Some(own),
+            issuer: req
+                .proof
+                .as_ref()
+                .filter(|_| own)
+                .and_then(|p| self.swarm.get()?.book.issuer_proof(p)),
         }))
     }
 }
@@ -319,6 +356,9 @@ pub(crate) fn routes(
     joined: Option<PathBuf>,
 ) -> axum::Router {
     axum::Router::new()
+        .route("/local/v1/devices", get(devices))
+        .route("/local/v1/devices/renew", post(renew_device))
+        .route("/local/v1/devices/{device}", delete(remove_device))
         .route("/local/v1/join", post(join))
         .route("/local/v1/pair", post(pair))
         .route(PAIR_REDEEM, post(redeem))
@@ -350,6 +390,70 @@ impl FromRequestParts<Arc<Pairing>> for Local {
     }
 }
 
+fn device_book(s: &Pairing) -> Result<&nurvoice_node::DeviceBook, Failure> {
+    s.clients
+        .swarm
+        .get()
+        .map(|swarm| swarm.book.as_ref())
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no device list"))
+}
+
+async fn devices(
+    State(s): State<Arc<Pairing>>,
+    _: Local,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let book = device_book(&s)?;
+    let list = book.snapshot();
+    // For display: no tickets, no keys.
+    let rows: Vec<_> = list
+        .live_records()
+        .filter(|r| r.id == book.device() || list.is_listed(&r.id))
+        .map(|r| {
+            let local = r.id == book.device();
+            serde_json::json!({
+                "id":r.id, "name":r.body.name, "local":local,
+                "profile":r.profile.as_ref().map(|p| &p.profile),
+                "tasks":r.profile.as_ref().map(|p| p.tasks.as_slice()).unwrap_or_default(),
+                "reachable":local.then_some(true), "last_seen_ms":null,
+                "share_new":null, "receive":null, "editable":false,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({"devices": rows})))
+}
+
+async fn renew_device(
+    State(s): State<Arc<Pairing>>,
+    _: Local,
+    Json(request): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    if request != serde_json::json!({"confirm":true}) {
+        return Err(Failure::new(
+            ErrorCode::BadRequest,
+            "renewal requires explicit local confirmation",
+        ));
+    }
+    let swarm = s
+        .clients
+        .swarm
+        .get()
+        .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no device list"))?;
+    crate::blobs::blocking(|| swarm.request_renewal()).map_err(internal)?;
+    Ok(Json(serde_json::json!({"restart_required":true})))
+}
+
+async fn remove_device(
+    State(s): State<Arc<Pairing>>,
+    _: Local,
+    axum::extract::Path(device): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, Failure> {
+    let device = DeviceId::parse(&device)
+        .map_err(|_| Failure::new(ErrorCode::BadRequest, "invalid device id"))?;
+    let book = device_book(&s)?;
+    crate::blobs::blocking(|| book.remove_other(device))?;
+    Ok(Json(serde_json::json!({"listed":true, "told":0})))
+}
+
 #[derive(Deserialize)]
 struct Join {
     ticket: String,
@@ -363,7 +467,7 @@ async fn join(
     let path = s.joined.as_deref().ok_or_else(|| {
         Failure::new(
             ErrorCode::Forbidden,
-            "cannot join a PC while client limits require local routing; no ticket was redeemed",
+            "cannot join a PC on a non-router or while client limits require local routing; no ticket was redeemed",
         )
     })?;
     // Queue local commands without filling the blocking pool with file-lock waiters.
@@ -375,6 +479,8 @@ async fn join(
 
 #[derive(Deserialize)]
 struct Pair {
+    #[serde(default)]
+    own: bool,
     name: String,
     valid_for_secs: Option<u64>,
 }
@@ -385,6 +491,18 @@ async fn pair(
     Json(req): Json<Pair>,
 ) -> Result<Json<PairingInfo>, Failure> {
     let name = req.name.trim();
+    if req.own
+        && (name.len() > nurvoice_proto::devices::MAX_NAME
+            || s.clients
+                .swarm
+                .get()
+                .is_none_or(|swarm| swarm.book.removed_self()))
+    {
+        return Err(Failure::new(
+            ErrorCode::BadRequest,
+            "cannot issue this device code",
+        ));
+    }
     let valid_for_secs = req.valid_for_secs.unwrap_or(600);
     if name.is_empty()
         || name.len() > 128
@@ -406,9 +524,13 @@ async fn pair(
             .map(|a| format!("https://{a}"))
             .collect();
     }
-    ticket
-        .addrs
-        .retain(|url| TcpRoute::parse(url, ticket.tls_sha256).is_ok());
+    if req.own {
+        retain_pinned(&mut ticket.addrs, ticket.tls_sha256);
+    } else {
+        ticket
+            .addrs
+            .retain(|url| TcpRoute::parse(url, ticket.tls_sha256).is_ok());
+    }
     if ticket.addrs.is_empty() {
         return Err(Failure::new(
             ErrorCode::BadRequest,
@@ -416,7 +538,14 @@ async fn pair(
         ));
     }
     let expires_at = unix_now() + valid_for_secs;
-    ticket.pairing_code = Some(s.clients.offer(name, expires_at).map_err(internal)?);
+    if req.own {
+        ticket.device_key = s.clients.swarm.get().and_then(|swarm| swarm.device_key());
+    }
+    ticket.pairing_code = Some(
+        s.clients
+            .offer(name, expires_at, req.own)
+            .map_err(internal)?,
+    );
     Ok(Json(PairingInfo {
         uri: ticket.to_uri(),
         code: ticket.encode(),
@@ -442,7 +571,7 @@ async fn redeem(
         .map_err(internal)?
         .map_err(internal)?
         .map(Json)
-        .ok_or_else(|| Failure::new(ErrorCode::Forbidden, "invalid or expired pairing code"))
+        .ok_or_else(|| Failure::new(ErrorCode::Forbidden, "invalid or expired pairing code, or device removed; a removed device needs a new identity before pairing again"))
 }
 
 #[cfg(test)]
@@ -487,6 +616,7 @@ mod tests {
             tls_sha256: Some(cert.fingerprint()),
             pairing_code: Some("one-time-code".into()),
             token: String::new(),
+            device_key: None,
             bridge_key: None,
             connect_url: None,
             iroh: None,
@@ -572,9 +702,9 @@ mod tests {
             attempt: Some("a".repeat(32)),
             proof: None,
         };
-        let expired = clients.offer("test", now).unwrap();
+        let expired = clients.offer("test", now, false).unwrap();
         assert!(clients.redeem(request(expired), now).unwrap().is_none());
-        let r = request(clients.offer("test", now + 60).unwrap());
+        let r = request(clients.offer("test", now + 60, false).unwrap());
         assert!(clients.redeem(r.clone(), now).unwrap().is_some());
         assert!(clients.redeem(r.clone(), now + 10).unwrap().is_some());
         assert!(

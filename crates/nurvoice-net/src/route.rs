@@ -25,6 +25,7 @@ use crate::client::{Client, Route, TcpRoute, read_body};
 use crate::discovery::{Found, local_nets, rank_addr};
 use crate::p2p::{P2p, RelayState, endpoint_addr};
 use crate::{NetError, empty};
+use http_body_util::BodyExt;
 use hyper::StatusCode;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use iroh::{EndpointAddr, RelayUrl};
@@ -198,7 +199,11 @@ pub struct Unreachable {
 
 impl std::fmt::Display for Unreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "node unreachable: {}", self.cause)
+        write!(f, "node unreachable: {}", self.cause)?;
+        for a in &self.attempts {
+            write!(f, "; {}: {:?}", a.route, a.failure)?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Unreachable {}
@@ -225,6 +230,7 @@ impl std::error::Error for RedeemError {}
 /// A redeemed pairing code: the device token and the way that took it.
 #[derive(Clone, Debug)]
 pub struct Redeemed {
+    pub issuer: Option<Box<nurvoice_proto::devices::IssuerProof>>,
     pub token: String,
     /// What the node said of the client: one of the user's own devices or
     /// not; `None` from a node that does not say.
@@ -266,6 +272,10 @@ pub struct Selector {
     pub client: Client,
     pub lan_timeout: Duration,
     pub url_timeout: Duration,
+    /// How long a node that took the pairing code may take to answer. It
+    /// stores the pairing first, which a busy disk holds up far longer than
+    /// the limits above, meant for finding out who is there.
+    pub redeem_timeout: Duration,
     pub iroh_timeout: Duration,
     /// Without an endpoint in `client`: binds one when the iroh candidate's
     /// turn comes. The bind counts toward [`Self::iroh_timeout`]. Called
@@ -294,6 +304,7 @@ impl Selector {
             client,
             lan_timeout: Duration::from_secs(2),
             url_timeout: Duration::from_secs(5),
+            redeem_timeout: Duration::from_secs(20),
             iroh_timeout: Duration::from_secs(12),
             iroh_bind: None,
         }
@@ -628,7 +639,7 @@ impl Selector {
         for (kind, route) in cands {
             tried_iroh |= kind == PathKind::Iroh;
             match self.redeem_on(kind, &route, &body).await {
-                Ok((token, own)) => return Ok(Redeemed { token, own, kind, route }),
+                Ok(a) => return Ok(Redeemed { token: a.token, own: a.own, issuer: a.issuer, kind, route }),
                 Err(NotRedeemed::Rejected(m)) => return Err(RedeemError::Rejected(m)),
                 Err(NotRedeemed::Failed(failure)) => {
                     log::debug!("redeem over {route} failed: {failure:?}");
@@ -654,10 +665,17 @@ impl Selector {
         kind: PathKind,
         route: &Route,
         body: &[u8],
-    ) -> Result<(String, Option<bool>), NotRedeemed> {
+    ) -> Result<RedeemAnswer, NotRedeemed> {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let taken = reached.clone();
+        // the body is asked for only once the connection stands
+        let body = crate::full(body.to_vec()).map_frame(move |f| {
+            taken.notify_one();
+            f
+        });
         let req = hyper::Request::post(PAIR_REDEEM)
             .header(CONTENT_TYPE, "application/json")
-            .body(crate::full(body.to_vec()))
+            .body(body)
             .map_err(|e| NotRedeemed::Failed(Failure::Config(e.to_string())))?;
         let work = async {
             let client = self.client_for(kind).await.map_err(NotRedeemed::Failed)?;
@@ -671,7 +689,13 @@ impl Selector {
                 .map_err(|e| NotRedeemed::Failed(transport_failure(e)))?;
             classify_redeem(status, &body)
         };
-        match tokio::time::timeout(self.timeout(kind), work).await {
+        tokio::pin!(work);
+        tokio::select! {
+            r = &mut work => return r,
+            _ = reached.notified() => {}
+            _ = tokio::time::sleep(self.timeout(kind)) => return Err(NotRedeemed::Failed(Failure::Timeout)),
+        }
+        match tokio::time::timeout(self.redeem_timeout, work).await {
             Ok(r) => r,
             Err(_) => Err(NotRedeemed::Failed(Failure::Timeout)),
         }
@@ -679,7 +703,7 @@ impl Selector {
 }
 
 /// What the answer to `POST /v1/pair/redeem` means.
-fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<(String, Option<bool>), NotRedeemed> {
+fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<RedeemAnswer, NotRedeemed> {
     let message = || {
         serde_json::from_slice::<ErrorBody>(body)
             .map(|b| b.error.message)
@@ -687,7 +711,7 @@ fn classify_redeem(status: StatusCode, body: &[u8]) -> Result<(String, Option<bo
     };
     match status {
         StatusCode::OK => match serde_json::from_slice::<RedeemAnswer>(body) {
-            Ok(a) if !a.token.is_empty() => Ok((a.token, a.own)),
+            Ok(a) if !a.token.is_empty() => Ok(a),
             _ => Err(NotRedeemed::Failed(Failure::Protocol(
                 "not a pairing answer".into(),
             ))),
@@ -812,6 +836,36 @@ pub fn has_network() -> bool {
 mod tests {
     use super::*;
     use nurvoice_proto::api::{ApiError, ErrorCode, Roles};
+
+    #[tokio::test]
+    async fn a_node_that_took_the_code_may_be_slow_to_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut io, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = io.read(&mut [0; 4096]).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = io.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 13\r\n\r\n{\"token\":\"t\"}").await;
+                });
+            }
+        });
+        let target = NodeTarget {
+            device: DeviceId::new(),
+            token: String::new(),
+            urls: vec![format!("http://{addr}")],
+            tls_sha256: None,
+            iroh: None,
+        };
+        let mut selector = Selector::new(Client::new(None));
+        selector.url_timeout = Duration::from_millis(100);
+        assert_eq!(selector.redeem(&target, "code", &[]).await.unwrap().token, "t");
+        selector.redeem_timeout = Duration::from_millis(100);
+        let e = selector.redeem(&target, "code", &[]).await.unwrap_err();
+        assert!(e.to_string().contains("Timeout"), "the reason is named: {e}");
+    }
 
     fn health(device: Option<DeviceId>) -> Vec<u8> {
         let h = Health {
@@ -976,15 +1030,17 @@ mod tests {
         let ok = serde_json::to_vec(&RedeemAnswer {
             token: "tok".into(),
             own: Some(false),
+            issuer: None,
         })
         .unwrap();
         assert_eq!(
-            classify_redeem(StatusCode::OK, &ok).ok(),
+            classify_redeem(StatusCode::OK, &ok).ok().map(|a| (a.token, a.own)),
             Some(("tok".to_string(), Some(false)))
         );
         let empty = serde_json::to_vec(&RedeemAnswer {
             token: String::new(),
             own: None,
+            issuer: None,
         })
         .unwrap();
         assert!(matches!(
@@ -1025,6 +1081,7 @@ mod tests {
                 endpoint_id: *key.public().as_bytes(),
                 relays: vec![],
             }),
+            device_key: None,
             bridge_key: None,
             connect_url: None,
         };

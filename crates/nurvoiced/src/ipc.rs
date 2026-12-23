@@ -639,6 +639,23 @@ impl Daemon {
     }
 }
 
+impl nurvoice_ipc::LocalApi for Daemon {
+    fn local(&self, method: &str, path: &str, body: &[u8]) -> (u16, serde_json::Value) {
+        use serde_json::json;
+        if (method, path) != ("POST", "/local/v1/devices/renew") {
+            return (404, json!({"error":"unknown path"}));
+        }
+        if !self.access.maintenance || serde_json::from_slice::<serde_json::Value>(body).ok() != Some(json!({"confirm":true})) {
+            return (403, json!({"error":"renewal requires explicit local confirmation"}));
+        }
+        if self.node.as_ref().is_some_and(|node| node.request_renewal().is_ok()) {
+            (200, json!({"restart_required":true}))
+        } else {
+            (503, json!({"error":"cannot renew device identity"}))
+        }
+    }
+}
+
 impl Handler for Daemon {
     fn handle(&self, req: Request) -> Result<Response, Error> {
         self.handle_connected(req, &|| true)
@@ -810,6 +827,7 @@ impl Handler for Daemon {
                 let p = node.redeem_peer(&ticket).map_err(|e| Error::failed(format!("{e:#}")))?;
                 log::info!("paired with node {:?} as a peer", parsed.name);
                 Response::Peer(PeerEntry {
+                    device: p.device.map(|d| d.to_string()),
                     node: parsed.name,
                     url: p.url,
                     fingerprint: p.fingerprint,

@@ -66,7 +66,13 @@ pub fn proto_roles(roles: &[Role]) -> Roles {
 /// directory (created on first start).
 pub fn device_id(cfg: &Config) -> Result<DeviceId> {
     if let Some(d) = &cfg.device {
-        return DeviceId::parse(d).map_err(|e| anyhow::anyhow!("device: {e}"));
+        let configured = DeviceId::parse(d).map_err(|e| anyhow::anyhow!("device: {e}"))?;
+        let path = cfg.data_dir.join(format!("renewed-{configured}"));
+        return match std::fs::read_to_string(path) {
+            Ok(value) => Ok(DeviceId::parse(value.trim())?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(configured),
+            Err(e) => Err(e.into()),
+        };
     }
     let path = cfg.data_dir.join("device-id");
     match std::fs::read_to_string(&path) {
@@ -108,6 +114,9 @@ pub fn takes_cloud(cfg: &Config) -> bool {
 /// takes testers ([`takes_testers`]).
 pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
     let mut t = ConfigTokens::new();
+    if matches!(cfg.profile, None | Some(Profile::Cloud)) {
+        t.revoked = Arc::new(crate::swarm::revoked(&cfg.data_dir)?);
+    }
     for c in &cfg.tokens {
         let device = c
             .device
@@ -139,7 +148,7 @@ pub fn tokens_from(cfg: &Config) -> Result<ConfigTokens> {
     if takes_testers(cfg) {
         t = t.with_testers(&cfg.testers_file(), cfg.testers.limits());
     }
-    if cfg.has(Role::Router) {
+    if cfg.has(Role::Router) || matches!(cfg.profile, Some(Profile::Gpu | Profile::Home)) {
         t.paired = Some(Arc::new(crate::pairing::Clients::new(&cfg.data_dir)));
     }
     Ok(t)
@@ -299,16 +308,50 @@ fn notify_config(n: &crate::config::NotifySection) -> Result<nurvoice_node::Noti
     })
 }
 
+/// One server per data directory. The lock belongs to the open file, not to
+/// its existence, so a leftover `server.lock` blocks nothing.
+pub struct DataLock {
+    root: std::path::PathBuf,
+    _file: std::fs::File,
+}
+
+pub fn lock_data_dir(cfg: &Config) -> Result<DataLock> {
+    let root = cfg.data_dir.clone();
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(root.join("server.lock"))
+        .with_context(|| format!("opening server lock in {}", root.display()))?;
+    match file.try_lock() {
+        Ok(()) => {
+            crate::swarm::finish_renewal(cfg)?;
+            Ok(DataLock { root, _file: file })
+        }
+        Err(std::fs::TryLockError::WouldBlock) => bail!("another nurvoice-server is already using {}", root.display()),
+        Err(std::fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", root.display())),
+    }
+}
+
 /// Builds the server from its configuration. `p2p` is the bound iroh
 /// endpoint, when there is one (routes to nodes over iroh need it).
 pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
+    build_locked(cfg, p2p, lock_data_dir(cfg)?)
+}
+
+pub fn build_locked(cfg: &Config, p2p: Option<P2p>, lock: DataLock) -> Result<Server> {
+    anyhow::ensure!(cfg.data_dir == lock.root, "wrong data directory lock");
     cfg.check_roles()?;
-    std::fs::create_dir_all(&cfg.data_dir)
-        .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
     let device = device_id(cfg)?;
     let name = cfg.name.clone().unwrap_or_else(host_name);
     let roles = proto_roles(&cfg.roles);
-    let tokens = Arc::new(tokens_from(cfg)?);
+    let mut tokens = tokens_from(cfg)?;
+    tokens.data_lock = Some(lock);
+    let tokens = Arc::new(tokens);
 
     let mut nc = NodeConfig::new(device, name.clone(), roles);
     nc.version = nurvoice_base::VERSION.into();
@@ -407,8 +450,17 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
             c.add_member(d, "")
                 .map_err(|e| anyhow::anyhow!(e.message))?;
         }
+        for id in tokens.revoked.iter() {
+            c.remove_member(id, nurvoice_sync::now_ms()).map_err(|e| anyhow::anyhow!(e.message))?;
+        }
         b = b.sync(Arc::new(CacheSync(c.clone()))).blobs(blobs);
         cache = Some(c);
+    }
+    if let Some(clients) = &tokens.paired
+        && let Some(swarm) = crate::swarm::Swarm::open(cfg, device, &name, cache.clone())?
+    {
+        b = b.devices(swarm.book.clone());
+        clients.swarm.set(swarm).map_err(|_| anyhow::anyhow!("duplicate device book"))?;
     }
     let node = b.build();
     // a tester taken out of the table leaves nothing behind: its jobs end,
@@ -429,7 +481,10 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     let router = if cfg.has(Role::Router) {
         let entries = node_entries(cfg, &node)?;
         let selector = Selector::new(Client::new(p2p));
-        let router = Router::new(router_config(cfg), entries, selector, gate.clone());
+        let mut router = Router::new(router_config(cfg), entries, selector, gate.clone()).with_revoked(tokens.revoked.clone());
+        if let Some(swarm) = tokens.paired.as_ref().and_then(|clients| clients.swarm.get()) {
+            router = router.with_devices(swarm.book.clone());
+        }
         Some(match &joined {
             Some(path) => router.with_joined(path.clone()),
             None => router,
@@ -439,10 +494,19 @@ pub fn build(cfg: &Config, p2p: Option<P2p>) -> Result<Server> {
     };
     let mut app = compose(&node, router.as_ref(), cache.as_ref(), gate.clone(), tokens.clone());
     if let Some(clients) = &tokens.paired {
+        if let Some(swarm) = clients.swarm.get() {
+            let forget = node.client_forgetter();
+            let bound: Vec<_> = cfg.tokens.iter().filter_map(|t| {
+                Some((DeviceId::parse(t.device.as_deref()?).ok()?, t.client.clone()))
+            }).collect();
+            swarm.on_revoke(forget.clone(), move |id| {
+                for (_, client) in bound.iter().filter(|(d, _)| *d == id) { forget(client, true); }
+            });
+        }
         let mut ticket = ticket_for_token(cfg, String::new(), None)?;
         ticket.bridge_key = None;
         app = app.merge(crate::pairing::routes(
-            gate, clients.clone(), ticket, cfg.listen.https, joined,
+            gate, clients.clone(), ticket, cfg.listen.https, joined.filter(|_| cfg.has(Role::Router)),
         ));
     }
     Ok(Server {
@@ -655,7 +719,19 @@ async fn swarm_remove(
     let device = DeviceId::parse(&device)
         .map_err(|_| Failure::new(ErrorCode::BadRequest, "invalid device id"))?;
     let c = s.cache.clone();
-    let removed = blocking(|| c.remove_member(&device, nurvoice_sync::now_ms()))?;
+    let removed = if let Some(swarm) = s.tokens.paired.as_ref().and_then(|clients| clients.swarm.get())
+        && swarm.book.live_record(&device).is_some()
+    {
+        // A cache admin may not remove a device from the whole list, and
+        // dropping only the cache member must not look like it did.
+        if !matches!(caller, Caller::Local) {
+            return Err(Failure::new(ErrorCode::Forbidden, "paired devices require the local socket"));
+        }
+        blocking(|| swarm.book.remove_other(device))?;
+        true
+    } else {
+        blocking(|| c.remove_member(&device, nurvoice_sync::now_ms()))?
+    };
     if !removed {
         return Err(Failure::new(ErrorCode::NotFound, "device not in the swarm"));
     }
@@ -845,6 +921,7 @@ pub fn ticket_for_token(
         pairing_code: None,
         tls_sha256,
         iroh,
+        device_key: None,
         bridge_key: match cfg.bridge_url() {
             Some(_) => Some(
                 nurvoice_node::bridge::worker::load_or_create_key(&cfg.bridge_key_path())?.public(),
