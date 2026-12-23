@@ -56,14 +56,12 @@ jobs:
   build:
     if: github.event_name == 'pull_request'
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - name: Start the simulators
-        run: apps/ios/scripts/shots.sh --boot
       - name: Test NurVoiceKit
         run: swift test --package-path apps/ios/Packages/NurVoiceKit
       - name: Install XcodeGen
@@ -80,7 +78,7 @@ jobs:
           xcodebuild build -project NurVoice.xcodeproj -scheme NurVoice \
             -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
       - name: Photograph the app in the simulator
-        timeout-minutes: 30
+        timeout-minutes: 35
         run: apps/ios/scripts/shots.sh "$RUNNER_TEMP/shots"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() || failure()

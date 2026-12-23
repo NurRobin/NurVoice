@@ -184,14 +184,15 @@ private struct SchwarmZeile: View {
 
     var body: some View {
         Button { model.oeffne(geraet: m.id) } label: {
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-                GridRow {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
                     Geraetesymbol(m.shape.symbol).foregroundStyle(T.muted)
                     kopf
                 }
                 if regeln, !m.isServer {
-                    GridRow {
-                        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    HStack(spacing: 12) {
+                        // the words start where the name does
+                        Geraetesymbol(m.shape.symbol).hidden().frame(height: 0)
                         RegelWorte(m: m)
                     }
                 }
