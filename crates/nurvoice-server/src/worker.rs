@@ -685,7 +685,7 @@ done
             unload_after: Duration::from_secs(60), ffmpeg: None, beam_size: 1, threads: 0,
             vad_model: None, language: None,
         });
-        let window = Duration::from_secs(3);
+        let window = Duration::from_secs(5);
         let foreign = Arc::new(AtomicU64::new(0));
         let mut a = admission(4096);
         a.probe = Box::new(Card { ran, foreign: foreign.clone() });
@@ -706,12 +706,12 @@ done
         assert!(run().await >= window, "nothing is known about the card yet");
         for _ in 0..2 {
             let took = run().await;
-            assert!(took < window / 2, "waited {took:?} for its own load");
+            assert!(took < window * 3 / 5, "waited {took:?} for its own load");
         }
         // Somebody else took the card while the last job ran.
         foreign.store(90, Ordering::SeqCst);
         let blocked = submit();
-        tokio::time::sleep(window + Duration::from_secs(1)).await;
+        tokio::time::sleep(window * 3 / 5).await;
         assert!(node.job(&blocked.id).unwrap().gpu_wait_ms.is_some(), "foreign load must block");
         node.cancel(&blocked.id).unwrap();
     }

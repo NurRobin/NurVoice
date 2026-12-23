@@ -107,10 +107,21 @@ impl Ring {
         history
     }
 
+    /// A sample averages the time since the one before it. Those that can
+    /// contain our own load say nothing about others, the next one does.
     fn mark(&self, samples: &mut [Sample], now: Instant, wall: Duration) {
+        /// Between the driver's clock, ours and what the child reports.
+        const SKEW: Duration = Duration::from_millis(50);
+        let (Some(&(first, ..)), Some(&(last, ..))) = (samples.first(), samples.last()) else {
+            return;
+        };
+        let periods = samples.len().max(2) as u64 - 1;
+        let period = Duration::from_micros(last.saturating_sub(first) / periods).min(Duration::from_secs(1));
         for (ts, _, own) in samples {
             let age = wall.saturating_sub(Duration::from_micros(*ts));
-            *own = now.checked_sub(age).is_some_and(|at| self.own.covers(at));
+            *own = now
+                .checked_sub(age + period + SKEW)
+                .is_some_and(|from| self.own.ran(from, from + period + 2 * SKEW));
         }
     }
 
@@ -121,10 +132,7 @@ impl Ring {
         let now = Instant::now();
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
         self.mark(&mut samples, now, wall);
-        if self
-            .reset
-            .is_some_and(|(at, _)| self.own.others_since(at, now) >= window)
-        {
+        if self.reset.is_some_and(|(at, _)| self.own.others(at, now) >= window) {
             self.reset = None;
         }
         if let Some((at, then)) = self.clock.replace((now, wall))
@@ -327,6 +335,9 @@ impl GpuProbe for GpuWatch {
         self.nvml = None;
     }
 }
+
+#[cfg(test)]
+mod simulation;
 
 #[cfg(test)]
 mod tests {

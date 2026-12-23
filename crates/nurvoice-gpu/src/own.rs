@@ -2,12 +2,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// A reading averages up to one second and the newest one can be another
-/// second old, plus some clock skew between driver and process.
-const SETTLE: Duration = Duration::from_millis(2250);
-/// Clock skew at the start of a run.
-#[cfg(any(test, all(feature = "probe", target_os = "linux")))]
-const LEAD: Duration = Duration::from_millis(250);
 /// Evidence from before a run is not carried any further than this.
 pub(crate) const MEMORY: Duration = Duration::from_secs(600);
 
@@ -55,15 +49,10 @@ impl OwnLoad {
     pub(crate) fn begin_at(&self, now: Instant) {
         let mut runs = self.runs();
         runs.active += 1;
-        if runs.active > 1 {
-            return;
-        }
-        runs.list
-            .retain(|(_, end)| end.is_none_or(|end| now.saturating_duration_since(end) < MEMORY));
-        // No reading between two runs this close could be told from their load.
-        match runs.list.back_mut() {
-            Some((_, end)) if end.is_some_and(|end| now < end + SETTLE) => *end = None,
-            _ => runs.list.push_back((now, None)),
+        if runs.active == 1 {
+            runs.list
+                .retain(|(_, end)| end.is_none_or(|end| now.saturating_duration_since(end) < MEMORY));
+            runs.list.push_back((now, None));
         }
     }
 
@@ -77,40 +66,25 @@ impl OwnLoad {
         }
     }
 
-    /// Whether a reading taken at `at` can contain load of a run.
-    #[cfg(any(test, all(feature = "probe", target_os = "linux")))]
-    pub(crate) fn covers(&self, at: Instant) -> bool {
-        let covered =
-            |&(start, end): &(Instant, Option<Instant>)| start <= at + LEAD && end.is_none_or(|end| at < end + SETTLE);
-        self.runs().list.iter().any(covered)
-    }
-
-    /// When a reading can be free of our load again, `None` if it is now.
-    pub(crate) fn clear_at(&self, now: Instant) -> Option<Instant> {
-        let end = self.runs().list.back()?.1.unwrap_or(now) + SETTLE;
-        (now < end).then_some(end)
-    }
-
-    /// Whether a run fell into this interval, without any margin.
+    /// Whether a reading that measured this interval can contain our load.
     pub(crate) fn ran(&self, from: Instant, to: Instant) -> bool {
-        self.runs()
-            .list
-            .iter()
+        let list = &self.runs().list;
+        list.iter()
             .any(|&(start, end)| start < to && end.is_none_or(|end| end > from))
     }
 
-    /// Time since `at` during which a reading could show other programs.
-    pub(crate) fn others_since(&self, at: Instant, now: Instant) -> Duration {
+    /// The part of an interval that was not ours.
+    pub(crate) fn others(&self, from: Instant, to: Instant) -> Duration {
         let own: Duration = self
             .runs()
             .list
             .iter()
             .map(|&(start, end)| {
-                end.map_or(now, |end| now.min(end + SETTLE))
-                    .saturating_duration_since(start.max(at))
+                end.map_or(to, |end| to.min(end))
+                    .saturating_duration_since(start.max(from))
             })
             .sum();
-        now.saturating_duration_since(at).saturating_sub(own)
+        to.saturating_duration_since(from).saturating_sub(own)
     }
 }
 
@@ -119,24 +93,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn close_and_overlapping_runs_are_one_and_old_ones_are_dropped() {
+    fn overlapping_runs_are_one_and_old_ones_are_dropped() {
         let t = Instant::now();
         let at = |s: u64| t + Duration::from_secs(s);
         let own = OwnLoad::default();
         own.begin_at(at(10));
         own.begin_at(at(11));
         own.end_at(at(12));
-        assert!(own.covers(at(500)), "the outer run is still going");
-        assert_eq!(own.others_since(at(0), at(20)), Duration::from_secs(10));
+        assert!(own.ran(at(499), at(500)), "the outer run is still going");
+        assert_eq!(own.others(at(0), at(20)), Duration::from_secs(10));
         own.end_at(at(20));
+        assert!(!own.ran(at(9), at(10)) && own.ran(at(19), at(40)) && !own.ran(at(20), at(40)));
         own.begin_at(at(21));
         own.end_at(at(30));
-        assert_eq!(own.runs().list.len(), 1);
-        assert!(!own.covers(at(9)) && own.covers(at(32)) && !own.covers(at(33)));
-        assert!(own.ran(at(29), at(40)) && !own.ran(at(30), at(40)));
-        assert_eq!(own.others_since(at(0), at(100)), Duration::from_secs(80) - SETTLE);
-        assert_eq!(own.clear_at(at(31)), Some(at(30) + SETTLE));
-        assert_eq!(own.clear_at(at(33)), None);
+        assert_eq!(own.others(at(0), at(100)), Duration::from_secs(81));
+        assert_eq!(own.others(at(15), at(25)), Duration::from_secs(1));
         own.begin_at(at(700));
         assert_eq!(own.runs().list.len(), 1);
     }
