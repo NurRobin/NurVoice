@@ -26,6 +26,7 @@ pub mod auth;
 pub mod backend;
 pub mod bridge;
 pub mod config;
+pub mod contacts;
 pub mod devices;
 pub mod error;
 pub mod cloud;
@@ -59,6 +60,7 @@ pub use backend::{
 };
 pub use cloud::{Cloud, CloudConfig, CloudTag, ClassLimit, Period};
 pub use devices::{DeviceBook, DeviceRows, Introductions, MemoryRows, ListPeer};
+pub use contacts::{Contacts, OpenContact};
 pub use config::{FixedIdentity, Identity, NodeConfig};
 pub use error::Failure;
 pub use notify::{Delivery, Notifier, NotifyConfig, Ntfy, PushTarget, Webhook};

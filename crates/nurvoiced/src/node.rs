@@ -42,6 +42,7 @@ use nurvoice_proto::devices::{AcceptRequest, DeviceRole, NewDevice, RedeemProof}
 use nurvoice_proto::api::{ApiError, ClipboardRequest, ErrorBody, ErrorCode, Roles, Segment as ApiSegment, TranscriptionJson, TranscriptionVerbose};
 use nurvoice_proto::endpoints::{PAIR_ACCEPT, PAIR_REDEEM};
 use nurvoice_proto::pairing::{PairingTicket, REDEEM_REPEAT_SECS, RedeemAnswer};
+use nurvoice_proto::swarm;
 use nurvoice_proto::sync::{BlobHash, DeviceId, Uid};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -152,6 +153,16 @@ impl PairedTokens {
         let Some(id) = device else { return true };
         let Ok(id) = DeviceId::parse(id) else { return false };
         self.devices.get().is_none_or(|weak| weak.upgrade().is_some_and(|book| !book.is_removed(&id)))
+    }
+
+    /// `client` made a request with its token.
+    fn note(&self, client: &ClientInfo) {
+        self.seen.seen(&client.id, || self.db());
+        if let Some(id) = client.device.filter(|_| client.own)
+            && let Some(book) = self.devices.get().and_then(std::sync::Weak::upgrade)
+        {
+            book.contacts().reached(id);
+        }
     }
 
     /// Calls `f` with the name of every pairing that ends from now on:
@@ -493,14 +504,11 @@ impl TokenStore for PairedTokens {
             .optional()
             .map_err(|e| e.to_string())?;
         let row = row.filter(|(_, _, device, _)| self.permitted(device));
-        if let Some((name, ..)) = &row {
-            self.seen.seen(name, || self.db());
-        }
         Ok(row.map(|(name, own, device, kind)| ClientInfo {
             device: device.and_then(|d| DeviceId::parse(&d).ok()),
             kind: PairKind::parse(&kind),
             ..if own { ClientInfo::own(name) } else { ClientInfo::foreign(name) }
-        }))
+        }).inspect(|client| self.note(client)))
     }
 
     fn find_by_token_hash(&self, proves: &mut dyn FnMut(&[u8; 32]) -> bool) -> Option<ClientInfo> {
@@ -522,15 +530,13 @@ impl TokenStore for PairedTokens {
         };
         let found = rows.into_iter().find(|(hash, ..)| BlobHash::parse(hash).is_ok_and(|h| proves(&h.0)));
         let found = found.filter(|(_, _, _, device, _)| self.permitted(device));
-        if let Some((_, name, ..)) = &found {
-            self.seen.seen(name, || self.db());
-        }
         found
             .map(|(_, name, own, device, kind)| ClientInfo {
                 device: device.and_then(|d| DeviceId::parse(&d).ok()),
                 kind: PairKind::parse(&kind),
                 ..if own { ClientInfo::own(name) } else { ClientInfo::foreign(name) }
             })
+            .inspect(|client| self.note(client))
     }
 }
 
@@ -1427,6 +1433,8 @@ impl nurvoice_node::Identity for ArchiveIdentity {
 /// The running node; dropping it stops the thread and closes every port.
 pub struct NodeHost {
     root: PathBuf,
+    /// The peers that stand for a device of the list, for a refresh.
+    probes: Vec<(Remote, nurvoice_node::ListPeer)>,
     node: Node,
     identity: Arc<ArchiveIdentity>,
     name: String,
@@ -1459,7 +1467,7 @@ impl std::fmt::Debug for NodeHost {
     }
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1568,6 +1576,14 @@ impl NodeHost {
         let peers = peer_settings.iter().map(|p| remote_of(p, &relays)).collect::<Result<Vec<_>>>()?;
         let net = crate::netstate::NetBoard::new(peer_settings.iter().map(|p| p.iroh.clone().unwrap_or_else(|| p.url.clone())).collect());
         let net2 = net.clone();
+        let probes = peers.iter().zip(&idents).filter_map(|(p, id)| id.map(|id| (p.clone(), id))).collect();
+        if let Some(book) = &book {
+            book.contacts().keep_in(key_dir.join("contacts.json"));
+            let net = Arc::downgrade(&net);
+            book.contacts().on_change(move || {
+                if let Some(net) = net.upgrade() { net.devices_changed(); }
+            });
+        }
         if let Some(p) = peer_settings.iter().find(|p| p.iroh.is_some()) {
             anyhow::ensure!(s.iroh, "node: peer {:?} is reached over iroh, but iroh is off", p.iroh.as_deref().unwrap_or_default());
         }
@@ -1763,7 +1779,7 @@ impl NodeHost {
             if opts.settings.bonjour { ", announced" } else { "" },
             if reachable.iroh.is_some() { "on" } else { "off" }
         );
-        let host = Self { root: opts.archive_root, node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
+        let host = Self { root: opts.archive_root, probes, node, identity, name, roles, tokens, book, signing, placer, speeds, reachable, urls, bridge_key, connect_url, p2p, net, rt, stop: Some(stop_tx), thread: Some(thread) };
         if let Err(e) = host.announce_self() {
             log::warn!("node: writing the own entry of the device list: {e}");
         }
@@ -1868,7 +1884,46 @@ impl NodeHost {
         if t.roles.contains(Roles::COMPUTE) {
             tasks.push("compute");
         }
+        let kind = nurvoice_platform::machine_kind().map(nurvoice_proto::devices::DeviceProfile::kind_task);
+        tasks.extend(kind.as_deref());
         book.describe_self("desktop", &tasks).map_err(|e| anyhow!("{}", e.message))
+    }
+
+    /// The own devices as an app shows them, with how the sync stands. A
+    /// node without a device list knows only itself.
+    pub fn swarm(&self) -> swarm::Devices {
+        let devices = match &self.book {
+            Some(book) => book.view(),
+            None => vec![only_device(nurvoice_node::Identity::device(&*self.identity), self.name.clone(), &["compute"])],
+        };
+        swarm::Devices { devices, sync: self.net.sync_state(self.book.as_deref()) }
+    }
+
+    /// Asks every device this node has a configured or paired way to whether
+    /// it is there, once. The address in a list entry is no such way: other
+    /// devices wrote it.
+    pub fn refresh_devices(&self) {
+        let Some(book) = self.book.as_ref().filter(|b| !b.removed_self()) else { return };
+        let client = nurvoice_net::client::Client::new(self.p2p.clone());
+        let (tx, rx) = mpsc::channel::<()>();
+        for (remote, peer) in &self.probes {
+            let Some(id) = book.peer_device(*peer) else { continue };
+            let (remote, client, contacts, me, tx) =
+                (remote.clone(), client.clone(), book.contacts().clone(), book.device(), tx.clone());
+            self.rt.spawn(async move {
+                let asked = tokio::time::timeout(PROBE_WAIT, crate::sync::peer_device(&client, &remote, me))
+                    .await
+                    .unwrap_or_else(|_| Err(nurvoice_net::NetError::Timeout.into()));
+                match asked {
+                    Ok(answered) if answered != id => contacts.missed(id),
+                    r => note_contact(&contacts, id, &r),
+                }
+                drop(tx);
+            });
+        }
+        drop(tx);
+        // nothing is sent: the wait ends when the last probe drops its sender
+        let _ = rx.recv_timeout(PROBE_WAIT + Duration::from_secs(1));
     }
 
     /// The next start takes over a new identity before any listener opens.
@@ -1948,6 +2003,33 @@ impl NodeHost {
         }
         .context("the pairing could not be stored here; the same ticket may be tried again")?;
         Ok(peer)
+    }
+}
+
+/// How long a refresh waits for one device.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+/// The list of a node or archive that takes part in none.
+pub(crate) fn only_device(id: DeviceId, name: String, tasks: &[&str]) -> swarm::Device {
+    swarm::Device {
+        id: id.to_string(),
+        name,
+        local: true,
+        kind: nurvoice_platform::machine_kind().map(str::to_owned),
+        profile: Some("desktop".into()),
+        tasks: tasks.iter().map(|t| (*t).to_owned()).collect(),
+        reachable: Some(true),
+        ..Default::default()
+    }
+}
+
+/// What a call to the device `id` says of it. An error of another kind (the
+/// device said no, the archive failed) says nothing.
+fn note_contact<T>(contacts: &nurvoice_node::Contacts, id: DeviceId, r: &Result<T>) {
+    match r {
+        Ok(_) => contacts.reached(id),
+        Err(e) if crate::sync::unreachable(e) => contacts.missed(id),
+        Err(_) => {}
     }
 }
 
@@ -2112,6 +2194,11 @@ struct ListLink {
 }
 
 impl ListLink {
+    /// The device of the list that peer `i` stands for.
+    fn device(&self, i: usize) -> Option<DeviceId> {
+        self.idents.get(i).copied().flatten().and_then(|peer| self.book.peer_device(peer))
+    }
+
     /// A peer that stands for a device or a listed key is synced with only
     /// while the list has it live with the full role.
     fn syncs_with(&self, i: usize) -> bool {
@@ -2172,6 +2259,7 @@ async fn peer_sync(
         }
         tokio::time::sleep(delay).await;
         failed = false;
+        net.set_syncing(true);
         for (i, (p, waiter)) in peers.iter().zip(waiters.iter_mut()).enumerate() {
             if let Some(l) = &lists {
                 if !l.syncs_with(i) {
@@ -2183,20 +2271,38 @@ async fn peer_sync(
                 }
                 // the list goes first: a token from before the list is bound by it, and
                 // removals and new devices travel the same way
-                if let Err(e) = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await {
-                    log::debug!("device list with {}: {e:#}", p.route);
+                let exchange = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await;
+                let device = l.device(i);
+                if let Some(id) = device {
+                    note_contact(l.book.contacts(), id, &exchange);
                 }
-                if l.book.removed_self() || !l.syncs_with(i) || l.idents[i]
-                    .and_then(|peer| l.book.peer_device(peer))
-                    .and_then(|id| l.book.live_record(&id))
-                    .is_some_and(|rec| !rec.has_archive())
-                {
+                if l.book.removed_self() || !l.syncs_with(i) {
                     if let Some(w) = waiter.take() { w.abort(); }
                     continue;
                 }
+                if device.and_then(|id| l.book.live_record(&id)).is_some_and(|rec| !rec.has_archive()) {
+                    // the list is all there is to exchange with it
+                    if let Some(w) = waiter.take() { w.abort(); }
+                    net.peer_round(i, device, &exchange);
+                    if let Err(e) = &exchange {
+                        report_down(&mut down[i], p, e);
+                        failed = true;
+                    } else if std::mem::take(&mut down[i]) {
+                        log::info!("sync with {}: works again", p.route);
+                    }
+                    continue;
+                }
+                if let Err(e) = &exchange {
+                    // an older peer has no list, and a dead one fails the round below
+                    log::debug!("device list with {}: {e:#}", p.route);
+                }
             }
             let r = crate::sync::sync_with(&archive, &client, p).await;
-            net.peer_round(i, r.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+            let device = lists.as_ref().and_then(|l| l.device(i));
+            if let (Some(l), Some(id)) = (&lists, device) {
+                note_contact(l.book.contacts(), id, &r);
+            }
+            net.peer_round(i, device, &r);
             match r {
                 Ok(r) => {
                     let idle = r.sent_ops == 0 && r.received_ops == 0 && r.changes.is_empty() && r.blobs_up == 0 && r.blobs_down == 0;
@@ -2223,22 +2329,28 @@ async fn peer_sync(
                             p.clone(),
                             nudge.clone(),
                             rounds.subscribe(),
-                            lists.clone().map(|l| Box::new(move || l.syncs_with(i)) as Box<dyn Fn() -> bool + Send>),
+                            lists.clone().map(|l| (l, i)),
                         )));
                     }
                 }
                 Err(e) => {
-                    // a peer that is off or out of reach is normal: warn when it drops out, not at every retry
-                    if std::mem::replace(&mut down[i], true) {
-                        log::debug!("sync with {}: {e:#}", p.route);
-                    } else {
-                        log::warn!("sync with {}: {e:#}", p.route);
-                    }
+                    report_down(&mut down[i], p, &e);
                     failed = true;
                 }
             }
         }
+        net.set_syncing(false);
         rounds.send_modify(|n| *n += 1);
+    }
+}
+
+/// A peer that is off or out of reach is normal: a warning when it drops
+/// out, not at every retry.
+fn report_down(down: &mut bool, p: &Remote, e: &anyhow::Error) {
+    if std::mem::replace(down, true) {
+        log::debug!("sync with {}: {e:#}", p.route);
+    } else {
+        log::warn!("sync with {}: {e:#}", p.route);
     }
 }
 
@@ -2285,12 +2397,12 @@ async fn wait_at_peer(
     peer: Remote,
     nudge: Arc<tokio::sync::Notify>,
     mut rounds: tokio::sync::watch::Receiver<u64>,
-    still_peer: Option<Box<dyn Fn() -> bool + Send>>,
+    list: Option<(Arc<ListLink>, usize)>,
 ) {
     let state = || crate::sync::on_archive(&archive, |a| a.version_vector().map(|v| (a.device(), v)));
     let mut pace = PollPace::default();
     loop {
-        if still_peer.as_ref().is_some_and(|f| !f()) {
+        if list.as_ref().is_some_and(|(l, i)| !l.syncs_with(*i)) {
             return;
         }
         let (device, have) = match state().await {
@@ -2298,7 +2410,13 @@ async fn wait_at_peer(
             Err(e) => return log::warn!("waiting at {}: {e:#}", peer.route),
         };
         let asked = std::time::Instant::now();
-        match crate::sync::wait_for_ops(&client, &peer, device, have.clone(), PEER_WAIT_S).await {
+        let open = list.as_ref().and_then(|(l, i)| Some(l.book.contacts().open(l.device(*i)?)));
+        let waited = crate::sync::wait_for_ops(&client, &peer, device, have.clone(), PEER_WAIT_S).await;
+        match open {
+            Some(open) if waited.as_ref().is_err_and(crate::sync::unreachable) => open.lost(),
+            open => drop(open),
+        }
+        match waited {
             Ok(false) => match pace.after_empty(asked.elapsed()) {
                 Some(rest) if rest.is_zero() => {}
                 Some(rest) => tokio::time::sleep(rest).await,

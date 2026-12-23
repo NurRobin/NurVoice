@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use hyper::Method;
 use nurvoice_net::introduce::{Hop, connect_new};
-use nurvoice_proto::devices::{BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, NewDevice};
+use nurvoice_proto::devices::{BindProof, DeviceList, DeviceProfile, DeviceRecord, DeviceRole, DevicesMessage, NewDevice};
 use nurvoice_proto::endpoints::DEVICES;
 use nurvoice_proto::grant::SigningKey;
 use nurvoice_proto::sync::DeviceId;
@@ -36,7 +36,7 @@ use crate::place::{self, DeviceRoleKind, PlaceKind};
 use crate::store;
 use rusqlite::OptionalExtension;
 
-const KV_LIST: &str = "device_list";
+pub(crate) const KV_LIST: &str = "device_list";
 const KV_NAME: &str = "device_name";
 const DEFAULT_NAME: &str = "iphone";
 
@@ -99,21 +99,6 @@ pub(crate) fn is_own_node(r: &Replica<SqliteStore>, node: &str) -> bool {
         .ok()
         .flatten()
         == Some(true)
-}
-
-/// One of the user's own devices. `None` is unknown, never a permission.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct SwarmDevice {
-    pub id: String,
-    pub name: String,
-    pub local: bool,
-    pub profile: Option<String>,
-    pub tasks: Vec<String>,
-    pub reachable: Option<bool>,
-    pub last_seen_ms: Option<u64>,
-    pub share_new: Option<bool>,
-    pub receive: Option<bool>,
-    pub editable: bool,
 }
 
 /// A device of the list as the app shows it.
@@ -241,7 +226,7 @@ impl NurVoiceCore {
             .ok()
     }
 
-    fn device_name_in(r: &Replica<SqliteStore>) -> String {
+    pub(crate) fn device_name_in(r: &Replica<SqliteStore>) -> String {
         store::kv_get(conn(r), KV_NAME)
             .ok()
             .flatten()
@@ -271,7 +256,9 @@ impl NurVoiceCore {
             };
             list.announce_self(d, &key, now_ms()).map_err(|e| invalid(format!("device list: {e:?}")))?;
         }
-        list.describe(me, &key, "mobile", &["record", "collection"]).map_err(|e| invalid(format!("device profile: {e:?}")))?;
+        let kind = Self::device_kind_in(r).map(|k| DeviceProfile::kind_task(&k));
+        let tasks: Vec<&str> = ["record", "collection"].into_iter().chain(kind.as_deref()).collect();
+        list.describe(me, &key, "mobile", &tasks).map_err(|e| invalid(format!("device profile: {e:?}")))?;
         Ok((me, key))
     }
 
@@ -476,6 +463,7 @@ impl NurVoiceCore {
                 _ => report.unreachable += 1,
             }
         }
+        self.swarm_moved();
         (report, seen)
     }
 
@@ -508,8 +496,38 @@ impl NurVoiceCore {
     }
 
     /// The paired nodes known as the user's own: the only ones the list is traded with.
-    fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
+    pub(crate) fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
         Self::paired_devices(r).into_iter().filter(|n| Self::is_own_node(r, n)).collect()
+    }
+
+    fn assign_node(&self, device: String, own: bool) -> Result<(), MobileError> {
+        {
+            let r = self.lock();
+            if own && Self::stored_ticket_for(&r, &device)?.is_some() {
+                self.accept_pending(&r, &device)?;
+            }
+            let n = conn(&r)
+                .execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", rusqlite::params![device, own])
+                .map_err(storage)?;
+            if n == 0 {
+                return Err(MobileError::NotFound { message: format!("node {device}") });
+            }
+        }
+        if own {
+            // an own PC takes the sync when none does, or when the one that
+            // does has no archive and this one has
+            let r = self.lock();
+            let t = Self::stored_ticket_for(&r, &device)?;
+            if let Some((t, _)) = t
+                && Self::takes_active_place(&r, &t)?
+            {
+                store::kv_set(conn(&r), "active_node", Some(&device)).map_err(storage)?;
+                drop(r);
+                self.forget_route();
+            }
+            return Ok(());
+        }
+        self.leave_sync_and_replace(&device)
     }
 
     /// A node that is no own PC (any more) does not sync: the sync moves to
@@ -585,42 +603,6 @@ impl NurVoiceCore {
         Ok(self.device_id())
     }
 
-    /// What is kept here; no network. Unlike [`Self::devices`] without foreign
-    /// machines and pairings the user has not confirmed.
-    pub fn swarm_devices(&self) -> Result<Vec<SwarmDevice>, MobileError> {
-        let r = self.lock();
-        let list = checked_list(&r)?;
-        let stats = place::stats_in(&r);
-        let mut devices = vec![SwarmDevice {
-            id: r.device().to_string(), name: Self::device_name_in(&r), local: true,
-            profile: Some("mobile".into()), tasks: vec!["record".into(), "collection".into()],
-            reachable: Some(true), last_seen_ms: None, share_new: None, receive: None, editable: false,
-        }];
-        for rec in list.live_records().filter(|rec| rec.id != r.device() && list.is_listed(&rec.id)) {
-            let id = rec.id.to_string();
-            if !may_address(&r, &id) {
-                continue;
-            }
-            let stat = stats.nodes.get(&id);
-            let seen = stat.map_or(0, |s| s.ok_ms.max(s.list_ok_ms));
-            let failed = stat.map_or(0, |s| s.down_ms.max(s.list_down_ms));
-            devices.push(SwarmDevice {
-                id, name: rec.body.name.clone(), local: false,
-                profile: rec.profile.as_ref().map(|p| p.profile.clone()),
-                tasks: rec.profile.as_ref().map(|p| p.tasks.clone()).unwrap_or_default(),
-                reachable: (seen != 0 || failed != 0).then_some(seen >= failed),
-                last_seen_ms: (seen != 0).then_some(seen), share_new: None, receive: None, editable: false,
-            });
-        }
-        Ok(devices)
-    }
-
-    /// One list exchange, then [`Self::swarm_devices`].
-    pub async fn refresh_swarm_devices(self: Arc<Self>) -> Result<Vec<SwarmDevice>, MobileError> {
-        self.clone().sync_devices().await?;
-        self.swarm_devices()
-    }
-
     /// The name this phone has on the list; `iphone` until the app sets one.
     pub fn device_name(&self) -> String {
         Self::device_name_in(&self.lock())
@@ -633,7 +615,9 @@ impl NurVoiceCore {
         if name.is_empty() || name.len() > 100 {
             return Err(invalid("a device name has 1 to 100 characters"));
         }
-        store::kv_set(conn(&self.lock()), KV_NAME, Some(name)).map_err(storage)
+        store::kv_set(conn(&self.lock()), KV_NAME, Some(name)).map_err(storage)?;
+        self.swarm_moved();
+        Ok(())
     }
 
     /// The devices of the user: every live device on the list (this phone
@@ -704,33 +688,9 @@ impl NurVoiceCore {
     /// the phone only stops treating the node as part of it. After `true`
     /// call `sync_devices`.
     pub fn set_node_own(&self, device: String, own: bool) -> Result<(), MobileError> {
-        {
-            let r = self.lock();
-            if own && Self::stored_ticket_for(&r, &device)?.is_some() {
-                self.accept_pending(&r, &device)?;
-            }
-            let n = conn(&r)
-                .execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", rusqlite::params![device, own])
-                .map_err(storage)?;
-            if n == 0 {
-                return Err(MobileError::NotFound { message: format!("node {device}") });
-            }
-        }
-        if own {
-            // an own PC takes the sync when none does, or when the one that
-            // does has no archive and this one has
-            let r = self.lock();
-            let t = Self::stored_ticket_for(&r, &device)?;
-            if let Some((t, _)) = t
-                && Self::takes_active_place(&r, &t)?
-            {
-                store::kv_set(conn(&r), "active_node", Some(&device)).map_err(storage)?;
-                drop(r);
-                self.forget_route();
-            }
-            return Ok(());
-        }
-        self.leave_sync_and_replace(&device)
+        let done = self.assign_node(device, own);
+        self.swarm_moved();
+        done
     }
 
     /// The switch of a machine that is not the user's own (off until the
@@ -770,6 +730,7 @@ impl NurVoiceCore {
         let this = self.clone();
         runtime()
             .spawn(async move {
+                let _running = this.sync_runs();
                 this.learn_unknown_owners().await;
                 let nodes = Self::own_paired_devices(&this.lock());
                 this.exchange_nodes(nodes).await

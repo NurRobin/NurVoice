@@ -118,6 +118,7 @@ pub struct NurVoiceCore {
     /// The network as the app last described it (each pump passes it), so
     /// a sync uploads audio by the same rules as the background session.
     pub(crate) conditions: Mutex<Option<NetworkConditions>>,
+    pub(crate) watching: crate::swarm::Watching,
 }
 
 pub(crate) fn storage(e: impl std::fmt::Display) -> MobileError {
@@ -424,15 +425,15 @@ impl NurVoiceCore {
             db.execute(
                 "INSERT INTO m_recordings
                    (uid, kind, started_ms, duration_ms, title, project, tags, deleted,
-                    transcript_model, has_summary, conflicts, excerpt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    transcript_model, has_summary, conflicts, excerpt, origin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(uid) DO UPDATE SET
                    kind = excluded.kind, started_ms = excluded.started_ms,
                    duration_ms = excluded.duration_ms, title = excluded.title,
                    project = excluded.project, tags = excluded.tags,
                    deleted = excluded.deleted, transcript_model = excluded.transcript_model,
                    has_summary = excluded.has_summary, conflicts = excluded.conflicts,
-                   excerpt = excluded.excerpt",
+                   excerpt = excluded.excerpt, origin = excluded.origin",
                 params![
                     key,
                     s.created.as_ref().map(|c| kind_str(c.kind)),
@@ -446,6 +447,7 @@ impl NurVoiceCore {
                     s.latest_summary().is_some(),
                     s.notes.conflicts().len() as i64,
                     excerpt,
+                    s.created.as_ref().map(|c| c.hlc.device.to_string()),
                 ],
             )
             .map_err(storage)?;
@@ -551,8 +553,10 @@ impl NurVoiceCore {
         let kind: Option<String> = row.get("kind")?;
         let tags: String = row.get("tags")?;
         let stage: Option<String> = row.get("stage")?;
+        let id: String = row.get("uid")?;
         Ok(RecordingSummary {
-            id: row.get("uid")?,
+            share: crate::swarm::RecordingShare { recording: id.clone(), origin: row.get("origin")?, ..Default::default() },
+            id,
             kind: kind.as_deref().and_then(parse_kind),
             started_ms: row.get::<_, i64>("started_ms")? as u64,
             duration_ms: row.get::<_, i64>("duration_ms")? as u64,
@@ -575,18 +579,22 @@ impl NurVoiceCore {
               ORDER BY q.id DESC LIMIT 1) AS stage
          FROM m_recordings r";
 
-    fn summary_of(
+    pub(crate) fn summary_of(
         r: &Replica<SqliteStore>,
         id: &str,
     ) -> Result<Option<RecordingSummary>, MobileError> {
-        conn(r)
+        let mut row = conn(r)
             .query_row(
                 &format!("{} WHERE r.uid = ?1", Self::SUMMARY_SELECT),
                 [id],
                 Self::summary_row,
             )
             .optional()
-            .map_err(storage)
+            .map_err(storage)?;
+        if let Some(s) = &mut row {
+            Self::complete_share(r, s, &mut None);
+        }
+        Ok(row)
     }
 
     // --- connection ------------------------------------------------------------
@@ -1374,9 +1382,11 @@ impl NurVoiceCore {
             last_direct: Mutex::new(None),
             blob_retry: Mutex::new(HashMap::new()),
             conditions: Mutex::new(None),
+            watching: Default::default(),
         };
         core.move_secrets()?;
         core.finish_renewal()?;
+        core.backfill_origins()?;
         Ok(Arc::new(core))
     }
 
@@ -1541,6 +1551,7 @@ impl NurVoiceCore {
         });
         drop(r);
         self.forget_route();
+        self.swarm_moved();
         Ok(())
     }
 
@@ -1559,7 +1570,11 @@ impl NurVoiceCore {
     pub async fn connect(self: Arc<Self>, lan: Vec<LanService>) -> Result<RouteInfo, MobileError> {
         let this = self.clone();
         runtime()
-            .spawn(async move { this.select_route(lan).await.map(|l| l.info) })
+            .spawn(async move {
+                let route = this.select_route(lan).await.map(|l| l.info);
+                this.swarm_moved();
+                route
+            })
             .await
             .map_err(|e| MobileError::Network {
                 message: e.to_string(),
@@ -1601,7 +1616,16 @@ impl NurVoiceCore {
     pub async fn sync_now(self: Arc<Self>) -> Result<SyncReport, MobileError> {
         let this = self.clone();
         runtime()
-            .spawn(async move { this.sync_inner().await })
+            .spawn(async move {
+                let _running = this.sync_runs();
+                let node = Self::active_device_in(&this.lock());
+                let result = this.sync_inner().await;
+                // without a round there is nothing to say about the archive
+                if let Some(node) = node.filter(|_| result.as_ref().map_or(true, |r| r.rounds > 0)) {
+                    this.note_archive_sync(&node, &result);
+                }
+                result
+            })
             .await
             .map_err(|e| MobileError::Network {
                 message: e.to_string(),
@@ -1987,7 +2011,12 @@ impl NurVoiceCore {
         let rows = st
             .query_map(rusqlite::params_from_iter(args), Self::summary_row)
             .map_err(storage)?;
-        rows.collect::<Result<_, _>>().map_err(storage)
+        let mut rows: Vec<RecordingSummary> = rows.collect::<Result<_, _>>().map_err(storage)?;
+        let mut names = None;
+        for s in &mut rows {
+            Self::complete_share(&r, s, &mut names);
+        }
+        Ok(rows)
     }
 
     pub fn recording(&self, id: String) -> Result<Option<RecordingDetail>, MobileError> {

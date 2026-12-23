@@ -14,7 +14,7 @@ pub(crate) fn serve(
     api: &dyn LocalApi,
 ) {
     let (status, json) =
-        request(first, reader, api).unwrap_or_else(|| (400, json!({"error":"invalid request"})));
+        request(first, reader, api).unwrap_or_else(|| (400, json!({"error":{"code":"bad_request","message":"invalid request"}})));
     let body = json.to_string();
     let reason = match status {
         200 => "OK",

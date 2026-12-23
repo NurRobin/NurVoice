@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nurvoice_base::ipc::{BridgeStatus, NetStatus, PeerStatus, PushStatus, RelayStatus};
+use nurvoice_proto::swarm::{SyncFailure, SyncState};
+use nurvoice_proto::sync::DeviceId;
 use rusqlite::{Connection, params};
 
 type Watch = Arc<dyn Fn() + Send + Sync>;
@@ -107,20 +109,62 @@ impl NetBoard {
         });
     }
 
-    /// The end of a sync round with peer number `i`.
-    pub fn peer_round(&self, i: usize, r: Result<(), String>) {
+    /// The end of a sync round with peer number `i`, the device `device` of
+    /// the list.
+    pub fn peer_round<T>(&self, i: usize, device: Option<DeviceId>, r: &anyhow::Result<T>) {
         let t = now();
         self.update(|n| {
             let Some(p) = n.peers.get_mut(i) else { return };
             p.last_try = t;
+            p.device = device.map(|d| d.to_string()).or(p.device.take());
             match r {
-                Ok(()) => {
+                Ok(_) => {
                     p.last_ok = t;
                     p.last_error = None;
+                    p.unreachable = false;
                 }
-                Err(e) => p.last_error = Some(e),
+                Err(e) => {
+                    p.last_error = Some(format!("{e:#}"));
+                    p.unreachable = crate::sync::unreachable(e);
+                }
             }
         });
+    }
+
+    pub fn set_syncing(&self, on: bool) {
+        self.update(|n| n.syncing = on);
+    }
+
+    /// The answer to `GET /local/v1/devices` is another one now.
+    pub fn devices_changed(&self) {
+        self.update(|n| n.devices_revision = n.devices_revision.wrapping_add(1));
+    }
+
+    /// The sync with the other devices for an app. A peer that was removed
+    /// from the list is no failure any more.
+    pub fn sync_state(&self, book: Option<&nurvoice_node::DeviceBook>) -> SyncState {
+        let ms = |t: i64| u64::try_from(t).unwrap_or(0).saturating_mul(1000);
+        let n = self.snapshot();
+        let failures = n.peers.iter().filter_map(|p| {
+            let message = p.last_error.clone()?;
+            let id = p.device.as_deref().and_then(|d| DeviceId::parse(d).ok());
+            if id.is_some_and(|id| book.is_some_and(|b| b.is_removed(&id))) {
+                return None;
+            }
+            let record = id.and_then(|id| book?.live_record(&id));
+            Some(SyncFailure {
+                device: p.device.clone(),
+                name: record.map_or_else(|| p.name.clone(), |r| r.body.name),
+                reason: if p.unreachable { SyncFailure::UNREACHABLE } else { SyncFailure::FAILED }.into(),
+                message,
+                at_ms: ms(p.last_try),
+            })
+        });
+        SyncState {
+            running: n.syncing,
+            last_ok_ms: n.peers.iter().map(|p| p.last_ok).max().filter(|t| *t > 0).map(ms),
+            failures: failures.collect(),
+        }
     }
 
     /// The peer sync loop's wake-up, for [`Self::sync_now`].
@@ -246,15 +290,28 @@ mod tests {
         board.set_lan(true, vec!["192.0.2.20:7473".into()]);
         board.set_lan(true, vec!["192.0.2.20:7473".into()]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        board.peer_round(0, Err("refused".into()));
-        board.peer_round(7, Ok(()));
+        let device = DeviceId::new();
+        board.peer_round(0, Some(device), &Err::<(), _>(anyhow::anyhow!("refused")));
+        board.peer_round(7, None, &Ok(()));
         let s = board.snapshot();
         assert_eq!(s.peers[0].last_error.as_deref(), Some("refused"));
         assert_eq!(s.peers[0].last_ok, 0);
         assert!(s.peers[0].last_try > 0);
-        board.peer_round(0, Ok(()));
+        let failed = &board.sync_state(None).failures[0];
+        assert_eq!((failed.reason.as_str(), failed.device.clone()), (SyncFailure::FAILED, Some(device.to_string())));
+        let off = anyhow::Error::from(nurvoice_net::NetError::Timeout).context("device list");
+        board.peer_round(0, None, &Err::<(), _>(off));
+        let failed = &board.sync_state(None).failures[0];
+        assert_eq!((failed.reason.as_str(), failed.device.clone()), (SyncFailure::UNREACHABLE, Some(device.to_string())));
+        assert_eq!(board.sync_state(None).last_ok_ms, None);
+        board.peer_round(0, None, &Ok(()));
         let p = &board.snapshot().peers[0];
-        assert!(p.last_ok > 0 && p.last_error.is_none());
+        assert!(p.last_ok > 0 && p.last_error.is_none() && !p.unreachable);
+        let fine = board.sync_state(None);
+        assert!(fine.failures.is_empty() && fine.last_ok_ms.is_some_and(|t| t > 1_000_000_000_000));
+        let before = calls.load(Ordering::SeqCst);
+        board.devices_changed();
+        assert_eq!(calls.load(Ordering::SeqCst), before + 1);
     }
 
     #[test]

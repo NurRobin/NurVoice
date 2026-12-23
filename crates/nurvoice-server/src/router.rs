@@ -697,6 +697,10 @@ impl Router {
                 s.route = Some(sel.route.clone());
                 s.down_until = None;
                 s.sent = 0;
+                drop(s);
+                if let (Some(book), Some(id)) = (&self.devices, sel.health.device) {
+                    book.contacts().reached(id);
+                }
                 Some((sel.health, Some(sel.route)))
             }
             Err(u) => {
@@ -707,6 +711,9 @@ impl Router {
                     log::debug!("node {}: {u}", slot.entry.name);
                 }
                 self.mark_down(i);
+                if let Some(book) = &self.devices {
+                    book.contacts().missed(target.device);
+                }
                 None
             }
         }

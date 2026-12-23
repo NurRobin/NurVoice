@@ -112,6 +112,8 @@ pub struct RecordingRow {
     /// concurrent edit, oldest first; empty without a conflict.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub note_conflicts: Vec<String>,
+    /// Which device made it and whether the others get it.
+    pub share: nurvoice_proto::swarm::RecordingShare,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -485,6 +487,14 @@ fn row_from(r: &rusqlite::Row) -> rusqlite::Result<RecordingRow> {
         note: r.get(17)?,
         uid: r.get(18)?,
         note_conflicts: json_list(r.get(19)?),
+        // what the row itself says; `Archive::with_origin` adds the device
+        share: nurvoice_proto::swarm::RecordingShare {
+            recording: r.get::<_, i64>(0)?.to_string(),
+            shared: Some(r.get(21)?),
+            override_shared: crate::sync::mark_of(r.get::<_, Option<String>>(20)?.as_deref())
+                .map(|m| m == nurvoice_base::ipc::ShareMark::Shared),
+            ..Default::default()
+        },
     })
 }
 
@@ -1032,7 +1042,7 @@ impl Archive {
         };
         let sql = format!(
             "SELECT r.id, r.kind, r.project_id, r.created_at, r.duration_ms, r.status, {text},
-                {NOTES_COLUMNS}, r.tags, r.user_notes, r.meeting, {SHOWN_ID}, {NOTE_PATH}, r.uid, r.note_conflicts
+                {NOTES_COLUMNS}, r.tags, r.user_notes, r.meeting, {SHOWN_ID}, {NOTE_PATH}, r.uid, r.note_conflicts, r.share, r.exposed
              FROM recordings r {cond} ORDER BY r.created_at DESC, r.id DESC LIMIT ?1"
         );
         let mut st = self.db.prepare(&sql)?;
@@ -1053,6 +1063,7 @@ impl Archive {
             if p.brief {
                 row.preview = row.text.take().map(|t| preview(&t));
             }
+            self.with_origin(&mut row)?;
             out.push(row);
             if p.limit >= 0 && out.len() as i64 >= p.limit {
                 break;
@@ -1066,12 +1077,15 @@ impl Archive {
         let text = if brief { format!("substr({SHOWN_TEXT}, 1, {PREVIEW_CHARS})") } else { SHOWN_TEXT.to_string() };
         let sql = format!(
             "SELECT r.id, r.kind, r.project_id, r.created_at, r.duration_ms, r.status, {text},
-                {NOTES_COLUMNS}, r.tags, r.user_notes, r.meeting, {SHOWN_ID}, {NOTE_PATH}, r.uid, r.note_conflicts
+                {NOTES_COLUMNS}, r.tags, r.user_notes, r.meeting, {SHOWN_ID}, {NOTE_PATH}, r.uid, r.note_conflicts, r.share, r.exposed
              FROM recordings r WHERE r.id = ?1"
         );
         let mut row = self.db.query_row(&sql, [id], row_from).optional()?;
         if brief && let Some(r) = row.as_mut() {
             r.preview = r.text.take().map(|t| preview(&t));
+        }
+        if let Some(r) = row.as_mut() {
+            self.with_origin(r)?;
         }
         Ok(row)
     }
@@ -2026,11 +2040,11 @@ mod tests {
         crate::sync::serve_round(&b, req).unwrap();
         let mut theirs = before(&b);
         let mut ours = before(&a);
-        // local only: ids, the queue status and the note file
+        // local only: ids, the queue status, the note file and whose it is
         for v in [&mut theirs, &mut ours] {
             for r in v.as_array_mut().unwrap() {
                 let o = r.as_object_mut().unwrap();
-                for k in ["id", "shown_transcript", "status", "project_id", "meeting", "note"] {
+                for k in ["id", "shown_transcript", "status", "project_id", "meeting", "note", "share"] {
                     o.remove(k);
                 }
             }

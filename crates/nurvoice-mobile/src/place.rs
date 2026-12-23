@@ -125,6 +125,14 @@ pub(crate) fn kind_key(k: PathKind) -> &'static str {
     }
 }
 
+/// Why the last archive sync with a node failed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SyncError {
+    pub at_ms: u64,
+    pub unreachable: bool,
+    pub message: String,
+}
+
 /// What is known about one paired node.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct NodeStat {
@@ -138,6 +146,11 @@ pub(crate) struct NodeStat {
     pub list_ok_ms: u64,
     #[serde(default)]
     pub list_down_ms: u64,
+    /// The archive sync with it, apart from the list.
+    #[serde(default)]
+    pub archive_ok_ms: u64,
+    #[serde(default)]
+    pub archive_error: Option<SyncError>,
     pub down_ms: u64,
     pub paths: BTreeMap<String, Path>,
     pub last_kind: Option<String>,
@@ -148,6 +161,15 @@ pub(crate) struct NodeStat {
 }
 
 impl NodeStat {
+    /// When it answered last, whatever it was asked, and when it last did not.
+    pub(crate) fn contact(&self) -> (u64, u64) {
+        let silent = self.archive_error.as_ref().filter(|e| e.unreachable).map_or(0, |e| e.at_ms);
+        (
+            self.ok_ms.max(self.list_ok_ms).max(self.archive_ok_ms),
+            self.down_ms.max(self.list_down_ms).max(silent),
+        )
+    }
+
     fn reachable(&self, now: u64) -> bool {
         !(self.down_ms > self.ok_ms && now.saturating_sub(self.down_ms) < DOWN_MS)
     }
@@ -664,6 +686,7 @@ impl NurVoiceCore {
                     return Ok(0);
                 }
                 this.probe_nodes(lan).await;
+                this.swarm_moved();
                 let r = this.lock();
                 let mut placed = 0;
                 for id in Self::unplaced(&r) {

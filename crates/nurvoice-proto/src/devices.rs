@@ -202,13 +202,34 @@ pub struct Admission {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeviceProfile {
     pub profile: String,
-    pub tasks: Vec<String>,
+    /// As signed, with the kind among them; see [`Self::tasks`].
+    tasks: Vec<String>,
     revision: u64,
     #[serde(with = "hex_sig")]
     sig: [u8; 64],
 }
 
+/// The task that carries what kind of machine the device is.
+const KIND: &str = "kind.";
+
 impl DeviceProfile {
+    /// The task that names the kind (`pc`, `laptop`, `iphone`, `ipad`)
+    /// in [`DeviceList::describe`].
+    pub fn kind_task(kind: &str) -> String {
+        format!("{KIND}{kind}")
+    }
+
+    /// What kind of machine it says it is. A headless profile is a server.
+    pub fn kind(&self) -> Option<&str> {
+        self.tasks.iter().find_map(|t| t.strip_prefix(KIND))
+            .or_else(|| matches!(self.profile.as_str(), "gateway" | "gpu" | "home").then_some("server"))
+    }
+
+    /// What the device does.
+    pub fn tasks(&self) -> impl Iterator<Item = &str> {
+        self.tasks.iter().map(String::as_str).filter(|t| !t.starts_with(KIND))
+    }
+
     fn message(&self, id: DeviceId, key: &[u8; 32]) -> Option<Vec<u8>> {
         let mut m = b"nurvoice-device-profile-v1\0".to_vec();
         m.extend_from_slice(id.as_bytes());
@@ -1111,6 +1132,13 @@ mod tests {
         replica.merge_from(Some(a.id), forged.records);
         assert_eq!(replica, l);
         assert!(!l.describe(a.id, &key, "gpu", &["compute", "router"]).unwrap().changed);
+        assert_eq!(l.live(&a.id).unwrap().profile.as_ref().unwrap().kind(), Some("server"));
+        let kind = DeviceProfile::kind_task("laptop");
+        l.describe(a.id, &key, "desktop", &["compute", &kind]).unwrap();
+        let p = l.live(&a.id).unwrap().profile.clone().unwrap();
+        assert_eq!((p.kind(), p.tasks().collect::<Vec<_>>()), (Some("laptop"), vec!["compute"]));
+        l.describe(a.id, &key, "desktop", &["compute"]).unwrap();
+        assert_eq!(l.live(&a.id).unwrap().profile.as_ref().unwrap().kind(), None, "it does not know");
     }
 
     /// The local clock of the replicas in these tests; removals are stamped near it.

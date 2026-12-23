@@ -20,7 +20,7 @@
 //! - the cloud as a target without pairing: grant, switch, state ([`cloud`]);
 //! - where a job goes: the fastest of the own nodes and the cloud by
 //!   measured speed ([`place`]), and the device list that ties the own
-//!   devices together ([`devices`]);
+//!   devices together ([`devices`], for the app [`swarm`]);
 //! - Apple's on-device transcript as a version with model `ios-speech`,
 //!   markers, audio retention ("not on this device" is not a delete) and
 //!   the storage overview.
@@ -38,6 +38,7 @@ pub mod place;
 pub mod queue;
 pub mod secrets;
 pub mod store;
+pub mod swarm;
 mod timeline;
 pub mod transfer;
 pub mod types;
@@ -45,9 +46,12 @@ pub mod upload;
 
 pub use crate::app::{NurVoiceCore, PREVIEW_MODEL, preview_pairing};
 pub use crate::cloud::*;
-pub use crate::devices::{DeviceInfo, DevicesReport, IntroduceReport, RemoveReport, SwarmDevice};
+pub use crate::devices::{DeviceInfo, DevicesReport, IntroduceReport, RemoveReport};
 pub use crate::place::{DeviceRoleKind, PlaceCandidate, PlaceKind};
 pub use crate::secrets::{SecretError, SecretStore};
+pub use crate::swarm::{
+    DeviceRules, RecordingShare, RuleStatus, SwarmDevice, SwarmObserver, SwarmSync, SwarmSyncFailure,
+};
 pub use crate::transfer::{AUDIO_FETCH_LIMIT, FetchProgress};
 pub use crate::types::*;
 
@@ -104,6 +108,14 @@ pub enum MobileError {
     Crypto {
         message: String,
     },
+    /// This phone may not change that.
+    Forbidden {
+        message: String,
+    },
+    /// The core cannot do that yet, or not right now.
+    Unavailable {
+        message: String,
+    },
     /// The app's secret store (the keychain) could not be read or written,
     /// e.g. before the first unlock after a restart.
     Secrets {
@@ -122,6 +134,8 @@ impl std::fmt::Display for MobileError {
             MobileError::Http { status, message } => write!(f, "node answered {status}: {message}"),
             MobileError::Storage { message } => write!(f, "storage: {message}"),
             MobileError::Crypto { message } => write!(f, "encryption: {message}"),
+            MobileError::Forbidden { message } => write!(f, "not allowed: {message}"),
+            MobileError::Unavailable { message } => write!(f, "not available: {message}"),
             MobileError::Secrets { message } => write!(f, "secret store: {message}"),
         }
     }

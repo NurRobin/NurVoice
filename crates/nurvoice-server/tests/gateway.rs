@@ -107,6 +107,28 @@ async fn gateway_owner_can_remove_a_device_without_a_cache() {
     local_request(&s, "GET", "/local/v1/devices", Some(token), 403).await;
     let devices = local_request(&s, "GET", "/local/v1/devices", None, 200).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    let refreshed: nurvoice_proto::swarm::Devices =
+        serde_json::from_value(local_request(&s, "POST", "/local/v1/devices/refresh", None, 200).await).unwrap();
+    assert!(refreshed.devices[0].local && refreshed.devices[0].kind.as_deref() == Some("server"));
+    let phone = refreshed.devices.iter().find(|r| r.id == id.to_string()).unwrap();
+    assert!(phone.reachable == Some(true) && phone.last_seen_ms.is_some());
+    assert!(phone.receive.is_none() && phone.share_new.is_none() && !phone.editable);
+    let rules = format!("{path}/rules");
+    let patch = |body: &'static str, token: Option<&'static str>, status: u16| {
+        let (app, rules) = (s.app.clone(), rules.clone());
+        async move {
+            let mut request = Request::patch(rules).extension(if token.is_some() { Peer::network() } else { Peer::local() });
+            if let Some(t) = token {
+                request = request.header("Authorization", format!("Bearer {t}"));
+            }
+            let response = app.oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status, "{body}");
+        }
+    };
+    patch(r#"{"receive":false}"#, None, 503).await;
+    patch(r#"{"receive":false}"#, Some("static"), 403).await;
+    patch("{}", None, 400).await;
+    patch(r#"{"tasks":[]}"#, None, 400).await;
     assert!(!devices.to_string().contains("ticket"));
     local_request(&s, "DELETE", &path, Some("static"), 403).await;
     local_request(

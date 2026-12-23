@@ -1,0 +1,21 @@
+{
+  "devices": [
+    {
+      "id": "0b6c1f2e-5a51-4c7e-9a70-1d2f3a4b5c01", "name": "Falter", "local": true,
+      "kind": "laptop", "profile": "desktop", "tasks": ["collection", "compute"],
+      "reachable": true, "last_seen_ms": null,
+      "share_new": null, "receive": null,
+      "share_new_status": null, "receive_status": null,
+      "editable": false
+    },
+    {
+      "id": "1c7d2a3f-6b62-4d8f-8b81-2e3a4b5c6d02", "name": "Mohn", "local": false,
+      "kind": null, "profile": null, "tasks": [],
+      "reachable": null, "last_seen_ms": null,
+      "share_new": null, "receive": null,
+      "share_new_status": null, "receive_status": null,
+      "editable": false
+    }
+  ],
+  "sync": {"running": true, "last_ok_ms": null, "failures": []}
+}

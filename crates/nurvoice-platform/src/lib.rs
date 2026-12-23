@@ -39,6 +39,40 @@ pub fn harden_dll_search() {
     }
 }
 
+/// Whether this machine is a `laptop` or a desktop `pc`, when its firmware
+/// says so; None for everything else (a virtual machine, a rack server).
+pub fn machine_kind() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return chassis_kind(std::fs::read_to_string("/sys/class/dmi/id/chassis_type").ok()?.trim().parse().ok()?);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{
+            POWER_PLATFORM_ROLE_V2, PlatformRoleDesktop, PlatformRoleMobile, PlatformRoleSlate, PlatformRoleWorkstation,
+            PowerDeterminePlatformRoleEx,
+        };
+        // SAFETY: takes a version number and returns a number
+        let role = unsafe { PowerDeterminePlatformRoleEx(POWER_PLATFORM_ROLE_V2) };
+        #[allow(non_upper_case_globals)]
+        return match role {
+            PlatformRoleMobile | PlatformRoleSlate => Some("laptop"),
+            PlatformRoleDesktop | PlatformRoleWorkstation => Some("pc"),
+            _ => None,
+        };
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    return None;
+}
+
+/// The chassis types of the SMBIOS specification (7.4.1).
+#[cfg(target_os = "linux")]
+fn chassis_kind(chassis: u8) -> Option<&'static str> {
+    match chassis {
+        8..=10 | 14 | 30..=32 => Some("laptop"),
+        3..=7 | 13 | 15 | 16 | 24 | 35 | 36 => Some("pc"),
+        _ => None,
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "backends"))]
 pub mod linux;
 #[cfg(all(target_os = "linux", feature = "backends"))]
@@ -137,3 +171,12 @@ pub fn audio_apps() -> anyhow::Result<Vec<nurvoice_base::meeting::AudioApp>> {
 /// `ShutdownSignals::on_signal` later runs a callback on SIGTERM/SIGINT.
 #[cfg(feature = "backends")]
 pub use imp::{ShutdownSignals, block_shutdown_signals, list_keyboards, native};
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn only_a_clear_chassis_type_names_the_machine() {
+        let kinds: Vec<_> = [3, 9, 10, 31, 1, 2, 17, 23].map(super::chassis_kind).into();
+        assert_eq!(kinds, [Some("pc"), Some("laptop"), Some("laptop"), Some("laptop"), None, None, None, None]);
+    }
+}

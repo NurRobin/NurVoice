@@ -398,7 +398,7 @@ async fn phone_connects_pc_and_headless_server_and_removes_the_server() {
     assert_eq!(devices.len(), 3, "{devices:?}");
     let entry = devices.iter().find(|d| d.id == paired.device).unwrap();
     assert_eq!(entry.profile.as_deref(), Some("gateway"));
-    assert_eq!(entry.tasks, ["router"]);
+    assert_eq!((entry.tasks.as_slice(), entry.kind.as_deref()), (["router".to_string()].as_slice(), Some("server")));
     assert!(!entry.editable && entry.reachable == Some(true) && entry.last_seen_ms.is_some());
     assert_eq!(core.clone().sync_devices().await.unwrap().reached, 2);
     let list = pc.devices().unwrap().snapshot();
@@ -1006,4 +1006,193 @@ async fn a_dictation_ends_when_its_phone_is_removed() {
     desk.remove_device(phone).unwrap();
     let (status, _) = tokio::time::timeout(Duration::from_secs(10), running).await.unwrap().unwrap();
     assert_eq!(status, 401);
+}
+
+/// The daemon's owner socket over `host`'s archive, in the test's own folder.
+#[cfg(unix)]
+fn owner_socket(root: &Path, host: &Arc<NodeHost>) -> String {
+    let socket = root.join("owner.sock").to_str().unwrap().to_string();
+    let (tx, _) = mpsc::channel();
+    let daemon = nurvoiced::ipc::Daemon::new(Archive::open(root).unwrap(), tx, Default::default(), AsrParams::default())
+        .with_node(Some(host.clone()));
+    nurvoice_ipc::Server::bind(&socket).unwrap().spawn_local(Arc::new(daemon)).unwrap();
+    socket
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_http_and_ipc_share_the_owner_socket() {
+    use nurvoice_proto::{devices::{DeviceRole, NewDevice}, grant::SigningKey, swarm::*, sync::DeviceId};
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir().unwrap();
+    let pc = Arc::new(start(root.path(), node("desk"), None));
+    let book = pc.devices().unwrap();
+    let (me, other) = (book.device(), DeviceId::new());
+    let key = SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes();
+    let before = pc.net().snapshot().devices_revision;
+    book.adopt(NewDevice { id: other, key, role: DeviceRole::Full, name: "phone".into(), ticket: String::new() }, 1).unwrap();
+    let added = pc.net().snapshot().devices_revision;
+    assert_ne!(added, before, "a new device is announced");
+    let socket = owner_socket(root.path(), &pc);
+    let call = |method: &str, path: &str, body: Option<serde_json::Value>, status: u16| {
+        let (got, answer) = nurvoice_ipc::local_call(&socket, method, path, body.as_ref()).unwrap();
+        assert_eq!(got, status, "{method} {path}: {answer}");
+        assert!(status == 200 || !nurvoice_ipc::local_error(&answer).is_empty());
+        answer
+    };
+    let list = || serde_json::from_value::<Devices>(call("GET", DEVICES, None, 200)).unwrap();
+    let phone = |d: Devices| d.devices.into_iter().find(|d| d.id == other.to_string()).unwrap();
+    assert!(list().devices[0].local && list().devices[0].id == me.to_string());
+    assert_eq!((phone(list()).reachable, phone(list()).last_seen_ms), (None, None), "never in contact");
+
+    let token = pc.tokens().add("phone", true, Some(other)).unwrap();
+    assert!(nurvoice_node::TokenStore::authenticate(pc.tokens(), &token).is_some());
+    let row = phone(list());
+    assert!(row.reachable == Some(true) && row.last_seen_ms.is_some());
+    assert_ne!(pc.net().snapshot().devices_revision, added, "it came");
+    assert!(row.share_new.is_none() && row.receive.is_none() && row.receive_status.is_none() && !row.editable);
+    let refreshed: Devices = serde_json::from_value(call("POST", DEVICES_REFRESH, None, 200)).unwrap();
+    assert_eq!(refreshed.devices.len(), 2);
+    let text = call("GET", DEVICES, None, 200).to_string();
+    assert!(!text.contains(&token) && !text.contains("ticket"));
+
+    // no rule is stored while nobody enforces it
+    let stop = serde_json::json!({"receive": false});
+    call("PATCH", &rules_path(&other.to_string()), Some(stop.clone()), 503);
+    call("PATCH", &rules_path(&me.to_string()), Some(stop.clone()), 503);
+    call("PATCH", &rules_path(&DeviceId::new().to_string()), Some(stop), 404);
+    call("PATCH", &rules_path(&other.to_string()), Some(serde_json::json!({})), 400);
+    call("PATCH", &rules_path(&other.to_string()), Some(serde_json::json!({"recieve": false})), 400);
+    assert_eq!(phone(list()).receive, None);
+
+    let path = |id: &str| format!("{DEVICES}/{id}");
+    call("DELETE", &path(&me.to_string()), None, 400);
+    call("DELETE", &path("nobody"), None, 400);
+    call("DELETE", &path(&DeviceId::new().to_string()), None, 404);
+    call("GET", "/local/v1/nothing", None, 404);
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    write!(stream, "DELETE {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", path(&other.to_string())).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert_eq!(call("DELETE", &path(&other.to_string()), None, 200), serde_json::json!({"listed": true, "told": 0}));
+    assert!(nurvoice_node::TokenStore::authenticate(pc.tokens(), &token).is_none());
+    assert_eq!(list().devices.len(), 1);
+    nurvoice_ipc::Client::connect_to(&socket).unwrap().ping().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recordings_share_is_in_its_row_and_changes_over_the_owner_socket() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_proto::swarm::*;
+    let root = tempfile::tempdir().unwrap();
+    let pc = Arc::new(start(root.path(), node("desk"), None));
+    let socket = owner_socket(root.path(), &pc);
+    let archive = Archive::open(root.path()).unwrap();
+    let id = archive.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+    let me = Some(id_of(&pc).to_string());
+    let row = || {
+        let rows = nurvoice_ipc::Client::connect_to(&socket).unwrap().list(5).unwrap();
+        serde_json::from_value::<RecordingShare>(rows[0]["share"].clone()).unwrap()
+    };
+    let fresh = row();
+    assert_eq!((fresh.recording.as_str(), &fresh.origin, &fresh.origin_name), (id.to_string().as_str(), &me, &None));
+    assert!(fresh.made_here && fresh.editable && fresh.shared == Some(true) && fresh.override_shared.is_none());
+    let put = |shared: serde_json::Value, status: u16| {
+        let body = serde_json::json!({ "shared": shared });
+        let (got, answer) = nurvoice_ipc::local_call(&socket, "PUT", &share_path(&id.to_string()), Some(&body)).unwrap();
+        assert_eq!(got, status, "{answer}");
+        answer
+    };
+    assert_eq!(serde_json::from_value::<RecordingShare>(put(serde_json::Value::Null, 200)).unwrap(), fresh, "it has no mark to drop");
+    let kept: RecordingShare = serde_json::from_value(put(false.into(), 200)).unwrap();
+    assert_eq!((kept.shared, kept.override_shared, kept.recording.clone()), (Some(false), Some(false), id.to_string()));
+    assert_eq!((row(), &kept.origin), (kept.clone(), &me), "its log moved, it was still made here");
+    let (status, got) = nurvoice_ipc::local_call(&socket, "GET", &share_path(&id.to_string()), None).unwrap();
+    assert_eq!((status, serde_json::from_value::<RecordingShare>(got).unwrap()), (200, kept));
+    put(serde_json::Value::Null, 503);
+    put("yes".into(), 400);
+    assert_eq!(serde_json::from_value::<RecordingShare>(put(true.into(), 200)).unwrap().shared, Some(true));
+    for unknown in ["999", "x"] {
+        assert_eq!(nurvoice_ipc::local_call(&socket, "GET", &share_path(unknown), None).unwrap().0, 404);
+    }
+}
+
+/// Without a call from here: the waiting connection says that the other one
+/// is there and that it went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_desktop_that_goes_is_noticed_and_reported_without_asking() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let first = issuer(a.path(), port);
+    let second = start(b.path(), node("laptop"), None);
+    tokio::task::block_in_place(|| second.redeem_peer(&code(&first, "laptop", true))).unwrap();
+    drop(second);
+    // a peer paired at run time is one from the next start on
+    let second = start(b.path(), node("laptop"), None);
+    let desk = id_of(&first).to_string();
+    let seen = |h: &NodeHost, id: &str| {
+        let s = h.swarm();
+        (s.devices.into_iter().find(|d| d.id == id).unwrap(), s.sync)
+    };
+    until("the first round", 20, || seen(&second, &desk).1.last_ok_ms).await;
+    let laptop = id_of(&second).to_string();
+    until("the wait at the desktop", 20, || (seen(&second, &desk).0.reachable == Some(true)).then_some(())).await;
+    assert_eq!(seen(&first, &laptop).0.reachable, Some(true), "and the other way round");
+    assert!(seen(&second, &desk).1.failures.is_empty());
+    let revision = second.net().snapshot().devices_revision;
+    drop(first);
+    let (gone, _) = until("the desktop's end", 20, || Some(seen(&second, &desk)).filter(|(d, _)| d.reachable == Some(false))).await;
+    assert!(gone.last_seen_ms.is_some());
+    assert_ne!(second.net().snapshot().devices_revision, revision);
+    second.net().sync_now();
+    let failure = until("the failed round", 20, || seen(&second, &desk).1.failures.pop()).await;
+    assert_eq!((failure.reason.as_str(), failure.device.as_deref(), failure.name.as_str()), ("unreachable", Some(desk.as_str()), "desk"));
+    let first = issuer(a.path(), port);
+    tokio::task::block_in_place(|| second.refresh_devices());
+    assert_eq!(seen(&second, &desk).0.reachable, Some(true), "a refresh finds it again");
+    until("the round after it", 20, || seen(&second, &desk).1.failures.is_empty().then_some(())).await;
+    // the time is kept over a restart
+    drop((first, second));
+    let second = start(b.path(), node("laptop"), None);
+    assert!(seen(&second, &desk).0.last_seen_ms.is_some());
+}
+
+/// There is no archive to sync with a gateway; the list exchange alone
+/// decides how the round went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_that_does_not_answer_is_in_the_sync_state_and_tried_again() {
+    nurvoice_connect::install_crypto();
+    let (server, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg: nurvoice_server::config::Config = toml::from_str("profile = 'gateway'\nname = 'gateway'").unwrap();
+    cfg.data_dir = server.path().into();
+    cfg.listen.https = Some(addr);
+    cfg.listen.public_urls = vec![format!("https://{addr}")];
+    let gateway = nurvoice_server::app::build(&cfg, None).unwrap();
+    let handler = nurvoice_node::NetHandler::for_router(gateway.app.clone());
+    let cert = nurvoice_net::tls::NodeCert::load_or_create(server.path(), &cfg.listen.tls_names).unwrap();
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler.clone()));
+    let ticket = server_device_ticket(handler.clone()).await;
+    let pc = start(root.path(), node("desk"), None);
+    tokio::task::block_in_place(|| pc.redeem_peer(&ticket)).unwrap();
+    drop(pc);
+    let pc = start(root.path(), node("desk"), None);
+    until("a round with the gateway", 20, || pc.swarm().sync.last_ok_ms).await;
+    assert!(pc.swarm().sync.failures.is_empty());
+    task.abort();
+    let _ = task.await;
+    pc.net().sync_now();
+    let failure = until("the failure", 20, || pc.swarm().sync.failures.pop()).await;
+    assert_eq!((failure.device, failure.reason.as_str()), (Some(gateway.device.to_string()), "unreachable"));
+    let away = pc.swarm().devices.into_iter().find(|d| !d.local).unwrap();
+    assert_eq!((away.reachable, away.kind.as_deref()), (Some(false), Some("server")));
+    // back before the one retry: no change here is needed to find it
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler));
+    pc.net().sync_now();
+    until("the gateway again", 20, || pc.swarm().sync.failures.is_empty().then_some(())).await;
+    task.abort();
 }

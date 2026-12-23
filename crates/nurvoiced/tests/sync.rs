@@ -795,6 +795,16 @@ async fn blacklist_keeps_marked_recordings_back_and_sharing_and_blocking_work_af
     let a = a.lock().unwrap();
     let id = a.id_of(nurvoice_proto::sync::Uid::parse(&from_b_uid).unwrap()).unwrap().unwrap();
     assert!(a.set_share(id, Some(ShareMark::Local)).is_err());
+    let share = a.sharing(id).unwrap().unwrap();
+    assert_eq!((share.origin, share.origin_name.as_deref()), (Some(b.device().to_string()), None), "the list does not know it yet");
+    assert!(!share.made_here && !share.editable && share.shared == Some(true) && share.override_shared.is_none());
+    rusqlite::Connection::open(ra.join("nurvoice.db")).unwrap()
+        .execute("INSERT INTO device_list (id, json) VALUES (?1, '{\"body\":{\"name\":\"Folio\"}}')", [b.device().to_string()])
+        .unwrap();
+    assert_eq!(a.sharing(id).unwrap().unwrap().origin_name.as_deref(), Some("Folio"));
+    let shares: Vec<_> = a.list(1000).unwrap().into_iter().map(|r| (r.share.made_here, r.share.shared)).collect();
+    assert_eq!(shares.iter().filter(|s| **s == (true, Some(false))).count(), 1, "{shares:?}");
+    assert_eq!(shares.iter().filter(|s| **s == (true, Some(true))).count(), 1, "{shares:?}");
     let _ = open;
     drop(a);
     drop(host);

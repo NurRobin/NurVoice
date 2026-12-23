@@ -142,6 +142,8 @@ const MIGRATIONS: &[&str] = &[
     "UPDATE m_queue SET node = 'cloud' WHERE node IS NULL AND origin = 'cloud';
      UPDATE m_queue SET node = NULL WHERE stage = 'recorded'
          AND node IN (SELECT device FROM m_nodes WHERE own IS NULL);",
+    // The device that made the recording; NULL until the core filled it in.
+    "ALTER TABLE m_recordings ADD COLUMN origin TEXT;",
 ];
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
@@ -326,7 +328,7 @@ mod tests {
     fn pairings_from_before_keep_the_nodes_word_as_a_claim_and_are_asked_again() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 2;
+        let last = MIGRATIONS.len() - 3;
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }
@@ -362,7 +364,7 @@ mod tests {
     fn the_cloud_is_the_node_not_the_name_and_unasked_nodes_lose_their_unsent_jobs() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 1;
+        let last = MIGRATIONS.len() - 2;
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }

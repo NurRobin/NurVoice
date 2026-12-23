@@ -69,6 +69,7 @@ struct Pc {
     port: u16,
     book: Arc<DeviceBook>,
     toks: Arc<Toks>,
+    replica: Arc<Mutex<Replica<MemoryStore>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -112,11 +113,11 @@ async fn pc_on(seed: u8, name: &'static str, l: TcpListener) -> Pc {
         offered: Mutex::new(Vec::new()),
     });
     let book = Arc::new(DeviceBook::open(id, Arc::new(key.clone()), Arc::new(MemoryRows::default()), toks.clone()).unwrap());
-    let replica = Replica::open_with_device(MemoryStore::new(), id).unwrap();
+    let replica = Arc::new(Mutex::new(Replica::open_with_device(MemoryStore::new(), id).unwrap()));
     let node = Node::builder(NodeConfig::new(id, name, Roles::COLLECTION | Roles::COMPUTE))
         .tokens(toks.clone())
         .transcriber(Arc::new(Quiet))
-        .sync(Arc::new(ReplicaSync::new(replica)))
+        .sync(Arc::new(ReplicaSync::shared(replica.clone())))
         .blobs(Arc::new(MemoryBlobs::new()))
         .devices(book.clone())
         .build();
@@ -137,7 +138,7 @@ async fn pc_on(seed: u8, name: &'static str, l: TcpListener) -> Pc {
         now_ms(),
     )
     .unwrap();
-    Pc { id, port, book, toks, task }
+    Pc { id, port, book, toks, replica, task }
 }
 
 fn phone(dir: &std::path::Path) -> Arc<NurVoiceCore> {
@@ -594,5 +595,119 @@ async fn a_pairing_without_a_claim_learns_it_at_the_next_contact_whatever_its_ro
     core.set_node_own(PC.to_string(), true).unwrap();
     let r = core.clone().sync_devices().await.unwrap();
     assert_eq!((r.reached, r.refused), (1, 0), "{r:?}");
+    pc.task.abort();
+}
+
+#[derive(Default)]
+struct Watcher(std::sync::atomic::AtomicU32);
+
+impl SwarmObserver for Watcher {
+    fn swarm_changed(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Watcher {
+    /// Waits until it was called again since `before`; answers the new count.
+    async fn after(&self, before: u32) -> u32 {
+        for _ in 0..200 {
+            let n = self.0.load(std::sync::atomic::Ordering::SeqCst);
+            if n > before {
+                return n;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the observer was not called");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn contact_kind_and_sync_state_reach_the_app_and_its_observer() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    assert_eq!(core.swarm_devices().unwrap()[0].kind, None, "nobody said what it is");
+    core.set_device_kind("ipad".into()).unwrap();
+    assert!(core.set_device_kind("iPad 7".into()).is_err());
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    let watcher = Arc::new(Watcher::default());
+    core.set_swarm_observer(Some(watcher.clone()));
+    core.clone().sync_devices().await.unwrap();
+    let calls = watcher.after(0).await;
+    // the binding exchange hands nothing over, the next one does
+    let devices = core.clone().refresh_swarm_devices().await.unwrap();
+    assert_eq!(devices[0].kind.as_deref(), Some("ipad"));
+    let me = pc.book.view().into_iter().find(|d| d.id == core.device_id()).unwrap();
+    assert_eq!((me.kind.as_deref(), me.tasks), (Some("ipad"), vec!["record".to_string(), "collection".to_string()]));
+    assert_eq!(me.reachable, None, "a token lookup is the node's to report");
+    let desk = devices.iter().find(|d| d.id == PC.to_string()).unwrap();
+    assert!(desk.reachable == Some(true) && desk.last_seen_ms.is_some());
+    core.clone().sync_now().await.unwrap();
+    let fine = core.swarm_sync();
+    assert!(!fine.running && fine.failures.is_empty() && fine.last_ok_ms.is_some());
+
+    pc.task.abort();
+    let _ = pc.task.await;
+    assert!(core.clone().sync_now().await.is_err());
+    watcher.after(calls).await;
+    let desk = core.swarm_devices().unwrap().into_iter().find(|d| d.id == PC.to_string()).unwrap();
+    assert!(desk.reachable == Some(false) && desk.last_seen_ms.is_some());
+    let failed = core.swarm_sync();
+    assert_eq!((failed.failures[0].device.clone(), failed.failures[0].reason.as_str()), (PC.to_string(), "unreachable"));
+    assert!(failed.last_ok_ms >= fine.last_ok_ms, "the last good time stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_and_marks_are_refused_until_a_device_enforces_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let me = core.device_id();
+    let row = &core.swarm_devices().unwrap()[0];
+    assert!(row.share_new.is_none() && row.receive.is_none() && row.share_new_status.is_none() && !row.editable);
+    assert!(matches!(core.set_device_rules(me.clone(), Some(false), None), Err(MobileError::Unavailable { .. })));
+    assert!(matches!(core.set_device_rules(me.clone(), None, None), Err(MobileError::InvalidInput { .. })));
+    assert!(matches!(core.set_device_rules(PC.to_string(), None, Some(false)), Err(MobileError::NotFound { .. })));
+
+    let mine = core.create_recording(RecordingKind::Memo, 1, 1, None).unwrap();
+    let share = core.recording_share(mine.clone()).unwrap();
+    assert_eq!((share.recording.as_str(), share.origin.as_deref()), (mine.as_str(), Some(me.as_str())));
+    assert!(share.made_here && share.shared.is_none() && !share.editable && share.origin_name.is_none());
+    assert_eq!(core.set_recording_share(mine.clone(), None).unwrap(), share, "it has no mark to drop");
+    assert!(matches!(core.set_recording_share(mine, Some(false)), Err(MobileError::Unavailable { .. })));
+    let unknown = nurvoice_proto::sync::Uid::new().to_string();
+    assert!(matches!(core.recording_share(unknown), Err(MobileError::NotFound { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_received_recording_names_the_device_that_made_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let (theirs, _) = pc
+        .replica
+        .lock()
+        .unwrap()
+        .create_recording(RecordingKind::Memo, 1, 1, None, now_ms())
+        .unwrap();
+    core.clone().sync_now().await.unwrap();
+    let all = ListFilter { inbox_only: false, project: None, tag: None, kind: None, trash: false, limit: 0, offset: 0 };
+    let share = core.recordings(all.clone()).unwrap().remove(0).share;
+    assert_eq!((share.recording.clone(), share.origin.clone()), (theirs.to_string(), Some(PC.to_string())));
+    assert_eq!((share.shared, share.made_here, share.origin_name.as_deref()), (Some(true), false, Some("desk")));
+    assert_eq!(core.recording(theirs.to_string()).unwrap().unwrap().summary.share, share);
+    assert!(matches!(core.set_recording_share(theirs.to_string(), Some(false)), Err(MobileError::Forbidden { .. })));
+
+    // rows from before the column get their origin when the core opens
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+    assert_eq!(db.execute("UPDATE m_recordings SET origin = NULL", []).unwrap(), 1);
+    drop(db);
+    assert_eq!(phone(dir.path()).recordings(all).unwrap()[0].share, share);
     pc.task.abort();
 }

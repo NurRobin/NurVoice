@@ -38,10 +38,12 @@ use nurvoice_proto::devices::{
     BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, IntroduceAnswer, NewDevice, WriteError,
 };
 use nurvoice_proto::grant::SigningKey;
+use nurvoice_proto::swarm;
 use nurvoice_proto::sync::DeviceId;
 use std::sync::Arc;
 
 use crate::auth::{ClientInfo, PairKind};
+use crate::contacts::Contacts;
 
 /// How long an introduction code works.
 pub const INTRODUCE_VALID: Duration = Duration::from_secs(10 * 60);
@@ -113,6 +115,7 @@ impl DeviceRows for MemoryRows {
 
 /// The node's copy of the device list.
 pub struct DeviceBook {
+    contacts: Arc<Contacts>,
     revocations: tokio::sync::watch::Sender<()>,
     // Removed devices whose tokens could not be struck yet; the next change
     // tries again. The removal itself is stored and already counts.
@@ -202,7 +205,7 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        let book = Self { me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
+        let book = Self { contacts: Arc::default(), me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
         book.migrate()?;
         Ok(book)
     }
@@ -240,11 +243,12 @@ impl DeviceBook {
     }
 
     /// Runs `work` for `caller` and ends it when the caller's device is
-    /// removed meanwhile.
+    /// removed meanwhile. The device is in contact as long as it runs.
     pub async fn while_authorized<T>(book: Option<&Self>, caller: &crate::Caller,
         work: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
         let Some(id) = caller.client().and_then(|c| c.device) else { return work.await };
         let Some(book) = book else { return work.await };
+        let _open = book.contacts.open(id);
         let denied = || Failure::new(ErrorCode::InvalidToken, "device removed");
         tokio::select! {
             biased;
@@ -255,6 +259,38 @@ impl DeviceBook {
 
     pub fn device(&self) -> DeviceId {
         self.me
+    }
+
+    /// Who was in contact with this node, and who hears of a change.
+    pub fn contacts(&self) -> &Arc<Contacts> {
+        &self.contacts
+    }
+
+    /// The own devices for an app: this one first, then by id. No tickets,
+    /// no keys; an entry nobody countersigned is not shown.
+    pub fn view(&self) -> Vec<swarm::Device> {
+        let list = self.snapshot();
+        let mut rows: Vec<_> = list.live_records()
+            .filter(|r| r.id == self.me || list.is_listed(&r.id))
+            .map(|r| {
+                let (reachable, last_seen_ms) = if r.id == self.me { (Some(true), None) } else { self.contacts.state(&r.id) };
+                swarm::Device { reachable, last_seen_ms, ..swarm::Device::of(r, self.me) }
+            })
+            .collect();
+        rows.sort_by_key(|r| !r.local);
+        rows
+    }
+
+    /// Changes the rules of a device. No device enforces them yet, so
+    /// nothing is taken: a rule somebody relies on must not only be stored.
+    pub fn set_rules(&self, id: DeviceId, patch: swarm::RulesPatch) -> Result<swarm::Rules, ApiError> {
+        if patch.is_empty() {
+            return Err(ApiError::new(ErrorCode::BadRequest, "share_new or receive is missing"));
+        }
+        if !self.view().iter().any(|d| d.id == id.to_string()) {
+            return Err(ApiError::new(ErrorCode::NotFound, "no such device"));
+        }
+        Err(ApiError::new(ErrorCode::Busy, "sharing rules are not available yet"))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DeviceList> {
@@ -309,7 +345,10 @@ impl DeviceBook {
         let mut current = self.lock();
         let mut candidate = Enrollment { book: self, next: current.clone() };
         let value = persist(&mut candidate)?;
+        let changed = *current != candidate.next;
         *current = candidate.next;
+        drop(current);
+        if changed { self.contacts.changed(); }
         Ok(value)
     }
 
@@ -331,7 +370,9 @@ impl DeviceBook {
                 .filter(|r| !r.is_live() && current.get(&r.id).is_none_or(DeviceRecord::is_live))
                 .map(|r| r.id));
             *current = next;
+            for id in cleanup.iter() { self.contacts.forget(id); }
             if cleanup.len() != count { self.revocations.send_replace(()); }
+            self.contacts.changed();
         }
         let mut result = Ok(());
         cleanup.retain(|id| match self.tokens.revoke(*id) {

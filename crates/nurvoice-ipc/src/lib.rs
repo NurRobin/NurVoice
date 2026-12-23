@@ -96,23 +96,53 @@ fn connect_stream(addr: &str) -> io::Result<Stream> {
     Stream::connect(name(addr)?)
 }
 
-/// The owner confirms a new device identity: an HTTP call on the local
-/// socket, no IPC message.
-pub fn request_renewal(addr: &str) -> io::Result<()> {
+/// How long the daemon may take over a local HTTP call: a refresh asks every
+/// device and waits for the slowest.
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One HTTP call on the owner's socket (`/local/v1/...`): the status and the
+/// JSON body. An error status is an answer, see [`local_error`]; `Err` means
+/// that there was none.
+pub fn local_call(addr: &str, method: &str, path: &str, body: Option<&Value>) -> io::Result<(u16, Value)> {
     let mut stream = connect_stream(addr)?;
     check_owner(&stream)?;
-    let body = r#"{"confirm":true}"#;
-    write!(stream, "POST /local/v1/devices/renew HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
+    for set in [Stream::set_recv_timeout, Stream::set_send_timeout] {
+        match set(&stream, Some(LOCAL_TIMEOUT)) {
+            // named pipes have no timeouts
+            Err(e) if e.kind() != io::ErrorKind::Unsupported => return Err(e),
+            _ => {}
+        }
+    }
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
+    write!(stream, "{method} {path} HTTP/1.0\r\nHost: localhost\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len())?;
     let mut reader = BufReader::new(stream);
     let mut response = String::new();
+    // an older daemon takes the line for an IPC request and keeps the connection
     reader.by_ref().take(4096).read_line(&mut response)?;
-    if !response.starts_with("HTTP/") { return Err(io::Error::other("the daemon does not support identity renewal")); }
-    reader.by_ref().take(16384).read_to_string(&mut response)?;
-    let (headers, body) = response.split_once("\r\n\r\n").ok_or_else(|| io::Error::other("invalid response"))?;
-    if headers.split_whitespace().nth(1) == Some("200") && serde_json::from_str::<Value>(body).ok() == Some(serde_json::json!({"restart_required":true})) {
-        return Ok(());
+    if !response.starts_with("HTTP/") {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the daemon does not support this call"));
     }
-    Err(io::Error::other("could not prepare a new identity; check the device list and node settings"))
+    reader.by_ref().take(MAX_LINE).read_to_string(&mut response)?;
+    let answer = || {
+        let (head, body) = response.split_once("\r\n\r\n")?;
+        Some((head.split_whitespace().nth(1)?.parse().ok()?, serde_json::from_str(body).ok()?))
+    };
+    answer().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid response"))
+}
+
+/// The message of an error answer of [`local_call`].
+pub fn local_error(body: &Value) -> &str {
+    body["error"]["message"].as_str().unwrap_or("the call failed")
+}
+
+/// The owner confirms a new device identity.
+pub fn request_renewal(addr: &str) -> io::Result<()> {
+    let confirm = serde_json::json!({"confirm":true});
+    match local_call(addr, "POST", "/local/v1/devices/renew", Some(&confirm))? {
+        (200, body) if body == serde_json::json!({"restart_required":true}) => Ok(()),
+        _ => Err(io::Error::other("could not prepare a new identity; check the device list and node settings")),
+    }
 }
 
 /// Reads one line into `buf` (cleared first); Ok(false) at the end of the stream.

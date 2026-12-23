@@ -644,6 +644,12 @@ pub struct NetStatus {
     pub push: Option<PushStatus>,
     /// The `[[node.peers]]` entries, in the order of the config.
     pub peers: Vec<PeerStatus>,
+    /// A sync round with the peers runs.
+    pub syncing: bool,
+    /// Another number whenever `GET /local/v1/devices` would answer something
+    /// else: a device came, went, was added, removed or renamed. Starts anew
+    /// with the daemon.
+    pub devices_revision: u64,
 }
 
 /// The home network: whether the node is announced over Bonjour, and the
@@ -704,6 +710,10 @@ pub struct PeerStatus {
     pub last_try: i64,
     /// Why the last round failed; None when it went through.
     pub last_error: Option<String>,
+    /// The last round failed because there was no connection.
+    pub unreachable: bool,
+    /// Its id on the device list, once known.
+    pub device: Option<String>,
 }
 
 /// Sync with other devices in `StatusInfo`: the counts of ops that could
@@ -1245,7 +1255,9 @@ mod tests {
                     relay: Some(RelayStatus { configured: true, connected: None, last_error: Some("dns".into()) }),
                     bridge: Some(BridgeStatus { ok: false, since: 3, next_try: Some(9), last_error: Some("502".into()) }),
                     push: Some(PushStatus { at: 4, sent: 1, failed: 1, error: Some("timeout".into()) }),
-                    peers: vec![PeerStatus { name: "https://10.0.0.2:47321".into(), last_ok: 1, last_try: 2, last_error: Some("refused".into()) }],
+                    peers: vec![PeerStatus { name: "https://10.0.0.2:47321".into(), last_ok: 1, last_try: 2, last_error: Some("refused".into()), unreachable: true, device: Some("d".into()) }],
+                    syncing: true,
+                    devices_revision: 3,
                 })),
                 ..Default::default()
             }),

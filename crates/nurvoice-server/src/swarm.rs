@@ -319,6 +319,7 @@ impl Swarm {
             DeviceBook::open(me, key.clone(), store.clone(), store.clone())
                 .map_err(|e| anyhow!(e))?,
         );
+        book.contacts().keep_in(cfg.data_dir.join("contacts.json"));
         book.announce_self(
             NewDevice {
                 id: me,
@@ -386,6 +387,7 @@ impl Swarm {
         let owner = client_id(hash);
         drop(state);
         if !self.permits_existing(id) { return None; }
+        self.book.contacts().reached(id);
         Some(ClientInfo {
             device: Some(id),
             kind: PairKind::Desktop,
@@ -443,6 +445,7 @@ impl Swarm {
                 None => persist(),
             }
         })?;
+        self.book.contacts().reached(id);
         Ok(true)
     }
 }

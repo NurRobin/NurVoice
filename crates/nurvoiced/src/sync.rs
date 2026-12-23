@@ -52,6 +52,9 @@ pub struct ReplicaCell {
     /// until the daemon or node applies its setting, and a recording made
     /// while it is unknown stays on this device.
     share: Mutex<Option<ShareMode>>,
+    /// The device that made each recording a list showed. It never changes,
+    /// and finding it reads the recording's ops.
+    origins: Mutex<HashMap<Uid, nurvoice_proto::sync::DeviceId>>,
 }
 
 impl ReplicaCell {
@@ -103,7 +106,7 @@ pub(crate) fn replica_for(db_path: &Path) -> Result<SharedReplica> {
     // the archive rows are a view of the merged states: changes from peers
     // stay marked until they are in the rows
     let store = SqliteStore::open(&key).context("sync tables")?.tracking_projection();
-    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None), share: Mutex::new(None) });
+    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None), share: Mutex::new(None), origins: Mutex::default() });
     reg.push((key, Arc::downgrade(&r)));
     Ok(r)
 }
@@ -918,7 +921,7 @@ pub(crate) fn wants_exposed(mode: ShareMode, mark: Option<ShareMark>) -> bool {
     }
 }
 
-fn mark_of(s: Option<&str>) -> Option<ShareMark> {
+pub(crate) fn mark_of(s: Option<&str>) -> Option<ShareMark> {
     match s {
         Some("local") => Some(ShareMark::Local),
         Some("shared") => Some(ShareMark::Shared),
@@ -991,6 +994,64 @@ impl Archive {
         }).optional()
     }
 
+    /// The device whose log has the recording's first op; `None` while the
+    /// recording is in no log, which only one of this device can be. Reads
+    /// the tables and not the replica: callers may hold its lock.
+    fn origin_of(&self, uid: Uid) -> Result<Option<nurvoice_proto::sync::DeviceId>> {
+        let mut known = self.replica.origins.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(d) = known.get(&uid) {
+            return Ok(Some(*d));
+        }
+        let origin: Option<Vec<u8>> = self
+            .db
+            .prepare_cached(
+                "SELECT origin FROM sync_ops WHERE recording = ?1 AND json_extract(op, '$.body.op') = 'recording_created'",
+            )?
+            .query_row([uid.as_bytes()], |r| r.get(0))
+            .optional()?;
+        let origin = origin.and_then(|o| o.try_into().ok()).map(nurvoice_proto::sync::DeviceId::from_bytes);
+        if let Some(d) = origin {
+            known.insert(uid, d);
+        }
+        Ok(origin)
+    }
+
+    /// Completes the share of a row: who made the recording, and that only
+    /// that device decides about it.
+    pub(crate) fn with_origin(&self, row: &mut crate::archive::RecordingRow) -> Result<()> {
+        let me: String = self
+            .db
+            .prepare_cached("SELECT value FROM sync_meta WHERE key = 'device'")?
+            .query_row([], |r| r.get(0))?;
+        let uid = row.uid.as_deref().and_then(|u| Uid::parse(u).ok());
+        let origin = match uid {
+            Some(uid) => self.origin_of(uid)?,
+            None => None,
+        };
+        let other = origin.filter(|o| !o.is_local_shadow() && o.to_string() != me);
+        let share = &mut row.share;
+        share.made_here = other.is_none();
+        share.editable = share.made_here;
+        share.origin = Some(other.map_or(me, |o| o.to_string()));
+        if other.is_some() {
+            // it arrived here, so it is shared, whatever mark the row has
+            (share.shared, share.override_shared) = (Some(true), None);
+            share.origin_name = self
+                .db
+                .prepare_cached("SELECT json_extract(json, '$.body.name') FROM device_list WHERE id = ?1")?
+                .query_row([&share.origin], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten()
+                .filter(|n| !n.is_empty());
+        }
+        Ok(())
+    }
+
+    /// Whether the others get recording `id`, as its row in a list says it.
+    pub fn sharing(&self, id: i64) -> Result<Option<nurvoice_proto::swarm::RecordingShare>> {
+        Ok(self.row(id, true)?.map(|r| r.share))
+    }
+
     /// The mark of recording `id` and whether it is offered to the others now.
     pub fn share_of(&self, id: i64) -> Result<(Option<ShareMark>, bool)> {
         self.share_row(id)?.ok_or_else(|| anyhow::anyhow!("no recording {id}"))
@@ -1018,6 +1079,8 @@ impl Archive {
             // nothing leaves or comes back: a recording not in the log yet
             // is decided at its export
             self.db.execute("UPDATE recordings SET share = ?2 WHERE id = ?1", params![id, mark_text(mark)])?;
+            drop(rep);
+            self.changed(id, false);
             return Ok(());
         };
         anyhow::ensure!(
@@ -1038,6 +1101,7 @@ impl Archive {
         self.export_rows(&mut rep, id)?;
         drop(rep);
         self.replica.local_change();
+        self.changed(id, false);
         Ok(())
     }
 }
@@ -1611,6 +1675,11 @@ pub struct Remote {
     pub token: String,
 }
 
+/// The peer gave no answer at all, as opposed to one that says no.
+pub(crate) fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<nurvoice_net::NetError>())
+}
+
 async fn call(
     client: &nurvoice_net::client::Client,
     remote: &Remote,
@@ -1809,7 +1878,7 @@ pub async fn exchange_devices(
 
 /// The device id of the node at `remote`, from its health answer (which a
 /// token of the node's own gets it in).
-async fn peer_device(client: &nurvoice_net::client::Client, remote: &Remote, me: nurvoice_proto::sync::DeviceId) -> Result<nurvoice_proto::sync::DeviceId> {
+pub(crate) async fn peer_device(client: &nurvoice_net::client::Client, remote: &Remote, me: nurvoice_proto::sync::DeviceId) -> Result<nurvoice_proto::sync::DeviceId> {
     let http = hyper::Request::get(nurvoice_proto::endpoints::HEALTH).body(empty_body())?;
     let resp = call(client, remote, me, http).await?;
     let status = resp.status();
