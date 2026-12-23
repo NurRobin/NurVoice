@@ -1077,8 +1077,8 @@ impl Archive {
         let want = self.exposed_by_mode(mark);
         let Some(uid) = synced_uid(&self.db, id)?.filter(|_| want != exposed) else {
             // nothing leaves or comes back: a recording not in the log yet
-            // is decided at its export
-            self.db.execute("UPDATE recordings SET share = ?2 WHERE id = ?1", params![id, mark_text(mark)])?;
+            // is decided at its export, the same way
+            self.db.execute("UPDATE recordings SET share = ?2, exposed = ?3 WHERE id = ?1", params![id, mark_text(mark), want])?;
             drop(rep);
             self.changed(id, false);
             return Ok(());

@@ -2110,6 +2110,22 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A recording from before sync is not in the log until its export; its
+    /// mark already says what the list shows.
+    #[test]
+    fn a_mark_on_a_recording_from_before_sync_shows_at_once() {
+        let (dir, a) = tmp_archive("mark-unsynced");
+        a.set_share_mode(crate::config::ShareMode::Blacklist);
+        let id = a.reserve_recording(Kind::Memo, 1, &[]).unwrap().id;
+        a.db.execute("UPDATE recordings SET synced = 0 WHERE id = ?1", [id]).unwrap();
+        use nurvoice_base::ipc::ShareMark;
+        for (mark, shared) in [(ShareMark::Local, false), (ShareMark::Shared, true)] {
+            a.set_share(id, Some(mark)).unwrap();
+            assert_eq!(a.sharing(id).unwrap().unwrap().shared, Some(shared));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A second open of the archive (another thread, the worker) used to
     /// replace what the replica keeps local by what the rows say, and a
     /// recording whose row was not there yet was forgotten.
