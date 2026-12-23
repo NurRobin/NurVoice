@@ -60,9 +60,10 @@ export global Geraete {
     // its row the focus back
     in-out property <string> zuletzt-offen;
     in-out property <bool> per-taste;
-    // which part of the list that can go away has the keyboard: a device's
-    // id, a pairing's name or "abgleich"; "" none. When it went away,
-    // `fokus-weg` changes and the page takes the keyboard back.
+    // which part that can go away by itself has the keyboard: a device's id, a
+    // pairing's name, "abgleich", "abgleich-jetzt", "neustart" or "kopieren";
+    // "" none. When it went away, `fokus-weg` changes and the page takes the
+    // keyboard back.
     in-out property <string> fokus-auf;
     in-out property <int> fokus-weg;
 
@@ -73,9 +74,10 @@ export global Geraete {
     // a rule is being changed; `regel-fehler`: "teilt" or "empfaengt" failed
     in property <bool> regel-laeuft;
     in property <string> regel-fehler;
-    // the question before the removal is open, the removal runs, it failed
+    // the question before the removal is open; the device whose removal runs,
+    // "" none; that of the open one failed
     in-out property <bool> frage-entfernen;
-    in property <bool> entfernt;
+    in property <string> entfernt;
     in property <bool> entfernen-fehler;
 
     in property <[Kopplung]> gaeste;
@@ -143,6 +145,7 @@ export global Geraete {
             return true;
         }
         if self.ansicht != "" {
+            self.fokus-auf = "";
             self.ansicht = "";
             return true;
         }
@@ -643,14 +646,36 @@ component Regel inherits EZeile {
 // starts a sync, or shows that one runs
 component AbgleichTaste inherits Leise {
     in property <string> wort;
+    // its name in `fokus-auf`
+    in property <string> stelle;
     text: Geraete.gleicht-ab ? @tr("SYNCING …") : root.wort;
     enabled: !Geraete.gleicht-ab;
     aktiv: true;
     mit-led: Geraete.gleicht-ab;
     led-zustand: Geraete.gleicht-ab ? "lauf" : "";
+    changed hat-fokus => {
+        Geraete.fokus-meldet(self.stelle, self.hat-fokus);
+    }
     clicked => {
         Geraete.abgleichen();
     }
+}
+
+component NeustartTaste inherits Leise {
+    text: @tr("RESTART");
+    changed hat-fokus => {
+        Geraete.fokus-meldet("neustart", self.hat-fokus);
+    }
+    clicked => {
+        Geraete.neustarten();
+    }
+}
+
+// why there is no list, or none that is up to date
+component ListeFehlt inherits Zeile {
+    titel: Geraete.liste-fehler;
+    zustand: "fehler";
+    NeustartTaste { }
 }
 
 component Netzzugriff inherits EZeile {
@@ -761,9 +786,7 @@ component Uebersicht inherits VerticalLayout {
                 alignment: center;
                 AbgleichTaste {
                     wort: @tr("TRY AGAIN");
-                    changed hat-fokus => {
-                        Geraete.fokus-meldet("abgleich", self.hat-fokus);
-                    }
+                    stelle: "abgleich";
                 }
             }
         }
@@ -778,16 +801,7 @@ component Uebersicht inherits VerticalLayout {
         titel: @tr("MY SWARM");
         rechts: Geraete.schwarm.length > 0 ? @tr("{n} DEVICE" | "{n} DEVICES" % Geraete.schwarm.length) : "";
         erster: true;
-        if Geraete.liste-fehler != "": Zeile {
-            titel: Geraete.liste-fehler;
-            zustand: "fehler";
-            Leise {
-                text: @tr("RESTART");
-                clicked => {
-                    Geraete.neustarten();
-                }
-            }
-        }
+        if Geraete.liste-fehler != "": ListeFehlt { }
         for g in Geraete.schwarm: GeraetReihe {
             g: g;
         }
@@ -866,6 +880,7 @@ component Uebersicht inherits VerticalLayout {
             fehler: Geraete.fehler;
             AbgleichTaste {
                 wort: @tr("SYNC NOW");
+                stelle: "abgleich-jetzt";
             }
         }
     }
@@ -892,12 +907,7 @@ component Uebersicht inherits VerticalLayout {
             titel: @tr("not running");
             zustand: "fehler";
             trenner: false;
-            Leise {
-                text: @tr("RESTART");
-                clicked => {
-                    Geraete.neustarten();
-                }
-            }
+            NeustartTaste { }
         }
     }
 }
@@ -947,6 +957,11 @@ component GeraetSeite inherits VerticalLayout {
         }
     }
 
+    if Geraete.liste-fehler != "": VerticalLayout {
+        padding-top: 14px;
+        ListeFehlt { }
+    }
+
     if root.server: Abschnitt {
         titel: @tr("ROLE");
         erster: true;
@@ -982,9 +997,9 @@ component GeraetSeite inherits VerticalLayout {
             titel: g.name;
             fehler: Geraete.entfernen-fehler ? @tr("removal failed") : "";
             Leise {
-                text: Geraete.entfernt ? @tr("REMOVING …") : @tr("REMOVE");
+                text: Geraete.entfernt == g.id ? @tr("REMOVING …") : @tr("REMOVE");
                 warnend: true;
-                enabled: !Geraete.entfernt;
+                enabled: Geraete.entfernt == "";
                 clicked => {
                     Geraete.frage-entfernen = true;
                 }
@@ -1017,12 +1032,7 @@ component KoppelnSeite inherits VerticalLayout {
         Zeile {
             titel: @tr("not running");
             zustand: "fehler";
-            Leise {
-                text: @tr("RESTART");
-                clicked => {
-                    Geraete.neustarten();
-                }
-            }
+            NeustartTaste { }
         }
     }
 
@@ -1154,6 +1164,9 @@ component KoppelnSeite inherits VerticalLayout {
                     alignment: start;
                     if !Geraete.abgelaufen && !Geraete.gekoppelt: Leise {
                         text: @tr("COPY");
+                        changed hat-fokus => {
+                            Geraete.fokus-meldet("kopieren", self.hat-fokus);
+                        }
                         clicked => {
                             Geraete.kopieren();
                         }
@@ -1161,6 +1174,10 @@ component KoppelnSeite inherits VerticalLayout {
                     Leise {
                         text: Geraete.abgelaufen || Geraete.gekoppelt ? @tr("CLOSE") : @tr("DISCARD");
                         clicked => {
+                            // this key goes away with the code
+                            if self.hat-fokus {
+                                feld.fokus();
+                            }
                             Geraete.verwerfen();
                         }
                     }

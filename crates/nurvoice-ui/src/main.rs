@@ -761,6 +761,13 @@ fn fehler(ui: &AppWindow, s: &State, text: &str) {
     melden(ui, s, text, Art::Fehler);
 }
 
+/// `fehler` from where the state is not at hand.
+fn fehler_melden(ui: &AppWindow, text: &str) {
+    if let Some((_, s)) = UI_STATE.with(|u| u.borrow().clone()) {
+        fehler(ui, &s.borrow(), text);
+    }
+}
+
 thread_local! {
     /// when the event stream of a running service broke (Unix seconds);
     /// None while connected, and when it never was
@@ -2480,7 +2487,8 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
     // screenshot aid: NV_TASTEN=tab,tab,return types these keys, one every
     // 300 ms from NV_TASTEN_AB ms on (default 1500): tab, backtab, return,
     // escape, space, up, down, or a single character; "links:X:Y" and
-    // "rechts:X:Y" click that button there, "nix" waits
+    // "rechts:X:Y" click that button there, "doppel:MS:X:Y" clicks twice, MS
+    // apart, "nix" waits
     if let Ok(tasten) = std::env::var("NV_TASTEN") {
         let ab = std::env::var("NV_TASTEN_AB").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
         let folge: Vec<String> = tasten.split(',').filter(|t| !t.is_empty()).map(String::from).collect();
@@ -2492,13 +2500,28 @@ fn einstellungen_verbinden(ui: &AppWindow, st: &Rc<RefCell<State>>) {
                 if t == "nix" {
                     return;
                 }
-                let klick = t.strip_prefix("links:").map(|p| (p, slint::platform::PointerEventButton::Left));
-                let klick = klick.or_else(|| Some((t.strip_prefix("rechts:")?, slint::platform::PointerEventButton::Right)));
-                if let Some(((x, y), button)) = klick.and_then(|(p, b)| Some((p.split_once(':')?, b))) {
-                    let position = slint::LogicalPosition::new(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                let zahlen = |p: &str| -> Vec<f32> { p.split(':').map(|v| v.parse().unwrap_or(0.0)).collect() };
+                let klick = |ui: &AppWindow, x: f32, y: f32, button: slint::platform::PointerEventButton| {
+                    let position = slint::LogicalPosition::new(x, y);
                     ui.window().dispatch_event(WindowEvent::PointerMoved { position });
                     ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
                     ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+                };
+                if let Some((art, p)) = t.split_once(':').filter(|(art, _)| matches!(*art, "links" | "rechts" | "doppel")) {
+                    use slint::platform::PointerEventButton::{Left, Right};
+                    match (art, &zahlen(p)[..]) {
+                        ("doppel", &[ms, x, y]) => {
+                            klick(&ui, x, y, Left);
+                            let w = ui.as_weak();
+                            Timer::single_shot(Duration::from_millis(ms as u64), move || {
+                                if let Some(ui) = w.upgrade() {
+                                    klick(&ui, x, y, Left);
+                                }
+                            });
+                        }
+                        (art, &[x, y]) => klick(&ui, x, y, if art == "links" { Left } else { Right }),
+                        _ => eprintln!("NV_TASTEN: {t}"),
+                    }
                     return;
                 }
                 let text: SharedString = match t.as_str() {
@@ -3330,6 +3353,8 @@ mod tests {
         ui.invoke_e_konfig_reset();
         ui.invoke_frage_antwort("ja".into());
         assert_eq!(count.get(), 1);
+
+        geraete::tests::nobody_is_online_without_the_service(&ui);
     }
 
     #[test]

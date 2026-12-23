@@ -27,6 +27,10 @@ use crate::{AppWindow, Geraete, Kopplung, NetzZeile, SchwarmGeraet};
 const TAKT_TICKET: Duration = Duration::from_secs(1);
 const TAKT_RUHE: Duration = Duration::from_secs(15);
 
+/// How long the service may be gone before the page says so: a restart, such
+/// as after the switch for the node API, is over by then.
+const FRIST_DIENST: Duration = Duration::from_secs(3);
+
 /// What of a status says that the devices have to be asked for again.
 type Spur = (u64, bool, Vec<PeerStatus>);
 
@@ -45,11 +49,24 @@ struct Stand {
     /// the last status said that a round runs
     dienst_gleicht_ab: bool,
     spur: Option<Spur>,
+    /// the last status was that there is none
+    dienst_weg: bool,
     /// Loads are numbered: an answer older than the one shown, or than a
     /// change made since, is dropped.
     nummer: u64,
     gilt_ab: u64,
     timer: Option<Rc<Timer>>,
+}
+
+impl Stand {
+    /// Why there are no devices now: what was known of them stays, except who
+    /// is there.
+    fn ohne_liste(&mut self, fehler: String) {
+        self.fehler = Some(fehler);
+        for d in &mut self.schwarm.devices {
+            d.reachable = None;
+        }
+    }
 }
 
 thread_local! {
@@ -261,22 +278,45 @@ pub fn status(ui: &AppWindow, status: Option<&StatusInfo>) {
     g.set_laeuft(net.is_some());
     g.set_netz(net.map(|n| ModelRc::new(VecModel::from(netz_zeilen(n)))).unwrap_or_default());
     let spur = net.map(|n| (n.devices_revision, n.syncing, n.peers.clone()));
-    let (neu, leer) = STAND.with(|s| {
+    let (neu, fehlt, weg) = STAND.with(|s| {
         let mut s = s.borrow_mut();
+        let weg = status.is_none() && !s.dienst_weg;
+        s.dienst_weg = status.is_none();
         s.dienst_gleicht_ab = net.is_some_and(|n| n.syncing);
         // the number starts anew with the service
         let neu = s.spur != spur || status.is_none();
         s.spur = spur;
         g.set_gleicht_ab(s.gleicht_ab || s.dienst_gleicht_ab);
-        (neu, s.schwarm.devices.is_empty())
+        (neu, s.schwarm.devices.is_empty() || s.fehler.is_some(), weg)
     });
+    if weg {
+        let w = ui.as_weak();
+        Timer::single_shot(FRIST_DIENST, move || {
+            if let Some(ui) = w.upgrade()
+                && STAND.with(|s| s.borrow().dienst_weg)
+            {
+                dienst_fehlt(&ui);
+            }
+        });
+    }
     if neu {
         zeichne(ui);
     }
     // once also without the page, for the names of the recordings' devices
-    if neu && status.is_some() && (g.get_sichtbar() || leer) {
+    if neu && status.is_some() && (g.get_sichtbar() || fehlt) {
         laden(ui);
     }
+}
+
+/// No service: the devices stay, but nobody can say any more who is there.
+fn dienst_fehlt(ui: &AppWindow) {
+    STAND.with(|s| {
+        let mut s = s.borrow_mut();
+        // an answer from before does not bring them back
+        s.gilt_ab = s.nummer + 1;
+        s.ohne_liste(tr("service not reachable.").into());
+    });
+    zeichne(ui);
 }
 
 /// The switch as the config says it.
@@ -342,32 +382,48 @@ fn zeichne(ui: &AppWindow) {
             None if g.get_ansicht() == "geraet" => {
                 g.set_frage_entfernen(false);
                 g.set_per_taste(false);
+                g.set_fokus_auf("".into());
                 g.set_ansicht("".into());
             }
             None => {}
         }
         let (fehler, gestoert) = abgleich_fehler(&s.schwarm);
+        // without the service there is nothing to try again
+        let gestoert = gestoert && s.fehler.is_none();
         g.set_abgleich(s.schwarm.sync.last_ok_ms.map(|ms| wann_text(ms / 1000)).unwrap_or_default().into());
         g.set_abgleich_fehler(fehler.into());
         g.set_abgleich_gestoert(gestoert);
         g.set_partner(s.spur.as_ref().is_some_and(|(_, _, peers)| ruft_an(peers, liste)));
-        let auf = g.get_fokus_auf();
-        let da = auf.is_empty()
-            || (auf == "abgleich" && gestoert)
-            || liste.iter().any(|d| auf == d.id.as_str())
-            || s.kopplungen.iter().any(|p| auf == p.name.as_str());
-        if !da {
-            g.set_fokus_auf("".into());
-            if g.get_sichtbar() && g.get_ansicht().is_empty() {
-                g.set_fokus_weg(g.get_fokus_weg().wrapping_add(1));
-            }
-        }
         g.set_gleicht_ab(s.gleicht_ab || s.dienst_gleicht_ab);
         if let Some((name, _, gemacht)) = &s.ticket {
             // the ticket's code was redeemed: a pairing of its name from then on
             g.set_gekoppelt(s.kopplungen.iter().any(|p| &p.name == name && p.created_at >= gemacht - 2));
         }
     });
+    fokus_pruefen(ui);
+}
+
+/// The page takes the keyboard back from a part that is not there any more.
+fn fokus_pruefen(ui: &AppWindow) {
+    let g = ui.global::<Geraete>();
+    let auf = g.get_fokus_auf();
+    let da = match auf.as_str() {
+        "" => true,
+        "abgleich" => g.get_abgleich_gestoert(),
+        "abgleich-jetzt" => g.get_an() && g.get_laeuft() && g.get_partner(),
+        "neustart" => !g.get_liste_fehler().is_empty() || (g.get_an() && !g.get_laeuft()),
+        "kopieren" => g.get_ticket() && !g.get_abgelaufen() && !g.get_gekoppelt(),
+        wer => STAND.with(|s| {
+            let s = s.borrow();
+            s.schwarm.devices.iter().any(|d| d.id == wer) || s.kopplungen.iter().any(|p| p.name == wer)
+        }),
+    };
+    if !da {
+        g.set_fokus_auf("".into());
+        if g.get_sichtbar() {
+            g.set_fokus_weg(g.get_fokus_weg().wrapping_add(1));
+        }
+    }
 }
 
 /// Why there is no list, in the user's words.
@@ -425,8 +481,7 @@ fn einpflegen(w: &slint::Weak<AppWindow>, nummer: u64, r: dienst::Result<Devices
                 s.schwarm = d;
                 s.fehler = None;
             }
-            // what was known stays
-            Err(e) => s.fehler = Some(liste_fehler(&e)),
+            Err(e) => s.ohne_liste(liste_fehler(&e)),
         }
         match gekoppelt {
             Ok(k) => s.kopplungen = k,
@@ -501,6 +556,7 @@ fn frist_zeigen(ui: &AppWindow) {
             g.set_frist(frist_text(rest).into());
         }
     });
+    fokus_pruefen(ui);
 }
 
 fn erstellen(ui: &AppWindow) {
@@ -576,6 +632,13 @@ fn oeffnen(ui: &AppWindow, id: &str) {
     g.set_ansicht("geraet".into());
 }
 
+/// Whether the page of device `id` is on screen; what fails after it was left
+/// is said in a message instead.
+fn zeigt(ui: &AppWindow, id: &str) -> bool {
+    let g = ui.global::<Geraete>();
+    g.get_sichtbar() && g.get_ansicht() == "geraet" && STAND.with(|s| s.borrow().offen == id)
+}
+
 /// One rule of the open device. What is shown changes with the answer, not
 /// with the click.
 fn regel(ui: &AppWindow, was: SharedString, an: bool) {
@@ -608,8 +671,10 @@ fn regel(ui: &AppWindow, was: SharedString, an: bool) {
                 }
                 Err(e) => {
                     eprintln!("rules of {id}: {e}");
-                    if STAND.with(|s| s.borrow().offen == id) {
+                    if zeigt(&ui, &id) {
                         g.set_regel_fehler(was);
+                    } else if let Some(name) = name_von(&id) {
+                        crate::fehler_melden(&ui, &trf("{name}: change failed", &[("name", &name)]));
                     }
                 }
             }
@@ -622,19 +687,19 @@ fn regel(ui: &AppWindow, was: SharedString, an: bool) {
 fn entfernen(ui: &AppWindow) {
     let g = ui.global::<Geraete>();
     g.set_frage_entfernen(false);
-    if g.get_entfernt() {
+    if !g.get_entfernt().is_empty() {
         return;
     }
-    g.set_entfernt(true);
-    g.set_entfernen_fehler(false);
     let id = STAND.with(|s| s.borrow().offen.clone());
+    g.set_entfernt(id.as_str().into());
+    g.set_entfernen_fehler(false);
     let w = ui.as_weak();
     std::thread::spawn(move || {
         let r = DIENST.geraet_entfernen(&id);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = w.upgrade() else { return };
             let g = ui.global::<Geraete>();
-            g.set_entfernt(false);
+            g.set_entfernt("".into());
             match r {
                 Ok(()) => {
                     STAND.with(|s| s.borrow_mut().schwarm.devices.retain(|d| d.id != id));
@@ -642,8 +707,10 @@ fn entfernen(ui: &AppWindow) {
                 }
                 Err(e) => {
                     eprintln!("removing {id}: {e}");
-                    if STAND.with(|s| s.borrow().offen == id) {
+                    if zeigt(&ui, &id) {
                         g.set_entfernen_fehler(true);
+                    } else if let Some(name) = name_von(&id) {
+                        crate::fehler_melden(&ui, &trf("{name}: removal failed", &[("name", &name)]));
                     }
                 }
             }
@@ -757,7 +824,7 @@ pub fn verbinden(ui: &AppWindow, schalten: impl Fn(&AppWindow) + 'static) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use nurvoice_base::ipc::{BridgeStatus, LanStatus, PushStatus, RelayStatus};
 
@@ -812,6 +879,34 @@ mod tests {
         assert_eq!((mohn.teilt_offen.as_str(), mohn.empfaengt_offen.as_str()), ("", "Folio"), "who has not confirmed");
         assert_eq!((echo.teilt, echo.empfaengt, echo.aenderbar), (-1, -1, false));
         assert_eq!((echo.art.as_str(), echo.text.as_str()), ("server", "Server · transcribes"));
+    }
+
+    /// Runs with the window of the test in main.rs: only one can have a platform.
+    pub fn nobody_is_online_without_the_service(ui: &AppWindow) {
+        verbinden(ui, |_| {});
+        let g = ui.global::<Geraete>();
+        let online = || g.get_schwarm().iter().filter(|z| z.online).count();
+        let w = ui.as_weak();
+        let vorher = naechste();
+        einpflegen(&w, naechste(), Ok(beispiel()), Ok(vec![]));
+        assert!(online() > 1 && g.get_liste_fehler().is_empty());
+        oeffnen(ui, &beispiel().devices[3].id);
+        assert!(g.get_offen().online);
+
+        dienst_fehlt(ui);
+        assert_eq!((g.get_schwarm().row_count(), online()), (beispiel().devices.len(), 0), "the devices stay");
+        assert!(!g.get_offen().online && !g.get_liste_fehler().is_empty());
+        assert!(!g.get_abgleich_gestoert(), "one trouble, not two");
+        einpflegen(&w, vorher, Ok(beispiel()), Ok(vec![]));
+        assert_eq!(online(), 0, "an answer from before the end");
+
+        // the restart key goes with its row, and the page takes the keyboard
+        g.set_sichtbar(true);
+        g.set_fokus_auf("neustart".into());
+        let weg = g.get_fokus_weg();
+        einpflegen(&w, naechste(), Ok(beispiel()), Ok(vec![]));
+        assert!(online() > 1 && g.get_offen().online && g.get_liste_fehler().is_empty());
+        assert_eq!((g.get_fokus_auf().as_str(), g.get_fokus_weg()), ("", weg + 1));
     }
 
     #[test]

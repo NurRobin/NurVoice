@@ -198,9 +198,44 @@ $shared"
   app 85-share-slow slow+swarm de "tab,tab,tab,tab,tab,tab,return,return,backtab,return,$wait,return,$wait" NV_OFFEN=46
   asked 80-focus "a slow change of the sharing goes out once, and then back" "$shared
 PUT recordings/46/share {\"shared\": false} 200"
-  app 86-switch-in-reach names de "$(nth 1),return,links:888:416" "${s[@]}" "${small[@]}"
+  app 86-switch-in-reach names de "$(nth 1),return,nix,links:888:416" "${s[@]}" "${small[@]}"
   asked 80-focus "long names leave the switch in the window" 'PATCH devices/01/rules {"receive": true} 200'
 fi
+# a double click opens what was clicked and touches nothing that is there then,
+# and the ways back that a key takes away with its own press
+if [[ 90-clicks =~ $UI_SWARM_ONLY ]]; then
+  w=nix,nix,nix
+  for ms in 80 250 350; do
+    app 90-double-rule-$ms swarm de "doppel:$ms:1100:357,$w" "${s[@]}"
+    asked 90-clicks "a double click ($ms ms) on Kiesel's row changes no rule" ""
+    app 91-double-switch-$ms swarm de "doppel:$ms:1217:419,$w" "${s[@]}"
+    asked 90-clicks "a double click ($ms ms) on Folio's arrow changes no rule" ""
+    app 92-double-unpair-$ms swarm de "doppel:$ms:1170:952,$w" "${s[@]}" "${tall[@]}"
+    asked 90-clicks "a double click ($ms ms) on UNPAIR only asks" ""
+    app 93-double-recording-$ms swarm de "doppel:$ms:1080:206,$w"
+    asked 90-clicks "a double click ($ms ms) on a recording does not share it" ""
+  done
+  app 94-second-click-later swarm de "links:1100:357,nix,links:1100:357,$w" "${s[@]}"
+  asked 90-clicks "a click of its own on the page counts" 'PATCH devices/02/rules {"share_new": false} 200'
+  app 95-discarded swarm de "tab,return,R,o,t,tab,tab,tab,return,$w,tab,tab,return,$w,escape,nix,escape,nix,rechts:600:206,down,down,return" "${s[@]}"
+  asked 90-clicks "Escape works after a code was discarded" 'Pair Rot {"own": true} 200
+PUT recordings/46/share {"shared": true} 200'
+  w=$w,$w,$w,$w
+  app 95-paired-meanwhile paired@8+swarm de "tab,return,R,o,t,tab,tab,tab,return,nix,nix,nix,tab,$w,$w,escape,nix,escape,nix,rechts:600:206,down,down,return" "${s[@]}"
+  asked 90-clicks "Escape works when COPY goes with the redeemed code" 'Pair Rot {"own": true} 200
+PUT recordings/46/share {"shared": true} 200'
+fi
+# what is said when an answer comes late or not at all
+if [[ 96-late =~ $UI_SWARM_ONLY ]]; then
+  w=nix,nix,nix,nix,nix,nix,nix,nix
+  app 96-late-removal slow+refuse+swarm de "$(nth 5),return,tab,tab,return,tab,return,escape,backtab,return,$w,nix" "${s[@]}"
+  asked 96-late "a removal refused after its page was left" 'DELETE devices/05 null 503'
+  app 97-late-rule slow+refuse+swarm de "$(nth 2),return,tab,tab,return,escape,$w" "${s[@]}"
+  asked 96-late "a rule refused after its page was left" 'PATCH devices/02/rules {"share_new": false} 503'
+fi
+w=nix,nix,nix,nix,nix,nix,nix,nix
+shot 98-service-ends dies@3+swarm de "$w,$w" "${s[@]}"
+shot 99-service-ends-page dies@4+swarm en "$(nth 2),return,$w,$w" "${s[@]}"
 if grep -i 'panicked' "$WORK/ui.log"; then echo "RED: the app panicked"; red=1; fi
 if [ -s "$WORK/service.log" ]; then echo "RED: the test service failed"; tail -5 "$WORK/service.log"; red=1; fi
 exit $red

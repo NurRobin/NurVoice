@@ -24,6 +24,8 @@ CASE is one or more words joined by "+":
   slow       a change is answered after 2 s
   gone@4     the device Echo is gone 4 s after the start
   new@4      another one comes in front of the others then
+  dies@4     the service ends then
+  paired@4   the ticket for "Rot" is redeemed then
 """
 import copy
 import json
@@ -367,7 +369,11 @@ def later(word):
 
     def act():
         with LOCK:
-            if what == "gone":
+            if what == "dies":
+                os._exit(0)
+            if what == "paired":
+                CLIENTS.append({"name": "Rot", "own": True, "created_at": int(time.time()), "last_seen": None})
+            elif what == "gone":
                 STATE["devices"][:] = [d for d in STATE["devices"] if d["name"] != "Echo"]
             else:
                 STATE["devices"].insert(1, device(9, "Neuling", "pc", ["compute"]))

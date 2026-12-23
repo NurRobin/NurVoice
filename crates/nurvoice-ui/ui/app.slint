@@ -707,6 +707,21 @@ export component AppWindow inherits Window {
             root.seite-da = false;
         }
     }
+    // what a click opens, closes or asks appears under the pointer: the second
+    // click of a double click must not press what is there now
+    property <string> unter-der-maus: (root.offen ? "blatt" : "") + "/" + Geraete.ansicht + "/" + Geraete.frage + (Geraete.frage-entfernen ? "?" : "");
+    changed unter-der-maus => {
+        // `restart` alone starts none that has run out
+        doppelklick.running = true;
+        doppelklick.restart();
+    }
+    doppelklick := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => {
+            self.running = false;
+        }
+    }
     // page change in the settings: the new page moves in from the side it lies on
     property <int> seite-vorige: root.e-seite;
     property <float> seite-richtung: 1;
@@ -3119,6 +3134,11 @@ export component AppWindow inherits Window {
                     color: T.paper.transparentize(1 - meldung.sicht);
                 }
             }
+        }
+
+        if doppelklick.running: TouchArea {
+            width: root.width;
+            height: root.height;
         }
     }
 }

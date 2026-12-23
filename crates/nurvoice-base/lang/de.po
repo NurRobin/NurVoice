@@ -1639,3 +1639,9 @@ msgstr "der dienst ist älter als die app."
 
 msgid "sharing not changed: {error}"
 msgstr "freigabe nicht geändert: {error}"
+
+msgid "{name}: change failed"
+msgstr "{name}: änderung fehlgeschlagen"
+
+msgid "{name}: removal failed"
+msgstr "{name}: entfernen fehlgeschlagen"
