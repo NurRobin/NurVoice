@@ -199,7 +199,7 @@ impl Shared {
             protocol: PROTOCOL_VERSION,
             version: s.cfg.version.clone(),
             roles,
-            external_processor: s.cfg.external_processor.then_some(true),
+            external_processor: Some(s.cfg.external_processor),
             device: Some(s.identity.device()),
             own: None,
             former_devices: s.identity.former(),

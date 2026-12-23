@@ -102,7 +102,7 @@ pub struct Spool {
 
 impl Spool {
     /// `root`: the archive's folder. `done` gets every finished recording.
-    pub fn spawn(root: &Path, share_allowed: bool, done: impl FnMut(Spooled) + Send + 'static) -> Result<Self> {
+    pub fn spawn(root: &Path, share_allowed: impl Fn() -> bool + Send + 'static, done: impl FnMut(Spooled) + Send + 'static) -> Result<Self> {
         let (tx, rx) = channel::<Cmd>();
         let dir = root.join(DIR);
         let thread = thread::Builder::new().name("spool".into()).spawn(move || run(&dir, share_allowed, rx, done))?;
@@ -299,7 +299,7 @@ fn begin(spool: &Path, share_allowed: bool, key: Key, started_ms: u64, kind: Kin
     run
 }
 
-fn run(spool: &Path, share_allowed: bool, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Spooled)) {
+fn run(spool: &Path, share_allowed: impl Fn() -> bool, rx: std::sync::mpsc::Receiver<Cmd>, mut done: impl FnMut(Spooled)) {
     let mut running: HashMap<Key, Running> = HashMap::new();
     loop {
         // nothing running: sleep until a recording starts
@@ -318,7 +318,7 @@ fn run(spool: &Path, share_allowed: bool, rx: std::sync::mpsc::Receiver<Cmd>, mu
         };
         match cmd {
             Some(Cmd::Begin { key, started_ms, kind, tracks, meeting }) => {
-                running.insert(key, begin(spool, share_allowed, key, started_ms, kind, tracks, meeting));
+                running.insert(key, begin(spool, share_allowed(), key, started_ms, kind, tracks, meeting));
             }
             Some(Cmd::Switch { key, track, source, rec, at }) => {
                 if let Some(r) = running.get_mut(&key)
@@ -451,7 +451,7 @@ mod tests {
 
     fn spool(root: &Path) -> (Spool, Receiver<Spooled>) {
         let (tx, rx) = channel();
-        let s = Spool::spawn(root, false, move |d| {
+        let s = Spool::spawn(root, || false, move |d| {
             let _ = tx.send(d);
         })
         .unwrap();

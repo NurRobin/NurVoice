@@ -144,7 +144,14 @@ const MIGRATIONS: &[&str] = &[
          AND node IN (SELECT device FROM m_nodes WHERE own IS NULL);",
     // The device that made the recording; NULL until the core filled it in.
     "ALTER TABLE m_recordings ADD COLUMN origin TEXT;",
+    // The mark of one recording: 1 shared, 0 kept here, NULL as the rule
+    // for new ones had it. Whether it is kept here says `origin`.
+    "ALTER TABLE m_recordings ADD COLUMN share INTEGER;",
 ];
+
+/// `m_recordings.origin` of a recording kept on this phone: the shadow
+/// origins (`DeviceId::local_shadow`) as a LIKE pattern.
+pub const KEPT_HERE: &str = "6e762d6c-6f63-616c-2d%";
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
@@ -328,7 +335,7 @@ mod tests {
     fn pairings_from_before_keep_the_nodes_word_as_a_claim_and_are_asked_again() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 3;
+        let last = MIGRATIONS.len() - 4;
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }
@@ -364,7 +371,7 @@ mod tests {
     fn the_cloud_is_the_node_not_the_name_and_unasked_nodes_lose_their_unsent_jobs() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 2;
+        let last = MIGRATIONS.len() - 3;
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }
@@ -487,6 +494,15 @@ mod tests {
             "audio/x.m4a"
         );
         assert_eq!(data_root(&Connection::open_in_memory().unwrap()), None);
+    }
+
+    #[test]
+    fn the_pattern_is_that_of_every_shadow_origin() {
+        use nurvoice_proto::sync::DeviceId;
+        let db = Connection::open_in_memory().unwrap();
+        let kept = |id: DeviceId| -> bool { db.query_row("SELECT ?1 LIKE ?2", [&id.to_string(), KEPT_HERE], |r| r.get(0)).unwrap() };
+        let id = DeviceId::new();
+        assert!(kept(id.local_shadow()) && !kept(id));
     }
 
     #[test]

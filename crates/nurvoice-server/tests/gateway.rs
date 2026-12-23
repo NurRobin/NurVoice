@@ -125,8 +125,32 @@ async fn gateway_owner_can_remove_a_device_without_a_cache() {
             assert_eq!(response.status(), status, "{body}");
         }
     };
+    // an older app has no rules
     patch(r#"{"receive":false}"#, None, 503).await;
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let exchange = |list: &nurvoice_proto::devices::DeviceList| {
+        post(&s, "/v1/devices", Peer::network(), Some(token), serde_json::to_value(list.message(id)).unwrap(), 200)
+    };
+    let known = |answer: Value| {
+        let m: nurvoice_proto::devices::DevicesMessage = serde_json::from_value(answer).unwrap();
+        nurvoice_proto::devices::DeviceList::from_records(m.records)
+    };
+    let mut list = known(exchange(&Default::default()).await);
+    list.init_rules(id, &key, true, true).unwrap();
+    exchange(&list).await;
     patch(r#"{"receive":false}"#, Some("static"), 403).await;
+    patch(r#"{"receive":false}"#, None, 200).await;
+    patch(r#"{"receive":true}"#, None, 403).await;
+    patch(r#"{"share_new":false,"receive":true}"#, None, 403).await;
+    let row = |v: Value| v["devices"].as_array().unwrap().iter().find(|d| d["id"] == id.to_string()).unwrap().clone();
+    let phone = row(local_request(&s, "GET", "/local/v1/devices", None, 200).await);
+    assert_eq!((&phone["share_new"], &phone["receive"], &phone["editable"]), (&json!(true), &json!(false), &json!(true)));
+    // the device hears of it and is the only one who can take it back
+    let mut list = known(exchange(&Default::default()).await);
+    assert_eq!(list.live(&id).unwrap().receives(), Some(false));
+    list.set_rules(id, &key, id, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    exchange(&list).await;
+    assert_eq!(row(local_request(&s, "GET", "/local/v1/devices", None, 200).await)["receive"], json!(true));
     patch("{}", None, 400).await;
     patch(r#"{"tasks":[]}"#, None, 400).await;
     assert!(!devices.to_string().contains("ticket"));

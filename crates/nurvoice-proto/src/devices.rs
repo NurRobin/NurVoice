@@ -46,7 +46,11 @@
 //!   id that a live member takes in by a scan or a pairing. (`epoch` of a
 //!   tombstone is always 0; it stays in the signed message for the format.)
 //!
-//! A record is live when it has no tombstone.
+//! A record is live when it has no tombstone. What a device shares and
+//! receives is in [`rules`].
+
+mod rules;
+pub use rules::{RuleError, Rules, RulesSeen};
 
 use std::collections::BTreeMap;
 
@@ -276,6 +280,12 @@ pub struct DeviceRecord {
     pub tomb: Option<Tomb>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<DeviceProfile>,
+    /// What it shares and receives; none for an older device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Rules>,
+    /// The rules of all devices this one knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_seen: Option<RulesSeen>,
 }
 
 /// What a record is checked for before it joins a list.
@@ -381,6 +391,8 @@ impl DeviceRecord {
             admission: None,
             tomb: Some(t),
             profile: None,
+            rules: None,
+            rules_seen: None,
         }
     }
 
@@ -590,7 +602,7 @@ impl DeviceList {
         let mut report = MergeReport::default();
         let mut todo: Vec<DeviceRecord> = records
             .iter()
-            .map(|r| DeviceRecord { tomb: None, ..r.clone() })
+            .map(|r| DeviceRecord { tomb: None, rules: None, rules_seen: None, ..r.clone() })
             .collect();
         loop {
             let mut wait = Vec::new();
@@ -622,6 +634,7 @@ impl DeviceList {
             let came = from_member.is_some();
             self.take_tomb(rec, t, came, &mut report);
         }
+        self.merge_rules(&records, &mut report);
         report.changed = self.records != snapshot;
         report.set_liveness(&before, &self.records);
         report
@@ -749,12 +762,16 @@ impl DeviceList {
         }
         let r = self.get(&old).ok_or(WriteError::Unknown)?;
         let profile = r.profile.clone();
+        let rules = r.shares_new().zip(r.receives());
         let d = NewDevice { id: new, key: key.verifying_key().to_bytes(), name: r.body.name.clone(), role: r.body.role, ticket: String::new() };
         if r.is_live() { self.remove(old, previous, old, now)?; }
         self.announce_self(d, key, now)?;
         if let Some(profile) = profile {
             let tasks: Vec<_> = profile.tasks.iter().map(String::as_str).collect();
             self.describe(new, key, &profile.profile, &tasks)?;
+        }
+        if let Some((share_new, receive)) = rules {
+            self.init_rules(new, key, share_new, receive)?;
         }
         Ok(())
     }
@@ -823,6 +840,8 @@ impl DeviceList {
             admission,
             tomb: None,
             profile: None,
+            rules: None,
+            rules_seen: None,
         };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
@@ -888,7 +907,7 @@ impl DeviceList {
             let sig = sign_message(key, &origin_message(id, &key_bytes, added_at, &body));
             Origin { body: body.clone(), sig }
         });
-        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, tomb: None, profile: None };
+        let rec = DeviceRecord { id, key: key_bytes, added_at, body, origin: Some(origin), admission, tomb: None, profile: None, rules: None, rules_seen: None };
         rec.check().map_err(WriteError::Rejected)?;
         let r = self.write(rec);
         if r.rejected > 0 { Err(WriteError::Rejected(Reject::ListFull)) } else { Ok(r) }
@@ -1488,7 +1507,7 @@ mod tests {
         // an entry with a start of its own and an old unsigned one: the signed start is taken
         let mut legacy = l0.clone();
         legacy.merge_entry(
-            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, tomb: None, profile: None },
+            DeviceRecord { id: b.id, key: b.key, added_at: 30, body: DeviceBody { name: "b".into(), role: DeviceRole::Full, ticket: String::new(), updated: 30, by: a.id }, origin: None, admission: None, tomb: None, profile: None, rules: None, rules_seen: None },
             None,
             false,
             &mut MergeReport::default(),

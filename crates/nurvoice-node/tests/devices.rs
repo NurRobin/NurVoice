@@ -109,13 +109,13 @@ fn failed_storage_keeps_the_old_list_until_a_local_or_remote_retry_succeeds() {
         book.announce(d.clone(),2).unwrap();
         book.announce_self(d,&key(seed),3).unwrap();
     }
-    let mut watch = book.revocations();
+    let mut watch = book.changes();
     for seed in [2,3] {
         let id = DeviceId::from_bytes([seed;16]);
         let phone = DeviceId::from_bytes(PHONE);
         let mut peer = book.snapshot();
         peer.remove(id,&key(1),phone,4).unwrap();
-        let remove = || if seed == 2 { book.remove(id,&key(9),4) } else { book.absorb(ListPeer::Device(phone),peer.message(phone)) };
+        let remove = || if seed == 2 { book.remove(id,&key(9),4) } else { book.absorb(ListPeer::Device(phone),peer.message(phone)).map(drop) };
         *rows.0.lock().unwrap() = true;
         assert!(remove().is_err() && remove().is_err());
         assert!(book.live_record(&id).is_some() && !watch.has_changed().unwrap());
@@ -630,4 +630,128 @@ async fn only_the_key_of_a_live_full_member_may_be_given_a_dictation() {
     assert!(!book.is_full_member_key(&gone.key), "removed");
     assert!(!book.is_full_member_key(&plain.key), "nobody took it in");
     assert!(!book.is_full_member_key(&[0; 32]), "not on the list");
+}
+
+/// A replica that wakes long polls, as a cache does.
+struct Holding(nurvoice_node::ReplicaSync<nurvoice_sync::MemoryStore>, tokio::sync::watch::Sender<u64>);
+
+impl SyncStore for Holding {
+    fn sync<'a>(&'a self, from: &'a SyncCaller, req: SyncRequest) -> nurvoice_node::BoxFuture<'a, Result<SyncResponse, ApiError>> {
+        self.0.sync(from, req)
+    }
+    fn arrivals(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.1.subscribe())
+    }
+}
+
+/// The phone changes a rule on its own copy and hands the list over.
+fn phone_says(book: &DeviceBook, patch: nurvoice_proto::swarm::RulesPatch) {
+    let phone = DeviceId::from_bytes(PHONE);
+    let mut list = book.snapshot();
+    list.init_rules(phone, &key(1), true, true).unwrap();
+    if !patch.is_empty() {
+        list.set_rules(phone, &key(1), phone, patch).unwrap();
+    }
+    list.confirm_rules(phone, &key(1)).unwrap();
+    book.absorb(ListPeer::Device(phone), list.message(phone)).unwrap();
+}
+
+#[tokio::test]
+async fn a_device_that_receives_nothing_gets_it_on_no_way_and_still_hands_over() {
+    use http_body_util::BodyExt;
+    use nurvoice_node::{ClientInfo, StaticTokens};
+    use nurvoice_proto::swarm::RulesPatch;
+    use nurvoice_proto::sync::{BlobHash, BlobRef, RecordingKind, TrackRole};
+    use nurvoice_sync::{MemoryStore, Replica};
+    use tower::ServiceExt;
+
+    let phone = DeviceId::from_bytes(PHONE);
+    let book = Arc::new(DeviceBook::open(DeviceId::from_bytes(PC), Arc::new(key(9)), Arc::new(MemoryRows::default()), Arc::new(Tokens::default())).unwrap());
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    book.init_rules(true).unwrap();
+    book.announce(new_device(1, DeviceRole::Full), 2).unwrap();
+    book.announce_self(new_device(1, DeviceRole::Full), &key(1), 3).unwrap();
+    phone_says(&book, RulesPatch::default());
+    let replica = Arc::new(Mutex::new(Replica::open_with_device(MemoryStore::new(), DeviceId::from_bytes(PC)).unwrap()));
+    let store = Arc::new(Holding(nurvoice_node::ReplicaSync::shared(replica.clone()), tokio::sync::watch::channel(0).0));
+    let tokens = StaticTokens::new()
+        .with(OWN, ClientInfo { device: Some(phone), ..ClientInfo::own("phone") })
+        .with("app", ClientInfo::own("old app"));
+    let node = Node::builder(config()).tokens(Arc::new(tokens)).sync(store.clone()).blobs(Arc::new(MemoryBlobs::new())).devices(book.clone()).build();
+
+    let audio = vec![7u8; (2 << 20) + 5];
+    let blob = BlobRef { hash: BlobHash::of(&audio), size: audio.len() as u64, mime: "audio/mp4".into() };
+    let path = format!("/v1/blobs/{}", blob.hash);
+    let put = |data: &[u8], hash: BlobHash| {
+        Request::put(format!("/v1/blobs/{hash}")).header("Upload-Length", data.len()).body(Body::from(data.to_vec())).unwrap()
+    };
+    assert_eq!(call(&node, From::Local, put(&audio, blob.hash)).await.status, StatusCode::NO_CONTENT);
+    let record = |r: &Mutex<Replica<MemoryStore>>, blob: Option<BlobRef>| {
+        let mut r = r.lock().unwrap();
+        let (id, _) = r.create_recording(RecordingKind::Memo, 1, 1, None, now_ms()).unwrap();
+        if let Some(blob) = blob {
+            r.add_track(id, blob, TrackRole::Mic, 0, now_ms()).unwrap();
+        }
+        id
+    };
+    record(&replica, Some(blob.clone()));
+    let mine = Mutex::new(Replica::open_with_device(MemoryStore::new(), phone).unwrap());
+    let ask = |token: &'static str, wait: Option<u32>| {
+        let mut req = mine.lock().unwrap().sync_request(Some(&VersionVector::default()), None, None).unwrap();
+        if wait.is_some() {
+            req.ops.clear();
+        }
+        req.wait = wait;
+        let (node, req) = (node.clone(), json_post("/v1/sync", &req));
+        async move {
+            let r = call(&node, From::Net(Some(token)), req).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            serde_json::from_value::<SyncResponse>(r.json()).unwrap()
+        }
+    };
+    let get = || Request::get(&path).body(Body::empty()).unwrap();
+    assert_eq!(ask(OWN, None).await.ops.len(), 2);
+    assert_eq!(ask("app", None).await.ops.len(), 2);
+
+    // a download under way, a poll that is answered already, then the block
+    let mut download = get();
+    download.headers_mut().insert("authorization", format!("Bearer {OWN}").parse().unwrap());
+    download.extensions_mut().insert(nurvoice_node::Peer::network());
+    let mut body = node.router().oneshot(download).await.unwrap().into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    let block = RulesPatch { share_new: None, receive: Some(false) };
+    let rules = book.set_rules(phone, block).unwrap();
+    assert!(!rules.receive && rules.receive_status.unwrap().effective, "the one who hands out is this node");
+    assert!(body.collect().await.is_err(), "the rest of the audio stays here");
+    assert_eq!(call(&node, From::Net(Some(OWN)), get()).await.status, StatusCode::FORBIDDEN);
+    let own = record(&mine, Some(BlobRef { hash: BlobHash::of(b"mine"), size: 4, mime: "audio/mp4".into() }));
+    let r = ask(OWN, None).await;
+    assert!(r.ops.is_empty() && !r.more);
+    assert_eq!(r.have.get(&phone), 2, "its own recording arrived");
+    assert!(replica.lock().unwrap().recording(own).unwrap().is_some() && r.want_blobs.contains(&BlobHash::of(b"mine")));
+    assert_eq!(call(&node, From::Net(Some(OWN)), put(b"mine", BlobHash::of(b"mine"))).await.status, StatusCode::NO_CONTENT);
+    // nobody knows which device the old app is: it may be the phone
+    assert!(ask("app", None).await.ops.is_empty());
+
+    // a held poll is not answered by what arrives, but once the phone allows it again
+    let held = tokio::spawn(ask(OWN, Some(60)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    record(&replica, None);
+    store.1.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!held.is_finished());
+    phone_says(&book, RulesPatch { share_new: None, receive: Some(true) });
+    store.1.send_modify(|n| *n += 1);
+    let r = tokio::time::timeout(Duration::from_secs(5), held).await.unwrap().unwrap();
+    assert_eq!(r.ops.iter().filter(|o| o.origin() == DeviceId::from_bytes(PC)).count(), 3);
+
+    // this node receives nothing itself: it takes nothing and tells an older
+    // caller, which knows no rules, that there is nothing to send
+    book.set_rules(DeviceId::from_bytes(PC), block).unwrap();
+    let late = record(&mine, Some(BlobRef { hash: BlobHash::of(b"late"), size: 4, mime: "audio/mp4".into() }));
+    let r = ask(OWN, None).await;
+    assert!(replica.lock().unwrap().recording(late).unwrap().is_none() && r.want_blobs.is_empty());
+    assert!(!mine.lock().unwrap().needs_push(&r.have).unwrap());
+    assert!(!r.ops.is_empty(), "handing out goes on");
+    assert_eq!(call(&node, From::Net(Some(OWN)), put(b"late", BlobHash::of(b"late"))).await.status, StatusCode::FORBIDDEN);
 }

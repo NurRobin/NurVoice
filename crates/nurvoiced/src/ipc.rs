@@ -724,21 +724,21 @@ impl Daemon {
         archive.sharing(id).map_err(archive_failed)?.ok_or_else(missing)
     }
 
-    /// Marks one own recording. The default it was made under is not stored,
-    /// so a mark cannot be dropped again yet.
+    /// Marks one own recording; without a mark it follows the rule for new
+    /// ones as it is now.
     fn set_share(&self, id: &str, shared: Option<bool>) -> Result<RecordingShare, ApiError> {
         let now = self.share(id)?;
         if !now.editable {
             return Err(ApiError::new(ErrorCode::Forbidden, "only the device that made a recording decides about it"));
         }
         let mark = match shared {
-            Some(true) => ShareMark::Shared,
-            Some(false) => ShareMark::Local,
+            Some(true) => Some(ShareMark::Shared),
+            Some(false) => Some(ShareMark::Local),
             None if now.override_shared.is_none() => return Ok(now),
-            None => return Err(ApiError::new(ErrorCode::Busy, "going back to the default is not available yet")),
+            None => None,
         };
         let row: i64 = now.recording.parse().map_err(|_| ApiError::new(ErrorCode::NotFound, "no such recording"))?;
-        self.archive.lock().unwrap_or_else(|e| e.into_inner()).set_share(row, Some(mark)).map_err(archive_failed)?;
+        self.archive.lock().unwrap_or_else(|e| e.into_inner()).set_share(row, mark).map_err(archive_failed)?;
         self.share(id)
     }
 }

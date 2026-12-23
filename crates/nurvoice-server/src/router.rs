@@ -49,7 +49,7 @@ use nurvoice_proto::api::{
 };
 use nurvoice_proto::endpoints::{
     ATTEMPT_HEADER, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
-    WANTS_SPEAKERS, job_path, job_result_path,
+    WANTS_NO_EXTERNAL, WANTS_SPEAKERS, job_path, job_result_path,
 };
 use nurvoice_proto::pairing::parse_hex32;
 use nurvoice_proto::placement::{self, Candidate, CandidateKind, NodeSpeed};
@@ -198,6 +198,8 @@ struct Sender {
     auth: Option<HeaderValue>,
     /// A gespräch ([`WANTS_HEADER`]): a node with speaker separation first.
     speakers: bool,
+    /// Only to nodes that keep the audio to themselves ([`WANTS_NO_EXTERNAL`]).
+    no_external: bool,
     /// Audio seconds the upload probably holds, from its size: the router
     /// places the job while the body still arrives.
     audio_s: f64,
@@ -212,12 +214,14 @@ impl Sender {
                 v
             }),
         };
-        let speakers = headers
-            .get_all(WANTS_HEADER)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|w| w.trim().eq_ignore_ascii_case(WANTS_SPEAKERS));
+        let wants = |what: &str| {
+            headers
+                .get_all(WANTS_HEADER)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|w| w.trim().eq_ignore_ascii_case(what))
+        };
         let audio_s = headers
             .get(axum::http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
@@ -227,7 +231,8 @@ impl Sender {
             device: caller.client().and_then(|c| c.device),
             foreign: !caller.own(),
             auth,
-            speakers,
+            speakers: wants(WANTS_SPEAKERS),
+            no_external: wants(WANTS_NO_EXTERNAL),
             audio_s,
         }
     }
@@ -834,6 +839,9 @@ impl Router {
         attempts: &Attempts,
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<(Rank, Candidate)> {
+        if sender.no_external && h.external() {
+            return None;
+        }
         let sent = match pick {
             Pick::Slot(i) => self.seen(i).sent,
             Pick::Fallback => 0,
@@ -966,7 +974,7 @@ impl Router {
     /// Ends when the node of `pl` is removed.
     async fn revoked(&self, pl: &Placement) {
         let Some(book) = &self.devices else { return std::future::pending().await };
-        let mut changes = book.revocations();
+        let mut changes = book.changes();
         while self.still_permitted(pl) && changes.changed().await.is_ok() {}
     }
 
@@ -1094,7 +1102,8 @@ impl Router {
         if let Some(pl) = self.choose(attempts, sender, replacing).await {
             return Some(pl);
         }
-        let fallback = fallback?;
+        // nothing says what the fallback does with the audio
+        let fallback = fallback.filter(|_| !sender.no_external)?;
         let pick = Pick::Fallback;
         if !attempts.allows(pick, replacing) {
             return None;

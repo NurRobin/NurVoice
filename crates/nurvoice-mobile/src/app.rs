@@ -555,7 +555,12 @@ impl NurVoiceCore {
         let stage: Option<String> = row.get("stage")?;
         let id: String = row.get("uid")?;
         Ok(RecordingSummary {
-            share: crate::swarm::RecordingShare { recording: id.clone(), origin: row.get("origin")?, ..Default::default() },
+            share: crate::swarm::RecordingShare {
+                recording: id.clone(),
+                override_shared: row.get("share")?,
+                origin: row.get("origin")?,
+                ..Default::default()
+            },
             id,
             kind: kind.as_deref().and_then(parse_kind),
             started_ms: row.get::<_, i64>("started_ms")? as u64,
@@ -1079,6 +1084,10 @@ impl NurVoiceCore {
         let mut changed: BTreeSet<Uid> = BTreeSet::new();
         let mut want: Vec<BlobHash> = Vec::new();
         let mut snapshots = Vec::new();
+        // asked again for every message: a rule may arrive in between
+        let ways = |r: &Replica<SqliteStore>| {
+            (crate::devices::may_give_to(r, link.target.device), crate::devices::own_rules(r).1)
+        };
         while report.rounds < MAX_ROUNDS {
             let body = {
                 let r = self.lock();
@@ -1087,6 +1096,14 @@ impl NurVoiceCore {
                     .sync_request(have.as_ref(), Some(ROUND_OPS as usize), Some(ROUND_OPS))
                     .map_err(storage)?;
                 req.timelines.clone_from(&snapshots);
+                let (give, take) = ways(&r);
+                if !give {
+                    req.ops.clear();
+                    req.timelines.clear();
+                }
+                if !take {
+                    req.limit = Some(0);
+                }
                 // a restored or copied phone takes a new id while it syncs
                 device = req.device;
                 report.sent_ops += req.ops.len() as u64;
@@ -1111,7 +1128,15 @@ impl NurVoiceCore {
             if !a.ok() {
                 return Err(a.error());
             }
-            let resp: SyncResponse = a.json()?;
+            let mut resp: SyncResponse = a.json()?;
+            let (give, take) = ways(&self.lock());
+            if !take {
+                resp.ops.clear();
+                resp.more = false;
+            }
+            if !give {
+                resp.want_blobs.clear();
+            }
             // No snapshots on uploads, on an unauthenticated first round,
             // or on cache/router links. The proof is scoped to this link.
             let clock = resp.timeline_clock_ms.filter(|_| resp.device == link.target.device
@@ -1166,14 +1191,14 @@ impl NurVoiceCore {
                     Some(&serde_json::to_string(&want).map_err(storage)?),
                 )
                 .map_err(storage)?;
-                (r.needs_push(&server_have).map_err(storage)?, rotated)
+                (give && r.needs_push(&server_have).map_err(storage)?, rotated)
             };
             if clock.is_some() && !snapshots.is_empty() {
                 crate::timeline::sent(conn(&self.lock()), link.target.device, &snapshots);
             }
             snapshots.clear();
             if !more && !push && !rotated {
-                if let Some(ms) = clock {
+                if let Some(ms) = clock.filter(|_| give) {
                     let offset = (ms as i64).saturating_sub(midpoint as i64);
                     snapshots = crate::timeline::outgoing(conn(&self.lock()), link.target.device, offset).unwrap_or_default();
                 }
@@ -1215,14 +1240,14 @@ impl NurVoiceCore {
                 {
                     continue;
                 }
+                {
+                    let r = self.lock();
+                    if !ways(&r).0 || !r.blob_shared(&hash).map_err(storage)? {
+                        continue;
+                    }
+                }
                 let got = link.upload_blob(device, &hash, path, size).await?;
-                let r = self.lock();
-                conn(&r)
-                    .execute(
-                        "UPDATE m_audio SET sent = ?2, on_node = (?2 >= size) WHERE hash = ?1",
-                        params![hash.to_string(), got as i64],
-                    )
-                    .map_err(storage)?;
+                Self::note_blob_sent(&self.lock(), &hash, got)?;
                 if got >= size {
                     report.blobs_uploaded += 1;
                 }
@@ -1387,6 +1412,7 @@ impl NurVoiceCore {
         core.move_secrets()?;
         core.finish_renewal()?;
         core.backfill_origins()?;
+        core.load_kept()?;
         Ok(Arc::new(core))
     }
 
@@ -1715,8 +1741,11 @@ impl NurVoiceCore {
         source: Option<String>,
     ) -> Result<String, MobileError> {
         let mut r = self.lock();
-        let (id, _) = r
-            .create_recording(kind, started_ms, duration_ms, source, now_ms())
+        let id = Uid::new();
+        // decided before the first op: what is kept never enters the shared log
+        let share = crate::devices::own_rules(&r).0;
+        r.keep_local(id, !share);
+        r.record(id, OpBody::RecordingCreated { kind, started_ms, duration_ms, language: None, source }, now_ms())
             .map_err(storage)?;
         Self::refresh(&r, [id])?;
         crate::timeline::update(conn(&r), &id.to_string(), |t| {
@@ -2274,6 +2303,10 @@ impl NurVoiceCore {
     pub fn free_space(&self, policy: RetentionPolicy) -> Result<FreedSpace, MobileError> {
         let cutoff = now_ms().saturating_sub(policy.keep_days as u64 * 86_400_000) as i64;
         let mut r = self.lock();
+        if !crate::devices::own_rules(&r).1 {
+            // it could not be fetched again
+            return Ok(FreedSpace { files: 0, bytes: 0 });
+        }
         let rows: Vec<(String, String, i64)> = {
             let db = conn(&r);
             let mut st = db

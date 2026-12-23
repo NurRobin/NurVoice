@@ -1412,7 +1412,8 @@ impl Service {
         let store = Store::spawn(open()?, jobs_tx.clone(), events.clone())?;
         let spool = {
             let tx = store.sender();
-            Spool::spawn(&root, archive.exposed_by_mode(None), move |s| {
+            let rule = open()?;
+            Spool::spawn(&root, move || rule.exposed_by_mode(None), move |s| {
                 if let Some(tx) = &tx {
                     let _ = tx.send(Save::Spooled(s));
                 }

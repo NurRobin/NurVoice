@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::*;
 use nurvoice_node::{Node, NodeConfig};
 use nurvoice_proto::api::{Health, Job, JobClass, JobId, JobState, Roles};
-use nurvoice_proto::endpoints::{WANTS_HEADER, WANTS_SPEAKERS, job_result_path};
+use nurvoice_proto::endpoints::{WANTS_HEADER, WANTS_NO_EXTERNAL, WANTS_SPEAKERS, job_result_path};
 use nurvoice_proto::sync::DeviceId;
 use nurvoice_server::router::{FALLBACK_HEADER, Link, NodeEntry, RouterConfig};
 
@@ -177,6 +177,28 @@ async fn a_gespraech_goes_to_a_node_with_speaker_separation_and_health_shows_the
     // nobody else learns about them
     let h: Health = serde_json::from_slice(&get(&rs.route, "/health", None).await.body).unwrap();
     assert!(h.hosts.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_that_must_stay_on_own_machines_never_goes_to_an_external_service() {
+    let mut cfg = NodeConfig::new(DeviceId::from_bytes([20; 16]), "outside", Roles::COMPUTE);
+    cfg.external_processor = true;
+    let engine = Fake::new("outside");
+    let outside = Node::builder(cfg).tokens(Arc::new(client_tokens())).transcriber(engine.clone()).build();
+    let entry = || NodeEntry { name: "outside".into(), link: Link::Local(outside.clone()) };
+    let inside = FakeNode::start(Fake::new("inside"), 10).await;
+    let both = router_server(vec![entry(), inside.entry()], quick()).await;
+    let text = [("response_format", "text")];
+    assert_eq!(upload(&both.route, Some(PHONE), &text, b"a").await.text(), "outside: a\n");
+    let wants = [(WANTS_HEADER, format!("{WANTS_SPEAKERS}, {WANTS_NO_EXTERNAL}"))];
+    assert_eq!(upload_with(&both.route, Some(PHONE), &text, b"b", &wants).await.text(), "inside: b\n");
+    let h: Health = serde_json::from_slice(&get(&both.route, "/health", Some(PHONE)).await.body).unwrap();
+    assert_eq!((h.external_processor, h.external()), (Some(false), true), "the router keeps to it, one of its nodes is external");
+    // with nobody else the job is not done at all
+    inside.kill();
+    let r = upload_with(&both.route, Some(PHONE), &text, b"c", &wants).await;
+    assert!(!r.status.is_success(), "{}", r.text());
+    assert_eq!(engine.started(), ["a"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

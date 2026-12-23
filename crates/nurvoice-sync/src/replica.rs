@@ -381,6 +381,12 @@ impl<S: Store> Replica<S> {
         self.store.blob_users(hash)
     }
 
+    /// Whether a recording that is not kept local names the blob: only then
+    /// may its bytes go to another device, or be taken from one.
+    pub fn blob_shared(&self, hash: &BlobHash) -> Result<bool, S::Error> {
+        self.store.blob_shared(hash)
+    }
+
     /// The bytes of a blob are stored on this device now.
     pub fn blob_stored(&mut self, hash: &BlobHash) -> Result<(), S::Error> {
         self.store.set_blob_state(hash, Some(BlobState::Present))
@@ -439,6 +445,51 @@ impl<S: Store> Replica<S> {
             .iter()
             .find(|o| matches!(o.body, OpBody::RecordingCreated { .. }))
             .is_some_and(|o| o.origin() == me || o.origin().is_local_shadow()))
+    }
+
+    /// Moves a recording made here between the shared and the shadow log:
+    /// its content is stated anew under a fresh uid, with fresh stamps in
+    /// the old order, and the old uid is purged in the log it was in. For a
+    /// shared one that purge reaches the other devices; the fresh copy never
+    /// does. `also` runs in the same transaction, for the owner's own tables.
+    /// `None`: not made here, purged, or in that log already.
+    pub fn move_recording(
+        &mut self,
+        recording: Uid,
+        local: bool,
+        wall_ms: u64,
+        also: impl FnOnce(&mut S, Uid) -> Result<(), S::Error>,
+    ) -> Result<Option<Uid>, S::Error> {
+        let mut ops = self.store.ops_of(recording)?;
+        let was_local = |o: &Op| o.origin().is_local_shadow();
+        if !self.made_here(recording)?
+            || ops.iter().any(|o| o.body == OpBody::Purged)
+            || ops.iter().all(was_local) == local
+        {
+            return Ok(None);
+        }
+        ops.sort_by_key(|o| o.hlc);
+        let fresh = Uid::new();
+        let (shared, shadow) = (self.device(), self.device().local_shadow());
+        let (from, to) = if local { (shared, shadow) } else { (shadow, shared) };
+        self.atomically(|r| {
+            let logs = r.store.version_vector()?;
+            let mut seq = logs.get(&to);
+            let mut renamed = BTreeMap::new();
+            for op in ops {
+                seq += 1;
+                let hlc = Hlc { device: to, ..r.clock.now(wall_ms) };
+                let body = rename_stamps(op.body, &renamed);
+                renamed.insert(op.hlc, hlc);
+                r.apply_new(&Op { seq, hlc, recording: fresh, body })?;
+            }
+            let hlc = Hlc { device: from, ..r.clock.now(wall_ms) };
+            r.apply_new(&Op { seq: logs.get(&from) + 1, hlc, recording, body: OpBody::Purged })?;
+            also(&mut r.store, fresh)
+        })?;
+        self.keep_local(recording, false);
+        self.keep_local(fresh, local);
+        Ok(Some(fresh))
     }
 
     // --- local changes -------------------------------------------------------

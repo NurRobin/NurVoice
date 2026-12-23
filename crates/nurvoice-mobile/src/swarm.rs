@@ -2,22 +2,26 @@
 //! where a recording comes from, how the sync stands. The desktop gives its
 //! app the same over HTTP ([`nurvoice_proto::swarm`], with examples).
 //!
-//! `None` is always "not known", never a permission. The rules are not
-//! enforced by any device yet: they read as unknown, nothing is editable and
-//! a change fails with [`MobileError::Unavailable`].
+//! `None` is always "not known", never a permission.
+//!
+//! A recording kept on this phone is stamped under the phone's shadow origin
+//! (`DeviceId::local_shadow`), whose log is never offered to another device;
+//! `m_recordings.origin` says which one it is. Sharing it later and keeping it
+//! back later both move it to a new id.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nurvoice_proto::devices::DeviceProfile;
-use nurvoice_proto::swarm::{self, SyncFailure};
+use nurvoice_proto::devices::{DeviceProfile, RuleError};
+use nurvoice_proto::swarm::{self, RulesPatch, SyncFailure};
 use nurvoice_proto::sync::DeviceId;
 use nurvoice_sync::{Replica, SqliteStore, now_ms};
+use rusqlite::params;
 
 use crate::MobileError;
 use crate::app::{NurVoiceCore, conn, invalid, runtime, storage};
-use crate::devices::{checked_list, may_address};
+use crate::devices::{checked_list, may_address, own_rules, save_list};
 use crate::place;
 use crate::store;
 use crate::types::RecordingSummary;
@@ -62,6 +66,12 @@ pub struct RuleStatus {
     pub pending_devices: Vec<String>,
 }
 
+impl From<swarm::RuleStatus> for RuleStatus {
+    fn from(s: swarm::RuleStatus) -> Self {
+        Self { effective: s.effective, pending_devices: s.pending_devices }
+    }
+}
+
 /// The rules of a device after a change.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceRules {
@@ -71,6 +81,17 @@ pub struct DeviceRules {
     pub receive_status: Option<RuleStatus>,
 }
 
+impl From<swarm::Rules> for DeviceRules {
+    fn from(r: swarm::Rules) -> Self {
+        Self {
+            share_new: r.share_new,
+            receive: r.receive,
+            share_new_status: r.share_new_status.map(Into::into),
+            receive_status: r.receive_status.map(Into::into),
+        }
+    }
+}
+
 /// Where a recording comes from and whether the other devices get it. Every
 /// [`RecordingSummary`] carries it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
@@ -78,8 +99,8 @@ pub struct RecordingShare {
     /// The recording's id for the next call; a change may give it a new one.
     pub recording: String,
     pub shared: Option<bool>,
-    /// The mark of this one recording; `nil` follows the default it was made
-    /// under.
+    /// The mark of this one recording; `nil`: it is as the rule for new ones
+    /// had it.
     pub override_shared: Option<bool>,
     /// It can be changed on this phone now.
     pub editable: bool,
@@ -248,15 +269,30 @@ impl NurVoiceCore {
         let shadow = DeviceId::parse(&origin).is_ok_and(|d| d.is_local_shadow());
         if origin == me || shadow {
             s.share.made_here = true;
+            s.share.editable = true;
+            s.share.shared = Some(!shadow);
             s.share.origin = Some(me);
             return;
         }
         // it arrived here, so it is shared
-        s.share.shared = Some(true);
+        (s.share.shared, s.share.override_shared) = (Some(true), None);
         s.share.origin_name = names
             .get_or_insert_with(|| Self::device_names(r))
             .get(&origin)
             .cloned();
+    }
+
+    /// Tells the replica which recordings are kept here, before anything is
+    /// written to them.
+    pub(crate) fn load_kept(&self) -> Result<(), MobileError> {
+        let mut r = self.lock();
+        let kept: Vec<String> = conn(&r)
+            .prepare("SELECT uid FROM m_recordings WHERE origin LIKE ?1")
+            .and_then(|mut st| st.query_map([store::KEPT_HERE], |row| row.get(0))?.collect())
+            .map_err(storage)?;
+        let kept = kept.iter().map(|id| crate::app::uid(id)).collect::<Result<Vec<_>, _>>()?;
+        r.set_local_only(kept);
+        Ok(())
     }
 
     /// Notes the origin of recordings listed before the column existed.
@@ -291,7 +327,21 @@ impl NurVoiceCore {
         let list = checked_list(&r)?;
         let stats = place::stats_in(&r);
         let now = now_ms();
-        let mut devices = vec![SwarmDevice {
+        let rules = |id: DeviceId, d: SwarmDevice| match list.rules_of(id) {
+            Some(rules) => {
+                let rules = DeviceRules::from(rules);
+                SwarmDevice {
+                    share_new: Some(rules.share_new),
+                    receive: Some(rules.receive),
+                    share_new_status: rules.share_new_status,
+                    receive_status: rules.receive_status,
+                    editable: list.rules_editable(r.device(), id),
+                    ..d
+                }
+            }
+            None => d,
+        };
+        let me = SwarmDevice {
             id: r.device().to_string(),
             name: Self::device_name_in(&r),
             local: true,
@@ -299,8 +349,15 @@ impl NurVoiceCore {
             profile: Some("mobile".into()),
             tasks: vec!["record".into(), "collection".into()],
             reachable: Some(true),
+            // until the first change or exchange writes them to the list
+            share_new: Some(true),
+            receive: Some(true),
+            share_new_status: Some(RuleStatus { effective: true, pending_devices: vec![] }),
+            receive_status: Some(RuleStatus { effective: true, pending_devices: vec![] }),
+            editable: true,
             ..Default::default()
-        }];
+        };
+        let mut devices = vec![rules(r.device(), me)];
         for rec in list
             .live_records()
             .filter(|rec| rec.id != r.device() && list.is_listed(&rec.id))
@@ -313,7 +370,7 @@ impl NurVoiceCore {
                 .nodes
                 .get(&d.id)
                 .map_or((0, 0), place::NodeStat::contact);
-            devices.push(SwarmDevice {
+            devices.push(rules(rec.id, SwarmDevice {
                 id: d.id,
                 name: d.name,
                 kind: d.kind,
@@ -326,7 +383,7 @@ impl NurVoiceCore {
                 },
                 last_seen_ms: (seen != 0).then_some(seen),
                 ..Default::default()
-            });
+            }));
         }
         Ok(devices)
     }
@@ -404,24 +461,36 @@ impl NurVoiceCore {
     }
 
     /// Changes the rules of a device; `nil` leaves one as it is. Another
-    /// device can only be restricted (`false`).
+    /// device can only be restricted (`false`). It holds here at once; the
+    /// other devices hear of it with the next [`Self::sync_devices`] or
+    /// [`Self::refresh_swarm_devices`].
     pub fn set_device_rules(
         &self,
         device: String,
         share_new: Option<bool>,
         receive: Option<bool>,
     ) -> Result<DeviceRules, MobileError> {
-        if share_new.is_none() && receive.is_none() {
-            return Err(invalid("no rule to change"));
-        }
-        if !self.swarm_devices()?.iter().any(|d| d.id == device) {
-            return Err(MobileError::NotFound {
-                message: format!("device {device}"),
-            });
-        }
-        Err(MobileError::Unavailable {
-            message: "sharing rules are not available yet".into(),
-        })
+        let missing = || MobileError::NotFound { message: format!("device {device}") };
+        let id = DeviceId::parse(&device).map_err(|_| missing())?;
+        let rules = {
+            let r = self.lock();
+            if id != r.device() && !may_address(&r, &device) {
+                return Err(missing());
+            }
+            let mut list = checked_list(&r)?;
+            let (me, key) = self.me_in(&r, &mut list)?;
+            list.set_rules(me, &key, id, RulesPatch { share_new, receive }).map_err(|e| match e {
+                RuleError::Empty => invalid("no rule to change"),
+                RuleError::Unknown => missing(),
+                RuleError::Forbidden => MobileError::Forbidden { message: "only the device itself allows this".into() },
+                RuleError::Unavailable => MobileError::Unavailable { message: "the device has no rules".into() },
+            })?;
+            list.confirm_rules(me, &key).map_err(|e| storage(format!("device rules: {e:?}")))?;
+            save_list(&r, &list)?;
+            list.rules_of(id).ok_or_else(missing)?
+        };
+        self.swarm_moved();
+        Ok(rules.into())
     }
 
     /// The share of one recording, as its row in the list has it.
@@ -435,23 +504,58 @@ impl NurVoiceCore {
     }
 
     /// Shares one recording of this phone or keeps it here; `nil` drops its
-    /// mark. Use the `recording` of the answer from then on.
+    /// mark, and it goes by the rule for new ones as it is now. Use the
+    /// `recording` of the answer from then on. Keeping back a recording whose
+    /// audio is not on this phone fails with [`MobileError::Unavailable`]: the
+    /// other copies go with it, so the audio has to be fetched first.
     pub fn set_recording_share(
         &self,
         recording: String,
         shared: Option<bool>,
     ) -> Result<RecordingShare, MobileError> {
-        let now = self.recording_share(recording)?;
-        if !now.made_here {
-            return Err(MobileError::Forbidden {
-                message: "only the device that made a recording decides about it".into(),
-            });
+        let now = self.recording_share(recording.clone())?;
+        let forbidden = || MobileError::Forbidden {
+            message: "only the device that made a recording decides about it".into(),
+        };
+        if !now.editable {
+            return Err(forbidden());
         }
-        if shared.is_none() && now.override_shared.is_none() {
-            return Ok(now);
+        let rec = crate::app::uid(&recording)?;
+        let mut r = self.lock();
+        let kept = r.is_kept_local(&rec);
+        let share = shared.unwrap_or_else(|| own_rules(&r).0);
+        if share != kept {
+            conn(&r)
+                .execute("UPDATE m_recordings SET share = ?2 WHERE uid = ?1", params![recording, shared])
+                .map_err(storage)?;
+            drop(r);
+            return self.recording_share(recording);
         }
-        Err(MobileError::Unavailable {
-            message: "keeping a recording on this phone is not available yet".into(),
-        })
+        if !share {
+            let state = r.recording(rec).map_err(storage)?.unwrap_or_default();
+            if state.tracks.values().any(|t| Self::audio_file_in(&r, &t.blob.hash.to_string()).is_none()) {
+                return Err(MobileError::Unavailable { message: "the audio is not on this phone".into() });
+            }
+        }
+        let origin = if share { r.device() } else { r.device().local_shadow() };
+        let moved = r
+            .move_recording(rec, !share, now_ms(), |s, fresh| {
+                let (db, fresh) = (s.connection(), fresh.to_string());
+                db.execute(
+                    "UPDATE m_recordings SET uid = ?2, share = ?3, origin = ?4 WHERE uid = ?1",
+                    params![recording, fresh, shared, origin.to_string()],
+                )?;
+                // no node has the audio under the new id (any more)
+                db.execute("UPDATE m_audio SET recording = ?2, sent = 0, on_node = 0 WHERE recording = ?1", [&recording, &fresh])?;
+                db.execute("UPDATE m_queue SET recording = ?2 WHERE recording = ?1", [&recording, &fresh])?;
+                db.execute("UPDATE m_fts SET uid = ?2 WHERE uid = ?1", [&recording, &fresh])?;
+                db.execute("DELETE FROM m_timeline_sent WHERE recording = ?1", [&recording])?;
+                Ok(())
+            })
+            .map_err(storage)?
+            .ok_or_else(forbidden)?;
+        Self::refresh(&r, [moved])?;
+        drop(r);
+        self.recording_share(moved.to_string())
     }
 }

@@ -659,25 +659,181 @@ async fn contact_kind_and_sync_state_reach_the_app_and_its_observer() {
     assert!(failed.last_ok_ms >= fine.last_ok_ms, "the last good time stays");
 }
 
+fn everything() -> ListFilter {
+    ListFilter { inbox_only: false, project: None, tag: None, kind: None, trash: false, limit: 0, offset: 0 }
+}
+
+/// A memo with a title and audio, queued for transcription.
+fn memo(core: &NurVoiceCore, dir: &std::path::Path, title: &str) -> String {
+    let id = core.create_recording(RecordingKind::Memo, 1_000, 1_000, None).unwrap();
+    let file = dir.join("take.m4a");
+    std::fs::write(&file, title).unwrap();
+    core.add_audio(id.clone(), file.to_string_lossy().into_owned(), "audio/mp4".into(), TrackRole::Mic, 0).unwrap();
+    core.set_title(id.clone(), Some(title.into())).unwrap();
+    core.enqueue_transcription(id.clone(), false, None).unwrap();
+    id
+}
+
+/// What the shared log of the phone holds, as another device would get it.
+fn shared_log(dir: &std::path::Path) -> String {
+    let replica = Replica::open(nurvoice_sync::SqliteStore::open(&dir.join("nurvoice.db")).unwrap()).unwrap();
+    let (ops, _) = replica.ops_since(&Default::default(), None).unwrap();
+    serde_json::to_string(&ops).unwrap()
+}
+
+fn rule_of(core: &NurVoiceCore, id: &str) -> SwarmDevice {
+    core.swarm_devices().unwrap().into_iter().find(|d| d.id == id).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn rules_and_marks_are_refused_until_a_device_enforces_them() {
+async fn the_rule_decides_about_new_recordings_and_the_mark_about_each_one() {
     let dir = tempfile::tempdir().unwrap();
     let core = phone(dir.path());
     let me = core.device_id();
-    let row = &core.swarm_devices().unwrap()[0];
-    assert!(row.share_new.is_none() && row.receive.is_none() && row.share_new_status.is_none() && !row.editable);
-    assert!(matches!(core.set_device_rules(me.clone(), Some(false), None), Err(MobileError::Unavailable { .. })));
+    let row = rule_of(&core, &me);
+    assert_eq!((row.share_new, row.receive, row.editable), (Some(true), Some(true), true), "a new device shares and receives");
     assert!(matches!(core.set_device_rules(me.clone(), None, None), Err(MobileError::InvalidInput { .. })));
     assert!(matches!(core.set_device_rules(PC.to_string(), None, Some(false)), Err(MobileError::NotFound { .. })));
 
-    let mine = core.create_recording(RecordingKind::Memo, 1, 1, None).unwrap();
-    let share = core.recording_share(mine.clone()).unwrap();
-    assert_eq!((share.recording.as_str(), share.origin.as_deref()), (mine.as_str(), Some(me.as_str())));
-    assert!(share.made_here && share.shared.is_none() && !share.editable && share.origin_name.is_none());
-    assert_eq!(core.set_recording_share(mine.clone(), None).unwrap(), share, "it has no mark to drop");
-    assert!(matches!(core.set_recording_share(mine, Some(false)), Err(MobileError::Unavailable { .. })));
+    let before = memo(&core, dir.path(), "davor");
+    let rules = core.set_device_rules(me.clone(), Some(false), None).unwrap();
+    assert!(!rules.share_new && rules.receive && rules.share_new_status.unwrap().effective);
+    let kept = memo(&core, dir.path(), "geheim");
+    let share = |id: &str| core.recording_share(id.into()).unwrap();
+    assert_eq!((share(&before).shared, share(&before).override_shared), (Some(true), None), "the rule is for new ones");
+    let s = share(&kept);
+    assert_eq!((s.shared, s.override_shared, s.made_here, s.editable), (Some(false), None, true, true));
+    assert_eq!((s.origin.as_deref(), s.origin_name), (Some(me.as_str()), None));
+    assert_eq!(core.set_recording_share(kept.clone(), None).unwrap().recording, kept, "it is as the rule has it");
+    // edits stay here too, and after a restart
+    drop(core);
+    let core = phone(dir.path());
+    core.set_notes(kept.clone(), Some("geheime Notiz".into())).unwrap();
+    assert!(!shared_log(dir.path()).contains("geheim") && shared_log(dir.path()).contains("davor"));
+    assert_eq!(rule_of(&core, &me).share_new, Some(false));
+
+    // shared afterwards: under a new id with all it has, the queue goes along
+    let out = core.set_recording_share(kept.clone(), Some(true)).unwrap();
+    assert_ne!(out.recording, kept);
+    assert_eq!((out.shared, out.override_shared), (Some(true), Some(true)));
+    assert!(core.recording(kept.clone()).unwrap().is_none());
+    let d = core.recording(out.recording.clone()).unwrap().unwrap();
+    assert_eq!((d.summary.title.as_deref(), d.notes.as_deref()), (Some("geheim"), Some("geheime Notiz")));
+    assert!(d.summary.audio_on_device && d.tracks[0].local_path.is_some());
+    assert_eq!(core.search("geheime".into(), 5, false).unwrap()[0].recording.id, out.recording);
+    assert!(core.queue(true).unwrap().iter().any(|i| i.recording == out.recording));
+    assert!(core.queue(true).unwrap().iter().all(|i| i.recording != kept));
+    assert_eq!(core.recordings(everything()).unwrap().len(), 2);
+    assert!(shared_log(dir.path()).contains("geheime Notiz"));
+
+    // and back: the shared log keeps nothing of it
+    let back = core.set_recording_share(out.recording.clone(), Some(false)).unwrap();
+    assert_eq!((back.shared, back.override_shared), (Some(false), Some(false)));
+    assert!(!shared_log(dir.path()).contains("geheim"));
+    // without a mark it goes by the rule as it is now
+    core.set_device_rules(me, Some(true), None).unwrap();
+    assert_eq!(core.recording_share(back.recording.clone()).unwrap().shared, Some(false), "loosening releases nothing by itself");
+    let free = core.set_recording_share(back.recording, None).unwrap();
+    assert_eq!((free.shared, free.override_shared), (Some(true), None));
+
+    // the other copies go when it is kept back: not without the audio here
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE m_audio SET path = NULL WHERE recording = ?1", [&free.recording]).unwrap();
+    drop(db);
+    let core = phone(dir.path());
+    assert!(matches!(core.set_recording_share(free.recording.clone(), Some(false)), Err(MobileError::Unavailable { .. })));
+    assert_eq!(core.recording_share(free.recording).unwrap().shared, Some(true));
     let unknown = nurvoice_proto::sync::Uid::new().to_string();
     assert!(matches!(core.recording_share(unknown), Err(MobileError::NotFound { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_cannot_be_read_shares_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    core.set_device_rules(core.device_id(), None, Some(false)).unwrap();
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE m_kv SET value = '[{' WHERE key = 'device_list'", []).unwrap();
+    drop(db);
+    let core = phone(dir.path());
+    let id = core.create_recording(RecordingKind::Memo, 1, 1, None).unwrap();
+    assert_eq!(core.recording_share(id).unwrap().shared, Some(false));
+    assert!(core.set_device_rules(core.device_id(), Some(true), None).is_err() && core.swarm_devices().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_directions_stop_at_the_phone_and_only_what_is_shared_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = phone(dir.path());
+    let pc = pc().await;
+    pc.book.describe_self("desktop", &["collection"]).unwrap();
+    pc.book.init_rules(true).unwrap();
+    core.clone().pair(ticket_of(pc.port, TOKEN).to_uri(), vec![]).await.unwrap();
+    core.set_node_own(PC.to_string(), true).unwrap();
+    list_the_phone(&pc, &core);
+    core.clone().sync_devices().await.unwrap();
+    let me = DeviceId::parse(&core.device_id()).unwrap();
+    let at_pc = |id: &str| {
+        let r = pc.replica.lock().unwrap();
+        r.recording(nurvoice_proto::sync::Uid::parse(id).unwrap()).unwrap().filter(|s| !s.is_purged()).is_some()
+    };
+    let made_at_pc = || pc.replica.lock().unwrap().create_recording(RecordingKind::Memo, 1, 1, None, now_ms()).unwrap().0.to_string();
+
+    let shared = memo(&core, dir.path(), "offen");
+    let kept = core.set_recording_share(memo(&core, dir.path(), "geheim"), Some(false)).unwrap().recording;
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!((r.blobs_uploaded, r.blobs_unavailable), (1, 0), "{r:?}");
+    assert!(at_pc(&shared) && !at_pc(&kept));
+    let all = {
+        let pc = pc.replica.lock().unwrap();
+        serde_json::to_string(&pc.ops_since(&Default::default(), None).unwrap().0).unwrap()
+    };
+    assert!(!all.contains(&kept) && !all.contains("geheim"));
+
+    // the PC is to receive nothing: the phone hands it nothing, and still gets what the PC makes
+    core.set_device_rules(PC.to_string(), None, Some(false)).unwrap();
+    assert!(matches!(core.set_device_rules(PC.to_string(), None, Some(true)), Err(MobileError::Forbidden { .. })));
+    assert!(rule_of(&core, &PC.to_string()).receive_status.unwrap().effective, "nobody but this phone hands it anything");
+    let second = memo(&core, dir.path(), "zweite");
+    let theirs = made_at_pc();
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!((r.sent_ops, r.blobs_uploaded), (0, 0), "{r:?}");
+    assert!(!at_pc(&second) && core.recording(theirs).unwrap().is_some());
+    core.clone().sync_devices().await.unwrap();
+    assert!(!pc.book.receives(), "the PC heard of it");
+    // the PC allows it again: what was held back follows
+    pc.book.set_rules(PC, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(at_pc(&second));
+
+    // the phone receives nothing: it goes on handing over, gets nothing and keeps what it has
+    let have = core.recordings(everything()).unwrap().len();
+    pc.book.set_rules(me, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    let theirs = made_at_pc();
+    let third = memo(&core, dir.path(), "dritte");
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!(r.received_ops, 0, "the PC knows, the phone does not yet: {r:?}");
+    assert!(at_pc(&third) && r.blobs_uploaded > 0, "{r:?}");
+    core.clone().sync_devices().await.unwrap();
+    let mine = rule_of(&core, &me.to_string());
+    assert_eq!((mine.receive, mine.editable), (Some(false), true));
+    assert!(pc.book.view().iter().all(|d| d.receive_status.as_ref().is_none_or(|s| s.effective)), "both confirmed");
+    assert_eq!(core.recordings(everything()).unwrap().len(), have + 1);
+    core.set_device_rules(me.to_string(), None, Some(true)).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(core.recording(theirs).unwrap().is_some(), "what it missed comes now");
+
+    // its own rule holds at once, also against a PC that does not know it (or is too old to)
+    core.set_device_rules(me.to_string(), None, Some(false)).unwrap();
+    let (theirs, fourth) = (made_at_pc(), memo(&core, dir.path(), "vierte"));
+    assert!(pc.book.may_receive(Some(me)));
+    let r = core.clone().sync_now().await.unwrap();
+    assert!(r.received_ops == 0 && at_pc(&fourth) && core.recording(theirs).unwrap().is_none(), "{r:?}");
+    pc.task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -696,7 +852,7 @@ async fn a_received_recording_names_the_device_that_made_it() {
         .create_recording(RecordingKind::Memo, 1, 1, None, now_ms())
         .unwrap();
     core.clone().sync_now().await.unwrap();
-    let all = ListFilter { inbox_only: false, project: None, tag: None, kind: None, trash: false, limit: 0, offset: 0 };
+    let all = everything();
     let share = core.recordings(all.clone()).unwrap().remove(0).share;
     assert_eq!((share.recording.clone(), share.origin.clone()), (theirs.to_string(), Some(PC.to_string())));
     assert_eq!((share.shared, share.made_here, share.origin_name.as_deref()), (Some(true), false, Some("desk")));

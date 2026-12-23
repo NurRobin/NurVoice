@@ -73,6 +73,18 @@ impl ReplicaCell {
     }
 }
 
+/// Archive meta: the `node.share` of the configuration that this device's
+/// own sharing rule has taken over ([`crate::node::NodeHost`]).
+pub(crate) const SHARE_APPLIED: &str = "share_applied";
+
+/// The value of [`SHARE_APPLIED`].
+pub(crate) fn share_word(mode: ShareMode) -> &'static str {
+    match mode {
+        ShareMode::Blacklist => "blacklist",
+        ShareMode::Whitelist => "whitelist",
+    }
+}
+
 /// Media type of the archive's own tracks.
 pub const OPUS_MIME: &str = "audio/ogg; codecs=opus";
 
@@ -948,8 +960,34 @@ impl Archive {
         *self.replica.share.lock().unwrap_or_else(|p| p.into_inner()) = mode;
     }
 
+    /// The mode now: this device's own rule in the device list once it has
+    /// one, so that a block of another device counts from the moment it is
+    /// stored. Until then, and while the node has not taken a stricter
+    /// setting into the rule yet, the configuration.
     pub(crate) fn share_mode(&self) -> Option<ShareMode> {
-        *self.replica.share.lock().unwrap_or_else(|p| p.into_inner())
+        let configured = (*self.replica.share.lock().unwrap_or_else(|p| p.into_inner()))?;
+        let shares = match self.own_rule() {
+            Ok(None) => return Some(configured),
+            Ok(Some(shares)) => shares,
+            Err(e) => {
+                log::error!("sharing rule: {e:#}; new recordings stay on this device");
+                return None;
+            }
+        };
+        let taken_over = configured == ShareMode::Blacklist
+            || matches!(self.meta(SHARE_APPLIED), Ok(Some(m)) if m == share_word(configured));
+        Some(if shares && taken_over { ShareMode::Blacklist } else { ShareMode::Whitelist })
+    }
+
+    /// `share_new` of this device's entry in the stored list.
+    fn own_rule(&self) -> Result<Option<bool>> {
+        let entry: Option<String> = self
+            .db
+            .prepare_cached("SELECT json FROM device_list WHERE id = (SELECT value FROM sync_meta WHERE key = 'device')")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let Some(entry) = entry else { return Ok(None) };
+        Ok(serde_json::from_str::<nurvoice_proto::devices::DeviceRecord>(&entry)?.shares_new())
     }
 
     /// Whether a recording with `mark` leaves this device by the mode; no
@@ -1060,12 +1098,9 @@ impl Archive {
     /// Marks a recording local (kept on this device) or shared (offered),
     /// or back to the mode's default (`None`), also afterwards.
     ///
-    /// Releasing offers the recording to the others: its content is stated
-    /// anew under a new uid in the shared log. Keeping a recording back
-    /// purges it at the others (a purge op they apply) and moves it, here,
-    /// to a new uid under the local shadow origin, so the purge does not
-    /// reach the copy on this device. Only the device that made a recording
-    /// can do either.
+    /// Either way its content moves to a new uid in the other log
+    /// ([`Replica::move_recording`]); keeping it back purges the old one at the
+    /// others. Only the device that made a recording can do either.
     pub fn set_share(&self, id: i64, mark: Option<ShareMark>) -> Result<()> {
         let mut rep = lock(&self.replica);
         self.flush_outbox(&mut rep);
@@ -1083,22 +1118,20 @@ impl Archive {
             self.changed(id, false);
             return Ok(());
         };
+        // the row moves with the ops, in the replica's transaction
+        let moved = rep.move_recording(uid, !want, nurvoice_sync::now_ms(), |store, fresh| {
+            let db = store.connection();
+            db.execute(
+                "UPDATE recordings SET share = ?2, exposed = ?3, uid = ?4 WHERE id = ?1",
+                params![id, mark_text(mark), want, fresh.to_string()],
+            )?;
+            db.execute("UPDATE op_outbox SET uid = ?2 WHERE uid = ?1", params![uid.to_string(), fresh.to_string()])?;
+            Ok(())
+        })?;
         anyhow::ensure!(
-            rep.made_here(uid)?,
+            moved.is_some(),
             "recording {id} came from another device; only the device that made it can keep it back"
         );
-        let now = nurvoice_sync::now_ms();
-        if exposed {
-            rep.purge(uid, now)?;
-        }
-        let fresh = new_uid();
-        self.db.execute(
-            "UPDATE recordings SET share = ?2, exposed = ?3, uid = ?4, synced = 0 WHERE id = ?1",
-            params![id, mark_text(mark), want, fresh.to_string()],
-        )?;
-        rep.keep_local(uid, false);
-        rep.keep_local(fresh, !want);
-        self.export_rows(&mut rep, id)?;
         drop(rep);
         self.replica.local_change();
         self.changed(id, false);
@@ -1223,6 +1256,12 @@ impl Archive {
                 Vec::new()
             });
             self.db.execute("DELETE FROM recordings WHERE id = ?1", [id])?;
+            for (_, blob) in &files {
+                // an upload that broke off: nothing continues it any more
+                if let Some(blob) = blob {
+                    let _ = std::fs::remove_file(self.root().join(INCOMING_DIR).join(format!("{blob}.part")));
+                }
+            }
             let lost = self.release_files(files)?;
             blobs_gone(rep, &lost);
             crate::vault::remove(&notes);
@@ -1388,8 +1427,12 @@ impl Archive {
         Ok(ids)
     }
 
-    /// The file holding the complete bytes of `hash`, if this device has it.
+    /// The file holding the complete bytes of `hash`, if this device has it
+    /// and a recording that is shared names it.
     pub(crate) fn blob_file(&self, hash: &BlobHash) -> Result<Option<PathBuf>> {
+        if !lock(&self.replica).blob_shared(hash)? {
+            return Ok(None);
+        }
         let synced = self.root().join(BLOB_DIR).join(hash.to_string());
         if synced.is_file() {
             return Ok(Some(synced));
@@ -1541,6 +1584,11 @@ impl Shared {
 
     fn append(&self, hash: &BlobHash, offset: u64, length: u64, data: &[u8]) -> Result<BlobStat, ApiError> {
         let part = self.part(hash);
+        // an upload that outlived its recording (kept back or purged meanwhile)
+        if !lock(&self.archive().replica).blob_shared(hash).map_err(internal)? {
+            let _ = std::fs::remove_file(&part);
+            return Err(ApiError::new(ErrorCode::NotFound, "no recording has this audio"));
+        }
         if let Some(dir) = part.parent() {
             std::fs::create_dir_all(dir).map_err(internal)?;
         }
@@ -1705,12 +1753,30 @@ pub(crate) async fn on_archive<T: Send + 'static>(archive: &Arc<Mutex<Archive>>,
     tokio::task::spawn_blocking(move || f(&a.lock().unwrap_or_else(|p| p.into_inner()))).await?
 }
 
+/// What goes each way with one peer now ([`nurvoice_node::DeviceBook`]).
+#[derive(Clone, Copy)]
+pub struct Directions {
+    /// The peer may be handed recordings.
+    pub give: bool,
+    /// This device takes recordings in.
+    pub take: bool,
+}
+
+/// Asked before every piece that goes out: a rule may arrive in the middle
+/// of a round.
+pub type Allowed<'a> = &'a (dyn Fn() -> Directions + Sync);
+
+/// [`sync_within`] with a peer no rule holds back from.
+pub async fn sync_with(archive: &Arc<Mutex<Archive>>, client: &nurvoice_net::client::Client, remote: &Remote) -> Result<SyncReport> {
+    sync_within(archive, client, remote, &|| Directions { give: true, take: true }).await
+}
+
 /// The client side: rounds against `remote` until both hold the same ops,
 /// then the audio each side lacks. The archive is locked only between
 /// network calls, and its work runs off the runtime thread.
-pub async fn sync_with(archive: &Arc<Mutex<Archive>>, client: &nurvoice_net::client::Client, remote: &Remote) -> Result<SyncReport> {
+pub async fn sync_within(archive: &Arc<Mutex<Archive>>, client: &nurvoice_net::client::Client, remote: &Remote, allowed: Allowed<'_>) -> Result<SyncReport> {
     let mut applied = nurvoice_sync::ApplyReport::default();
-    let r = sync_rounds(archive, client, remote, &mut applied).await;
+    let r = sync_rounds(archive, client, remote, allowed, &mut applied).await;
     let peer = remote.route.to_string();
     match &r {
         Ok(_) => {
@@ -1726,6 +1792,7 @@ async fn sync_rounds(
     archive: &Arc<Mutex<Archive>>,
     client: &nurvoice_net::client::Client,
     remote: &Remote,
+    allowed: Allowed<'_>,
     total: &mut nurvoice_sync::ApplyReport,
 ) -> Result<SyncReport> {
     use nurvoice_proto::endpoints::{SYNC, blob_path};
@@ -1744,7 +1811,14 @@ async fn sync_rounds(
         report.rounds += 1;
         anyhow::ensure!(report.rounds < 10_000, "sync does not converge");
         let have = server_have.clone();
-        let req = on_archive(archive, move |a| Ok(lock(&a.replica).sync_request(have.as_ref(), Some(ROUND_OPS), Some(ROUND_OPS as u32))?)).await?;
+        let mut req = on_archive(archive, move |a| Ok(lock(&a.replica).sync_request(have.as_ref(), Some(ROUND_OPS), Some(ROUND_OPS as u32))?)).await?;
+        let now = allowed();
+        if !now.give {
+            req.ops.clear();
+        }
+        if !now.take {
+            req.limit = Some(0);
+        }
         // a restored or copied archive takes a new id while it syncs
         device = req.device;
         report.sent_ops += req.ops.len();
@@ -1755,7 +1829,11 @@ async fn sync_rounds(
         let status = resp.status();
         let body = nurvoice_net::client::read_body(resp, 256 << 20).await?;
         anyhow::ensure!(status.is_success(), "sync: {status}: {}", String::from_utf8_lossy(&body));
-        let resp: SyncResponse = serde_json::from_slice(&body)?;
+        let mut resp: SyncResponse = serde_json::from_slice(&body)?;
+        if !allowed().take {
+            resp.ops.clear();
+            resp.more = false;
+        }
         let (have, more, want) = (resp.have.clone(), resp.more, resp.want_blobs.clone());
         report.received_ops += resp.ops.len();
         // into the rows at once: what is merged is projected even if a
@@ -1774,13 +1852,13 @@ async fn sync_rounds(
                 continue;
             }
             let file = on_archive(archive, move |a| a.blob_file(&hash)).await?;
-            if let Some(file) = file {
+            if let Some(file) = file.filter(|_| allowed().give) {
                 upload(client, remote, device, &hash, &file).await.with_context(|| format!("upload of {hash}"))?;
                 report.blobs_up += 1;
             }
         }
         let theirs = have.clone();
-        let pushed = !on_archive(archive, move |a| Ok(lock(&a.replica).needs_push(&theirs)?)).await?;
+        let pushed = !allowed().give || !on_archive(archive, move |a| Ok(lock(&a.replica).needs_push(&theirs)?)).await?;
         server_have = Some(have);
         if !more && pushed && !rotated && report.rounds > 1 {
             break;
@@ -1789,6 +1867,9 @@ async fn sync_rounds(
     // audio the other side has and this one lacks
     let missing = on_archive(archive, |a| Ok(lock(&a.replica).missing_blobs()?)).await?;
     for b in missing {
+        if !allowed().take {
+            break;
+        }
         let http = hyper::Request::get(blob_path(&b.hash)).body(empty_body())?;
         let resp = call(client, remote, device, http).await?;
         if resp.status() == hyper::StatusCode::NOT_FOUND {
@@ -1853,27 +1934,35 @@ pub async fn exchange_devices(
     if listed.is_none() && known {
         return Ok(());
     }
-    let msg = book.message_for(key, Some(device));
-    let http = hyper::Request::post(nurvoice_proto::endpoints::DEVICES)
-        .header(hyper::header::CONTENT_TYPE, "application/json")
-        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&msg)?)))?;
-    let resp = call(client, remote, book.device(), http).await?;
-    let status = resp.status();
-    let body = nurvoice_net::client::read_body(resp, 4 << 20).await?;
-    anyhow::ensure!(status.is_success(), "device list: {status}");
-    let theirs: nurvoice_proto::devices::DevicesMessage = serde_json::from_slice(&body)?;
-    match listed {
-        Some(_) => book.absorb(peer.filter(|p| book.peer_device(*p) == Some(device)).unwrap_or(ListPeer::Device(device)), theirs),
-        None => {
-            // only a route that proves the peer's key may bring its entry
-            let authenticated = match &remote.route {
-                nurvoice_net::client::Route::Iroh(a) => Some(*a.id.as_bytes()),
-                nurvoice_net::client::Route::Tcp(_) => None,
-            };
-            book.meet(authenticated, peer, device, theirs)
+    // a second time when the answer told this node of rules: the peer gets
+    // its confirmation at once
+    for _ in 0..2 {
+        let msg = book.message_for(key, Some(device));
+        let http = hyper::Request::post(nurvoice_proto::endpoints::DEVICES)
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&msg)?)))?;
+        let resp = call(client, remote, book.device(), http).await?;
+        let status = resp.status();
+        let body = nurvoice_net::client::read_body(resp, 4 << 20).await?;
+        anyhow::ensure!(status.is_success(), "device list: {status}");
+        let theirs: nurvoice_proto::devices::DevicesMessage = serde_json::from_slice(&body)?;
+        let again = match listed {
+            Some(_) => book.absorb(peer.filter(|p| book.peer_device(*p) == Some(device)).unwrap_or(ListPeer::Device(device)), theirs),
+            None => {
+                // only a route that proves the peer's key may bring its entry
+                let authenticated = match &remote.route {
+                    nurvoice_net::client::Route::Iroh(a) => Some(*a.id.as_bytes()),
+                    nurvoice_net::client::Route::Tcp(_) => None,
+                };
+                book.meet(authenticated, peer, device, theirs).map(|()| false)
+            }
+        }
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        if !again || book.removed_self() {
+            break;
         }
     }
-    .map_err(|e| anyhow::anyhow!("{}", e.message))
+    Ok(())
 }
 
 /// The device id of the node at `remote`, from its health answer (which a

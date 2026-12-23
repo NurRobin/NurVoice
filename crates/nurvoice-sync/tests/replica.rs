@@ -1048,3 +1048,80 @@ fn a_recording_kept_local_never_reaches_a_peer_and_does_not_hold_sync_back() {
     assert!(!laptop.needs_push(&pc.version_vector().unwrap()).unwrap());
     assert!(pc.version_vector().unwrap().0.keys().all(|d| !d.is_local_shadow()));
 }
+
+/// Everything of a recording but its uid and stamps.
+fn content(r: &nurvoice_sync::RecordingState) -> impl PartialEq + std::fmt::Debug + use<> {
+    (
+        r.title().map(str::to_owned),
+        r.notes().map(str::to_owned),
+        r.tags().map(str::to_owned).collect::<Vec<_>>(),
+        r.tracks.keys().copied().collect::<Vec<_>>(),
+        r.shown_transcript().map(|(id, t)| (id, t.text.clone())),
+        r.is_deleted(),
+    )
+}
+
+#[test]
+fn a_recording_moves_between_the_logs_with_all_it_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("phone.db");
+    let mut phone = Replica::open(SqliteStore::open(&path).unwrap()).unwrap();
+    let mut pc = mem(2);
+    let blob = BlobRef { hash: BlobHash::of(b"audio"), size: 5, mime: "audio/mp4".into() };
+    let id = Uid::new();
+    phone.keep_local(id, true);
+    let created = OpBody::RecordingCreated { kind: RecordingKind::Memo, started_ms: T, duration_ms: 1000, language: None, source: None };
+    phone.record(id, created, T).unwrap();
+    phone.add_track(id, blob.clone(), TrackRole::Mic, 0, T + 1).unwrap();
+    phone.set_field(id, Field::UserTitle, Some("eins".into()), T + 2).unwrap();
+    phone.set_field(id, Field::UserNotes, Some("alt".into()), T + 2).unwrap();
+    phone.set_field(id, Field::UserNotes, Some("neu".into()), T + 2).unwrap();
+    phone.add_tag(id, "liste", T + 3).unwrap();
+    phone.add_tag(id, "weg", T + 3).unwrap();
+    phone.remove_tag(id, "weg", T + 3).unwrap();
+    phone.delete(id, T + 4).unwrap();
+    phone.restore(id, T + 4).unwrap();
+    phone.blob_evicted(&blob.hash).unwrap();
+    let before = content(&phone.recording(id).unwrap().unwrap());
+    assert!(!phone.blob_shared(&blob.hash).unwrap());
+    let nothing = |_: &mut SqliteStore, _: Uid| Ok(());
+    assert_eq!(phone.move_recording(id, true, T + 5, nothing).unwrap(), None, "it is there already");
+
+    // shared: the other device gets it whole and nothing of the old uid
+    let shared = phone.move_recording(id, false, T + 5, nothing).unwrap().unwrap();
+    assert!(phone.recording(id).unwrap().unwrap().is_purged() && !phone.is_kept_local(&shared));
+    assert_eq!(content(&phone.recording(shared).unwrap().unwrap()), before);
+    assert!(phone.blob_shared(&blob.hash).unwrap());
+    assert_eq!(phone.blob_state(&blob.hash).unwrap(), Some(BlobState::Evicted), "the bytes did not come back by it");
+    sync(&mut phone, &mut pc, 500);
+    assert_eq!(content(&pc.recording(shared).unwrap().unwrap()), before);
+    assert!(pc.recording(id).unwrap().is_none() && pc.missing_blobs().unwrap() == [blob.clone()]);
+
+    // edited at the other device, then kept back: gone there, whole here
+    pc.set_field(shared, Field::UserTitle, Some("vom PC".into()), T + 10).unwrap();
+    pc.set_field(shared, Field::UserNotes, Some("PC-Notiz".into()), T + 10).unwrap();
+    assert_eq!(pc.move_recording(shared, true, T + 11, |_, _| Ok(())).unwrap(), None, "not made there");
+    sync(&mut phone, &mut pc, 500);
+    // the owner's tables fail: nothing of it happened
+    let failed = phone.move_recording(shared, true, T + 11, |_, _| Err(nurvoice_sync::SqliteError::Corrupt("test")));
+    assert!(failed.is_err() && !phone.recording(shared).unwrap().unwrap().is_purged());
+    let kept = phone.move_recording(shared, true, T + 12, nothing).unwrap().unwrap();
+    phone.set_field(kept, Field::UserTitle, Some("geheim".into()), T + 13).unwrap();
+    sync(&mut phone, &mut pc, 500);
+    let state = phone.recording(kept).unwrap().unwrap();
+    assert_eq!((state.title(), state.notes(), state.notes.conflicts().len()), (Some("geheim"), Some("PC-Notiz"), 0));
+    assert!(pc.recording(shared).unwrap().unwrap().is_purged() && pc.missing_blobs().unwrap().is_empty());
+    let (ops, _) = pc.ops_since(&VersionVector::default(), None).unwrap();
+    assert!(ops.iter().all(|o| o.recording != kept));
+    assert!(!serde_json::to_string(&ops).unwrap().contains("geheim"));
+    assert!(!phone.blob_shared(&blob.hash).unwrap() && !pc.blob_shared(&blob.hash).unwrap());
+    assert!(!phone.needs_push(&pc.version_vector().unwrap()).unwrap());
+
+    // the logs are whole after a restart
+    drop(phone);
+    let mut phone = Replica::open(SqliteStore::open(&path).unwrap()).unwrap();
+    phone.set_local_only([kept]);
+    let again = phone.move_recording(kept, false, T + 20, nothing).unwrap().unwrap();
+    sync(&mut phone, &mut pc, 500);
+    assert_eq!(pc.recording(again).unwrap().unwrap().title(), Some("geheim"));
+}

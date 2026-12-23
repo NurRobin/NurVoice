@@ -604,8 +604,7 @@ impl Cache {
             .limit
             .map_or(self.cfg.max_ops_per_round, |l| {
                 (l as usize).min(self.cfg.max_ops_per_round)
-            })
-            .max(1);
+            });
         let (keys, more) = ops_after(&st.origins, &m.have, limit);
         // what goes out now counts from the next round on; dropping still
         // waits for the member to claim it

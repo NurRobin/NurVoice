@@ -592,6 +592,8 @@ pub struct Health {
     pub roles: Roles,
     /// This worker sends audio to an external transcription service. Absence
     /// is not a privacy guarantee: older nodes do not report the capability.
+    /// A router speaks for itself here and honours
+    /// [`crate::endpoints::WANTS_NO_EXTERNAL`] when it says anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_processor: Option<bool>,
     /// Filled only for an authorized caller from here on.
@@ -657,6 +659,12 @@ pub struct Host {
 }
 
 impl Health {
+    /// It hands audio to an external service, itself or a node behind it.
+    pub fn external(&self) -> bool {
+        self.external_processor == Some(true)
+            || self.hosts.iter().filter_map(|h| h.health.as_ref()).any(Health::external)
+    }
+
     /// It can tell the voices of a gespräch apart, itself or a node behind it.
     pub fn speakers(&self) -> bool {
         self.model.as_ref().is_some_and(|m| m.speakers)
