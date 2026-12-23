@@ -30,6 +30,15 @@ fn dir(name: &str) -> PathBuf {
 struct Home;
 
 impl Transcriber for Home {
+    fn status(&self) -> nurvoice_node::BackendStatus {
+        nurvoice_node::BackendStatus {
+            model: Some(nurvoice_proto::api::ModelStatus {
+                name: "whisper-turbo".into(), loaded: true, backend: None, speakers: false,
+            }),
+            vram: None,
+        }
+    }
+
     fn transcribe<'a>(&'a self, _job: &'a TranscribeJob, _cancel: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
         Box::pin(async {
             let t = Transcript {
@@ -46,6 +55,10 @@ impl Transcriber for Home {
 struct Hung(Arc<std::sync::atomic::AtomicBool>);
 
 impl Transcriber for Hung {
+    fn status(&self) -> nurvoice_node::BackendStatus {
+        Home.status()
+    }
+
     fn transcribe<'a>(&'a self, _job: &'a TranscribeJob, cancel: CancelToken) -> BoxFuture<'a, Result<TranscriptionVerbose, ApiError>> {
         Box::pin(async move {
             tokio::select! {

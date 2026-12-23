@@ -26,7 +26,7 @@ use nurvoice_proto::api::{
     ApiError, AttemptId, ErrorCode, Job, JobClass, JobId, JobState, TranscriptionRequest, TranscriptionVerbose,
 };
 use nurvoice_proto::sync::{BlobHash, Uid};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::auth::{Caller, ClientInfo, Owner, restrict_request};
 use crate::backend::{
@@ -161,6 +161,12 @@ impl EarlyCancels {
 }
 
 #[derive(Default)]
+struct Benchmark {
+    cancel: CancelToken,
+    demand: Notify,
+}
+
+#[derive(Default)]
 struct State {
     early_cancels: EarlyCancels,
     jobs: HashMap<JobId, Entry>,
@@ -170,9 +176,8 @@ struct State {
     dictations: usize,
     /// The daemon reports a hotkey dictation outside the queue.
     dictation_hold: bool,
-    /// The speed benchmark runs (cancelled for a dictation): no job starts
-    /// meanwhile.
-    bench: Option<CancelToken>,
+    /// Always yields to dictation; yields to other jobs during GPU admission.
+    bench: Option<Arc<Benchmark>>,
     seq: u64,
     batch: u64,
     /// Final jobs in the order they ended, for pruning. Without the jobs
@@ -203,6 +208,9 @@ pub(crate) struct Queue {
     poll_hint_s: u32,
     foreign_active_jobs: usize,
     state: Mutex<State>,
+    /// Network requests use the configured model even when a local
+    /// retranscription has temporarily loaded a different child.
+    configured_model: Option<String>,
     transcriber: Arc<dyn Transcriber>,
     archive: Option<Arc<dyn ArchiveHook>>,
     notifier: Option<Arc<Notifier>>,
@@ -256,6 +264,7 @@ impl Queue {
             poll_hint_s: cfg.poll_hint_s,
             foreign_active_jobs: cfg.foreign_active_jobs.max(1),
             state: Mutex::new(State::default()),
+            configured_model: transcriber.status().model.map(|m| m.name),
             transcriber,
             archive,
             notifier,
@@ -282,8 +291,15 @@ impl Queue {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn transcriber(&self) -> &dyn Transcriber {
-        &*self.transcriber
+    pub(crate) fn status(&self) -> crate::BackendStatus {
+        let mut status = self.transcriber.status();
+        if let (Some(model), Some(name)) = (&mut status.model, &self.configured_model)
+            && model.name != *name
+        {
+            model.name.clone_from(name);
+            model.loaded = false;
+        }
+        status
     }
 
     pub(crate) fn notifier(&self) -> Option<&Notifier> {
@@ -481,6 +497,8 @@ impl Queue {
                     st.jobs.insert(id, entry);
                     if sub.class == JobClass::Dictation {
                         self.preempt(&mut st);
+                    } else if let Some(bench) = &st.bench {
+                        bench.demand.notify_one();
                     }
                 }
             }
@@ -713,14 +731,15 @@ impl Queue {
             (e.tx.subscribe(), admission)
         };
         let changed = async {
-            let done = rx.wait_for(|s| s.is_final());
             if let Some((waiting, mut admission)) = admission {
+                // A retry replaces the admission channel. Wake the router
+                // even if the previous worker still owns its sender.
                 tokio::select! {
-                    _ = done => (),
+                    _ = rx.changed() => (),
                     _ = admission.wait_for(|w| w.is_some() != waiting) => (),
                 }
             } else {
-                let _ = done.await;
+                let _ = rx.wait_for(|s| s.is_final()).await;
             }
         };
         match wait {
@@ -847,7 +866,7 @@ impl Queue {
     fn preempt(&self, st: &mut State) {
         // the benchmark always gives way
         if let Some(b) = &st.bench {
-            b.cancel();
+            b.cancel.cancel();
         }
         let Some(from) = self.preempt_from else {
             return;
@@ -984,7 +1003,7 @@ impl Queue {
                     "the transcription engine panicked",
                 ))
             });
-        self.finish(id, &work, &cancel, res);
+        self.finish(id, work, &cancel, res);
         self.pump();
         self.bench_if_due();
     }
@@ -1005,7 +1024,7 @@ impl Queue {
         if !self.bench {
             return;
         }
-        let Some(model) = self.transcriber.status().model else { return };
+        let Some(model) = self.status().model else { return };
         if !model.loaded || !self.speeds.needs_benchmark(&model.name) {
             return;
         }
@@ -1017,7 +1036,7 @@ impl Queue {
         {
             return;
         }
-        let cancel = CancelToken::new();
+        let bench = Arc::new(Benchmark::default());
         {
             let mut st = self.lock();
             let idle = st.running == 0
@@ -1030,13 +1049,13 @@ impl Queue {
                 self.bench_tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&model.name);
                 return;
             }
-            st.bench = Some(cancel.clone());
+            st.bench = Some(bench.clone());
         }
         let q = Arc::clone(self);
         self.rt.spawn(async move {
-            let done = q.benchmark(&model.name, cancel).await;
+            let done = q.benchmark(&model.name, &bench).await;
             if !done {
-                // a dictation came in or the engine failed: later again
+                // Retry only on a later model load or job completion.
                 q.bench_tried.lock().unwrap_or_else(|p| p.into_inner()).remove(&model.name);
             }
             q.lock().bench = None;
@@ -1045,7 +1064,7 @@ impl Queue {
     }
 
     /// `true` when it ran through.
-    async fn benchmark(&self, model: &str, cancel: CancelToken) -> bool {
+    async fn benchmark(&self, model: &str, bench: &Benchmark) -> bool {
         let id = JobId::new();
         let job = TranscribeJob {
             id,
@@ -1054,19 +1073,41 @@ impl Queue {
             request: TranscriptionRequest { language: Some("en".into()), ..Default::default() },
             audio: Audio::new(bytes::Bytes::from_static(BENCH_WAV), None, Some("audio/wav".into())),
             source: None,
-            progress: Progress::for_job(id),
+            progress: Progress::for_benchmark(id, model),
             client: None,
             meter: None,
         };
         let t0 = Instant::now();
-        let res = AssertUnwindSafe(self.transcriber.transcribe(&job, cancel))
-            .catch_unwind()
-            .await;
-        let compute_s = t0.elapsed().as_secs_f64();
+        let run = AssertUnwindSafe(self.transcriber.transcribe(&job, bench.cancel.clone())).catch_unwind();
+        tokio::pin!(run);
+        // Demand may arrive before the first admission check. Notify keeps
+        // that permit, and watch also sees a wait that has already started.
+        let yield_to_job = async {
+            bench.demand.notified().await;
+            let mut admission = job.progress.watch_gpu();
+            let _ = admission.wait_for(Option::is_some).await;
+        };
+        let res = tokio::select! {
+            res = &mut run => res,
+            _ = yield_to_job => {
+                bench.cancel.cancel();
+                // The worker must release admission before the real job starts.
+                let _ = run.await;
+                return false;
+            }
+        };
         match res {
-            Ok(Ok(_)) => {
+            Ok(Ok(result)) => {
+                // A successful but unusable run still consumes the one try.
+                // Only a failure or interruption may schedule another clip.
+                if result.model.as_deref().is_some_and(|actual| actual != model) {
+                    return true;
+                }
+                let Some((compute, load)) = job.progress.engine_times(Some(t0.elapsed())) else { return true };
+                if compute.is_zero() { return true; }
+                let compute_s = compute.as_secs_f64();
                 log::info!("speed benchmark {model}: {BENCH_SECONDS:.0} s of audio in {compute_s:.2} s");
-                self.speeds.record_benchmark(model, BENCH_SECONDS, compute_s, now_ms());
+                self.speeds.benchmark(model, BENCH_SECONDS, compute_s, load, now_ms());
                 true
             }
             Ok(Err(e)) => {
@@ -1085,10 +1126,10 @@ impl Queue {
         work: &TranscribeJob,
         cancel: CancelToken,
     ) -> Result<TranscriptionVerbose, ApiError> {
-        let loaded_before = self.transcriber.status().model.map(|m| m.loaded);
+        let loaded_before = self.status().model.map(|m| m.loaded);
         let started = Instant::now();
         let mut r = self.transcriber.transcribe(work, cancel).await?;
-        self.learn(work, r.duration, started.elapsed().as_secs_f64(), loaded_before);
+        self.learn(work, r.duration, started.elapsed(), loaded_before);
         r.job_id = Some(work.id);
         if work.request.archive || work.request.recording.is_some() {
             match &self.archive {
@@ -1113,30 +1154,20 @@ impl Queue {
 
     /// Counts the engine's time of one finished job (not the wait, not the
     /// archive) into the measured speed of the model that did it.
-    fn learn(&self, work: &TranscribeJob, audio_s: f64, compute_s: f64, loaded_before: Option<bool>) {
-        let Some(model) = self.transcriber.status().model else { return };
+    fn learn(&self, work: &TranscribeJob, audio_s: f64, elapsed: Duration, loaded_before: Option<bool>) {
+        let Some(model) = self.status().model else { return };
         self.speeds.note_size(work.audio.bytes.len(), audio_s);
-        // without a status before the job, assume a warm model
-        let cold = loaded_before == Some(false);
-        // For short recordings the remainder above the linear estimate also
-        // holds compute time. Where the CPU worker reports the load on its
-        // own, that measurement replaces the estimate.
-        if cold && model.backend.as_deref() == Some("cpu")
-            && let [.., load, start] = work.progress.timeline().events()
-            && (load.reason, start.reason) == (Reason::Loading, Reason::Transcribing)
-            && let Some(ms) = start.at_ms.checked_sub(load.at_ms)
-            && ms as f64 <= compute_s * 1000.0 + 1.0
-        {
-            self.speeds.record_load(&model.name, ms as f64 / 1000.0);
-            return;
-        }
-        self.speeds.record(&model.name, audio_s, compute_s, cold, now_ms());
+        // A cold model may have been loaded by another job while we waited.
+        // Its status before dispatch only matters for untimed backends.
+        let fallback = (loaded_before != Some(false)).then_some(elapsed);
+        let Some((compute, load)) = work.progress.engine_times(fallback) else { return };
+        self.speeds.record_own(&model.name, audio_s, compute, load, now_ms());
     }
 
     fn finish(
         self: &Arc<Self>,
         id: JobId,
-        work: &TranscribeJob,
+        work: Arc<TranscribeJob>,
         cancel: &CancelToken,
         res: Result<TranscriptionVerbose, ApiError>,
     ) {
@@ -1155,11 +1186,8 @@ impl Queue {
                 return;
             };
             // A purge may have freed this ID for an unrelated submission.
-            if !e
-                .work
-                .as_deref()
-                .is_some_and(|active| std::ptr::eq(work, active))
-            {
+            let Some(active) = &mut e.work else { return };
+            if !Arc::ptr_eq(&work, active) {
                 return;
             }
             if e.preempted && !e.user_cancelled && res.is_err() {
@@ -1168,11 +1196,17 @@ impl Queue {
                 e.cancel = CancelToken::new();
                 e.job.state = JobState::Queued;
                 e.job.started_ms = None;
-                work.progress.set(0.0);
-                work.progress.set_gpu_wait(None);
-                work.progress.mark(Reason::Retry);
-                work.progress.mark(Reason::Queued);
-                e.job.timeline = work.progress.timeline();
+                // Only the queue and this task own the job. The cancelled
+                // worker can still hold a Progress clone during preload.
+                let timeline = work.progress.timeline();
+                drop(work);
+                let retry = Arc::get_mut(active).expect("queue owns the pending job");
+                retry.progress = Progress::for_job(id);
+                retry.progress.resume(timeline);
+                retry.progress.set(0.0);
+                retry.progress.mark(Reason::Retry);
+                retry.progress.mark(Reason::Queued);
+                e.job.timeline = retry.progress.timeline();
                 e.tx.send_replace(JobState::Queued);
                 let key = (e.job.class, e.seq, id);
                 st.pending.insert(key);
