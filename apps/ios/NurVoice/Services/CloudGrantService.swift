@@ -90,6 +90,9 @@ actor CloudGrantService {
         for c in w { c.resume() }
     }
 
+    /// The gate has accepted a key of this installation.
+    var registered: Bool { load()?.attested == true }
+
     /// Asks the gate to drop what it keeps for this installation, and on a
     /// yes the core forgets the stored approval and this service its App
     /// Attest key (the gate no longer knows it). `false`: nothing happened

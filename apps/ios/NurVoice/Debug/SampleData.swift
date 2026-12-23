@@ -266,7 +266,7 @@ enum SampleData: String {
                     info(Self.tester, computeOnly: true, minute: 6),
                     info(Self.fremd, reachable: false, minute: nil)]
         }
-        return nodes.map { info($0, minute: $0.device == Self.node.device ? 3 : nil) }
+        return nodes.map { info($0, minute: $0.active ? 3 : istSchwarm ? 7 : nil) }
     }
 
     /// The places a job may go: the cloud, when it is on.

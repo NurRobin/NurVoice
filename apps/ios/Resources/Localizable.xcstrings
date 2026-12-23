@@ -9066,16 +9066,6 @@
         }
       }
     },
-    "details" : {
-      "localizations" : {
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Details"
-          }
-        }
-      }
-    },
     "renew device" : {
       "localizations" : {
         "de" : {

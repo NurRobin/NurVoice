@@ -58,9 +58,9 @@ private struct GeraeteListe: View {
 
             SeitenAbschnitt(String(localized: "my swarm"), rechts: String(localized: "\(model.schwarm.count) devices"))
             ForEach(model.schwarm) { m in
-                SchwarmZeile(m: m, gewaehlt: m.id == offen, regeln: regeln)
+                SchwarmZeile(m: m, gewaehlt: m.id == offen, regeln: regeln, eingerueckt: offen != nil)
             }
-            if model.cloudOffered { CloudZeile() }
+            if model.cloudOffered { CloudZeile(eingerueckt: offen != nil) }
 
             if !gruppen.unasked.isEmpty {
                 SeitenAbschnitt(String(localized: "whose machine?"))
@@ -71,14 +71,19 @@ private struct GeraeteListe: View {
                 ForEach(gruppen.foreign, id: \.id) { FremdeZeile(device: $0) }
             }
 
-            SeitenAbschnitt(String(localized: "sync"))
-            AbgleichZeilen()
-            if model.cloudOffered {
+            // a device alone has nobody to exchange with
+            if model.schwarm.count > 1 || !model.conflicts.isEmpty {
+                SeitenAbschnitt(String(localized: "sync"))
+                AbgleichZeilen()
+            }
+            if model.cloudOffered, model.cloudAngemeldet || model.cloudNumber != nil || model.abonnementZeile != nil {
                 SeitenAbschnitt("cloud")
                 CloudKonto()
             }
-            SeitenAbschnitt(String(localized: "with the pc"))
-            MitDemPC()
+            if !model.nodes.isEmpty {
+                SeitenAbschnitt(String(localized: "with the pc"))
+                MitDemPC()
+            }
         }
     }
 }
@@ -86,32 +91,15 @@ private struct GeraeteListe: View {
 // MARK: a device in the list
 
 extension SwarmMember.Kind {
-    var symbol: String {
+    var symbol: Geraetesymbol.Art {
         switch self {
-        case .pc: "desktopcomputer"
-        case .laptop: "laptopcomputer"
-        case .iphone: "iphone"
-        case .ipad: "ipad"
-        case .server: "server.rack"
-        case .other: "questionmark.square.dashed"
+        case .pc: .pc
+        case .laptop: .laptop
+        case .iphone: .iphone
+        case .ipad: .ipad
+        case .server: .server
+        case .other: .geraet
         }
-    }
-}
-
-/// The outline of a device's kind, all of them in one column.
-private struct GeraetBild: View {
-    let symbol: String
-    var gross = false
-    var farbe = T.muted
-    @ScaledMetric(relativeTo: .body) private var breite: CGFloat = 26
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(gross ? .title2 : .body)
-            .fontWeight(.light)
-            .foregroundStyle(farbe)
-            .frame(width: gross ? breite * 1.4 : breite)
-            .accessibilityHidden(true)
     }
 }
 
@@ -188,24 +176,26 @@ private struct SchwarmZeile: View {
     let m: SwarmMember
     let gewaehlt: Bool
     let regeln: Bool
+    /// Beside an opened device the rows stand in from the edge of the selection.
+    let eingerueckt: Bool
     @State private var entfernen = false
 
     var body: some View {
         Button { model.oeffne(geraet: m.id) } label: {
-            HStack(spacing: 10) {
-                GeraetBild(symbol: m.shape.symbol)
-                VStack(alignment: .leading, spacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
+                GridRow {
+                    Geraetesymbol(m.shape.symbol).foregroundStyle(T.muted)
                     kopf
-                    if regeln, !m.isServer { RegelWorte(m: m) }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13))
-                    .foregroundStyle(T.faint)
-                    .accessibilityHidden(true)
+                if regeln, !m.isServer {
+                    GridRow {
+                        Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                        RegelWorte(m: m)
+                    }
+                }
             }
             .padding(.vertical, 12)
-            .padding(.horizontal, model.zweispaltig ? 12 : 0)
+            .padding(.horizontal, eingerueckt ? 12 : 0)
             .overlay(alignment: .bottom) { Linie() }
             .accessibilityElement(children: .combine)
         }
@@ -240,8 +230,16 @@ private struct SchwarmZeile: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Praesenz(m: m)
-                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+            HStack(spacing: 10) {
+                Praesenz(m: m)
+                    .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(T.faint)
+                        .accessibilityHidden(true)
+                }
+            }
         }
     }
 
@@ -263,6 +261,7 @@ private struct SchwarmZeile: View {
 private struct CloudZeile: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    let eingerueckt: Bool
 
     var body: some View {
         let line = model.cloudLine
@@ -270,8 +269,8 @@ private struct CloudZeile: View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
-        HStack(spacing: 10) {
-            GeraetBild(symbol: "cloud", farbe: gesperrt ? T.led : T.muted)
+        HStack(spacing: 12) {
+            Geraetesymbol(.cloud).foregroundStyle(gesperrt ? T.led : T.muted)
             layout {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 10) {
@@ -291,6 +290,8 @@ private struct CloudZeile: View {
                         Beschriftung(wort(line, gesperrt), farbe: line.kind == .active ? T.ink : T.muted)
                     }
                     .accessibilityElement(children: .combine)
+                    // its word keeps one line, the name gives way
+                    .layoutPriority(1)
                     Toggle(isOn: Binding(get: { model.cloud.enabled && line.kind != .unavailable },
                                          set: { on in Task { await model.setCloud(on) } })) { EmptyView() }
                         .toggleStyle(.schalter)
@@ -298,10 +299,11 @@ private struct CloudZeile: View {
                         .disabled(gesperrt)
                         .accessibilityLabel("NurVoice Cloud")
                 }
+                .layoutPriority(1)
             }
         }
         .padding(.vertical, 12)
-        .padding(.horizontal, model.zweispaltig ? 12 : 0)
+        .padding(.horizontal, eingerueckt ? 12 : 0)
         .overlay(alignment: .bottom) { Linie() }
     }
 
@@ -341,13 +343,15 @@ private struct CloudKonto: View {
                 }
             }
         }
-        EZeile(String(localized: "my data on the server")) {
-            Button("delete") { confirmForget = true }
-                .buttonStyle(.textknopf(.warnung))
-                .disabled(model.vergisst)
-        }
-        .confirmationDialog("Delete my data on the server?", isPresented: $confirmForget, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { Task { await model.vergessen() } }
+        if model.cloudAngemeldet {
+            EZeile(String(localized: "my data on the server")) {
+                Button("delete") { confirmForget = true }
+                    .buttonStyle(.textknopf(.warnung))
+                    .disabled(model.vergisst)
+            }
+            .confirmationDialog("Delete my data on the server?", isPresented: $confirmForget, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) { Task { await model.vergessen() } }
+            }
         }
     }
 }
@@ -453,11 +457,11 @@ private struct AbgleichFehler: View {
                 knopf
             }
         }
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 12) {
             Image(systemName: "exclamationmark.triangle")
                 .font(.body.weight(.light))
                 .foregroundStyle(T.signal)
-                .frame(minWidth: 26)
+                .frame(minWidth: 22)
                 .padding(.top, 2)
                 .accessibilityHidden(true)
             layout.frame(maxWidth: .infinity, alignment: .leading)
@@ -622,8 +626,8 @@ struct GeraetInhalt: View {
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
-        return HStack(spacing: 12) {
-            GeraetBild(symbol: m.shape.symbol, gross: true)
+        return HStack(spacing: 14) {
+            Geraetesymbol(m.shape.symbol, groesse: 30).foregroundStyle(T.muted)
             layout {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(m.kindWord)
@@ -703,6 +707,7 @@ struct GeraetInhalt: View {
         }
         if m.pending(rule) {
             Zustand(.gelb, String(localized: "sync pending"), tinte: true)
+                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
                 .padding(.top, 6)
         }
         if let a = abgelehnt, a.rule == rule {
@@ -723,29 +728,21 @@ struct GeraetInhalt: View {
 
     // MARK: how this device reaches it
 
+    /// The way there has a page of its own, where another PC becomes the active one.
     @ViewBuilder
     private func verbindung(_ node: PairedNode) -> some View {
         SeitenAbschnitt(String(localized: "connection"))
-        if let number = model.devices.first(where: { $0.id == m.id })?.line.number {
-            EZeile(String(localized: "speed")) { Wert(number) }
-        }
-        EZeile(String(localized: "active pc")) {
-            if node.active {
-                Zustand(.gruen, String(localized: "yes"), tinte: true)
-            } else {
-                Button("use") {
-                    model.perform { try $0.setActiveNode(device: node.device) }
-                    Task { await model.connect() }
-                }
-                .buttonStyle(.textknopf)
-            }
-        }
         NavigationLink(value: EinstellungsZiel.verbindung(node.device)) {
-            EZeile(String(localized: "details")) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13))
-                    .foregroundStyle(T.faint)
-                    .accessibilityHidden(true)
+            EZeile(node.active ? String(localized: "active pc") : String(localized: "paired, not active")) {
+                HStack(spacing: 10) {
+                    if let number = model.devices.first(where: { $0.id == m.id })?.line.number {
+                        Wert(number).fixedSize()
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(T.faint)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .buttonStyle(.zeile)

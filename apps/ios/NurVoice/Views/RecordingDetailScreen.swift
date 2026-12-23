@@ -867,7 +867,15 @@ private struct FreigabeZeile: View {
 
     var body: some View {
         if let mark = model.freigabe(share) {
-            EZeile(String(localized: "sharing of a recording")) {
+            // one line of its own height: the page below is for reading
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                : AnyLayout(HStackLayout(spacing: T.Raum.x4))
+            layout {
+                Text("sharing of a recording")
+                    .nvStil(.textName)
+                    .foregroundStyle(T.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if share.editable {
                     Optionen(String(localized: "sharing of a recording"), auswahl: Binding(
                         get: { share.shared ?? false },
@@ -886,11 +894,13 @@ private struct FreigabeZeile: View {
                             Text("from \(name)").nvStil(.fein).foregroundStyle(T.muted)
                         }
                     }
+                    .frame(minHeight: T.treffer)
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(mark.spoken)
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 8)
+            .overlay(alignment: .bottom) { Linie() }
         }
     }
 }

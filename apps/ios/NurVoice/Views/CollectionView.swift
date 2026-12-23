@@ -8,7 +8,10 @@ import SwiftUI
 struct CollectionView: View {
     @Environment(AppModel.self) private var model
     @Environment(RecordingController.self) private var recorder
+    @Environment(\.horizontalSizeClass) private var weite
     @State private var filingRecording: RecordingSummary?
+
+    private var breit: Bool { weite == .regular }
 
     var body: some View {
         @Bindable var model = model
@@ -42,7 +45,10 @@ struct CollectionView: View {
             .scrollContentBackground(.hidden)
             .background(T.canvas)
             .navigationTitle("collection.")
+            .navigationBarTitleDisplayMode(breit ? .inline : .large)
             .toolbar {
+                // in a wide window the title stands over its column, not in the bar
+                if breit { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
                 ToolbarItem(placement: .topBarTrailing) { filterMenu }
             }
             .refreshable { await model.aktualisieren() }
@@ -67,6 +73,7 @@ struct CollectionView: View {
 
     private var kopf: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if breit { SpaltenTitel(String(localized: "collection.")) }
             Button {
                 model.collectionPath.append(.stand)
             } label: {
@@ -243,6 +250,7 @@ private extension View {
 
 /// A day heading: TODAY, YESTERDAY, MONDAY, NOVEMBER 23, with a rule.
 private struct Tageskopf: View {
+    @Environment(\.spaltenrand) private var spaltenrand
     let titel: String
 
     var body: some View {
@@ -251,7 +259,7 @@ private struct Tageskopf: View {
             .padding(.top, 8)
             .padding(.bottom, 8)
             .overlay(alignment: .bottom) { Linie() }
-            .padding(.horizontal, T.Raum.rand)
+            .padding(.horizontal, T.Raum.rand + spaltenrand)
             .background(T.canvas)
             .listRowInsets(EdgeInsets())
             .accessibilityAddTraits(.isHeader)
@@ -365,19 +373,18 @@ struct AufnahmeZeile: View {
 }
 
 /// The small sign of where a recording is: this one device, or the swarm.
+/// What it means is part of the row's spoken label.
 struct FreigabeZeichen: View {
     let mark: ShareMark
 
     init(_ mark: ShareMark) { self.mark = mark }
 
     var body: some View {
-        Image(systemName: Self.symbol(mark))
-            .font(.footnote)
-            .fontWeight(.light)
+        Geraetesymbol(mark != .local ? .schwarm : UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone, groesse: 15)
             .foregroundStyle(T.muted)
-            .accessibilityLabel(mark.spoken)
     }
 
+    /// The system's symbol nearest to it, for menus.
     static func symbol(_ mark: ShareMark) -> String {
         guard mark == .local else { return "point.3.connected.trianglepath.dotted" }
         return UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"

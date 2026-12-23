@@ -80,6 +80,8 @@ final class AppModel {
     /// The processor the user is asked to agree to, once, when the grant
     /// names another than the one agreed to.
     var consentFrage: String?
+    /// The gate knows this installation, so it keeps something that can be deleted.
+    var cloudAngemeldet = false
     /// Whether this copy came from TestFlight, once the store has said so.
     var ausTestFlight: Bool?
     /// "delete my data on the server" is running.
@@ -1338,6 +1340,7 @@ extension AppModel {
         schwarm = sample.schwarm
         schwarmAbgleich = sample.schwarmAbgleich
         ausTestFlight = sample.ausTestFlight
+        cloudAngemeldet = sample.cloud.enabled
         applyCloud(sample.cloud)
         if sample == .cloudabo || sample == .cloudprobe { store.showSample([SampleData.abo], entitled: false) }
         route = sample.route

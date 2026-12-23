@@ -10,8 +10,11 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage("rekorderModus") private var modus = RekorderModus.solo
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var weite
     @State private var audioBytes: UInt64?
     @State private var breite: CGFloat = 0
+
+    private var breit: Bool { weite == .regular }
 
     /// Room for the devices and one of them side by side.
     private var zweispaltig: Bool { breite >= 1000 && !typeSize.isAccessibilitySize }
@@ -21,6 +24,7 @@ struct SettingsView: View {
         NavigationStack(path: $model.settingsPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if breit { SpaltenTitel(String(localized: "settings.")) }
                     Linie(2, farbe: T.ink)
                     ForEach(Seite.allCases) { seite in
                         NavigationLink(value: EinstellungsZiel.seite(seite)) {
@@ -38,6 +42,11 @@ struct SettingsView: View {
             .lesespalte()
             .background(T.canvas)
             .navigationTitle("settings.")
+            .navigationBarTitleDisplayMode(breit ? .inline : .large)
+            .toolbar {
+                // in a wide window the title stands over its column, not in the bar
+                if breit { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
+            }
             .navigationDestination(for: EinstellungsZiel.self) { ziel in
                 Group {
                     switch ziel {

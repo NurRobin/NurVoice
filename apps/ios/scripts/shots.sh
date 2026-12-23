@@ -5,12 +5,10 @@
 # Needs a Mac with Xcode, the built Rust core and the generated project.
 #
 #   apps/ios/scripts/shots.sh OUT_DIR
+#   apps/ios/scripts/shots.sh --boot     only starts the simulators
 set -euo pipefail
 
-out="${1:?usage: shots.sh OUT_DIR}"
-mkdir -p "$out"
-out="$(cd "$out" && pwd)"
-cd "$(dirname "$0")/.."
+out="${1:?usage: shots.sh OUT_DIR | --boot}"
 bundle=org.nurvoice.NurVoice
 
 # The simulators Xcode comes with: the first start of a new one takes minutes.
@@ -28,6 +26,11 @@ iphone="$(device 'iPhone 17' 'iPhone 17 Pro' 'iPhone 16')"
 ipad="$(device 'iPad Pro 11-inch (M5)' 'iPad Pro 11-inch (M4)' 'iPad Air 11-inch (M3)')"
 trap 'xcrun simctl shutdown all >/dev/null 2>&1 || true' EXIT
 for d in "$iphone" "$ipad"; do xcrun simctl boot "$d" 2>/dev/null || true; done
+# the first start takes many minutes: `shots.sh --boot` early in a CI job
+[ "$out" = --boot ] && trap - EXIT && exit
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+cd "$(dirname "$0")/.."
 
 if ! xcodebuild build -quiet -project NurVoice.xcodeproj -scheme NurVoice -configuration Debug \
     -destination 'generic/platform=iOS Simulator' -derivedDataPath build/shots >"$out/build.log" 2>&1; then
@@ -43,10 +46,11 @@ for d in "$iphone" "$ipad"; do
         --wifiBars 3 --cellularBars 4 --cellularMode active
 done
 
+quer=""
 # shot DEVICE NAME SCENE light|dark [LANGUAGE] [TEXT SIZE]
 shot() {
     local d="$1" file="$out/$2.png" scene="$3" look="$4" lang="${5:-de}" size="${6:-large}"
-    local locale=de_DE last="" now="" data
+    local locale=de_DE last="" now="" same=0 data
     [ "$lang" = en ] && locale=en_US
     xcrun simctl terminate "$d" "$bundle" >/dev/null 2>&1 || true
     xcrun simctl ui "$d" appearance "$look"
@@ -55,15 +59,19 @@ shot() {
     data="$(xcrun simctl get_app_container "$d" "$bundle" data)"
     rm -rf "$data/Library/SplashBoard"
     xcrun simctl launch "$d" "$bundle" -nvSample "$scene" -AppleLanguages "($lang)" -AppleLocale "$locale" >/dev/null
-    sleep 2
-    # stands still: two equal pictures in a row
-    for _ in $(seq 20); do
+    sleep 3
+    # stands still: three equal pictures in a row, and not the empty window
+    # of an app that is still starting (a small file)
+    for _ in $(seq 40); do
         xcrun simctl io "$d" screenshot "$file" >/dev/null 2>&1
         now="$(shasum "$file")"
-        [ "$now" = "$last" ] && break
+        if [ "$now" = "$last" ] && [ "$(stat -f %z "$file")" -gt 120000 ]; then same=$((same + 1)); else same=0; fi
+        [ "$same" -ge 2 ] && break
         last="$now"
-        sleep 0.5
+        sleep 0.4
     done
+    # a turned device is still photographed upright
+    [ "$d" = "$ipad" ] && [ -n "$quer" ] && sips -r 270 "$file" >/dev/null
     echo "$2"
 }
 
@@ -108,6 +116,7 @@ osascript -e 'tell application "Simulator" to activate' \
     -e 'perform action "AXRaise" of (first window whose name contains "iPad")' \
     -e 'click menu item "Rotate Left" of menu "Device" of menu bar 1' -e 'end tell'
 sleep 3
+quer=1
 scenes "$ipad" ipad
 wait "$phone"
 echo "$(find "$out" -name '*.png' | wc -l | tr -d ' ') pictures in $out"
