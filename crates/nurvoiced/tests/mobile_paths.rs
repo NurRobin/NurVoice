@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use nurvoice_mobile::{
-    CoreConfig, LanService, NurVoiceCore, PathKind, QueueStage, RecordingKind, TrackRole,
+    CoreConfig, LanService, MobileError, NurVoiceCore, PathKind, QueueStage, RecordingKind, TrackRole,
 };
 use nurvoice_net::iroh::{EndpointId, RelayUrl, TransportAddr};
 use nurvoice_net::p2p::PathSeen;
@@ -317,8 +317,11 @@ async fn a_removed_phone_can_explicitly_return_with_a_new_identity_and_its_archi
     let old = DeviceId::parse(&core.device_id()).unwrap();
     let old_key = pc.devices().unwrap().live_record(&old).unwrap().key;
     pc.remove_device(old).unwrap();
+    // paired with none any more, but known from before
+    let node = core.paired_nodes().unwrap()[0].device.clone();
     let code = issue();
-    assert!(core.clone().pair(code.clone(),vec![]).await.is_err());
+    core.unpair(node).unwrap();
+    assert!(matches!(core.clone().pair(code.clone(),vec![]).await, Err(MobileError::CodeRejected { renew: true })));
     assert!(core.clone().renew_device(false).await.is_err());
     assert_eq!(core.device_id(),old.to_string());
     let new = core.clone().renew_device(true).await.unwrap();
@@ -331,6 +334,54 @@ async fn a_removed_phone_can_explicitly_return_with_a_new_identity_and_its_archi
     assert_eq!(core.clone().sync_devices().await.unwrap().reached,1);
     assert_ne!(old_key,pc.devices().unwrap().live_record(&DeviceId::parse(&new).unwrap()).unwrap().key);
     assert!(pc.devices().unwrap().is_removed(&old));
+}
+
+/// The way back into the swarm from the pairing sheet: a phone the PCs no
+/// longer know hears whether a new identity may help, and the code it scanned
+/// is still good after it. One that was only unpaired needs none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_turned_down_says_whether_a_renewal_may_help() {
+    use nurvoice_proto::sync::DeviceId;
+    for removed in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        let core = NurVoiceCore::open_with_secrets(CoreConfig {
+            data_dir: data.path().to_string_lossy().into_owned(), source: "ios".into(), connect_url: None,
+            relay_urls: vec![], iroh_enabled: false, bridge_enabled: false,
+        }, nurvoice_mobile::secrets::MemorySecrets::new()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pc = issuer(dir.path(), free_port());
+        let spent = code(&pc, "other", true);
+        let other = tempfile::tempdir().unwrap();
+        start(other.path(), node("laptop"), None).redeem_peer(&spent).unwrap();
+        let turned_down = |r: Result<nurvoice_mobile::PairedNode, MobileError>| match r {
+            Err(MobileError::CodeRejected { renew }) => renew,
+            r => panic!("not turned down: {r:?}"),
+        };
+        assert!(!turned_down(core.clone().pair(spent.clone(), vec![]).await), "nobody knows this phone yet");
+
+        let desk = core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap().device;
+        core.set_node_own(desk.clone(), true).unwrap();
+        core.clone().sync_devices().await.unwrap();
+        assert!(!turned_down(core.clone().pair(spent, vec![]).await), "its pairing works");
+
+        if removed {
+            pc.remove_device(DeviceId::parse(&core.device_id()).unwrap()).unwrap();
+        } else {
+            for c in pc.tokens().list().unwrap() {
+                pc.tokens().remove(&c.name).unwrap();
+            }
+        }
+        core.clone().sync_devices().await.ok();
+        let fresh = code(&pc, "phone", true);
+        if removed {
+            assert!(turned_down(core.clone().pair(fresh.clone(), vec![]).await));
+            core.clone().renew_device(true).await.unwrap();
+        }
+        core.clone().pair(fresh, vec![]).await.unwrap();
+        core.set_node_own(desk, true).unwrap();
+        assert_eq!(core.clone().sync_devices().await.unwrap().reached, 1);
+        assert!(core.swarm_sync().failures.is_empty());
+    }
 }
 
 /// A real HTTP call as the local owner, without a system socket.

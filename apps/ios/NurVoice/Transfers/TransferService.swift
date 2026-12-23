@@ -28,6 +28,8 @@ final class TransferService: NSObject, @unchecked Sendable {
     private var bodies: [Int: Data] = [:]
     /// Downloaded files, moved out of the system's temporary location.
     private var downloads: [Int: URL] = [:]
+    /// Uploads that end because their recording is kept on this phone.
+    private var revoked = RevokedTransfers()
     /// Tasks whose server presented the wrong certificate.
     private var pinFailures: Set<Int> = []
     /// Called once the system has delivered every event of a background launch.
@@ -87,8 +89,7 @@ final class TransferService: NSObject, @unchecked Sendable {
     /// already running are passed in and not started twice.
     func pump(conditions: NetworkConditions, limit: UInt32 = 4) async {
         guard let core = box.core else { return }
-        let running = await session.allTasks.filter { $0.state == .running || $0.state == .suspended }
-        let inFlight = running.compactMap(\.taskDescription)
+        let inFlight = await endRevoked()
         pins.retain(only: Set(inFlight))
         // jobs that wait for a place: ask the PCs how they stand (only then)
         // and send each to the fastest of them or the cloud
@@ -100,6 +101,24 @@ final class TransferService: NSObject, @unchecked Sendable {
             return
         }
         for plan in plans { start(plan) }
+    }
+
+    /// Cancels the uploads of recordings that are kept on this phone now;
+    /// their jobs are planned anew once the session has let go of them.
+    /// Answers what is still in flight.
+    @discardableResult
+    func endRevoked() async -> [String] {
+        let tasks = await session.allTasks
+        let entries = tasks.compactMap { t in
+            t.taskDescription.map {
+                RevokedTransfers.Entry(task: t.taskIdentifier, transfer: $0, active: t.state == .running || t.state == .suspended)
+            }
+        }
+        let active = entries.filter(\.active).map(\.transfer)
+        let named = (try? box.core?.revokedTransfers(inFlight: active)) ?? []
+        let (ending, inFlight) = lock.withLock { (revoked.revoke(named, among: entries), revoked.inFlight(entries)) }
+        for t in tasks where ending.contains(t.taskIdentifier) { t.cancel() }
+        return inFlight
     }
 
     /// Starts one planned transfer.
@@ -144,6 +163,7 @@ final class TransferService: NSObject, @unchecked Sendable {
         let file = downloads.removeValue(forKey: task.taskIdentifier)
         let pinFailed = pinFailures.remove(task.taskIdentifier) != nil
         let started = reported.removeValue(forKey: task.taskIdentifier) != nil
+        let wasRevoked = revoked.ended(task.taskIdentifier)
         lock.unlock()
         if !started, task.countOfBytesSent > 0 { uploadStarted(task) }
 
@@ -167,7 +187,12 @@ final class TransferService: NSObject, @unchecked Sendable {
             return
         }
         if (error as? URLError)?.code == .cancelled && !pinFailed {
-            // cancelled by the app (item cancelled) or replaced; nothing to report
+            // cancelled by the app (item cancelled) or replaced; nothing to
+            // report, but a job whose upload was taken back can go on now
+            if wasRevoked {
+                let item = TransferID(id)?.item
+                onFailure((try? core.queue(includeFinished: false))?.first { $0.id == item })
+            }
             return
         }
         let message = error.map { userMessage($0) } ?? String(localized: "No answer")

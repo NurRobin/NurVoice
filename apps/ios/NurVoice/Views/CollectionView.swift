@@ -8,7 +8,10 @@ import SwiftUI
 struct CollectionView: View {
     @Environment(AppModel.self) private var model
     @Environment(RecordingController.self) private var recorder
+    @Environment(\.horizontalSizeClass) private var weite
     @State private var filingRecording: RecordingSummary?
+
+    private var breit: Bool { weite == .regular }
 
     var body: some View {
         @Bindable var model = model
@@ -38,10 +41,14 @@ struct CollectionView: View {
                 }
             }
             .listStyle(.plain)
+            .lesespalte()
             .scrollContentBackground(.hidden)
             .background(T.canvas)
             .navigationTitle("collection.")
+            .navigationBarTitleDisplayMode(breit ? .inline : .large)
             .toolbar {
+                // in a wide window the title stands over its column, not in the bar
+                if breit { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
                 ToolbarItem(placement: .topBarTrailing) { filterMenu }
             }
             .refreshable { await model.aktualisieren() }
@@ -66,6 +73,7 @@ struct CollectionView: View {
 
     private var kopf: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if breit { SpaltenTitel(String(localized: "collection.")) }
             Button {
                 model.collectionPath.append(.stand)
             } label: {
@@ -128,11 +136,16 @@ struct CollectionView: View {
         .buttonStyle(.zeile)
         .zeilenRahmen()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(AufnahmeZeile.gesprochen(r, item: item))
+        .accessibilityLabel(AufnahmeZeile.gesprochen(r, item: item, freigabe: model.freigabe(r.share)))
         .accessibilityAddTraits(.isButton)
         .accessibilityActions {
             if let item, let l = model.weg(item).loesung {
                 Button(l.menueTitel) { model.loese(l, item) }
+            }
+            if r.share.editable, let geteilt = r.share.shared {
+                Button(geteilt ? String(localized: "Switch to local") : String(localized: "Switch to shared")) {
+                    model.teile(r.id, !geteilt)
+                }
             }
         }
         .swipeActions(edge: .leading, allowsFullSwipe: model.filter == .trash) { leadingActions(r) }
@@ -204,6 +217,13 @@ struct CollectionView: View {
                 model.perform { try $0.purgeRecording(recording: r.id) }
             }
         } else {
+            if r.share.editable, let geteilt = r.share.shared {
+                Picker("sharing of a recording", selection: Binding(get: { geteilt }, set: { model.teile(r.id, $0) })) {
+                    Label("local", systemImage: FreigabeZeichen.symbol(.local)).tag(false)
+                    Label("shared", systemImage: FreigabeZeichen.symbol(.shared)).tag(true)
+                }
+                .pickerStyle(.inline)
+            }
             Button("Project …", systemImage: "folder") { filingRecording = r }
             if r.project == nil {
                 Button("File away", systemImage: "archivebox") {
@@ -230,6 +250,7 @@ private extension View {
 
 /// A day heading: TODAY, YESTERDAY, MONDAY, NOVEMBER 23, with a rule.
 private struct Tageskopf: View {
+    @Environment(\.spaltenrand) private var spaltenrand
     let titel: String
 
     var body: some View {
@@ -238,7 +259,7 @@ private struct Tageskopf: View {
             .padding(.top, 8)
             .padding(.bottom, 8)
             .overlay(alignment: .bottom) { Linie() }
-            .padding(.horizontal, T.Raum.rand)
+            .padding(.horizontal, T.Raum.rand + spaltenrand)
             .background(T.canvas)
             .listRowInsets(EdgeInsets())
             .accessibilityAddTraits(.isHeader)
@@ -280,18 +301,27 @@ private struct Tag {
 /// muted, or the phone's preview text, or "no text yet."), meta line,
 /// duration, and its way to the PC while it is on it.
 struct AufnahmeZeile: View {
+    @Environment(AppModel.self) private var model
     let summary: RecordingSummary
     let item: QueueItem?
 
     var body: some View {
+        let freigabe = model.freigabe(summary.share)
         Eintrag(zeit: Self.zeit(summary),
-                meta: Self.meta(summary, ohneArt: !Self.hatText(summary))) {
+                meta: Self.meta(summary, ohneArt: !Self.hatText(summary), freigabe: freigabe)) {
             titel
         } rechts: {
-            Text(Format.duration(ms: summary.durationMs))
-                .nvStil(.feinZeit)
-                .monospacedDigit()
-                .foregroundStyle(T.faint)
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(Format.duration(ms: summary.durationMs))
+                    .nvStil(.feinZeit)
+                    .monospacedDigit()
+                    .foregroundStyle(T.faint)
+                if model.holtAudio.contains(summary.id) {
+                    Lauflicht().frame(height: 15)
+                } else if let freigabe {
+                    FreigabeZeichen(freigabe)
+                }
+            }
         } status: {
             if let item { WegStatus(item: item) }
         }
@@ -324,8 +354,9 @@ struct AufnahmeZeile: View {
         }
     }
 
-    static func meta(_ s: RecordingSummary, ohneArt: Bool = false) -> String? {
+    static func meta(_ s: RecordingSummary, ohneArt: Bool = false, freigabe: ShareMark? = nil) -> String? {
         var teile = ohneArt ? [] : [(s.kind?.key ?? .memo).title.lowercased()]
+        if case .received(let name?) = freigabe { teile.append(String(localized: "from \(name)")) }
         if s.hasOnlyPreview { teile.append(String(localized: "preview from the iphone")) }
         if let p = s.project { teile.append(p) }
         if !s.tags.isEmpty { teile.append(s.tags.map { "#\($0)" }.joined(separator: " ")) }
@@ -335,12 +366,32 @@ struct AufnahmeZeile: View {
     }
 
     /// What VoiceOver says for the row: title, kind, time, length, state.
-    static func gesprochen(_ s: RecordingSummary, item: QueueItem?) -> String {
+    static func gesprochen(_ s: RecordingSummary, item: QueueItem?, freigabe: ShareMark?) -> String {
         var teile = [s.displayTitle, (s.kind?.key ?? .memo).title,
                      Clock.time(s.startedAt),
                      Anzeige.gesprochen(sekunden: Int(s.durationMs / 1000))]
+        if let freigabe { teile.append(freigabe.spoken) }
         if let item { teile.append(Weg(item).wort) }
         return teile.joined(separator: ", ")
+    }
+}
+
+/// The small sign of where a recording is: this one device, or the swarm.
+/// What it means is part of the row's spoken label.
+struct FreigabeZeichen: View {
+    let mark: ShareMark
+
+    init(_ mark: ShareMark) { self.mark = mark }
+
+    var body: some View {
+        Geraetesymbol(mark != .local ? .schwarm : UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone, groesse: 15)
+            .foregroundStyle(T.muted)
+    }
+
+    /// The system's symbol nearest to it, for menus.
+    static func symbol(_ mark: ShareMark) -> String {
+        guard mark == .local else { return "point.3.connected.trianglepath.dotted" }
+        return UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
     }
 }
 

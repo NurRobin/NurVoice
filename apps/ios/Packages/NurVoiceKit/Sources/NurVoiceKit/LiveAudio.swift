@@ -181,6 +181,11 @@ public enum SecondMic {
             return old
         }
 
+        /// A take got another id; the wait for its PC recording goes on.
+        public mutating func replace(recording old: String, with new: String) {
+            for i in takes.indices where takes[i].recording == old { takes[i].recording = new }
+        }
+
         public static func read(from url: URL) -> Pending {
             guard let data = try? Data(contentsOf: url),
                   let p = try? JSONDecoder().decode(Pending.self, from: data) else { return Pending() }

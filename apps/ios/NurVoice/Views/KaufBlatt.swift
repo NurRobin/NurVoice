@@ -22,11 +22,13 @@ struct KaufBlatt: View {
                                 .foregroundStyle(T.ink)
                                 .multilineTextAlignment(.trailing)
                         }
-                        Text(Erklaerung.kauf(processor: model.cloud.processor))
-                            .nvStil(.fein)
-                            .foregroundStyle(T.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 14)
+                        if let processor = model.cloud.processor {
+                            Text(Erklaerung.kauf(processor: processor))
+                                .nvStil(.fein)
+                                .foregroundStyle(T.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 14)
+                        }
                         Taste(String(localized: "subscribe"), art: .primary, breit: true) {
                             Task { await model.kaufen() }
                         }

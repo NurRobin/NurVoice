@@ -58,6 +58,15 @@ public struct JournalStore: Sendable {
         return (out.sorted { $0.startedMs < $1.startedMs }, bad)
     }
 
+    /// The core gave a recording another id: a handover that stopped half way
+    /// goes on with it.
+    public func replace(recording old: String, with new: String) {
+        for var j in pending().journals where j.recording == old {
+            j.recording = new
+            try? save(j)
+        }
+    }
+
     /// Removes a recording's folder after the core took everything.
     public func remove(_ id: UUID) throws {
         let dir = folder(for: id)

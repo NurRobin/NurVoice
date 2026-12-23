@@ -90,6 +90,9 @@ actor CloudGrantService {
         for c in w { c.resume() }
     }
 
+    /// The gate has accepted a key of this installation.
+    nonisolated var registered: Bool { load()?.attested == true }
+
     /// Asks the gate to drop what it keeps for this installation, and on a
     /// yes the core forgets the stored approval and this service its App
     /// Attest key (the gate no longer knows it). `false`: nothing happened
@@ -230,7 +233,7 @@ actor CloudGrantService {
 
     // MARK: the key's state in the keychain
 
-    private func load() -> KeyState? {
+    private nonisolated func load() -> KeyState? {
         guard let data = try? store.get(key: stateKey) else { return nil }
         return try? JSONDecoder().decode(KeyState.self, from: data)
     }

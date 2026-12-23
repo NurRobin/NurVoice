@@ -688,11 +688,10 @@ impl NurVoiceCore {
                 };
                 Ok((r.token, r.own, issuer))
             }
-            Err(RedeemError::Rejected(m)) => Err(MobileError::InvalidInput {
-                message: format!(
-                    "pairing failed: {m}"
-                ),
-            }),
+            Err(RedeemError::Rejected(m)) => {
+                log::info!("pairing code turned down: {m}");
+                Err(MobileError::CodeRejected { renew: self.may_be_removed()? })
+            }
             Err(RedeemError::Unreachable(u)) => Err(MobileError::Unreachable {
                 reason: block_for_cause(u.cause),
                 message: u.cause.to_string(),

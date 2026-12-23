@@ -8,6 +8,9 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 - **Server**: `nurvoice-server` comes out of the CI. A lean build without the worker role (router, cache, collection; no recognition library, no libopus) as `nurvoice-server_*_amd64.deb` and `_arm64.deb` with the systemd unit and an example `server.toml`, plus `nurvoice-cli_*.deb` with `nurvoicectl` (the desktop package provides it itself). The Debian packages carry the revision `-1` from now on (`nurvoice_0.2.0-1_amd64.deb`); a desktop package without it does not provide `nurvoice-cli`, and apt asks to upgrade it before it installs the server. It runs on Debian 12 and newer, Ubuntu 22.04 and newer and Raspberry Pi OS. The container images come as `docker save` tarballs: lean for amd64 and arm64, full with the CPU worker for amd64 and, in releases, a full one for CPUs without AVX2 (`CPU_BASELINE=ivybridge`). The rolling release dev and every release draft carry them.
 
+- **iOS**: the devices page shows all your own devices in one list: PCs, iPhones, iPads and servers with what they do, whether they are online, and whether they share and receive. A device's page changes both rules (another device can only be restricted), and removes it from the swarm after a question. The cloud is a row of the same list. Every recording shows whether it is shared or only on this device. A removed device can take a new identity and join again.
+- **iOS**: the app runs on the iPad in full size, with the list of devices and the chosen one side by side in landscape.
+
 ### Removed
 
 - **Breaking, Linux**: the D-Bus interface of the service (`dbus = true`, `org.nurrobin.NurVoice1`) is gone. It reached further than the local socket and was off by default. Scripts use `nurvoicectl`, which offers every call. An old `dbus` line in `config.toml` is ignored and logged.

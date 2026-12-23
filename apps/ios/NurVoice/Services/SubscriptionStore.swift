@@ -93,6 +93,15 @@ final class SubscriptionStore {
         }
     }
 
+    /// Whether this copy of the app came from TestFlight (or Xcode) and not
+    /// from the App Store; `nil` when the store does not answer.
+    nonisolated static func fromTestFlight() async -> Bool? {
+        switch try? await AppTransaction.shared {
+        case .verified(let t), .unverified(let t, _): t.environment != .production
+        case nil: nil
+        }
+    }
+
     func refreshEntitlement() async {
         entitled = !(await Self.heldTransactions()).isEmpty
     }
