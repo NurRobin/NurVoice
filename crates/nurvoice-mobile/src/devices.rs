@@ -24,19 +24,23 @@ use std::sync::Arc;
 
 use hyper::Method;
 use nurvoice_net::introduce::{Hop, connect_new};
-use nurvoice_proto::devices::{BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, NewDevice};
+use nurvoice_proto::devices::{BindProof, DeviceList, DeviceProfile, DeviceRecord, DeviceRole, DevicesMessage, NewDevice};
 use nurvoice_proto::endpoints::DEVICES;
 use nurvoice_proto::grant::SigningKey;
 use nurvoice_proto::sync::DeviceId;
 use nurvoice_sync::{Replica, SqliteStore, now_ms};
 
-use crate::MobileError;
+use crate::{BlockReason, MobileError};
 use crate::app::{NurVoiceCore, conn, invalid, runtime, storage};
 use crate::place::{self, DeviceRoleKind, PlaceKind};
 use crate::store;
 use rusqlite::OptionalExtension;
 
-const KV_LIST: &str = "device_list";
+pub(crate) const KV_LIST: &str = "device_list";
+/// The rules of this phone (`share_new`, `receive`) beside the list: the
+/// entry they are signed in belongs to an id, and a phone restored from a
+/// backup takes another one, on a new phone with another key.
+const KV_OWN_RULES: &str = "own_rules";
 const KV_NAME: &str = "device_name";
 const DEFAULT_NAME: &str = "iphone";
 
@@ -58,10 +62,19 @@ pub(crate) fn checked_list(r: &Replica<SqliteStore>) -> Result<DeviceList, Mobil
     Ok(list)
 }
 
-fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
+pub(crate) fn save_list(r: &Replica<SqliteStore>, list: &DeviceList) -> Result<(), MobileError> {
     let all: Vec<&DeviceRecord> = list.records().collect();
     let json = serde_json::to_string(&all).map_err(storage)?;
-    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)
+    store::kv_set(conn(r), KV_LIST, Some(&json)).map_err(storage)?;
+    if let Some(own) = list.get(&r.device()).and_then(rules_in) {
+        let own = serde_json::to_string(&own).map_err(storage)?;
+        store::kv_set(conn(r), KV_OWN_RULES, Some(&own)).map_err(storage)?;
+    }
+    Ok(())
+}
+
+fn rules_in(entry: &DeviceRecord) -> Option<(bool, bool)> {
+    entry.shares_new().zip(entry.receives())
 }
 
 /// The role of a live device on the phone's list.
@@ -76,6 +89,32 @@ pub(crate) fn takes_archive_in(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
     let Ok(list) = checked_list(r) else { return false };
     is_own_node(r, &id.to_string()) && matches!(store::kv_get(conn(r), &format!("pair_issuer:{id}")), Ok(None))
         && list.get(&id).is_none_or(DeviceRecord::has_archive)
+}
+
+/// What this phone does with recordings: whether new ones are shared, and
+/// whether it takes in what others share. Under a new id, what held under the
+/// last one; yes to both until something else is known; no to both when that
+/// cannot be read.
+pub(crate) fn own_rules(r: &Replica<SqliteStore>) -> (bool, bool) {
+    let read = || -> Result<Option<(bool, bool)>, MobileError> {
+        if let Some(own) = checked_list(r)?.get(&r.device()).and_then(rules_in) {
+            return Ok(Some(own));
+        }
+        let kept = store::kv_get(conn(r), KV_OWN_RULES).map_err(storage)?;
+        kept.map(|json| serde_json::from_str(&json).map_err(storage)).transpose()
+    };
+    match read() {
+        Ok(own) => own.unwrap_or((true, true)),
+        Err(e) => {
+            log::error!("sharing rules: {e}; nothing is shared or taken in");
+            (false, false)
+        }
+    }
+}
+
+/// Whether recordings may be handed to the node `id` now.
+pub(crate) fn may_give_to(r: &Replica<SqliteStore>, id: DeviceId) -> bool {
+    takes_archive_in(r, id) && checked_list(r).is_ok_and(|list| list.may_receive(Some(id)))
 }
 
 /// Whether the phone may talk to `node` about the device list: a paired
@@ -99,21 +138,6 @@ pub(crate) fn is_own_node(r: &Replica<SqliteStore>, node: &str) -> bool {
         .ok()
         .flatten()
         == Some(true)
-}
-
-/// One of the user's own devices. `None` is unknown, never a permission.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct SwarmDevice {
-    pub id: String,
-    pub name: String,
-    pub local: bool,
-    pub profile: Option<String>,
-    pub tasks: Vec<String>,
-    pub reachable: Option<bool>,
-    pub last_seen_ms: Option<u64>,
-    pub share_new: Option<bool>,
-    pub receive: Option<bool>,
-    pub editable: bool,
 }
 
 /// A device of the list as the app shows it.
@@ -184,7 +208,6 @@ enum Contact {
     Reached(Vec<DeviceId>),
     Refused,
     NoList,
-    Unreachable,
 }
 
 /// Reaches a device of the list through the phone's own token there.
@@ -227,7 +250,7 @@ impl NurVoiceCore {
         if t.model == crate::app::PREVIEW_MODEL {
             return None;
         }
-        if t.hlc.device != r.device() {
+        if t.hlc.device != r.device() && !t.hlc.device.is_local_shadow() {
             return self.device_name_of(r, t.hlc.device);
         }
         conn(r)
@@ -241,7 +264,7 @@ impl NurVoiceCore {
             .ok()
     }
 
-    fn device_name_in(r: &Replica<SqliteStore>) -> String {
+    pub(crate) fn device_name_in(r: &Replica<SqliteStore>) -> String {
         store::kv_get(conn(r), KV_NAME)
             .ok()
             .flatten()
@@ -251,7 +274,7 @@ impl NurVoiceCore {
 
     /// This phone's id and key as the list knows it, with its own entry on
     /// `list` (signed; written only when it is missing or the name changed).
-    fn me_in(
+    pub(crate) fn me_in(
         &self,
         r: &Replica<SqliteStore>,
         list: &mut DeviceList,
@@ -271,7 +294,13 @@ impl NurVoiceCore {
             };
             list.announce_self(d, &key, now_ms()).map_err(|e| invalid(format!("device list: {e:?}")))?;
         }
-        list.describe(me, &key, "mobile", &["record", "collection"]).map_err(|e| invalid(format!("device profile: {e:?}")))?;
+        let kind = Self::device_kind_in(r).map(|k| DeviceProfile::kind_task(&k));
+        let tasks: Vec<&str> = ["record", "collection"].into_iter().chain(kind.as_deref()).collect();
+        list.describe(me, &key, "mobile", &tasks).map_err(|e| invalid(format!("device profile: {e:?}")))?;
+        let (share_new, receive) = own_rules(r);
+        list.init_rules(me, &key, share_new, receive)
+            .and_then(|()| list.confirm_rules(me, &key))
+            .map_err(|e| invalid(format!("device rules: {e:?}")))?;
         Ok((me, key))
     }
 
@@ -324,62 +353,49 @@ impl NurVoiceCore {
     /// let the phone in for the first time, a second exchange hands over
     /// what the first could not (a node that binds a token takes nothing
     /// else from that message).
-    async fn exchange_node(&self, node: &str) -> Contact {
-        let Ok(node_id) = DeviceId::parse(node) else {
-            return Contact::Unreachable;
-        };
+    async fn exchange_node(&self, node: &str) -> Result<Contact, MobileError> {
+        let node_id = DeviceId::parse(node).map_err(|_| invalid(format!("not a device id: {node}")))?;
         if !Self::is_own_node(&self.lock(), node) {
-            return Contact::Refused;
+            return Ok(Contact::Refused);
         }
         let was_bound = place::stats_in(&self.lock()).nodes.get(node).is_some_and(|s| s.bound);
         let mut rounds = if was_bound { 1 } else { 2 };
+        let mut confirmed = false;
         let mut dead = Vec::new();
         while rounds > 0 {
             rounds -= 1;
             let (me, body) = {
                 let r = self.lock();
-                let Ok(mut list) = checked_list(&r) else { return Contact::Unreachable };
-                let Ok((me, key)) = self.me_in(&r, &mut list) else {
-                    return Contact::Unreachable;
-                };
-                if save_list(&r, &list).is_err() {
-                    return Contact::Unreachable;
-                }
+                let mut list = checked_list(&r)?;
+                let (me, key) = self.me_in(&r, &mut list)?;
+                save_list(&r, &list)?;
                 let mut msg = list.message(me);
                 msg.bind = Some(BindProof::sign(&key, me, node_id));
-                match serde_json::to_vec(&msg) {
-                    Ok(b) => (me, b),
-                    Err(_) => return Contact::Unreachable,
-                }
+                (me, serde_json::to_vec(&msg).map_err(storage)?)
             };
-            let link = match self.link_to(node).await {
-                Ok(l) => l,
-                Err(_) => return Contact::Unreachable,
-            };
+            let link = self.link_to(node).await?;
             let a = match link.json(Method::POST, DEVICES, me, Some(body)).await {
                 Ok(a) => a,
-                Err(_) => {
+                Err(e) => {
                     self.drop_link(node);
-                    return Contact::Unreachable;
+                    return Err(e);
                 }
             };
             match a.status.as_u16() {
                 200 => {}
                 404 => {
                     place::with_stats(&self.lock(), |s| s.nodes.entry(node.into()).or_default().no_list = true);
-                    return Contact::NoList;
+                    return Ok(Contact::NoList);
                 }
                 403 => {
                     place::with_stats(&self.lock(), |s| s.nodes.entry(node.into()).or_default().bound = false);
-                    return Contact::Refused;
+                    return Ok(Contact::Refused);
                 }
-                _ => return Contact::Unreachable,
+                _ => return Err(a.error()),
             }
-            let Ok(answer) = a.json::<DevicesMessage>() else {
-                return Contact::Unreachable;
-            };
+            let answer: DevicesMessage = a.json()?;
             if answer.device != node_id {
-                return Contact::Refused;
+                return Ok(Contact::Refused);
             }
             dead = answer.records.iter().filter(|r| !r.is_live()).map(|r| r.id).collect();
             let ended = {
@@ -390,10 +406,10 @@ impl NurVoiceCore {
                 // compute-only; a node the list has not seen yet brings its
                 // own entry
                 let mut ended = Vec::new();
-                let Ok(mut list) = checked_list(&r) else { return Contact::Unreachable };
+                let mut list = checked_list(&r)?;
                 let takes_part = list.get(&node_id).is_none() || list.role_of(&node_id) == Some(DeviceRole::Full);
                 if !Self::is_own_node(&r, node) {
-                    return Contact::Refused;
+                    return Ok(Contact::Refused);
                 }
                 if takes_part {
                     // the phone paired with this node, so it takes the node in itself, before
@@ -410,9 +426,17 @@ impl NurVoiceCore {
                         let again = list.merge_from(Some(node_id), answer.records);
                         report.removed.extend(again.removed);
                     }
-                    if save_list(&r, &list).is_err() {
-                        return Contact::Unreachable;
+                    // the node told of rules this phone did not know: one more
+                    // exchange hands it the confirmation
+                    let seen = |l: &DeviceList| l.get(&me).and_then(|r| r.rules_seen.clone());
+                    let before = seen(&list);
+                    if let Some(k) = &key {
+                        let _ = list.confirm_rules(me, k);
                     }
+                    if seen(&list) != before && !std::mem::replace(&mut confirmed, true) {
+                        rounds = rounds.max(1);
+                    }
+                    save_list(&r, &list)?;
                     // a device the list removed gets no more data from this
                     // phone: its pairing ends here, token and link
                     ended = report.removed;
@@ -433,7 +457,7 @@ impl NurVoiceCore {
                 break;
             }
         }
-        Contact::Reached(dead)
+        Ok(Contact::Reached(dead))
     }
 
     /// Brings the list level with the nodes in `nodes`, in parallel.
@@ -453,11 +477,10 @@ impl NurVoiceCore {
                 if Self::is_own_node(&r, &node) {
                     place::with_stats(&r, |s| {
                         let st = s.nodes.entry(node).or_default();
-                        match result {
-                            Contact::Reached(_) => st.list_ok_ms = now_ms(),
-                            Contact::Unreachable => st.list_down_ms = now_ms(),
-                            _ => {}
+                        if matches!(result, Ok(Contact::Reached(_))) {
+                            st.list_ok_ms = now_ms();
                         }
+                        st.list_error = result.as_ref().err().map(|e| place::SyncError::of(e, now_ms()));
                     });
                 }
                 result
@@ -467,15 +490,19 @@ impl NurVoiceCore {
         let mut seen = Vec::new();
         while let Some(c) = set.join_next().await {
             match c {
-                Ok(Contact::Reached(dead)) => {
+                Ok(Ok(Contact::Reached(dead))) => {
                     report.reached += 1;
                     seen.push(dead);
                 }
-                Ok(Contact::Refused) => report.refused += 1,
-                Ok(Contact::NoList) => report.no_list += 1,
+                Ok(
+                    Ok(Contact::Refused)
+                    | Err(MobileError::Http { status: 401, .. } | MobileError::Unreachable { reason: BlockReason::TokenInvalid, .. }),
+                ) => report.refused += 1,
+                Ok(Ok(Contact::NoList)) => report.no_list += 1,
                 _ => report.unreachable += 1,
             }
         }
+        self.swarm_moved();
         (report, seen)
     }
 
@@ -508,8 +535,53 @@ impl NurVoiceCore {
     }
 
     /// The paired nodes known as the user's own: the only ones the list is traded with.
-    fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
+    /// Whether the user's devices may have removed this phone: one it is
+    /// paired with no longer takes its token, or it knows them from before
+    /// and is paired with none.
+    pub(crate) fn may_be_removed(&self) -> Result<bool, MobileError> {
+        if self.swarm_sync().failures.iter().any(|f| f.block == Some(BlockReason::TokenInvalid)) {
+            return Ok(true);
+        }
+        let r = self.lock();
+        let known = checked_list(&r)?.records().any(|d| d.id != r.device());
+        Ok(known && Self::own_paired_devices(&r).is_empty())
+    }
+
+    pub(crate) fn own_paired_devices(r: &Replica<SqliteStore>) -> Vec<String> {
         Self::paired_devices(r).into_iter().filter(|n| Self::is_own_node(r, n)).collect()
+    }
+
+    fn assign_node(&self, device: String, own: bool) -> Result<(), MobileError> {
+        {
+            let r = self.lock();
+            if own && Self::stored_ticket_for(&r, &device)?.is_some() {
+                self.accept_pending(&r, &device)?;
+            }
+            if !own {
+                self.recall_from(&r, &device)?;
+            }
+            let n = conn(&r)
+                .execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", rusqlite::params![device, own])
+                .map_err(storage)?;
+            if n == 0 {
+                return Err(MobileError::NotFound { message: format!("node {device}") });
+            }
+        }
+        if own {
+            // an own PC takes the sync when none does, or when the one that
+            // does has no archive and this one has
+            let r = self.lock();
+            let t = Self::stored_ticket_for(&r, &device)?;
+            if let Some((t, _)) = t
+                && Self::takes_active_place(&r, &t)?
+            {
+                store::kv_set(conn(&r), "active_node", Some(&device)).map_err(storage)?;
+                drop(r);
+                self.forget_route();
+            }
+            return Ok(());
+        }
+        self.leave_sync_and_replace(&device)
     }
 
     /// A node that is no own PC (any more) does not sync: the sync moves to
@@ -585,42 +657,6 @@ impl NurVoiceCore {
         Ok(self.device_id())
     }
 
-    /// What is kept here; no network. Unlike [`Self::devices`] without foreign
-    /// machines and pairings the user has not confirmed.
-    pub fn swarm_devices(&self) -> Result<Vec<SwarmDevice>, MobileError> {
-        let r = self.lock();
-        let list = checked_list(&r)?;
-        let stats = place::stats_in(&r);
-        let mut devices = vec![SwarmDevice {
-            id: r.device().to_string(), name: Self::device_name_in(&r), local: true,
-            profile: Some("mobile".into()), tasks: vec!["record".into(), "collection".into()],
-            reachable: Some(true), last_seen_ms: None, share_new: None, receive: None, editable: false,
-        }];
-        for rec in list.live_records().filter(|rec| rec.id != r.device() && list.is_listed(&rec.id)) {
-            let id = rec.id.to_string();
-            if !may_address(&r, &id) {
-                continue;
-            }
-            let stat = stats.nodes.get(&id);
-            let seen = stat.map_or(0, |s| s.ok_ms.max(s.list_ok_ms));
-            let failed = stat.map_or(0, |s| s.down_ms.max(s.list_down_ms));
-            devices.push(SwarmDevice {
-                id, name: rec.body.name.clone(), local: false,
-                profile: rec.profile.as_ref().map(|p| p.profile.clone()),
-                tasks: rec.profile.as_ref().map(|p| p.tasks.clone()).unwrap_or_default(),
-                reachable: (seen != 0 || failed != 0).then_some(seen >= failed),
-                last_seen_ms: (seen != 0).then_some(seen), share_new: None, receive: None, editable: false,
-            });
-        }
-        Ok(devices)
-    }
-
-    /// One list exchange, then [`Self::swarm_devices`].
-    pub async fn refresh_swarm_devices(self: Arc<Self>) -> Result<Vec<SwarmDevice>, MobileError> {
-        self.clone().sync_devices().await?;
-        self.swarm_devices()
-    }
-
     /// The name this phone has on the list; `iphone` until the app sets one.
     pub fn device_name(&self) -> String {
         Self::device_name_in(&self.lock())
@@ -633,7 +669,9 @@ impl NurVoiceCore {
         if name.is_empty() || name.len() > 100 {
             return Err(invalid("a device name has 1 to 100 characters"));
         }
-        store::kv_set(conn(&self.lock()), KV_NAME, Some(name)).map_err(storage)
+        store::kv_set(conn(&self.lock()), KV_NAME, Some(name)).map_err(storage)?;
+        self.swarm_moved();
+        Ok(())
     }
 
     /// The devices of the user: every live device on the list (this phone
@@ -704,33 +742,9 @@ impl NurVoiceCore {
     /// the phone only stops treating the node as part of it. After `true`
     /// call `sync_devices`.
     pub fn set_node_own(&self, device: String, own: bool) -> Result<(), MobileError> {
-        {
-            let r = self.lock();
-            if own && Self::stored_ticket_for(&r, &device)?.is_some() {
-                self.accept_pending(&r, &device)?;
-            }
-            let n = conn(&r)
-                .execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", rusqlite::params![device, own])
-                .map_err(storage)?;
-            if n == 0 {
-                return Err(MobileError::NotFound { message: format!("node {device}") });
-            }
-        }
-        if own {
-            // an own PC takes the sync when none does, or when the one that
-            // does has no archive and this one has
-            let r = self.lock();
-            let t = Self::stored_ticket_for(&r, &device)?;
-            if let Some((t, _)) = t
-                && Self::takes_active_place(&r, &t)?
-            {
-                store::kv_set(conn(&r), "active_node", Some(&device)).map_err(storage)?;
-                drop(r);
-                self.forget_route();
-            }
-            return Ok(());
-        }
-        self.leave_sync_and_replace(&device)
+        let done = self.assign_node(device, own);
+        self.swarm_moved();
+        done
     }
 
     /// The switch of a machine that is not the user's own (off until the
@@ -770,6 +784,7 @@ impl NurVoiceCore {
         let this = self.clone();
         runtime()
             .spawn(async move {
+                let _running = this.sync_runs();
                 this.learn_unknown_owners().await;
                 let nodes = Self::own_paired_devices(&this.lock());
                 this.exchange_nodes(nodes).await
@@ -1228,5 +1243,44 @@ mod tests {
         // its row on: the job waits for its route, not for a pairing
         core.set_node_enabled(NODE.to_string(), true).unwrap();
         assert_ne!(core.evaluate_queue(wifi()).unwrap()[0].blocked, Some(BlockReason::NotPaired));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_kept_recording_is_computed_only_on_own_machines_that_hand_nothing_on() {
+        use nurvoice_proto::placement::CandidateKind;
+        let dir = tempfile::tempdir().unwrap();
+        let core = core_in(dir.path());
+        core.store_pairing(&review_ticket(), None).unwrap();
+        core.set_node_own(NODE.to_string(), true).unwrap();
+        let mut it = queued(&core, dir.path());
+        let node = NODE.to_string();
+        let says = |yes| place::with_stats(&core.lock(), |s| s.nodes.entry(node.clone()).or_default().no_external = yes);
+        let may = |rec: &str, node: &str| NurVoiceCore::may_compute(&core.lock(), rec, node);
+        assert!(may(&it.recording, crate::place::CLOUD_NODE) && may(&it.recording, &node), "a shared one goes anywhere");
+
+        // placed at the cloud, then kept here: it goes away from there
+        NurVoiceCore::set_item_node(&core.lock(), it.id, Some(crate::place::CLOUD_NODE));
+        let kept = core.set_recording_share(it.recording.clone(), Some(false)).unwrap().recording;
+        it = core.queue(false).unwrap().remove(0);
+        assert_eq!(it.recording, kept);
+        {
+            let r = core.lock();
+            // no way to the node now: nothing takes it, and not the cloud either
+            assert!(!core.place_item(&r, &mut it) && NurVoiceCore::item_node(&r, it.id).is_none());
+            let req = r.is_kept_local(&nurvoice_proto::sync::Uid::parse(&kept).unwrap());
+            assert!(req);
+        }
+        assert!(!may(&kept, crate::place::CLOUD_NODE));
+        assert!(!may(&kept, &node), "it never said that it keeps audio inside");
+        assert!(matches!(core.clone().upload_now(it.id).await, Err(MobileError::Unavailable { .. })));
+        says(true);
+        assert!(may(&kept, &node));
+        // someone else's machine does not, whatever it says
+        core.set_node_own(node.clone(), false).unwrap();
+        core.set_node_enabled(node.clone(), true).unwrap();
+        assert!(!may(&kept, &node));
+        let wifi = crate::NetworkConditions { network: crate::NetworkKind::Wifi, expensive: false, constrained: false, low_power: false };
+        assert_eq!(core.evaluate_queue(wifi).unwrap()[0].blocked, Some(crate::BlockReason::NotPaired));
+        assert_eq!(core.candidates_in(&core.lock(), 0, false, now_ms()).iter().map(|c| c.kind).collect::<Vec<_>>(), [CandidateKind::Foreign]);
     }
 }

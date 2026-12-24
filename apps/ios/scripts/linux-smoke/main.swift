@@ -168,6 +168,12 @@ _ = try core.addAudio(recording: take, path: takeFile.path, mime: "audio/mp4", r
 _ = try core.addMarker(recording: take, atMs: 4_000, label: "wichtig")
 linker.remember(recording: take, startedMs: pcStart + 1_500, durationMs: 110_000)
 check(linker.pendingCount == 1, "take waits for the PC recording")
+// kept on the phone by the user, it joins nothing; shared again it does
+let keptTake = try core.setRecordingShare(recording: take, shared: false).recording
+linker.replace(recording: take, with: keptTake)
+check(linker.link() == 0 && linker.pendingCount == 1, "a take kept on the phone is not handed to the PC")
+let sharedTake = try core.setRecordingShare(recording: keptTake, shared: true).recording
+linker.replace(recording: keptTake, with: sharedTake)
 check(linker.link() == 1, "take linked")
 check(linker.pendingCount == 0, "nothing left waiting")
 let linked = try core.recording(id: pcRec)
@@ -175,7 +181,78 @@ check(linked?.tracks.count == 1 && linked?.tracks.first?.role == .phone, "phone 
 check(linked?.tracks.first?.offsetMs == 1_500, "offset from the two start times")
 check(linked?.tracks.first?.localPath.map { FileManager.default.fileExists(atPath: $0) } == true, "audio kept")
 check(linked?.markers.first?.atMs == 5_500, "marker moved by the offset")
-check(try core.recording(id: take) == nil || core.recording(id: take)?.summary.deleted == true, "take purged")
+// a take made while new content stays here has no mark of its own and joins nothing either
+let ownId = try core.swarmDevices()[0].id
+_ = try core.setDeviceRules(device: ownId, shareNew: false, receive: nil)
+let localTake = try core.createRecording(kind: .meeting, startedMs: pcStart + 2_000, durationMs: 100_000, source: "ios")
+let localFile = dir.appendingPathComponent("local-take.m4a")
+try Data("bleibt am handy".utf8).write(to: localFile)
+_ = try core.addAudio(recording: localTake, path: localFile.path, mime: "audio/mp4", role: .mic, offsetMs: 0)
+let localShare = try core.recordingShare(recording: localTake)
+check(localShare.shared == false && localShare.overrideShared == nil, "kept by the rule, without a mark")
+linker.remember(recording: localTake, startedMs: pcStart + 2_000, durationMs: 100_000)
+check(linker.link() == 0 && linker.pendingCount == 1, "a take the rule keeps here is not handed to the PC")
+check(try core.recording(id: pcRec)?.tracks.count == 1, "the PC recording is as before")
+let freedTake = try core.setRecordingShare(recording: localTake, shared: true).recording
+linker.replace(recording: localTake, with: freedTake)
+check(linker.link() == 1 && linker.pendingCount == 0, "released by hand it is")
+_ = try core.setDeviceRules(device: ownId, shareNew: true, receive: nil)
+check(try core.recording(id: sharedTake) == nil || core.recording(id: sharedTake)?.summary.deleted == true, "take purged")
+
+// the own devices: an observer written in Swift, the rules and the share of one recording
+final class SwarmWatcher: SwarmObserver, @unchecked Sendable {
+    let changed = DispatchSemaphore(value: 0)
+    func swarmChanged() { changed.signal() }
+}
+let watcher = SwarmWatcher()
+core.setSwarmObserver(observer: watcher)
+try core.setDeviceKind(kind: "iphone")
+check(watcher.changed.wait(timeout: .now() + 5) == .success, "the observer hears of a change")
+let me = try core.swarmDevices()[0]
+check(me.local && me.kind == "iphone" && me.shareNew == true && me.receive == true && me.editable, "this phone shares and receives")
+check(me.member.presence == .online && me.member.summary == "iPhone · records" && me.member.canChange(.shareNew),
+      "the row of this phone")
+check(SwarmMember.all(listed: [me], devices: try core.devices(), nodes: [], route: false).map(\.id) == [me.id],
+      "a device is one row")
+func failed(_ reason: String, _ block: BlockReason? = nil, _ status: UInt16? = nil) -> SwarmSyncFailure {
+    SwarmSyncFailure(device: "a", name: "Atelier", reason: reason, block: block, status: status, message: "storage error: full", atMs: 0)
+}
+check(failed("unreachable").line == "Atelier not reachable", "a failed exchange names the device")
+check(failed("failed", .tokenInvalid).line == "Atelier no longer knows this device" && failed("failed", .tokenInvalid).unpaired,
+      "a removed device hears of it")
+check(failed("failed", .fingerprintMismatch).line == "Atelier: Wrong certificate", "another certificate")
+check(failed("failed", nil, 500).line == "Atelier answered with error 500", "an error of the PC")
+check(failed("failed", nil, 200).line == "Atelier: storage error: full", "anything else in the core's words")
+check(MobileError.CodeRejected(renew: true).userMessage == "Code expired, already used, or this device was removed there."
+      && MobileError.CodeRejected(renew: false).userMessage == "Code expired or already used.", "a code turned down, in the app's words")
+check(core.swarmSync().failures.isEmpty && core.swarmSync().lastOkMs == nil, "never synced is no failure")
+let rules = try core.setDeviceRules(device: me.id, shareNew: false, receive: nil)
+check(!rules.shareNew && rules.receive && rules.shareNewStatus?.effective == true, "its own rule holds at once")
+let kept = try core.createRecording(kind: .memo, startedMs: 1, durationMs: 1, source: nil)
+check(try core.recordingShare(recording: kept).shared == false, "a new recording stays here")
+var note = NoteDraft()
+note.type("vor dem Teilen", saved: "", recording: kept)
+let keptAudio = dir.appendingPathComponent("kept.m4a")
+try Data("bleibt hier".utf8).write(to: keptAudio)
+_ = try core.addAudio(recording: kept, path: keptAudio.path, mime: "audio/mp4", role: .mic, offsetMs: 0)
+let job = try core.enqueueTranscription(recording: kept, urgent: false, language: nil)[0].job
+try note.save(of: kept, in: core)
+let released = try core.setRecordingShare(recording: kept, shared: true)
+check(try core.recording(id: released.recording)?.notes == "vor dem Teilen", "a note typed just before moves along")
+check(try core.queue(includeFinished: true).first { $0.job == job }?.recording == released.recording,
+      "a notice's job leads to the new id")
+check(released.shared == true && released.recording != kept, "released under a new id")
+check(try core.recording(id: kept) == nil && core.recording(id: released.recording) != nil, "the old id is gone")
+do {
+    _ = try core.setDeviceRules(device: "00000000-0000-4000-8000-000000000001", shareNew: false, receive: nil)
+    check(false, "an unknown device has no rules")
+} catch MobileError.NotFound {
+    check(true, "an unknown device has no rules")
+}
+_ = try core.setDeviceRules(device: me.id, shareNew: true, receive: nil)
+check(try core.revokedTransfers(inFlight: ["up:1"]).isEmpty, "nothing to cancel")
+check(linked?.summary.share.recording == pcRec && linked?.summary.share.madeHere == true, "a row says where it comes from")
+core.setSwarmObserver(observer: nil)
 
 // settings file
 let store = SettingsStore(url: dir.appendingPathComponent("settings.json"))

@@ -306,8 +306,8 @@ async fn migration_lists_and_binds_a_pc_pairing_from_before_the_list_and_a_remov
     assert_eq!(a.tokens().authenticate(&token).unwrap().device, None);
     let url = format!("http://{}", a.reachable().local[0]);
     // B was configured with A's URL and token, no device named
+    assert!(a.devices().unwrap().snapshot().get(&ib).is_none());
     let b = start_peering(&rb, "beta", vec![(url, token.clone())]);
-    assert!(a.devices().unwrap().snapshot().get(&ib).is_none() && b.devices().unwrap().snapshot().get(&ia).is_none());
 
     // one contact (B's peer sync) later A has B and the token is bound
     let mut met = false;

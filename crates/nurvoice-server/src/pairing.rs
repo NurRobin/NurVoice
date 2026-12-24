@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use nurvoice_base::ipc::PairingInfo;
 use nurvoice_net::client::{Client, Route, TcpRoute};
 use nurvoice_net::keys::write_private;
@@ -19,6 +20,7 @@ use nurvoice_node::{Caller, ClientInfo, Failure, redeem::RedeemGate};
 use nurvoice_proto::api::{ErrorCode, Roles};
 use nurvoice_proto::endpoints::PAIR_REDEEM;
 use nurvoice_proto::pairing::{PairingTicket, REDEEM_REPEAT_SECS, RedeemAnswer, RedeemRequest};
+use nurvoice_proto::swarm::{DEVICES, DEVICES_REFRESH, Devices, Rules, RulesPatch, SyncState, rules_path};
 use nurvoice_proto::sync::{BlobHash, DeviceId};
 use serde::{Deserialize, Serialize};
 
@@ -108,6 +110,7 @@ pub(crate) fn entries(path: &Path) -> Result<Vec<NodeEntry>> {
                     },
                     foreign_token: None,
                 },
+                own: false,
             })
         })
         .collect())
@@ -356,7 +359,9 @@ pub(crate) fn routes(
     joined: Option<PathBuf>,
 ) -> axum::Router {
     axum::Router::new()
-        .route("/local/v1/devices", get(devices))
+        .route(DEVICES, get(devices))
+        .route(DEVICES_REFRESH, post(devices))
+        .route(&rules_path("{device}"), patch(set_rules))
         .route("/local/v1/devices/renew", post(renew_device))
         .route("/local/v1/devices/{device}", delete(remove_device))
         .route("/local/v1/join", post(join))
@@ -398,28 +403,26 @@ fn device_book(s: &Pairing) -> Result<&nurvoice_node::DeviceBook, Failure> {
         .ok_or_else(|| Failure::new(ErrorCode::NotFound, "no device list"))
 }
 
-async fn devices(
+/// Also the answer to a refresh: a pairing gives a server no way back to the
+/// device, so there is nobody it could ask.
+async fn devices(State(s): State<Arc<Pairing>>, _: Local) -> Result<Json<Devices>, Failure> {
+    Ok(Json(Devices {
+        devices: device_book(&s)?.view(),
+        sync: SyncState::default(),
+    }))
+}
+
+async fn set_rules(
     State(s): State<Arc<Pairing>>,
     _: Local,
-) -> Result<Json<serde_json::Value>, Failure> {
-    let book = device_book(&s)?;
-    let list = book.snapshot();
-    // For display: no tickets, no keys.
-    let rows: Vec<_> = list
-        .live_records()
-        .filter(|r| r.id == book.device() || list.is_listed(&r.id))
-        .map(|r| {
-            let local = r.id == book.device();
-            serde_json::json!({
-                "id":r.id, "name":r.body.name, "local":local,
-                "profile":r.profile.as_ref().map(|p| &p.profile),
-                "tasks":r.profile.as_ref().map(|p| p.tasks.as_slice()).unwrap_or_default(),
-                "reachable":local.then_some(true), "last_seen_ms":null,
-                "share_new":null, "receive":null, "editable":false,
-            })
-        })
-        .collect();
-    Ok(Json(serde_json::json!({"devices": rows})))
+    axum::extract::Path(device): axum::extract::Path<String>,
+    body: Bytes,
+) -> Result<Json<Rules>, Failure> {
+    let device = DeviceId::parse(&device)
+        .map_err(|_| Failure::new(ErrorCode::BadRequest, "invalid device id"))?;
+    let patch: RulesPatch = serde_json::from_slice(&body)
+        .map_err(|e| Failure::new(ErrorCode::BadRequest, format!("invalid rules: {e}")))?;
+    Ok(Json(device_book(&s)?.set_rules(device, patch)?))
 }
 
 async fn renew_device(

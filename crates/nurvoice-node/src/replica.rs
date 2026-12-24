@@ -194,6 +194,47 @@ fn own_only(s: &Shared, c: &Caller) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether the caller's device may be handed recordings now.
+fn gives(s: &Shared, c: &Caller) -> bool {
+    match (&s.devices, c.client()) {
+        (Some(book), Some(client)) => book.may_receive(client.device),
+        _ => true,
+    }
+}
+
+/// Whether this node takes in what others share.
+fn takes(s: &Shared) -> bool {
+    s.devices.as_ref().is_none_or(|book| book.receives())
+}
+
+/// One round of the store within the rules of both devices. A device that
+/// is to receive nothing gets no ops and may still hand over its own. A node
+/// that receives nothing itself takes no ops and claims to hold what the
+/// caller has, so that an older one does not send them either.
+async fn round(s: &Shared, store: &dyn SyncStore, from: &SyncCaller, mut req: SyncRequest) -> Result<SyncResponse, Failure> {
+    let takes = takes(s);
+    let theirs = (!takes).then(|| req.have.clone());
+    if !gives(s, &from.caller) {
+        req.limit = Some(0);
+    }
+    if !takes {
+        req.ops.clear();
+        req.timelines.clear();
+    }
+    let mut resp = store.sync(from, req).await?;
+    // asked again: the rule may have arrived while the store worked
+    if !gives(s, &from.caller) {
+        resp.ops.clear();
+        resp.more = false;
+    }
+    if let Some(theirs) = theirs {
+        resp.have.merge(&theirs);
+        resp.want_blobs.clear();
+        resp.timeline_clock_ms = None;
+    }
+    Ok(resp)
+}
+
 fn device_header(h: &HeaderMap) -> Result<Option<DeviceId>, Failure> {
     h.get(DEVICE_HEADER)
         .map(|v| {
@@ -283,21 +324,36 @@ async fn sync_round(
         rx.mark_unchanged();
     }
     let again = req.clone();
-    let resp = store.sync(&from, req).await?;
+    let mut resp = round(s, &**store, &from, req).await?;
     let Some(mut rx) = arrivals.filter(|_| resp.ops.is_empty() && !resp.more) else {
         return Ok(Json(resp));
     };
-    // nothing for the client yet: hold the answer until ops arrive (no
-    // timer runs while nobody waits)
-    match tokio::time::timeout(std::time::Duration::from_secs(wait.into()), rx.changed()).await {
-        Ok(Ok(())) => {
-            // the pairing may have been removed while the answer was held:
-            // a client that is no longer paired gets nothing of what came
-            s.still_paired(&from.caller, &headers)?;
-            Ok(Json(store.sync(&from, again).await?))
+    // nothing for the client yet: hold the answer until there are ops for it,
+    // or until the device list is a newer one than it has (no timer runs while
+    // nobody waits). What stays on this node is no reason to answer: the
+    // client takes empty answers for a node that does not hold them.
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(wait.into());
+    let device = from.caller.client().and_then(|c| c.device);
+    loop {
+        let news = tokio::select! {
+            r = tokio::time::timeout_at(until, rx.changed()) => match r {
+                Ok(Ok(())) => false,
+                _ => break,
+            },
+            () = DeviceBook::news_for(s.devices.as_deref(), device) => true,
+        };
+        // the pairing may have been removed while the answer was held:
+        // a client that is no longer paired gets nothing of what came
+        s.still_paired(&from.caller, &headers)?;
+        own_only(s, &from.caller)?;
+        if gives(s, &from.caller) {
+            resp = round(s, &**store, &from, again.clone()).await?;
         }
-        _ => Ok(Json(resp)),
+        if news || !resp.ops.is_empty() || resp.more {
+            break;
+        }
     }
+    Ok(Json(resp))
 }
 
 pub(crate) async fn head_blob(
@@ -346,6 +402,10 @@ async fn take_blob(
     body: Body,
 ) -> Result<Response, Failure> {
     own_only(s, caller)?;
+    let refused = || Failure::new(ErrorCode::Forbidden, "this device receives no recordings");
+    if !takes(s) {
+        return Err(refused());
+    }
     let store = blob_store(s)?;
     let hash = parse_hash(&hash)?;
     let offset = u64_header(&headers, UPLOAD_OFFSET)?.unwrap_or(0);
@@ -398,6 +458,9 @@ async fn take_blob(
         }
         buf.extend_from_slice(&data);
         if buf.len() >= CHUNK {
+            if !takes(s) {
+                return Err(refused());
+            }
             let n = buf.len() as u64;
             store
                 .append(&hash, at, length, Bytes::from(std::mem::take(&mut buf)))
@@ -441,6 +504,9 @@ pub(crate) async fn get_blob(
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
     own_only(&s, &caller)?;
+    if !gives(&s, &caller) {
+        return Err(Failure::new(ErrorCode::Forbidden, "the caller's device receives no recordings"));
+    }
     let store = Arc::clone(blob_store(&s)?);
     let hash = parse_hash(&hash)?;
     let len = match store.stat(&hash).await? {
@@ -463,16 +529,16 @@ pub(crate) async fn get_blob(
     };
     let (start, end_incl) = range.unwrap_or((0, len.saturating_sub(1)));
     let count = if len == 0 { 0 } else { end_incl - start + 1 };
-    let (devices, device) = (s.devices.clone(), caller.client().and_then(|c| c.device));
     let stream = futures_util::stream::unfold((start, count), move |(at, left)| {
         let store = Arc::clone(&store);
-        let removed = devices.as_ref().zip(device).is_some_and(|(book, id)| book.is_removed(&id));
+        // the device may be removed or restricted while the bytes go out
+        let allowed = own_only(&s, &caller).is_ok() && gives(&s, &caller);
         async move {
             if left == 0 {
                 return None;
             }
-            if removed {
-                return Some((Err(std::io::Error::other("device removed")), (at, 0)));
+            if !allowed {
+                return Some((Err(std::io::Error::other("no longer allowed")), (at, 0)));
             }
             let max = (left as usize).min(CHUNK);
             match store.read(&hash, at, max).await {

@@ -31,6 +31,8 @@ struct RecordView: View {
                         erststartUebersprungen = true
                         Task { await model.setCloud(true) }
                     }
+                    .frame(maxWidth: 560)
+                    .frame(maxWidth: .infinity)
                     .transition(.opacity)
                 } else {
                     Rekorder(geraet: geraet)
@@ -132,8 +134,10 @@ struct Rekorder: View {
                 GeometryReader { g in
                     // display, keys, legend and gaps; the disc takes the rest
                     let rest = g.size.height - Self.displayHoehe - 44 - 3 - 30 - 12 * 3 - 12
-                    inhalt(scheibe: max(180, min(g.size.width - 2 * T.Raum.rand, rest)))
-                        .frame(height: g.size.height, alignment: .top)
+                    let breite = min(g.size.width, 560)
+                    inhalt(scheibe: max(180, min(breite - 2 * T.Raum.rand, rest)))
+                        .frame(width: breite)
+                        .frame(width: g.size.width, height: g.size.height, alignment: .top)
                 }
             }
         }
@@ -188,7 +192,7 @@ struct Rekorder: View {
                                   wolke: stadium(stadien.cloud), pc: stadium(stadien.pc),
                                   wolkeTipp: model.einweisung == nil ? { model.openSettings(.geraete) } : nil,
                                   pcTipp: model.einweisung == nil ? { model.openSettings(.geraete) } : nil,
-                                  tippHinweis: String(localized: "opens processing settings"))
+                                  tippHinweis: String(localized: "opens the devices"))
                 }
             }
             .frame(minHeight: Self.displayHoehe, maxHeight: typeSize.isAccessibilitySize ? nil : Self.displayHoehe)

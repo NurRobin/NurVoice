@@ -192,6 +192,7 @@ export component Leise inherits Rectangle {
     // a small triangle after the word: 1 points up, -1 down (a list that opens)
     in property <int> pfeil;
     callback clicked;
+    out property <bool> hat-fokus: fs.has-focus;
     min-height: 22px;
     horizontal-stretch: 0;
     // disabled: every colour at 35 % (its parts do not overlap)
@@ -204,6 +205,10 @@ export component Leise inherits Rectangle {
     }
     property <bool> drueckt: ta.pressed && root.enabled;
     property <bool> ueber: ta.has-hover && root.enabled;
+
+    public function fokus() {
+        fs.focus();
+    }
 
     function ausloesen() {
         if root.enabled {
@@ -299,6 +304,43 @@ export component Leise inherits Rectangle {
         Fokusrahmen {
             zeigen: fs.zeigen;
         }
+    }
+}
+
+// Whether a recording is on the other own devices too: three joined points,
+// or one alone. Draws nothing while that is not known.
+export component Freigabe inherits Rectangle {
+    // 1 shared, 0 local, -1 not known
+    in property <int> geteilt: -1;
+    in property <color> farbe: root.geteilt == 1 ? T.faint : T.ink;
+    width: 16px;
+    height: 16px;
+    accessible-role: image;
+    accessible-label: root.geteilt == 1 ? @tr("shared") : root.geteilt == 0 ? @tr("local") : "";
+    if root.geteilt >= 0: Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.geteilt == 1 ? "M5.2 7 L10.6 4.2 M5.2 9 L10.6 11.8 M1.5 8 A2 2 0 1 0 5.5 8 A2 2 0 1 0 1.5 8 M10.3 3.4 A2 2 0 1 0 14.3 3.4 A2 2 0 1 0 10.3 3.4 M10.3 12.6 A2 2 0 1 0 14.3 12.6 A2 2 0 1 0 10.3 12.6"
+            : "M2 3 H14 V11 H2 Z M5.5 13.5 H10.5";
+        stroke: root.farbe;
+        stroke-width: 1.2px;
+    }
+}
+
+// a small closed lock: this cannot be changed here
+export component Schloss inherits VerticalLayout {
+    alignment: center;
+    horizontal-stretch: 0;
+    Path {
+        width: 13px;
+        height: 13px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M3 7 H13 V14.5 H3 Z M5 7 V4.5 C5 0.7 11 0.7 11 4.5 V7 M8 10 V11.8";
+        stroke: T.muted;
+        stroke-width: 1.3px;
     }
 }
 
@@ -457,6 +499,8 @@ export component Taste inherits Rectangle {
     in property <bool> enabled: true;
     in property <string> quittung;
     in property <string> klang: "press";
+    // a drawn sign before the label (a path on 16×16), one-line keys only
+    in property <string> icon;
     callback clicked;
     property <bool> zweizeilig: root.zwei != "";
     property <bool> unten: (ta.pressed || fs.haelt) && root.enabled;
@@ -468,13 +512,17 @@ export component Taste inherits Rectangle {
         return c.mix(T.paper, root.deck);
     }
     property <color> schrift: blass(root.unten ? T.paper : root.signal && !root.quittiert ? #121212 : T.ink);
-    width: root.zweizeilig ? 92px : max(116px, mass.preferred-width + (root.eingabe ? 18px : 0px) + 46px);
+    width: root.zweizeilig ? 92px : max(116px, mass.preferred-width + (root.eingabe ? 18px : 0px) + (root.icon != "" ? 12px : 0px) + 46px);
     height: (root.zweizeilig ? 58px : 40px) + 3px;
     accessible-role: button;
     accessible-label: root.eins;
     accessible-enabled: root.enabled;
     accessible-action-default => {
         root.ausloesen();
+    }
+
+    public function fokus() {
+        fs.focus();
     }
 
     function ausloesen() {
@@ -544,10 +592,23 @@ export component Taste inherits Rectangle {
                     farbe: T.gruen;
                 }
             }
+            if root.icon != "" && !root.quittiert: VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 16px;
+                    height: 16px;
+                    viewbox-width: 16;
+                    viewbox-height: 16;
+                    commands: root.icon;
+                    stroke: root.schrift;
+                    stroke-width: 1.4px;
+                }
+            }
             Label {
                 horizontal-stretch: 1;
                 text: root.quittiert ? root.quittung : root.eins;
                 color: root.schrift;
+                horizontal-alignment: root.eingabe || root.icon != "" || root.quittiert ? left : center;
             }
 
             // ↵, drawn: the embedded fonts have no such glyph
@@ -598,19 +659,24 @@ export component Taste inherits Rectangle {
 
 export component Schalter inherits Rectangle {
     in property <bool> an;
+    in property <bool> enabled: true;
+    // what it switches, for a screen reader
+    in property <string> name;
     callback umschalten;
     // the state before the click: the sound plays after the change, so
     // switching the sounds themselves on is heard and off is not
     property <bool> war;
-    property <bool> ueber: ta.has-hover;
-    property <bool> drueckt: ta.pressed;
+    property <bool> ueber: ta.has-hover && root.enabled;
+    property <bool> drueckt: ta.pressed && root.enabled;
     width: 44px;
     height: 22px;
     border-radius: 3px;
     border-width: 1px;
-    border-color: an ? T.signal : ueber ? T.muted : T.ink;
-    background: an ? T.signal : T.paper;
+    border-color: !enabled ? T.led : an ? T.signal : ueber ? T.muted : T.ink;
+    background: !enabled && an ? T.led : an ? T.signal : T.paper;
     accessible-role: switch;
+    accessible-label: root.name;
+    accessible-enabled: root.enabled;
     accessible-checkable: true;
     accessible-checked: root.an;
     accessible-action-default => {
@@ -622,6 +688,9 @@ export component Schalter inherits Rectangle {
     }
 
     function schalten() {
+        if !root.enabled {
+            return;
+        }
         root.war = root.an;
         root.umschalten();
         Klang.spiel(root.war ? "toggle_off" : "toggle_on");
@@ -636,7 +705,7 @@ export component Schalter inherits Rectangle {
         width: self.breit;
         height: parent.height - 6px;
         border-radius: 2px;
-        background: root.an ? #121212 : T.ink;
+        background: !root.enabled ? (root.an ? T.paper : T.led) : root.an ? #121212 : T.ink;
         animate x, width {
             duration: 140ms;
             easing: Bewegung.kurve;
@@ -645,6 +714,7 @@ export component Schalter inherits Rectangle {
     }
 
     ta := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             root.schalten();
@@ -652,6 +722,7 @@ export component Schalter inherits Rectangle {
     }
 
     fs := Fokus {
+        enabled: root.enabled;
         ausloesen => {
             root.schalten();
         }
@@ -667,12 +738,19 @@ export component Optionen inherits HorizontalLayout {
     in property <[string]> optionen;
     in property <int> gewaehlt;
     in property <bool> enabled: true;
+    // one choice that cannot be taken; -1 none
+    in property <int> gesperrt: -1;
+    // the choice that was asked for and has no answer yet: yellow, and until
+    // then no other can be taken, but the keyboard stays; -1 none
+    in property <int> wartet: -1;
     callback waehlen(int);
     spacing: 20px;
     alignment: end;
     for o[i] in root.optionen: Rectangle {
         property <bool> dran: i == root.gewaehlt;
-        property <bool> ueber: ta.has-hover && root.enabled;
+        property <bool> frei: root.enabled && i != root.gesperrt && root.wartet < 0;
+        property <bool> ueber: ta.has-hover && self.frei;
+        property <float> deck: i == root.gesperrt ? 0.6 : 1;
         horizontal-stretch: 0;
         width: zeile.preferred-width;
         height: 26px;
@@ -680,19 +758,21 @@ export component Optionen inherits HorizontalLayout {
         accessible-label: o;
         accessible-checkable: true;
         accessible-checked: self.dran;
-        accessible-enabled: root.enabled;
+        accessible-enabled: self.frei;
         accessible-action-default => {
-            root.waehlen(i);
-            Klang.spiel("press");
+            if self.frei {
+                root.waehlen(i);
+                Klang.spiel("press");
+            }
         }
         zeile := HorizontalLayout {
             spacing: 7px;
             VerticalLayout {
                 alignment: center;
                 Led {
-                    farbe: dran ? T.signal : ta.pressed ? T.ink : transparent;
+                    farbe: i == root.wartet ? T.gelb : dran ? T.signal : ta.pressed ? T.ink : transparent;
                     border-width: 1px;
-                    border-color: dran ? T.signal : ueber ? T.ink : T.led;
+                    border-color: i == root.wartet ? T.gelb : dran ? T.signal : ueber ? T.ink : T.led.transparentize(1 - deck);
                     animate background, border-color {
                         duration: T.druck;
                         enabled: T.bewegt;
@@ -702,7 +782,7 @@ export component Optionen inherits HorizontalLayout {
 
             Label {
                 text: o;
-                color: dran || ueber ? T.ink : T.faint;
+                color: (dran || ueber ? T.ink : T.faint).transparentize(1 - deck);
                 animate color {
                     duration: T.schnell;
                     enabled: T.bewegt;
@@ -711,7 +791,7 @@ export component Optionen inherits HorizontalLayout {
         }
 
         ta := TouchArea {
-            enabled: root.enabled;
+            enabled: frei;
             mouse-cursor: pointer;
             clicked => {
                 root.waehlen(i);
@@ -721,10 +801,12 @@ export component Optionen inherits HorizontalLayout {
         }
 
         fs := Fokus {
-            enabled: root.enabled;
+            enabled: root.enabled && i != root.gesperrt;
             ausloesen => {
-                root.waehlen(i);
-                Klang.spiel("press");
+                if frei {
+                    root.waehlen(i);
+                    Klang.spiel("press");
+                }
             }
         }
 
@@ -843,6 +925,8 @@ export component EZeile inherits VerticalLayout {
 export component Abschnitt inherits VerticalLayout {
     in property <string> titel;
     in property <bool> erster;
+    // a count at the end of the title's line
+    in property <string> rechts;
     padding-top: root.erster ? 36px : 64px;
     HorizontalLayout {
         height: 30px;
@@ -865,6 +949,11 @@ export component Abschnitt inherits VerticalLayout {
 
         Rectangle {
             horizontal-stretch: 1;
+        }
+
+        if root.rechts != "": Label {
+            text: root.rechts;
+            color: T.muted;
         }
     }
 

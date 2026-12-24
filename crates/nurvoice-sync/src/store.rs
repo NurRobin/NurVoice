@@ -103,6 +103,9 @@ pub trait Store {
     fn drop_blob_refs(&mut self, recording: Uid) -> Result<(), Self::Error>;
     /// The recordings whose ops reference the blob, sorted.
     fn blob_users(&self, hash: &BlobHash) -> Result<Vec<Uid>, Self::Error>;
+    /// Whether one of them has an op outside the shadow logs
+    /// ([`DeviceId::local_shadow`]).
+    fn blob_shared(&self, hash: &BlobHash) -> Result<bool, Self::Error>;
     fn blob_state(&self, hash: &BlobHash) -> Result<Option<BlobState>, Self::Error>;
     /// `None` forgets it (the bytes are gone and should come back).
     fn set_blob_state(
@@ -269,6 +272,15 @@ impl Store for MemoryStore {
             .get(hash)
             .map(|(_, recs)| recs.iter().copied().collect())
             .unwrap_or_default())
+    }
+
+    fn blob_shared(&self, hash: &BlobHash) -> Result<bool, Infallible> {
+        let users = self.blob_users(hash)?;
+        Ok(self
+            .log
+            .iter()
+            .filter(|(origin, _)| !origin.is_local_shadow())
+            .any(|(_, ops)| ops.iter().any(|o| users.contains(&o.recording))))
     }
 
     fn blob_state(&self, hash: &BlobHash) -> Result<Option<BlobState>, Infallible> {

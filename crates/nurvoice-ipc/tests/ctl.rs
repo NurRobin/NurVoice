@@ -18,7 +18,7 @@ impl Handler for Pairings {
         Ok(match req {
             Request::Pair { name, own, valid_for_secs } => {
                 list.retain(|c| c.name != name);
-                list.push(PairedClient { name: name.clone(), own, created_at: 1, last_seen: None });
+                list.push(PairedClient { name: name.clone(), own, created_at: 1, last_seen: None, device: None });
                 Response::Pairing(PairingInfo {
                     uri: "NURVOICE://PAIR/NV1ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".into(),
                     code: "NV1ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".into(),

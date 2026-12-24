@@ -169,6 +169,8 @@ struct Benchmark {
 #[derive(Default)]
 struct State {
     early_cancels: EarlyCancels,
+    /// Those of [`Queue::cancel_unrouted`].
+    bridge_cancels: EarlyCancels,
     jobs: HashMap<JobId, Entry>,
     pending: BTreeSet<(JobClass, u64, JobId)>,
     /// Running jobs other than dictations.
@@ -207,6 +209,8 @@ pub(crate) struct Queue {
     keep_finished_ms: u64,
     poll_hint_s: u32,
     foreign_active_jobs: usize,
+    /// The engine hands audio to an external service.
+    external_processor: bool,
     state: Mutex<State>,
     /// Network requests use the configured model even when a local
     /// retranscription has temporarily loaded a different child.
@@ -221,6 +225,33 @@ pub(crate) struct Queue {
     bench: bool,
     bench_tried: Mutex<HashSet<String>>,
     rt: tokio::runtime::Handle,
+    away: Arc<JobsAway>,
+}
+
+/// The jobs of this node's own user that wait at another node right now. One
+/// that is handed back from there is turned down: the engine here may be
+/// waiting for that very job.
+#[derive(Default)]
+pub struct JobsAway(Mutex<HashSet<JobId>>);
+
+/// Counts a job as away until it is dropped.
+pub struct Away(Arc<JobsAway>, JobId);
+
+impl JobsAway {
+    pub fn send(self: &Arc<Self>, id: JobId) -> Away {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        Away(self.clone(), id)
+    }
+
+    fn contains(&self, id: &JobId) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+    }
 }
 
 impl Entry {
@@ -253,8 +284,10 @@ impl Queue {
         speeds: Arc<SpeedBook>,
         bench: bool,
         rt: tokio::runtime::Handle,
+        away: Arc<JobsAway>,
     ) -> Self {
         Self {
+            external_processor: cfg.external_processor,
             identity,
             concurrency: cfg.concurrency.max(1),
             max_queued: cfg.max_queued,
@@ -274,6 +307,7 @@ impl Queue {
             bench,
             bench_tried: Mutex::default(),
             rt,
+            away,
         }
     }
 
@@ -315,6 +349,11 @@ impl Queue {
     ) -> Result<(Job, bool), ApiError> {
         // also for submissions that did not come through the HTTP handler
         restrict_request(sub.client.as_ref(), &mut sub.request)?;
+        if sub.request.no_external && self.external_processor {
+            // busy, not wrong: another node of the user can take it
+            return Err(ApiError::new(ErrorCode::Busy, "this node uses an external service")
+                .with_param(nurvoice_proto::api::form::NO_EXTERNAL));
+        }
         let own = sub.client.as_ref().is_none_or(|c| c.own);
         if sub.class == JobClass::Urgent && sub.client.as_ref().is_some_and(|c| c.limits.no_urgent) {
             sub.class = JobClass::Own;
@@ -339,10 +378,16 @@ impl Queue {
             Some(id) => id,
             None => JobId::new(),
         };
+        if self.away.contains(&id) {
+            // a router passes such a node over for this job only
+            return Err(ApiError::new(ErrorCode::Cancelled, "the job came from this node"));
+        }
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);
-            if st.early_cancels.contains(&sub.owner, id, attempt) {
+            if st.early_cancels.contains(&sub.owner, id, attempt)
+                || (attempt.is_none() && st.bridge_cancels.contains(&sub.owner, id, None))
+            {
                 return Err(cancelled_error());
             }
             let progress = Progress::for_job(id);
@@ -595,7 +640,11 @@ impl Queue {
     /// under the name next finds nothing of its predecessor.
     pub(crate) fn forget_owner(&self, client: &str) {
         let owner = Owner::Client(client.to_string());
-        self.lock().early_cancels.0.retain(|c| c.owner != owner);
+        {
+            let mut st = self.lock();
+            st.early_cancels.0.retain(|c| c.owner != owner);
+            st.bridge_cancels.0.retain(|c| c.owner != owner);
+        }
         self.forget(|e| e.owner == owner);
     }
 
@@ -830,6 +879,21 @@ impl Queue {
         }
         let e = &st.jobs[id];
         Ok(self.view(&st, e, caller.own()))
+    }
+
+    /// [`Self::cancel`] for a job the router in this process does not know. An
+    /// upload that comes later is turned down only without an attempt, as from
+    /// the bridge: the router tags its own, and a client whose upload it was
+    /// still reading may send the same job again.
+    pub(crate) fn cancel_unrouted(self: &Arc<Self>, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        {
+            let mut st = self.lock();
+            if !st.jobs.contains_key(id) {
+                st.bridge_cancels.remember(caller.owner(), *id, None)?;
+                return Err(job_not_found());
+            }
+        }
+        self.cancel(id, caller, None)
     }
 
     fn view(&self, st: &State, e: &Entry, own: bool) -> Job {

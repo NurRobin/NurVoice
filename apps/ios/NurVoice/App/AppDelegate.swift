@@ -78,7 +78,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
         guard let id = info[NoticeKeys.recording] as? String else { return }
-        await MainActor.run { AppModel.shared.showRecording(id) }
+        await MainActor.run { AppModel.shared.showRecording(id, job: payload.job) }
     }
 
     /// Carries a completion handler into a Task.

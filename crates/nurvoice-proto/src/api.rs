@@ -188,6 +188,11 @@ pub struct TranscriptionRequest {
     /// Kind of recording when `archive` creates one; default `memo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<RecordingKind>,
+    /// The audio must not reach an external service, on no way
+    /// ([`Health::no_external`]). For a router also in
+    /// [`crate::endpoints::WANTS_HEADER`], which it reads before this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_external: bool,
     /// Answer at once with a [`Job`] (202) instead of waiting for the text.
     #[serde(default, rename = "async")]
     pub r#async: bool,
@@ -210,6 +215,7 @@ pub mod form {
     pub const RECORDING: &str = "recording";
     pub const PHONE_RECORDING: &str = "phone_recording";
     pub const KIND: &str = "kind";
+    pub const NO_EXTERNAL: &str = "no_external";
     pub const ASYNC: &str = "async";
 }
 
@@ -269,6 +275,9 @@ impl TranscriptionRequest {
                 },
             ));
         }
+        if self.no_external {
+            f.push((form::NO_EXTERNAL, "true".into()));
+        }
         if self.r#async {
             f.push((form::ASYNC, "true".into()));
         }
@@ -318,6 +327,7 @@ impl TranscriptionRequest {
                     _ => return Err(bad()),
                 })
             }
+            form::NO_EXTERNAL => self.no_external = flag(value)?,
             form::ASYNC => self.r#async = flag(value)?,
             _ => {}
         }
@@ -594,6 +604,13 @@ pub struct Health {
     /// is not a privacy guarantee: older nodes do not report the capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_processor: Option<bool>,
+    /// It keeps audio marked [`TranscriptionRequest::no_external`] from every
+    /// external service: it refuses such a job when it would use one itself,
+    /// and a router hands it only to the user's own nodes that say this too
+    /// (`false` to an own device while it reaches none). Absent on an older
+    /// node, which does not know the mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_external: Option<bool>,
     /// Filled only for an authorized caller from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,
@@ -657,6 +674,12 @@ pub struct Host {
 }
 
 impl Health {
+    /// Audio marked [`TranscriptionRequest::no_external`] may go there: it
+    /// says that it keeps to the mark, and it uses no such service itself.
+    pub fn takes_no_external(&self) -> bool {
+        self.no_external == Some(true) && self.external_processor != Some(true)
+    }
+
     /// It can tell the voices of a gespräch apart, itself or a node behind it.
     pub fn speakers(&self) -> bool {
         self.model.as_ref().is_some_and(|m| m.speakers)
@@ -683,6 +706,7 @@ impl Health {
             version: self.version.clone(),
             roles: self.roles,
             external_processor: self.external_processor,
+            no_external: self.no_external,
             device: None,
             own: None,
             former_devices: Vec::new(),
@@ -845,6 +869,7 @@ mod tests {
             recording: Some(Uid::new()),
             phone_recording: None,
             kind: Some(RecordingKind::Note),
+            no_external: true,
             r#async: true,
         };
         let mut back = TranscriptionRequest::default();
@@ -857,6 +882,21 @@ mod tests {
         for (k, v) in phone.to_form_fields() { back.set_form_field(k, &v).unwrap(); }
         assert_eq!(back, phone);
         assert!(TranscriptionRequest::default().to_form_fields().is_empty());
+        // sealed for the bridge it is JSON: an unmarked one is as it always was
+        assert!(!serde_json::to_string(&phone).unwrap().contains("no_external"));
+    }
+
+    #[test]
+    fn only_a_node_that_says_it_keeps_audio_inside_takes_marked_audio() {
+        let health = |more: serde_json::Value| {
+            let mut h = serde_json::json!({"protocol": 1, "version": "0", "roles": ["compute"]});
+            h.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            serde_json::from_value::<Health>(h).unwrap().takes_no_external()
+        };
+        assert!(!health(serde_json::json!({})));
+        assert!(!health(serde_json::json!({"external_processor": false})), "it does not know the mark");
+        assert!(!health(serde_json::json!({"external_processor": true, "no_external": true})));
+        assert!(health(serde_json::json!({"no_external": true})));
     }
 
     #[test]
@@ -921,6 +961,7 @@ mod tests {
             version: "0.2.0".into(),
             roles: Roles::COMPUTE | Roles::COLLECTION,
             external_processor: None,
+            no_external: None,
             device: Some(DeviceId::new()),
             own: Some(true),
             former_devices: Vec::new(),

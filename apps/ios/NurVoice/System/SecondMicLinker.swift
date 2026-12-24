@@ -28,6 +28,14 @@ final class SecondMicLinker {
         try? p.write(to: url)
     }
 
+    /// A take got another id from the core.
+    func replace(recording old: String, with new: String) {
+        var p = SecondMic.Pending.read(from: url)
+        guard p.takes.contains(where: { $0.recording == old }) else { return }
+        p.replace(recording: old, with: new)
+        try? p.write(to: url)
+    }
+
     var pendingCount: Int { SecondMic.Pending.read(from: url).takes.count }
 
     /// Links every take whose PC recording is here now. Returns how many.
@@ -67,6 +75,9 @@ final class SecondMicLinker {
 
     private func attach(_ take: SecondMic.Pending.Take, to m: SecondMic.Match, core: NurVoiceCore) -> Bool {
         guard let d = try? core.recording(id: take.recording) else { return false }
+        // the take stays on this phone, by its mark or by the rule it was made
+        // under; the PC's conversation is shared
+        guard d.summary.share.shared == true else { return false }
         // already gone (purged elsewhere): nothing left to link
         let tracks = d.tracks.filter { $0.localPath != nil }
         guard !tracks.isEmpty, tracks.count == d.tracks.count else { return false }

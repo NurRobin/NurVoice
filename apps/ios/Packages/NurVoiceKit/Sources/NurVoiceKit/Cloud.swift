@@ -91,6 +91,9 @@ public struct CloudLine: Equatable, Sendable {
     /// there (the processor in the purchase text comes from it).
     public var canBuy: Bool { kind == .active || kind == .waiting || kind == .dailyLimit }
 
+    /// The word beside the switch, without the date.
+    public var shortWord: String { kind == .active ? tr("active") : word() }
+
     public func word(locale: Locale = .current, calendar: Calendar = .current) -> String {
         switch kind {
         case .off: tr("off")

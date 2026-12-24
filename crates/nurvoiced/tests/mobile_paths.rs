@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use nurvoice_mobile::{
-    CoreConfig, LanService, NurVoiceCore, PathKind, QueueStage, RecordingKind, TrackRole,
+    CoreConfig, LanService, MobileError, NurVoiceCore, PathKind, QueueStage, RecordingKind, TrackRole,
 };
 use nurvoice_net::iroh::{EndpointId, RelayUrl, TransportAddr};
 use nurvoice_net::p2p::PathSeen;
@@ -227,6 +227,149 @@ fn pinned_desktop_pairing_lists_both_endpoints() {
     assert_eq!(third.redeem_peer(&fresh.to_uri()).unwrap().device,Some(ticket.device),"Code blieb unbenutzt");
 }
 
+/// The laptop scanned the code of the PC, so only the laptop calls, and then it
+/// waits at the PC. What is new at the PC reaches it there: a recording, rules,
+/// also one that lets out what was held back, and a removal, also while the
+/// laptop takes no recordings in and after the PC was started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_the_list_reaches_a_device_that_waits_here() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_proto::swarm::RulesPatch;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let (pc, laptop) = (issuer(a.path(), port), start(b.path(), node("laptop"), None));
+    let ticket = code(&pc, "laptop", true);
+    tokio::task::block_in_place(|| laptop.redeem_peer(&ticket)).unwrap();
+    drop(laptop);
+    let laptop = start(b.path(), node("laptop"), None);
+    let (here, there) = (pc.devices().unwrap().clone(), laptop.devices().unwrap());
+    let (pc_id, laptop_id) = (here.device(), there.device());
+    let key = nurvoice_proto::grant::SigningKey::from_bytes(&[3; 32]);
+    let third_id = nurvoice_proto::sync::DeviceId::new();
+    let third = nurvoice_proto::devices::NewDevice {
+        id: third_id,
+        key: key.verifying_key().to_bytes(),
+        name: "third".into(),
+        role: nurvoice_proto::devices::DeviceRole::Full,
+        ticket: String::new(),
+    };
+    here.adopt(third.clone(), nurvoice_sync::now_ms()).unwrap();
+    let mut its_list = here.snapshot();
+    its_list.announce_self(third, &key, nurvoice_sync::now_ms()).unwrap();
+    here.absorb(nurvoice_node::ListPeer::Device(third_id), its_list.message(third_id)).unwrap();
+    until("the third device", 20, || there.live_record(&third_id)).await;
+    // nobody has anything left to say, and the laptop is still there
+    let quiet = async || {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(here.contacts().state(&laptop_id).0, Some(true));
+    };
+    quiet().await;
+
+    let (at_pc, archive) = (Archive::open(a.path()).unwrap(), Archive::open(b.path()).unwrap());
+    let record = |archive: &Archive| {
+        let id = archive.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+        archive.row(id, false).unwrap().unwrap().uid.unwrap()
+    };
+    let arrived = |archive: &Archive, uid: &str| archive.id_of(nurvoice_proto::sync::Uid::parse(uid).unwrap()).unwrap();
+    let made_there = record(&at_pc);
+    until("the PC's recording", 4, || arrived(&archive, &made_there)).await;
+    quiet().await;
+
+    here.set_rules(pc_id, RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    until("the PC's block", 4, || (!there.may_receive(Some(pc_id))).then_some(())).await;
+    let held_back = record(&archive);
+    quiet().await;
+    assert!(arrived(&at_pc, &held_back).is_none());
+    here.set_rules(pc_id, RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    until("what was held back", 4, || arrived(&at_pc, &held_back)).await;
+    quiet().await;
+
+    here.set_rules(laptop_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("the laptop's rule", 4, || there.live_record(&laptop_id).filter(|r| r.shares_new() == Some(false))).await;
+
+    there.set_rules(laptop_id, RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    until("the laptop's block", 4, || (!here.may_receive(Some(laptop_id))).then_some(())).await;
+    quiet().await;
+    pc.remove_device(third_id).unwrap();
+    until("the removal", 4, || there.is_removed(&third_id).then_some(())).await;
+    quiet().await;
+
+    drop((here, pc));
+    let pc = issuer(a.path(), port);
+    pc.devices().unwrap().set_rules(pc_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("a rule after the restart", 20, || there.live_record(&pc_id).filter(|r| r.shares_new() == Some(false))).await;
+}
+
+/// A peer from before this version: it answers the long poll at once. Counts
+/// the sync requests.
+struct AnswersAtOnce(nurvoice_node::ReplicaSync<nurvoice_sync::MemoryStore>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl nurvoice_node::SyncStore for AnswersAtOnce {
+    fn sync<'a>(
+        &'a self, from: &'a nurvoice_node::SyncCaller, req: nurvoice_proto::sync::SyncRequest,
+    ) -> nurvoice_node::BoxFuture<'a, Result<nurvoice_proto::sync::SyncResponse, nurvoice_proto::api::ApiError>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.sync(from, req)
+    }
+}
+
+/// This PC is updated first, the two it syncs with are not, and nobody has
+/// anything to say. What one of them answers is no reason to ask the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_updated_pc_comes_to_rest_at_two_older_peers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut peers = Vec::new();
+    for n in 0..2 {
+        let device = nurvoice_proto::sync::DeviceId::new();
+        let replica = nurvoice_sync::Replica::open_with_device(nurvoice_sync::MemoryStore::new(), device).unwrap();
+        let store = AnswersAtOnce(nurvoice_node::ReplicaSync::shared(Arc::new(Mutex::new(replica))), asked.clone());
+        let token = format!("token-of-peer-{n}");
+        let tokens = nurvoice_node::StaticTokens::new().with(&token, nurvoice_node::ClientInfo::own("pc"));
+        let config = nurvoice_node::NodeConfig::new(device, format!("peer-{n}"), nurvoice_proto::api::Roles::COLLECTION);
+        let older = nurvoice_node::Node::builder(config).tokens(Arc::new(tokens)).sync(Arc::new(store)).build();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        peers.push(PeerSettings { url: format!("http://{}", l.local_addr().unwrap()), token, ..Default::default() });
+        tokio::spawn(async move { older.serve(l, std::future::pending()).await });
+    }
+    let _pc = start(dir.path(), NodeSettings { peers, ..node("pc") }, None);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let n = asked.load(Ordering::SeqCst);
+    assert!(n >= 4, "it did sync: {n}");
+    assert!(n < 30, "{n} sync requests in 10 s with nothing to say");
+}
+
+/// The PC keeps what it records, and the laptop waits there. That is nothing
+/// for the laptop, and it goes on waiting: it hears of a rule at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recordings_the_pc_keeps_do_not_turn_a_waiting_device_away() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_proto::swarm::RulesPatch;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pc, laptop) = (issuer(a.path(), free_port()), start(b.path(), node("laptop"), None));
+    let ticket = code(&pc, "laptop", true);
+    tokio::task::block_in_place(|| laptop.redeem_peer(&ticket)).unwrap();
+    drop(laptop);
+    let laptop = start(b.path(), node("laptop"), None);
+    let (here, there) = (pc.devices().unwrap().clone(), laptop.devices().unwrap());
+    let (pc_id, laptop_id) = (here.device(), there.device());
+    until("the lists", 20, || (here.live_record(&laptop_id).is_some() && there.live_record(&pc_id).is_some()).then_some(())).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    here.set_rules(pc_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("the PC's rule", 4, || there.live_record(&pc_id).filter(|r| r.shares_new() == Some(false))).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (at_pc, archive) = (Archive::open(a.path()).unwrap(), Archive::open(b.path()).unwrap());
+    for _ in 0..2 {
+        at_pc.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+        // longer than the first rest after an answer for nothing; the second is 10 s
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    }
+    assert!(archive.list(10).unwrap().is_empty(), "kept at the PC");
+    here.set_rules(laptop_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("the laptop's rule", 4, || there.live_record(&laptop_id).filter(|r| r.shares_new() == Some(false))).await;
+}
+
 #[test]
 fn removed_desktop_cannot_redeem_as_an_unbound_app() {
     use nurvoice_node::TokenStore;
@@ -317,8 +460,11 @@ async fn a_removed_phone_can_explicitly_return_with_a_new_identity_and_its_archi
     let old = DeviceId::parse(&core.device_id()).unwrap();
     let old_key = pc.devices().unwrap().live_record(&old).unwrap().key;
     pc.remove_device(old).unwrap();
+    // paired with none any more, but known from before
+    let node = core.paired_nodes().unwrap()[0].device.clone();
     let code = issue();
-    assert!(core.clone().pair(code.clone(),vec![]).await.is_err());
+    core.unpair(node).unwrap();
+    assert!(matches!(core.clone().pair(code.clone(),vec![]).await, Err(MobileError::CodeRejected { renew: true })));
     assert!(core.clone().renew_device(false).await.is_err());
     assert_eq!(core.device_id(),old.to_string());
     let new = core.clone().renew_device(true).await.unwrap();
@@ -333,20 +479,74 @@ async fn a_removed_phone_can_explicitly_return_with_a_new_identity_and_its_archi
     assert!(pc.devices().unwrap().is_removed(&old));
 }
 
+/// The way back into the swarm from the pairing sheet: a phone the PCs no
+/// longer know hears whether a new identity may help, and the code it scanned
+/// is still good after it. One that was only unpaired needs none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_turned_down_says_whether_a_renewal_may_help() {
+    use nurvoice_proto::sync::DeviceId;
+    for removed in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        let core = NurVoiceCore::open_with_secrets(CoreConfig {
+            data_dir: data.path().to_string_lossy().into_owned(), source: "ios".into(), connect_url: None,
+            relay_urls: vec![], iroh_enabled: false, bridge_enabled: false,
+        }, nurvoice_mobile::secrets::MemorySecrets::new()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pc = issuer(dir.path(), free_port());
+        let spent = code(&pc, "other", true);
+        let other = tempfile::tempdir().unwrap();
+        start(other.path(), node("laptop"), None).redeem_peer(&spent).unwrap();
+        let turned_down = |r: Result<nurvoice_mobile::PairedNode, MobileError>| match r {
+            Err(MobileError::CodeRejected { renew }) => renew,
+            r => panic!("not turned down: {r:?}"),
+        };
+        assert!(!turned_down(core.clone().pair(spent.clone(), vec![]).await), "nobody knows this phone yet");
+
+        let desk = core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap().device;
+        core.set_node_own(desk.clone(), true).unwrap();
+        core.clone().sync_devices().await.unwrap();
+        assert!(!turned_down(core.clone().pair(spent, vec![]).await), "its pairing works");
+
+        if removed {
+            pc.remove_device(DeviceId::parse(&core.device_id()).unwrap()).unwrap();
+        } else {
+            for c in pc.tokens().list().unwrap() {
+                pc.tokens().remove(&c.name).unwrap();
+            }
+        }
+        core.clone().sync_devices().await.ok();
+        let fresh = code(&pc, "phone", true);
+        if removed {
+            assert!(turned_down(core.clone().pair(fresh.clone(), vec![]).await));
+            core.clone().renew_device(true).await.unwrap();
+        }
+        core.clone().pair(fresh, vec![]).await.unwrap();
+        core.set_node_own(desk, true).unwrap();
+        assert_eq!(core.clone().sync_devices().await.unwrap().reached, 1);
+        assert!(core.swarm_sync().failures.is_empty());
+    }
+}
+
 /// A real HTTP call as the local owner, without a system socket.
 async fn server_device_ticket(handler: nurvoice_node::NetHandler) -> String {
+    let (status, json) = on_server_socket(handler, "POST /local/v1/pair", r#"{"name":"mobile","own":true}"#).await;
+    assert_eq!(status, 200, "{json}");
+    json["uri"].as_str().unwrap().into()
+}
+
+/// A request over the server's own socket.
+async fn on_server_socket(handler: nurvoice_node::NetHandler, what: &str, body: &str) -> (u16, serde_json::Value) {
     use nurvoice_net::server::{Framing, serve_connection};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut client, server) = tokio::io::duplex(8192);
     let task = tokio::spawn(serve_connection(server, nurvoice_net::Peer::Unix, Framing::Single, handler));
-    let body = r#"{"name":"mobile","own":true}"#;
-    let request = format!("POST /local/v1/pair HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let request = format!("{what} HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     client.write_all(request.as_bytes()).await.unwrap();
     let mut reply = String::new();
     client.read_to_string(&mut reply).await.unwrap();
     task.await.unwrap();
-    let (_, json) = reply.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str::<serde_json::Value>(json).unwrap()["uri"].as_str().unwrap().into()
+    let (head, json) = reply.split_once("\r\n\r\n").unwrap();
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), serde_json::from_str(json).unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -398,7 +598,7 @@ async fn phone_connects_pc_and_headless_server_and_removes_the_server() {
     assert_eq!(devices.len(), 3, "{devices:?}");
     let entry = devices.iter().find(|d| d.id == paired.device).unwrap();
     assert_eq!(entry.profile.as_deref(), Some("gateway"));
-    assert_eq!(entry.tasks, ["router"]);
+    assert_eq!((entry.tasks.as_slice(), entry.kind.as_deref()), (["router".to_string()].as_slice(), Some("server")));
     assert!(!entry.editable && entry.reachable == Some(true) && entry.last_seen_ms.is_some());
     assert_eq!(core.clone().sync_devices().await.unwrap().reached, 2);
     let list = pc.devices().unwrap().snapshot();
@@ -757,13 +957,17 @@ fn free_port() -> u16 {
 
 /// A node the others reach over pinned HTTPS at `port`.
 fn issuer(root: &Path, port: u16) -> NodeHost {
+    issuer_with(root, port, None)
+}
+
+fn issuer_with(root: &Path, port: u16, daemon: Option<Arc<FakeDaemon>>) -> NodeHost {
     nurvoice_connect::install_crypto();
     let https = NodeSettings {
         tls_bind: vec![format!("127.0.0.1:{port}")],
         urls: vec![format!("https://127.0.0.1:{port}")],
         ..node("desk")
     };
-    start(root, https, None)
+    start(root, https, daemon)
 }
 
 fn two_desks(a: &Path, b: &Path) -> (NodeHost, NodeHost) {
@@ -983,7 +1187,8 @@ where
 async fn a_dictation_ends_when_its_phone_is_removed() {
     use nurvoice_proto::devices::RedeemProof;
     let a = tempfile::tempdir().unwrap();
-    let desk = issuer(a.path(), free_port());
+    // without a daemon the node turns a dictation down before it reads the body
+    let desk = issuer_with(a.path(), free_port(), Some(Arc::default()));
     let phone = nurvoice_proto::sync::DeviceId::new();
     let key = nurvoice_proto::grant::SigningKey::from_bytes(&[21; 32]);
     let ticket: nurvoice_proto::pairing::PairingTicket = code(&desk, "phone", true).parse().unwrap();
@@ -998,12 +1203,581 @@ async fn a_dictation_ends_when_its_phone_is_removed() {
     let running = tokio::spawn(async move {
         send(&ticket, "/v1/dictation", "audio/wav", &token, Fed(rx)).await
     });
-    // the second frame leaves the channel only when the first was sent on
     for _ in 0..3 {
         tx.send(bytes::Bytes::from_static(b"RIFF")).await.unwrap();
     }
+    // all of it is sent: what is still on its way would meet a closed connection
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!running.is_finished());
     desk.remove_device(phone).unwrap();
     let (status, _) = tokio::time::timeout(Duration::from_secs(10), running).await.unwrap().unwrap();
     assert_eq!(status, 401);
+}
+
+/// The daemon's owner socket over `host`'s archive, in the test's own folder.
+#[cfg(unix)]
+fn owner_socket(root: &Path, host: &Arc<NodeHost>) -> String {
+    let socket = root.join("owner.sock").to_str().unwrap().to_string();
+    let (tx, _) = mpsc::channel();
+    let daemon = nurvoiced::ipc::Daemon::new(Archive::open(root).unwrap(), tx, Default::default(), AsrParams::default())
+        .with_node(Some(host.clone()));
+    nurvoice_ipc::Server::bind(&socket).unwrap().spawn_local(Arc::new(daemon)).unwrap();
+    socket
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_http_and_ipc_share_the_owner_socket() {
+    use nurvoice_proto::{devices::{DeviceRole, NewDevice}, grant::SigningKey, swarm::*, sync::DeviceId};
+    use std::io::{Read, Write};
+    let root = tempfile::tempdir().unwrap();
+    let pc = Arc::new(start(root.path(), node("desk"), None));
+    let book = pc.devices().unwrap();
+    let (me, other) = (book.device(), DeviceId::new());
+    let key = SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes();
+    let before = pc.net().snapshot().devices_revision;
+    book.adopt(NewDevice { id: other, key, role: DeviceRole::Full, name: "phone".into(), ticket: String::new() }, 1).unwrap();
+    let added = pc.net().snapshot().devices_revision;
+    assert_ne!(added, before, "a new device is announced");
+    let socket = owner_socket(root.path(), &pc);
+    let call = |method: &str, path: &str, body: Option<serde_json::Value>, status: u16| {
+        let (got, answer) = nurvoice_ipc::local_call(&socket, method, path, body.as_ref()).unwrap();
+        assert_eq!(got, status, "{method} {path}: {answer}");
+        assert!(status == 200 || !nurvoice_ipc::local_error(&answer).is_empty());
+        answer
+    };
+    let list = || serde_json::from_value::<Devices>(call("GET", DEVICES, None, 200)).unwrap();
+    let phone = |d: Devices| d.devices.into_iter().find(|d| d.id == other.to_string()).unwrap();
+    assert!(list().devices[0].local && list().devices[0].id == me.to_string());
+    assert_eq!((phone(list()).reachable, phone(list()).last_seen_ms), (None, None), "never in contact");
+
+    let token = pc.tokens().add("phone", true, Some(other)).unwrap();
+    assert!(nurvoice_node::TokenStore::authenticate(pc.tokens(), &token).is_some());
+    let row = phone(list());
+    assert!(row.reachable == Some(true) && row.last_seen_ms.is_some());
+    assert_ne!(pc.net().snapshot().devices_revision, added, "it came");
+    assert!(row.share_new.is_none() && row.receive.is_none() && row.receive_status.is_none() && !row.editable);
+    let refreshed: Devices = serde_json::from_value(call("POST", DEVICES_REFRESH, None, 200)).unwrap();
+    assert_eq!(refreshed.devices.len(), 2);
+    let text = call("GET", DEVICES, None, 200).to_string();
+    assert!(!text.contains(&token) && !text.contains("ticket"));
+
+    let desk = || list().devices.remove(0);
+    assert_eq!((desk().share_new, desk().receive, desk().editable), (Some(true), Some(true), true));
+    let stop = serde_json::json!({"receive": false});
+    call("PATCH", &rules_path(&other.to_string()), Some(stop.clone()), 503);
+    let rules: Rules = serde_json::from_value(call("PATCH", &rules_path(&me.to_string()), Some(stop.clone()), 200)).unwrap();
+    assert!(rules.share_new && !rules.receive);
+    // the other device has an older app: it may go on handing things to this one
+    let status = rules.receive_status.unwrap();
+    assert_eq!((status.effective, status.pending_devices), (false, vec![other.to_string()]));
+    let revision = pc.net().snapshot().devices_revision;
+    let both = serde_json::json!({"share_new": false, "receive": true});
+    call("PATCH", &rules_path(&me.to_string()), Some(both), 200);
+    assert_eq!((desk().share_new, desk().receive), (Some(false), Some(true)));
+    assert_ne!(pc.net().snapshot().devices_revision, revision, "a rule is announced");
+    call("PATCH", &rules_path(&DeviceId::new().to_string()), Some(stop), 404);
+    call("PATCH", &rules_path(&other.to_string()), Some(serde_json::json!({})), 400);
+    call("PATCH", &rules_path(&other.to_string()), Some(serde_json::json!({"recieve": false})), 400);
+    assert_eq!(phone(list()).receive, None);
+
+    let path = |id: &str| format!("{DEVICES}/{id}");
+    call("DELETE", &path(&me.to_string()), None, 400);
+    call("DELETE", &path("nobody"), None, 400);
+    call("DELETE", &path(&DeviceId::new().to_string()), None, 404);
+    call("GET", "/local/v1/nothing", None, 404);
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    write!(stream, "DELETE {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", path(&other.to_string())).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert_eq!(call("DELETE", &path(&other.to_string()), None, 200), serde_json::json!({"listed": true, "told": 0}));
+    assert!(nurvoice_node::TokenStore::authenticate(pc.tokens(), &token).is_none());
+    assert_eq!(list().devices.len(), 1);
+    nurvoice_ipc::Client::connect_to(&socket).unwrap().ping().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recordings_share_is_in_its_row_and_changes_over_the_owner_socket() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_proto::swarm::*;
+    let root = tempfile::tempdir().unwrap();
+    let pc = Arc::new(start(root.path(), node("desk"), None));
+    let socket = owner_socket(root.path(), &pc);
+    let archive = Archive::open(root.path()).unwrap();
+    let id = archive.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+    let me = Some(id_of(&pc).to_string());
+    let row = || {
+        let rows = nurvoice_ipc::Client::connect_to(&socket).unwrap().list(5).unwrap();
+        serde_json::from_value::<RecordingShare>(rows[0]["share"].clone()).unwrap()
+    };
+    let fresh = row();
+    assert_eq!((fresh.recording.as_str(), &fresh.origin, &fresh.origin_name), (id.to_string().as_str(), &me, &None));
+    assert!(fresh.made_here && fresh.editable && fresh.shared == Some(true) && fresh.override_shared.is_none());
+    let put = |shared: serde_json::Value, status: u16| {
+        let body = serde_json::json!({ "shared": shared });
+        let (got, answer) = nurvoice_ipc::local_call(&socket, "PUT", &share_path(&id.to_string()), Some(&body)).unwrap();
+        assert_eq!(got, status, "{answer}");
+        answer
+    };
+    assert_eq!(serde_json::from_value::<RecordingShare>(put(serde_json::Value::Null, 200)).unwrap(), fresh, "it has no mark to drop");
+    let kept: RecordingShare = serde_json::from_value(put(false.into(), 200)).unwrap();
+    assert_eq!((kept.shared, kept.override_shared, kept.recording.clone()), (Some(false), Some(false), id.to_string()));
+    assert_eq!((row(), &kept.origin), (kept.clone(), &me), "its log moved, it was still made here");
+    let (status, got) = nurvoice_ipc::local_call(&socket, "GET", &share_path(&id.to_string()), None).unwrap();
+    assert_eq!((status, serde_json::from_value::<RecordingShare>(got).unwrap()), (200, kept));
+    put("yes".into(), 400);
+    // without a mark it goes by the rule for new ones as it is now
+    let dropped: RecordingShare = serde_json::from_value(put(serde_json::Value::Null, 200)).unwrap();
+    assert_eq!((dropped.shared, dropped.override_shared), (Some(true), None));
+    pc.devices().unwrap().set_rules(id_of(&pc), RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    assert_eq!(row(), dropped, "the rule is for new ones");
+    assert_eq!(serde_json::from_value::<RecordingShare>(put(true.into(), 200)).unwrap().shared, Some(true));
+    let dropped: RecordingShare = serde_json::from_value(put(serde_json::Value::Null, 200)).unwrap();
+    assert_eq!((dropped.shared, dropped.override_shared), (Some(false), None));
+    let new = archive.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+    assert_eq!(archive.sharing(new).unwrap().unwrap().shared, Some(false));
+    for unknown in ["999", "x"] {
+        assert_eq!(nurvoice_ipc::local_call(&socket, "GET", &share_path(unknown), None).unwrap().0, 404);
+    }
+}
+
+/// Without a call from here: the waiting connection says that the other one
+/// is there and that it went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_desktop_that_goes_is_noticed_and_reported_without_asking() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let first = issuer(a.path(), port);
+    let second = start(b.path(), node("laptop"), None);
+    tokio::task::block_in_place(|| second.redeem_peer(&code(&first, "laptop", true))).unwrap();
+    drop(second);
+    // a peer paired at run time is one from the next start on
+    let second = start(b.path(), node("laptop"), None);
+    let desk = id_of(&first).to_string();
+    let seen = |h: &NodeHost, id: &str| {
+        let s = h.swarm();
+        (s.devices.into_iter().find(|d| d.id == id).unwrap(), s.sync)
+    };
+    until("the first round", 20, || seen(&second, &desk).1.last_ok_ms).await;
+    let laptop = id_of(&second).to_string();
+    until("the wait at the desktop", 20, || (seen(&second, &desk).0.reachable == Some(true)).then_some(())).await;
+    assert_eq!(seen(&first, &laptop).0.reachable, Some(true), "and the other way round");
+    assert!(seen(&second, &desk).1.failures.is_empty());
+    let revision = second.net().snapshot().devices_revision;
+    drop(first);
+    let (gone, _) = until("the desktop's end", 20, || Some(seen(&second, &desk)).filter(|(d, _)| d.reachable == Some(false))).await;
+    assert!(gone.last_seen_ms.is_some());
+    assert_ne!(second.net().snapshot().devices_revision, revision);
+    second.net().sync_now();
+    let failure = until("the failed round", 20, || seen(&second, &desk).1.failures.pop()).await;
+    assert_eq!((failure.reason.as_str(), failure.device.as_deref(), failure.name.as_str()), ("unreachable", Some(desk.as_str()), "desk"));
+    let first = issuer(a.path(), port);
+    tokio::task::block_in_place(|| second.refresh_devices());
+    assert_eq!(seen(&second, &desk).0.reachable, Some(true), "a refresh finds it again");
+    // the one retry may have come before the desktop was back
+    second.net().sync_now();
+    until("the round after it", 20, || seen(&second, &desk).1.failures.is_empty().then_some(())).await;
+    // the time is kept over a restart
+    drop((first, second));
+    let second = start(b.path(), node("laptop"), None);
+    assert!(seen(&second, &desk).0.last_seen_ms.is_some());
+}
+
+/// There is no archive to sync with a gateway; the list exchange alone
+/// decides how the round went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_that_does_not_answer_is_in_the_sync_state_and_tried_again() {
+    nurvoice_connect::install_crypto();
+    let (server, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg: nurvoice_server::config::Config = toml::from_str("profile = 'gateway'\nname = 'gateway'").unwrap();
+    cfg.data_dir = server.path().into();
+    cfg.listen.https = Some(addr);
+    cfg.listen.public_urls = vec![format!("https://{addr}")];
+    let gateway = nurvoice_server::app::build(&cfg, None).unwrap();
+    let handler = nurvoice_node::NetHandler::for_router(gateway.app.clone());
+    let cert = nurvoice_net::tls::NodeCert::load_or_create(server.path(), &cfg.listen.tls_names).unwrap();
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler.clone()));
+    let ticket = server_device_ticket(handler.clone()).await;
+    let pc = start(root.path(), node("desk"), None);
+    tokio::task::block_in_place(|| pc.redeem_peer(&ticket)).unwrap();
+    drop(pc);
+    let pc = start(root.path(), node("desk"), None);
+    until("a round with the gateway", 20, || pc.swarm().sync.last_ok_ms).await;
+    assert!(pc.swarm().sync.failures.is_empty());
+    task.abort();
+    let _ = task.await;
+    pc.net().sync_now();
+    let failure = until("the failure", 20, || pc.swarm().sync.failures.pop()).await;
+    assert_eq!((failure.device, failure.reason.as_str()), (Some(gateway.device.to_string()), "unreachable"));
+    let away = pc.swarm().devices.into_iter().find(|d| !d.local).unwrap();
+    assert_eq!((away.reachable, away.kind.as_deref()), (Some(false), Some("server")));
+    // back before the one retry: no change here is needed to find it
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler));
+    pc.net().sync_now();
+    until("the gateway again", 20, || pc.swarm().sync.failures.is_empty().then_some(())).await;
+    task.abort();
+}
+
+fn phone_core(data: &Path, secrets: &Arc<nurvoice_mobile::secrets::MemorySecrets>) -> Arc<NurVoiceCore> {
+    NurVoiceCore::open_with_secrets(
+        CoreConfig {
+            data_dir: data.to_string_lossy().into_owned(),
+            source: "ios".into(),
+            connect_url: None,
+            relay_urls: vec![],
+            iroh_enabled: false,
+            bridge_enabled: false,
+        },
+        secrets.clone(),
+    )
+    .unwrap()
+}
+
+/// A home server with a full archive over pinned HTTPS, as long as it runs.
+struct Home {
+    server: nurvoice_server::app::Server,
+    handler: nurvoice_node::NetHandler,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Home {
+    async fn start(dir: &Path, addr: std::net::SocketAddr) -> Self {
+        nurvoice_connect::install_crypto();
+        let mut cfg: nurvoice_server::config::Config = toml::from_str("profile = 'home'\nstorage = 'collection'\nname = 'depot'").unwrap();
+        // the server of this build has no worker
+        cfg.roles.retain(|r| *r != nurvoice_server::config::Role::Worker);
+        cfg.data_dir = dir.into();
+        cfg.listen.https = Some(addr);
+        cfg.listen.public_urls = vec![format!("https://{addr}")];
+        let server = nurvoice_server::app::build(&cfg, None).unwrap();
+        let handler = nurvoice_node::NetHandler::for_router(server.app.clone());
+        let cert = nurvoice_net::tls::NodeCert::load_or_create(dir, &cfg.listen.tls_names).unwrap();
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), handler.clone()));
+        Self { server, handler, task }
+    }
+
+    /// The recording `uid` as the archive there has it.
+    fn title(&self, uid: &str) -> Option<String> {
+        let replica = self.server.collection.as_ref().unwrap().replica().lock().unwrap();
+        let state = replica.recording(nurvoice_proto::sync::Uid::parse(uid).unwrap()).unwrap()?;
+        (!state.is_purged()).then(|| state.title().unwrap_or_default().to_owned())
+    }
+
+    /// Everything its log holds.
+    fn log(&self) -> String {
+        let replica = self.server.collection.as_ref().unwrap().replica().lock().unwrap();
+        serde_json::to_string(&replica.ops_since(&Default::default(), None).unwrap().0).unwrap()
+    }
+
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// How many files under `dir` hold `needle`.
+fn holding(dir: &Path, needle: &[u8]) -> usize {
+    let entries = std::fs::read_dir(dir).map(|all| all.filter_map(Result::ok)).into_iter().flatten();
+    entries
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return holding(&path, needle);
+            }
+            usize::from(std::fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle)))
+        })
+        .sum()
+}
+
+/// A phone, a PC and a home server behind the PC, none of which knows a rule
+/// before another one hands it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rules_hold_between_a_phone_a_pc_and_a_home_server() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_mobile::MobileError;
+    use nurvoice_proto::swarm::RulesPatch;
+    use nurvoiced::archive::Kind;
+    let (root, data, depot, inbox) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let home = Home::start(depot.path(), addr).await;
+    let port = free_port();
+    let daemon = Arc::new(FakeDaemon::default());
+    let open_pc = || {
+        let https = NodeSettings { tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk") };
+        start(root.path(), https, Some(daemon.clone()))
+    };
+    let pc = open_pc();
+    let ticket = server_device_ticket(home.handler.clone()).await;
+    tokio::task::block_in_place(|| pc.redeem_peer(&ticket)).unwrap();
+    drop(pc);
+    let pc = open_pc();
+    let secrets = nurvoice_mobile::secrets::MemorySecrets::new();
+    let core = phone_core(data.path(), &secrets);
+    let paired = core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap();
+    core.set_node_own(paired.device.clone(), true).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    let (desk, phone_id, home_id) = (id_of(&pc), core.device_id(), home.server.device);
+    let phone_dev = nurvoice_proto::sync::DeviceId::parse(&phone_id).unwrap();
+    until("the home server's list", 20, || {
+        core.swarm_devices().unwrap().iter().any(|d| d.id == home_id.to_string()).then_some(())
+            .filter(|()| pc.devices().unwrap().snapshot().is_listed(&home_id))
+            .or_else(|| { let c = core.clone(); tokio::spawn(async move { c.sync_devices().await }); None })
+    })
+    .await;
+    let archive = Archive::open(root.path()).unwrap();
+    let record = |title: &str| {
+        let id = archive.add_recording(Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+        archive.set_user_title(id, Some(title)).unwrap();
+        (id, archive.row(id, false).unwrap().unwrap().uid.unwrap())
+    };
+    let (_, first) = record("vom PC");
+    until("the PC's recording on the home server", 20, || home.title(&first).filter(|t| t == "vom PC")).await;
+
+    // ---- the phone turns sharing off at the PC, from afar
+    let rules = core.set_device_rules(desk.to_string(), Some(false), None).unwrap();
+    assert_eq!(rules.share_new_status.unwrap().pending_devices, [desk.to_string()], "the PC has not confirmed it");
+    let refused = core.set_device_rules(desk.to_string(), Some(true), None);
+    assert!(matches!(refused, Err(MobileError::Forbidden { .. })), "{refused:?}");
+    let devices = core.clone().refresh_swarm_devices().await.unwrap();
+    let row = devices.iter().find(|d| d.id == desk.to_string()).unwrap();
+    assert!(row.share_new == Some(false) && row.share_new_status.as_ref().unwrap().effective && row.editable);
+    let (kept_row, kept) = record("geheim am PC");
+    core.clone().sync_now().await.unwrap();
+    assert!(core.recording(kept.clone()).unwrap().is_none());
+    // the home server cannot loosen it either
+    let patch = format!("PATCH {}", nurvoice_proto::swarm::rules_path(&desk.to_string()));
+    let mut answer = (0, serde_json::Value::Null);
+    for _ in 0..100 {
+        answer = on_server_socket(home.handler.clone(), &patch, r#"{"share_new":true}"#).await;
+        if answer.0 == 403 {
+            break;
+        }
+        assert_eq!((answer.0, &answer.1["share_new"]), (200, &true.into()), "nothing to loosen before it heard of it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(answer.0, 403, "{}", answer.1);
+    assert!(!home.log().contains("geheim"));
+    // one recording of the PC against the rule, and back
+    archive.set_share(kept_row, Some(nurvoice_base::ipc::ShareMark::Shared)).unwrap();
+    let out = archive.row(kept_row, false).unwrap().unwrap().uid.unwrap();
+    until("the released recording on the home server", 20, || home.title(&out)).await;
+    archive.set_share(kept_row, None).unwrap();
+    until("its end there", 20, || home.title(&out).is_none().then_some(())).await;
+    until("no word of it", 20, || (!home.log().contains("geheim")).then_some(())).await;
+
+    // ---- a recording of the phone: shared, kept back, shared again
+    let memo = memo_transcribed(&core, inbox.path(), &daemon).await;
+    core.set_title(memo.clone(), Some("vom Telefon".into())).unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(by_uid(&archive, &memo).is_some());
+    until("the phone's recording on the home server", 20, || home.title(&memo).filter(|t| t == "vom Telefon")).await;
+    let back = core.set_recording_share(memo.clone(), Some(false)).unwrap().recording;
+    core.clone().sync_now().await.unwrap();
+    assert!(by_uid(&archive, &memo).is_none() && by_uid(&archive, &back).is_none());
+    until("its end on the home server", 20, || home.title(&memo).is_none().then_some(())).await;
+    let state = core.recording(back.clone()).unwrap().unwrap();
+    assert!(state.summary.audio_on_device && state.transcript.is_some(), "the original stays whole");
+    let again = core.set_recording_share(back.clone(), Some(true)).unwrap().recording;
+    core.clone().sync_now().await.unwrap();
+    assert_eq!(by_uid(&archive, &again).unwrap().text.as_deref().map(str::trim), Some(HEARD));
+    until("it is back on the home server", 20, || home.title(&again)).await;
+
+    // ---- a recording kept on the phone is transcribed by the PC and never lies there
+    core.set_device_rules(phone_id.clone(), Some(false), None).unwrap();
+    let private = memo_transcribed(&core, inbox.path(), &daemon).await;
+    core.set_title(private.clone(), Some("nur hier".into())).unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(core.recording(private.clone()).unwrap().unwrap().transcript.is_some());
+    assert!(by_uid(&archive, &private).is_none() && home.title(&private).is_none());
+    let item = core.queue(true).unwrap().into_iter().find(|i| i.recording == private).unwrap();
+    let job = pc.node().job(&nurvoice_proto::api::JobId::parse(&item.job).unwrap()).unwrap();
+    assert!(job.recording.is_none() && job.result.is_some());
+    for dir in [root.path(), depot.path()] {
+        assert_eq!((holding(dir, private.as_bytes()), holding(dir, b"nur hier")), (0, 0), "{}", dir.display());
+    }
+
+    // ---- the home server is away while the phone is told to receive nothing
+    home.stop().await;
+    pc.devices().unwrap().set_rules(phone_dev, RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    let missing = |h: &NodeHost| h.devices().unwrap().snapshot().rules_of(phone_dev).unwrap().receive_status.unwrap().pending_devices;
+    assert_eq!(missing(&pc), [home_id.to_string()], "it may still hand something to the phone");
+    archive.set_share(kept_row, Some(nurvoice_base::ipc::ShareMark::Shared)).unwrap();
+    let news = archive.row(kept_row, false).unwrap().unwrap().uid.unwrap();
+    // the phone has not heard yet; the PC holds back all the same
+    let r = core.clone().sync_now().await.unwrap();
+    assert_eq!(r.received_ops, 0);
+    // restarts on both sides change nothing
+    drop((pc, core));
+    let pc = open_pc();
+    let core = phone_core(data.path(), &secrets);
+    assert_eq!(missing(&pc), [home_id.to_string()]);
+    core.clone().sync_devices().await.unwrap();
+    let me = core.swarm_devices().unwrap().remove(0);
+    assert_eq!((me.share_new, me.receive, me.editable), (Some(false), Some(false), true));
+    assert_eq!(core.recording_share(private.clone()).unwrap().shared, Some(false));
+    let r = core.clone().sync_now().await.unwrap();
+    assert!(r.received_ops == 0 && core.recording(news.clone()).unwrap().is_none());
+    assert!(core.recording(first.clone()).unwrap().is_some(), "what it has stays");
+
+    // ---- the home server comes back: it confirms, the phone allows it again
+    let home = Home::start(depot.path(), addr).await;
+    pc.net().sync_now();
+    until("the confirmation of the home server", 30, || missing(&pc).is_empty().then_some(())).await;
+    until("what it missed", 20, || home.title(&news)).await;
+    core.set_device_rules(phone_id, Some(true), Some(true)).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    core.clone().sync_now().await.unwrap();
+    assert!(core.recording(news).unwrap().is_some(), "what was held back follows");
+    assert!(home.title(&private).is_none() && core.recording_share(private).unwrap().shared == Some(false));
+    home.stop().await;
+}
+
+#[test]
+fn the_configured_share_mode_starts_the_rule_and_counts_again_when_it_changed() {
+    use nurvoice_base::{audio::Source, ipc::ShareMark};
+    use nurvoice_proto::{devices::{DeviceRole, NewDevice}, grant::SigningKey, swarm::RulesPatch, sync::DeviceId};
+    use nurvoiced::{archive::Kind, config::ShareMode};
+    let root = tempfile::tempdir().unwrap();
+    let archive = Archive::open(root.path()).unwrap();
+    archive.set_share_mode(ShareMode::Whitelist);
+    let record = || archive.add_recording(Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+    let shared = |id: i64| archive.sharing(id).unwrap().unwrap().shared.unwrap();
+    // an archive from before the rules, one recording marked by hand
+    let (plain, marked) = (record(), record());
+    archive.set_share(marked, Some(ShareMark::Shared)).unwrap();
+    let start = |mode| start(root.path(), NodeSettings { share: Some(mode), ..node("desk") }, None);
+    let rule = |h: &NodeHost| h.swarm().devices.remove(0).share_new.unwrap();
+    let set = |h: &NodeHost, share: bool| {
+        h.devices().unwrap().set_rules(id_of(h), RulesPatch { share_new: Some(share), receive: None }).unwrap();
+    };
+
+    let pc = start(ShareMode::Whitelist);
+    assert!(!rule(&pc) && !shared(record()));
+    assert_eq!((shared(plain), shared(marked)), (false, true), "what is there stays as it was");
+    // changed on the device: the rule decides, also after a restart with the old setting
+    set(&pc, true);
+    assert!(shared(record()));
+    drop(pc);
+    let pc = start(ShareMode::Whitelist);
+    assert!(rule(&pc) && shared(record()));
+    set(&pc, false);
+    drop(pc);
+    // a new setting is a decision on the device too
+    let pc = start(ShareMode::Blacklist);
+    assert!(rule(&pc) && shared(record()));
+
+    // a block of another device: the setting that was there before does not lift it
+    let (other, key) = (DeviceId::new(), SigningKey::from_bytes(&[2; 32]));
+    let book = pc.devices().unwrap();
+    book.adopt(NewDevice { id: other, key: key.verifying_key().to_bytes(), role: DeviceRole::Full, name: "phone".into(), ticket: String::new() }, 1).unwrap();
+    let mut list = book.snapshot();
+    list.announce_self(NewDevice { id: other, key: key.verifying_key().to_bytes(), role: DeviceRole::Full, name: "phone".into(), ticket: String::new() }, &key, 2).unwrap();
+    list.set_rules(other, &key, id_of(&pc), RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    book.absorb(nurvoice_node::ListPeer::Device(other), list.message(other)).unwrap();
+    assert!(!rule(&pc) && !shared(record()), "from the moment it is stored");
+    drop(pc);
+    // the daemon records before its node is up
+    archive.set_share_mode(ShareMode::Blacklist);
+    assert!(!shared(record()));
+    let pc = start(ShareMode::Blacklist);
+    assert!(!rule(&pc) && !shared(record()));
+    drop(pc);
+    // an older version ran in between and wrote the list without the rules
+    let db = rusqlite::Connection::open(root.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE device_list SET json = json_remove(json, '$.rules', '$.rules_seen')", []).unwrap();
+    drop(db);
+    assert!(!shared(record()));
+    let pc = start(ShareMode::Blacklist);
+    assert!(!rule(&pc) && !shared(record()));
+    set(&pc, true);
+    assert!(shared(record()));
+    drop(pc);
+    // a stricter setting counts before the node took it over
+    archive.set_share_mode(ShareMode::Whitelist);
+    assert!(!shared(record()));
+    archive.set_share_mode(ShareMode::Blacklist);
+    assert!(shared(record()));
+    // an entry that cannot be read may hold a block
+    let db = rusqlite::Connection::open(root.path().join("nurvoice.db")).unwrap();
+    db.execute("UPDATE device_list SET json = '{'", []).unwrap();
+    assert!(!shared(record()));
+}
+
+/// The list of a device whose clock runs ahead is news once, not with every
+/// round, or each round would start the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_from_a_clock_that_runs_ahead_leaves_the_sync_idle() {
+    use nurvoice_proto::devices::NewDevice;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (one, two) = two_desks(a.path(), b.path());
+    let ticket = code(&one, "laptop", true);
+    tokio::task::block_in_place(|| two.redeem_peer(&ticket)).unwrap();
+    drop(two);
+    let two = start(b.path(), node("laptop"), None);
+    until("lists", 20, || (lists(&one, &two) && lists(&two, &one)).then_some(())).await;
+    let book = one.devices().unwrap();
+    let rec = book.live_record(&book.device()).unwrap();
+    let key = nurvoice_net::keys::load_or_create_secret_key(&a.path().join("node").join("iroh.key")).unwrap();
+    let ahead = nurvoice_sync::now_ms() + 3_600_000;
+    let renamed = NewDevice { id: rec.id, key: rec.key, name: "umbenannt".into(), role: rec.body.role, ticket: rec.body.ticket.clone() };
+    book.announce_self(renamed, &nurvoice_proto::grant::SigningKey::from_bytes(&key.to_bytes()), ahead).unwrap();
+    two.net().sync_now();
+    let there = two.devices().unwrap();
+    until("the new name", 20, || there.live_record(&rec.id).filter(|r| r.body.name == "umbenannt")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut changes = there.changes();
+    for _ in 0..3 {
+        two.net().sync_now();
+        let changed = tokio::time::timeout(Duration::from_secs(1), changes.changed()).await;
+        assert!(changed.is_err(), "the same entry counted as a change");
+    }
+}
+
+/// A recording kept back leaves nothing at the devices that had it, the
+/// audio file of the home server included, and comes back whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_kept_back_leaves_no_audio_at_the_others() {
+    let (root, data, depot, inbox) =
+        (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let home = Home::start(depot.path(), addr).await;
+    let port = free_port();
+    let daemon = Arc::new(FakeDaemon::default());
+    let open_pc = || {
+        let https = NodeSettings { tls_bind: vec![format!("127.0.0.1:{port}")], urls: vec![format!("https://127.0.0.1:{port}")], ..node("desk") };
+        start(root.path(), https, Some(daemon.clone()))
+    };
+    let pc = open_pc();
+    let ticket = server_device_ticket(home.handler.clone()).await;
+    tokio::task::block_in_place(|| pc.redeem_peer(&ticket)).unwrap();
+    drop(pc);
+    let pc = open_pc();
+    let core = phone_core(data.path(), &nurvoice_mobile::secrets::MemorySecrets::new());
+    let paired = core.clone().pair(code(&pc, "phone", true), vec![]).await.unwrap();
+    core.set_node_own(paired.device.clone(), true).unwrap();
+    core.clone().sync_devices().await.unwrap();
+    let memo = memo_transcribed(&core, inbox.path(), &daemon).await;
+    core.set_title(memo.clone(), Some("vom Telefon".into())).unwrap();
+    core.clone().sync_now().await.unwrap();
+    let sound = &M4A[M4A.len() / 2..M4A.len() / 2 + 64];
+    let with_audio = |n: usize| {
+        let copies = [root.path(), depot.path()].map(|dir| holding(dir, sound));
+        (copies == [n, n]).then_some(())
+    };
+    until("the audio at both", 30, || with_audio(1)).await;
+    let kept = core.set_recording_share(memo.clone(), Some(false)).unwrap().recording;
+    core.clone().sync_now().await.unwrap();
+    until("its end at both", 20, || with_audio(0).filter(|()| home.title(&memo).is_none())).await;
+    // the same audio under a new id is asked for again
+    let again = core.set_recording_share(kept, Some(true)).unwrap().recording;
+    core.clone().sync_now().await.unwrap();
+    until("the audio at both again", 30, || with_audio(1).filter(|()| home.title(&again).is_some())).await;
+    home.stop().await;
 }

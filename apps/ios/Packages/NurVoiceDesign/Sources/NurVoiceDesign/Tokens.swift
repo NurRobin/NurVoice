@@ -79,6 +79,8 @@ public enum T {
         public static let rand: CGFloat = 16
         /// Space above a section.
         public static let abschnitt: CGFloat = 30
+        /// The widest a page's content gets, without its side margins.
+        public static let spalte: CGFloat = 720
     }
 
     /// Nearly square: no other radii in the content.
@@ -217,9 +219,49 @@ extension UIColor {
 }
 
 public extension View {
+    /// Keeps the content of a list in one centred column on a wide screen.
+    func lesespalte() -> some View {
+        modifier(Lesespalte())
+    }
+
     /// An animation on the one curve, or none with Reduce Motion.
     func nvAnimation<V: Equatable>(_ dauer: Double, value: V) -> some View {
         modifier(NVAnimation(dauer: dauer, value: value))
+    }
+}
+
+public extension EnvironmentValues {
+    /// How far a `lesespalte` stands in from each side. Pinned section
+    /// headers span the whole list and keep it themselves.
+    @Entry var spaltenrand: CGFloat = 0
+}
+
+/// A tab's title over its column in a wide window, where the navigation
+/// bar would put it at the screen's edge.
+public struct SpaltenTitel: View {
+    let text: String
+
+    public init(_ text: String) { self.text = text }
+
+    public var body: some View {
+        Text(text)
+            .nvStil(.titel)
+            .foregroundStyle(T.ink)
+            .padding(.bottom, 8)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+private struct Lesespalte: ViewModifier {
+    @State private var rand: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .contentMargins(.horizontal, rand, for: .scrollContent)
+            .environment(\.spaltenrand, rand)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { breite in
+                rand = max(0, (breite - T.Raum.spalte) / 2 - T.Raum.rand)
+            }
     }
 }
 

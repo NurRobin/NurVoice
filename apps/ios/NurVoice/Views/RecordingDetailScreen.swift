@@ -19,6 +19,8 @@ struct RecordingDetailScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let recordingID: String
     @State private var detail: RecordingDetail?
+    /// The core has no such recording (any more).
+    @State private var fehlt = false
     @State private var player = PlayerModel()
     @State private var pane = Pane.transcript
     @State private var renaming: UInt32?
@@ -80,6 +82,10 @@ struct RecordingDetailScreen: View {
         Group {
             if let d = detail {
                 content(d)
+            } else if fehlt {
+                ContentUnavailableView {
+                    Text("Not found.").nvStil(.titelBlatt).foregroundStyle(T.ink)
+                }
             } else {
                 Lauflicht(farbe: T.ink)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -103,6 +109,7 @@ struct RecordingDetailScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     header(d)
+                    FreigabeZeile(share: d.summary.share)
                     Optionen(String(localized: "View"), auswahl: $pane, optionen: panes(d))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 12)
@@ -123,6 +130,8 @@ struct RecordingDetailScreen: View {
                 }
                 .padding(.horizontal, T.Raum.rand)
                 .padding(.bottom, 24)
+                .frame(maxWidth: T.Raum.spalte + 2 * T.Raum.rand)
+                .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
             .onScrollPhaseChange { _, phase in
@@ -474,14 +483,16 @@ struct RecordingDetailScreen: View {
                 detail = probe
                 player.zeigeProbe(durationMs: probe.summary.durationMs,
                                   wellen: SampleData.wellen(dauerMs: probe.summary.durationMs),
-                                  positionMs: 72_000, lines: probe.transcript?.lines ?? [])
+                                  positionMs: min(72_000, probe.summary.durationMs / 3), lines: probe.transcript?.lines ?? [])
             } else if probe.transcripts.map(\.id) != detail?.transcripts.map(\.id) {
                 if rollt { aufgeschoben = probe } else { await anwenden(probe) }
             }
             return
         }
         #endif
-        guard let d = model.detail(recordingID) else { return }
+        let gefunden = model.detail(recordingID)
+        fehlt = gefunden == nil && model.core != nil
+        guard let d = gefunden else { return }
         // a new version while a finger is on the text waits until it lets go
         if detail != nil, rollt, d.transcript?.id != detail?.transcript?.id {
             aufgeschoben = d
@@ -803,11 +814,18 @@ private struct NotesPane: View {
                 loaded = true
             }
         }
-        .task(id: text) {
-            guard loaded, text != (detail.notes ?? "") else { return }
+        .onChange(of: text) {
+            guard loaded else { return }
+            model.notiz.type(text, saved: detail.notes ?? "", recording: detail.summary.id)
+        }
+        // sharing it or keeping it back gives the recording a new id
+        .onChange(of: detail.summary.id) { alt, neu in model.notiz.move(from: alt, to: neu) }
+        .onDisappear { model.sichereNotiz(detail.summary.id) }
+        .task(id: [detail.summary.id, text]) {
+            let recording = detail.summary.id
+            guard model.notiz.waits(for: recording) else { return }
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
-            model.perform { try $0.setNotes(recording: detail.summary.id, notes: text.isEmpty ? nil : text) }
+            guard !Task.isCancelled, model.sichereNotiz(recording) else { return }
             gesichert = true
             AccessibilityNotification.Announcement(String(localized: "saved")).post()
             try? await Task.sleep(for: .seconds(2.5))
@@ -854,6 +872,60 @@ private struct TagEditor: View {
 }
 
 // MARK: - player
+
+/// Whether the other devices get this recording. The device that made it
+/// decides; on every other one the row only says where it came from.
+private struct FreigabeZeile: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let share: RecordingShare
+
+    var body: some View {
+        if let mark = model.freigabe(share) {
+            // one line of its own height: the page below is for reading
+            let layout = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                : AnyLayout(HStackLayout(spacing: T.Raum.x4))
+            layout {
+                Text("sharing of a recording")
+                    .nvStil(.textName)
+                    .foregroundStyle(T.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if model.holtAudio.contains(share.recording) {
+                    HStack(spacing: 10) {
+                        Lauflicht()
+                        Beschriftung(String(localized: "loading audio from the pc"), farbe: T.ink)
+                    }
+                    .frame(minHeight: T.treffer)
+                    .accessibilityElement(children: .combine)
+                } else if share.editable {
+                    Optionen(String(localized: "sharing of a recording"), auswahl: Binding(
+                        get: { share.shared ?? false },
+                        set: { an in if an != share.shared { model.teile(share.recording, an) } }
+                    ), optionen: [(false, String(localized: "local")), (true, String(localized: "shared"))])
+                    .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
+                } else {
+                    HStack(spacing: 8) {
+                        if !share.madeHere {
+                            Image(systemName: "lock")
+                                .font(.footnote.weight(.light))
+                                .foregroundStyle(T.muted)
+                        }
+                        Beschriftung(mark == .local ? String(localized: "local") : String(localized: "shared"), farbe: T.muted)
+                        if case .received(let name?) = mark {
+                            Text("from \(name)").nvStil(.fein).foregroundStyle(T.muted)
+                        }
+                    }
+                    .frame(minHeight: T.treffer)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(mark.spoken)
+                }
+            }
+            .padding(.top, 8)
+            .overlay(alignment: .bottom) { Linie() }
+        }
+    }
+}
 
 /// The player on paper at the bottom: the level timeline as scrubber with
 /// playhead and marks, position and remaining time in Doto, the disc with
@@ -949,6 +1021,8 @@ private struct PlayerBar: View {
         .padding(.horizontal, T.Raum.rand)
         .padding(.top, 14)
         .padding(.bottom, 6)
+        .frame(maxWidth: T.Raum.spalte + 2 * T.Raum.rand)
+        .frame(maxWidth: .infinity)
         .background(T.paper)
         .overlay(alignment: .top) { Linie() }
         .haptik(.erfolg, trigger: kopiert)

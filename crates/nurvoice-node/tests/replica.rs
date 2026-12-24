@@ -241,10 +241,11 @@ impl nurvoice_node::TokenStore for Revocable {
     }
 }
 
-/// A store with a long poll: it has nothing for the caller and says when
-/// something arrived.
+/// A store with a long poll: it says when something arrived.
 struct Waiting {
     arrived: tokio::sync::watch::Sender<u64>,
+    /// Whether what it holds is for the caller.
+    more: Mutex<bool>,
     asked: Mutex<u32>,
 }
 
@@ -255,13 +256,14 @@ impl SyncStore for Waiting {
         req: SyncRequest,
     ) -> BoxFuture<'a, Result<SyncResponse, ApiError>> {
         *self.asked.lock().unwrap() += 1;
+        let more = *self.more.lock().unwrap();
         Box::pin(async move {
             Ok(SyncResponse {
                 timeline_clock_ms: None,
                 device: DeviceId::from_bytes([7; 16]),
                 have: req.have,
                 ops: Vec::new(),
-                more: false,
+                more,
                 want_blobs: Vec::new(),
                 tips: Vec::new(),
             })
@@ -273,13 +275,15 @@ impl SyncStore for Waiting {
     }
 }
 
-/// A client that holds a long poll open while its pairing is removed gets
-/// nothing of what arrives afterwards.
+/// A long poll is answered once there is something for the client, not by what
+/// is not for it. A client whose pairing is removed meanwhile gets nothing of
+/// what arrives afterwards.
 #[tokio::test]
 async fn a_held_sync_gives_nothing_to_a_client_unpaired_meanwhile() {
     let tokens = Arc::new(Revocable(Mutex::new(true)));
     let store = Arc::new(Waiting {
         arrived: tokio::sync::watch::channel(0u64).0,
+        more: Mutex::new(false),
         asked: Mutex::new(0),
     });
     let n = Node::builder(config())
@@ -316,20 +320,28 @@ async fn a_held_sync_gives_nothing_to_a_client_unpaired_meanwhile() {
         }
     };
 
-    // still paired: what arrives is answered
+    // still paired: what arrives is answered, unless it is not for the client
     let first = held(n.clone());
     asked(1).await;
     store.arrived.send_modify(|v| *v += 1);
-    assert_eq!(first.await.unwrap().status, StatusCode::OK);
     asked(2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!first.is_finished());
+    *store.more.lock().unwrap() = true;
+    store.arrived.send_modify(|v| *v += 1);
+    let r = first.await.unwrap();
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["more"], true);
+    asked(3).await;
+    *store.more.lock().unwrap() = false;
 
     // unpaired while the answer is held: no second look into the store
     let second = held(n.clone());
-    asked(3).await;
+    asked(4).await;
     *tokens.0.lock().unwrap() = false;
     store.arrived.send_modify(|v| *v += 1);
     let r = second.await.unwrap();
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
     assert_eq!(r.json()["error"]["code"], "invalid_token");
-    assert_eq!(*store.asked.lock().unwrap(), 3);
+    assert_eq!(*store.asked.lock().unwrap(), 4);
 }

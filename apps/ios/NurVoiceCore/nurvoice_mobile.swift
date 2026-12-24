@@ -1195,11 +1195,6 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func introduceNew(device: String) async throws  -> IntroduceReport
     
     /**
-     * One list exchange, then [`Self::swarm_devices`].
-     */
-    func refreshSwarmDevices() async throws  -> [SwarmDevice]
-    
-    /**
      * Removes a device of the user: a tombstone signed with the phone's
      * key goes to every other node, which end the device's pairing; the
      * phone forgets its token for the device too. Removing is final: the
@@ -1238,12 +1233,6 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
     func setNodeOwn(device: String, own: Bool) throws 
     
     /**
-     * What is kept here; no network. Unlike [`Self::devices`] without foreign
-     * machines and pairings the user has not confirmed.
-     */
-    func swarmDevices() throws  -> [SwarmDevice]
-    
-    /**
      * Brings the phone's device list level with every paired node (each
      * exchange also carries the proof that binds the phone's token to
      * its device, which a node takes once an own device has listed the
@@ -1265,6 +1254,59 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * cloud. Reads what is kept; no network.
      */
     func placement() throws  -> [PlaceCandidate]
+    
+    /**
+     * The share of one recording, as its row in the list has it.
+     */
+    func recordingShare(recording: String) throws  -> RecordingShare
+    
+    /**
+     * One exchange with every paired own device, then
+     * [`Self::swarm_devices`].
+     */
+    func refreshSwarmDevices() async throws  -> [SwarmDevice]
+    
+    /**
+     * Whether this is an `iphone` or an `ipad`, for the other devices. It
+     * is written to the list with the next exchange.
+     */
+    func setDeviceKind(kind: String) throws 
+    
+    /**
+     * Changes the rules of a device; `nil` leaves one as it is. Another
+     * device can only be restricted (`false`). It holds here at once; the
+     * other devices hear of it with the next [`Self::sync_devices`] or
+     * [`Self::refresh_swarm_devices`].
+     */
+    func setDeviceRules(device: String, shareNew: Bool?, receive: Bool?) throws  -> DeviceRules
+    
+    /**
+     * Shares one recording of this phone or keeps it here; `nil` drops its
+     * mark, and it goes by the rule for new ones as it is now. Use the
+     * `recording` of the answer from then on. Keeping back a recording whose
+     * audio is not on this phone fails with [`MobileError::Unavailable`]: the
+     * other copies go with it, so the audio has to be fetched first. After
+     * keeping one back, cancel what [`Self::revoked_transfers`] names.
+     */
+    func setRecordingShare(recording: String, shared: Bool?) throws  -> RecordingShare
+    
+    /**
+     * The one observer of the devices and their sync; `nil` ends it.
+     */
+    func setSwarmObserver(observer: SwarmObserver?) 
+    
+    /**
+     * The user's own devices, this phone first and the others in a fixed
+     * order. No network. Unlike [`Self::devices`] without foreign machines
+     * and pairings the user has not confirmed.
+     */
+    func swarmDevices() throws  -> [SwarmDevice]
+    
+    /**
+     * How [`Self::sync_now`] and [`Self::sync_devices`] went last. No
+     * network.
+     */
+    func swarmSync()  -> SwarmSync
     
     func previewStation(recording: String, step: PreviewStep) 
     
@@ -1356,6 +1398,19 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * Tries a failed or waiting item again now.
      */
     func retry(item: Int64) throws  -> QueueItem
+    
+    /**
+     * The transfers among `in_flight` (the session's `taskDescription`s) the
+     * app has to cancel now: those of a recording that is kept on this
+     * phone since they were planned, or whose machine was removed, unpaired
+     * or is not the user's any more, also by an earlier run of the app. Ask
+     * after every [`Self::set_recording_share`], [`Self::remove_device`],
+     * [`Self::unpair`], [`Self::set_node_own`], [`Self::sync_devices`] and
+     * [`Self::refresh_swarm_devices`] (a removal made elsewhere) and before every
+     * [`Self::next_transfers`], which plans their jobs anew once the tasks
+     * are gone.
+     */
+    func revokedTransfers(inFlight: [String]) throws  -> [String]
     
     func setUrgent(item: Int64, urgent: Bool) throws  -> QueueItem
     
@@ -2311,25 +2366,6 @@ open func introduceNew(device: String)async throws  -> IntroduceReport  {
 }
     
     /**
-     * One list exchange, then [`Self::swarm_devices`].
-     */
-open func refreshSwarmDevices()async throws  -> [SwarmDevice]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_nurvoice_mobile_fn_method_nurvoicecore_refresh_swarm_devices(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
-            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
-            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeSwarmDevice.lift,
-            errorHandler: FfiConverterTypeMobileError_lift
-        )
-}
-    
-    /**
      * Removes a device of the user: a tombstone signed with the phone's
      * key goes to every other node, which end the device's pairing; the
      * phone forgets its token for the device too. Removing is final: the
@@ -2419,19 +2455,6 @@ open func setNodeOwn(device: String, own: Bool)throws   {try rustCallWithError(F
 }
     
     /**
-     * What is kept here; no network. Unlike [`Self::devices`] without foreign
-     * machines and pairings the user has not confirmed.
-     */
-open func swarmDevices()throws  -> [SwarmDevice]  {
-    return try  FfiConverterSequenceTypeSwarmDevice.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_nurvoice_mobile_fn_method_nurvoicecore_swarm_devices(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-    /**
      * Brings the phone's device list level with every paired node (each
      * exchange also carries the proof that binds the phone's token to
      * its device, which a node takes once an own device has listed the
@@ -2484,6 +2507,128 @@ open func placement()throws  -> [PlaceCandidate]  {
     return try  FfiConverterSequenceTypePlaceCandidate.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_placement(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The share of one recording, as its row in the list has it.
+     */
+open func recordingShare(recording: String)throws  -> RecordingShare  {
+    return try  FfiConverterTypeRecordingShare_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_recording_share(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(recording),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * One exchange with every paired own device, then
+     * [`Self::swarm_devices`].
+     */
+open func refreshSwarmDevices()async throws  -> [SwarmDevice]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nurvoice_mobile_fn_method_nurvoicecore_refresh_swarm_devices(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_nurvoice_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_nurvoice_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_nurvoice_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeSwarmDevice.lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * Whether this is an `iphone` or an `ipad`, for the other devices. It
+     * is written to the list with the next exchange.
+     */
+open func setDeviceKind(kind: String)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_device_kind(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(kind),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Changes the rules of a device; `nil` leaves one as it is. Another
+     * device can only be restricted (`false`). It holds here at once; the
+     * other devices hear of it with the next [`Self::sync_devices`] or
+     * [`Self::refresh_swarm_devices`].
+     */
+open func setDeviceRules(device: String, shareNew: Bool?, receive: Bool?)throws  -> DeviceRules  {
+    return try  FfiConverterTypeDeviceRules_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_device_rules(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(device),
+        FfiConverterOptionBool.lower(shareNew),
+        FfiConverterOptionBool.lower(receive),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Shares one recording of this phone or keeps it here; `nil` drops its
+     * mark, and it goes by the rule for new ones as it is now. Use the
+     * `recording` of the answer from then on. Keeping back a recording whose
+     * audio is not on this phone fails with [`MobileError::Unavailable`]: the
+     * other copies go with it, so the audio has to be fetched first. After
+     * keeping one back, cancel what [`Self::revoked_transfers`] names.
+     */
+open func setRecordingShare(recording: String, shared: Bool?)throws  -> RecordingShare  {
+    return try  FfiConverterTypeRecordingShare_lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_recording_share(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(recording),
+        FfiConverterOptionBool.lower(shared),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The one observer of the devices and their sync; `nil` ends it.
+     */
+open func setSwarmObserver(observer: SwarmObserver?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_set_swarm_observer(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeSwarmObserver.lower(observer),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The user's own devices, this phone first and the others in a fixed
+     * order. No network. Unlike [`Self::devices`] without foreign machines
+     * and pairings the user has not confirmed.
+     */
+open func swarmDevices()throws  -> [SwarmDevice]  {
+    return try  FfiConverterSequenceTypeSwarmDevice.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_swarm_devices(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How [`Self::sync_now`] and [`Self::sync_devices`] went last. No
+     * network.
+     */
+open func swarmSync() -> SwarmSync  {
+    return try!  FfiConverterTypeSwarmSync_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_swarm_sync(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -2701,6 +2846,27 @@ open func retry(item: Int64)throws  -> QueueItem  {
     uniffi_nurvoice_mobile_fn_method_nurvoicecore_retry(
             self.uniffiCloneHandle(),
         FfiConverterInt64.lower(item),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The transfers among `in_flight` (the session's `taskDescription`s) the
+     * app has to cancel now: those of a recording that is kept on this
+     * phone since they were planned, or whose machine was removed, unpaired
+     * or is not the user's any more, also by an earlier run of the app. Ask
+     * after every [`Self::set_recording_share`], [`Self::remove_device`],
+     * [`Self::unpair`], [`Self::set_node_own`], [`Self::sync_devices`] and
+     * [`Self::refresh_swarm_devices`] (a removal made elsewhere) and before every
+     * [`Self::next_transfers`], which plans their jobs anew once the tasks
+     * are gone.
+     */
+open func revokedTransfers(inFlight: [String])throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_nurvoicecore_revoked_transfers(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(inFlight),uniffiCallStatus
     )
 })
 }
@@ -3122,6 +3288,211 @@ public func FfiConverterTypeSecretStore_lift(_ handle: UInt64) throws -> SecretS
 #endif
 public func FfiConverterTypeSecretStore_lower(_ value: SecretStore) -> UInt64 {
     return FfiConverterTypeSecretStore.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Hears that [`NurVoiceCore::swarm_devices`] or [`NurVoiceCore::swarm_sync`]
+ * would answer something else now. Called from a thread of the core; it may
+ * call the core.
+ */
+public protocol SwarmObserver: AnyObject, Sendable {
+    
+    func swarmChanged() 
+    
+}
+/**
+ * Hears that [`NurVoiceCore::swarm_devices`] or [`NurVoiceCore::swarm_sync`]
+ * would answer something else now. Called from a thread of the core; it may
+ * call the core.
+ */
+open class SwarmObserverImpl: SwarmObserver, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_nurvoice_mobile_fn_clone_swarmobserver(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_nurvoice_mobile_fn_free_swarmobserver(handle, $0) }
+    }
+
+    
+
+    
+open func swarmChanged()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nurvoice_mobile_fn_method_swarmobserver_swarm_changed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceSwarmObserver {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceSwarmObserver = UniffiVTableCallbackInterfaceSwarmObserver(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeSwarmObserver.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface SwarmObserver: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeSwarmObserver.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface SwarmObserver: handle missing in uniffiClone")
+            }
+        },
+        swarmChanged: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeSwarmObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.swarmChanged(
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceSwarmObserver> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSwarmObserver>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitSwarmObserver() {
+    uniffi_nurvoice_mobile_fn_init_callback_vtable_swarmobserver(UniffiCallbackInterfaceSwarmObserver.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwarmObserver: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<SwarmObserver>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = SwarmObserver
+
+    public static func lift(_ handle: UInt64) throws -> SwarmObserver {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return SwarmObserverImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: SwarmObserver) -> UInt64 {
+         if let rustImpl = value as? SwarmObserverImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwarmObserver {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: SwarmObserver, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmObserver_lift(_ handle: UInt64) throws -> SwarmObserver {
+    return try FfiConverterTypeSwarmObserver.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmObserver_lower(_ value: SwarmObserver) -> UInt64 {
+    return FfiConverterTypeSwarmObserver.lower(value)
 }
 
 
@@ -3619,6 +3990,71 @@ public func FfiConverterTypeDeviceInfo_lift(_ buf: RustBuffer) throws -> DeviceI
 #endif
 public func FfiConverterTypeDeviceInfo_lower(_ value: DeviceInfo) -> RustBuffer {
     return FfiConverterTypeDeviceInfo.lower(value)
+}
+
+
+/**
+ * The rules of a device after a change.
+ */
+public struct DeviceRules: Equatable, Hashable {
+    public var shareNew: Bool
+    public var receive: Bool
+    public var shareNewStatus: RuleStatus?
+    public var receiveStatus: RuleStatus?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(shareNew: Bool, receive: Bool, shareNewStatus: RuleStatus?, receiveStatus: RuleStatus?) {
+        self.shareNew = shareNew
+        self.receive = receive
+        self.shareNewStatus = shareNewStatus
+        self.receiveStatus = receiveStatus
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension DeviceRules: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDeviceRules: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeviceRules {
+        return
+            try DeviceRules(
+                shareNew: FfiConverterBool.read(from: &buf), 
+                receive: FfiConverterBool.read(from: &buf), 
+                shareNewStatus: FfiConverterOptionTypeRuleStatus.read(from: &buf), 
+                receiveStatus: FfiConverterOptionTypeRuleStatus.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DeviceRules, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.shareNew, into: &buf)
+        FfiConverterBool.write(value.receive, into: &buf)
+        FfiConverterOptionTypeRuleStatus.write(value.shareNewStatus, into: &buf)
+        FfiConverterOptionTypeRuleStatus.write(value.receiveStatus, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceRules_lift(_ buf: RustBuffer) throws -> DeviceRules {
+    return try FfiConverterTypeDeviceRules.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDeviceRules_lower(_ value: DeviceRules) -> RustBuffer {
+    return FfiConverterTypeDeviceRules.lower(value)
 }
 
 
@@ -5097,6 +5533,122 @@ public func FfiConverterTypeRecordingDetail_lower(_ value: RecordingDetail) -> R
 
 
 /**
+ * Where a recording comes from and whether the other devices get it. Every
+ * [`RecordingSummary`] carries it.
+ */
+public struct RecordingShare: Equatable, Hashable {
+    /**
+     * The recording's id for the next call; a change may give it a new one.
+     */
+    public var recording: String
+    public var shared: Bool?
+    /**
+     * The mark of this one recording; `nil`: it is as the rule for new ones
+     * had it.
+     */
+    public var overrideShared: Bool?
+    /**
+     * It can be changed on this phone now.
+     */
+    public var editable: Bool
+    /**
+     * Made on this phone. False also while the origin is unknown.
+     */
+    public var madeHere: Bool
+    /**
+     * Id of the device that made it.
+     */
+    public var origin: String?
+    /**
+     * That device's name, also when it left the list; `nil` for this phone.
+     */
+    public var originName: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The recording's id for the next call; a change may give it a new one.
+         */recording: String, shared: Bool?, 
+        /**
+         * The mark of this one recording; `nil`: it is as the rule for new ones
+         * had it.
+         */overrideShared: Bool?, 
+        /**
+         * It can be changed on this phone now.
+         */editable: Bool, 
+        /**
+         * Made on this phone. False also while the origin is unknown.
+         */madeHere: Bool, 
+        /**
+         * Id of the device that made it.
+         */origin: String?, 
+        /**
+         * That device's name, also when it left the list; `nil` for this phone.
+         */originName: String?) {
+        self.recording = recording
+        self.shared = shared
+        self.overrideShared = overrideShared
+        self.editable = editable
+        self.madeHere = madeHere
+        self.origin = origin
+        self.originName = originName
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RecordingShare: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecordingShare: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecordingShare {
+        return
+            try RecordingShare(
+                recording: FfiConverterString.read(from: &buf), 
+                shared: FfiConverterOptionBool.read(from: &buf), 
+                overrideShared: FfiConverterOptionBool.read(from: &buf), 
+                editable: FfiConverterBool.read(from: &buf), 
+                madeHere: FfiConverterBool.read(from: &buf), 
+                origin: FfiConverterOptionString.read(from: &buf), 
+                originName: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecordingShare, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.recording, into: &buf)
+        FfiConverterOptionBool.write(value.shared, into: &buf)
+        FfiConverterOptionBool.write(value.overrideShared, into: &buf)
+        FfiConverterBool.write(value.editable, into: &buf)
+        FfiConverterBool.write(value.madeHere, into: &buf)
+        FfiConverterOptionString.write(value.origin, into: &buf)
+        FfiConverterOptionString.write(value.originName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordingShare_lift(_ buf: RustBuffer) throws -> RecordingShare {
+    return try FfiConverterTypeRecordingShare.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecordingShare_lower(_ value: RecordingShare) -> RustBuffer {
+    return FfiConverterTypeRecordingShare.lower(value)
+}
+
+
+/**
  * A row of the recordings list.
  */
 public struct RecordingSummary: Equatable, Hashable {
@@ -5123,6 +5675,10 @@ public struct RecordingSummary: Equatable, Hashable {
     public var excerpt: String?
     public var audioOnDevice: Bool
     public var queueStage: QueueStage?
+    /**
+     * Which device made it and whether the others get it.
+     */
+    public var share: RecordingShare
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -5135,7 +5691,10 @@ public struct RecordingSummary: Equatable, Hashable {
          */conflicts: UInt32, 
         /**
          * Start of the shown transcript.
-         */excerpt: String?, audioOnDevice: Bool, queueStage: QueueStage?) {
+         */excerpt: String?, audioOnDevice: Bool, queueStage: QueueStage?, 
+        /**
+         * Which device made it and whether the others get it.
+         */share: RecordingShare) {
         self.id = id
         self.kind = kind
         self.startedMs = startedMs
@@ -5150,6 +5709,7 @@ public struct RecordingSummary: Equatable, Hashable {
         self.excerpt = excerpt
         self.audioOnDevice = audioOnDevice
         self.queueStage = queueStage
+        self.share = share
     }
 
     
@@ -5181,7 +5741,8 @@ public struct FfiConverterTypeRecordingSummary: FfiConverterRustBuffer {
                 conflicts: FfiConverterUInt32.read(from: &buf), 
                 excerpt: FfiConverterOptionString.read(from: &buf), 
                 audioOnDevice: FfiConverterBool.read(from: &buf), 
-                queueStage: FfiConverterOptionTypeQueueStage.read(from: &buf)
+                queueStage: FfiConverterOptionTypeQueueStage.read(from: &buf), 
+                share: FfiConverterTypeRecordingShare.read(from: &buf)
         )
     }
 
@@ -5200,6 +5761,7 @@ public struct FfiConverterTypeRecordingSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.excerpt, into: &buf)
         FfiConverterBool.write(value.audioOnDevice, into: &buf)
         FfiConverterOptionTypeQueueStage.write(value.queueStage, into: &buf)
+        FfiConverterTypeRecordingShare.write(value.share, into: &buf)
     }
 }
 
@@ -5526,6 +6088,75 @@ public func FfiConverterTypeRouteInfo_lower(_ value: RouteInfo) -> RustBuffer {
 }
 
 
+/**
+ * How far a rule has come. `nil` in its place is unknown, never effective.
+ */
+public struct RuleStatus: Equatable, Hashable {
+    /**
+     * Every device that could hand something out confirmed this state.
+     */
+    public var effective: Bool
+    /**
+     * Ids of the devices whose confirmation is missing.
+     */
+    public var pendingDevices: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Every device that could hand something out confirmed this state.
+         */effective: Bool, 
+        /**
+         * Ids of the devices whose confirmation is missing.
+         */pendingDevices: [String]) {
+        self.effective = effective
+        self.pendingDevices = pendingDevices
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension RuleStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRuleStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RuleStatus {
+        return
+            try RuleStatus(
+                effective: FfiConverterBool.read(from: &buf), 
+                pendingDevices: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RuleStatus, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.effective, into: &buf)
+        FfiConverterSequenceString.write(value.pendingDevices, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRuleStatus_lift(_ buf: RustBuffer) throws -> RuleStatus {
+    return try FfiConverterTypeRuleStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRuleStatus_lower(_ value: RuleStatus) -> RustBuffer {
+    return FfiConverterTypeRuleStatus.lower(value)
+}
+
+
 public struct SearchHit: Equatable, Hashable {
     public var recording: RecordingSummary
     /**
@@ -5838,32 +6469,92 @@ public func FfiConverterTypeSummaryView_lower(_ value: SummaryView) -> RustBuffe
 
 
 /**
- * One of the user's own devices. `None` is unknown, never a permission.
+ * One of the user's own devices.
  */
 public struct SwarmDevice: Equatable, Hashable {
     public var id: String
     public var name: String
+    /**
+     * This phone.
+     */
     public var local: Bool
+    /**
+     * `pc`, `laptop`, `iphone`, `ipad` or `server`; an open string.
+     */
+    public var kind: String?
+    /**
+     * `desktop`, `mobile`, `gateway`, `gpu` or `home`; an open string.
+     */
     public var profile: String?
+    /**
+     * `record`, `compute`, `compute.external`, `router`, `cache`,
+     * `collection`; open strings.
+     */
     public var tasks: [String]
+    /**
+     * `true`: it answered moments ago; `false`: the last attempt got no
+     * answer; `nil`: nothing recent, or this phone has no way to it.
+     */
     public var reachable: Bool?
     public var lastSeenMs: UInt64?
+    /**
+     * Whether what it makes from now on is shared.
+     */
     public var shareNew: Bool?
+    /**
+     * Whether it receives what others share.
+     */
     public var receive: Bool?
+    public var shareNewStatus: RuleStatus?
+    public var receiveStatus: RuleStatus?
+    /**
+     * At least one rule can be changed from here: on this phone both ways,
+     * for another device only from `true` to `false`.
+     */
     public var editable: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, local: Bool, profile: String?, tasks: [String], reachable: Bool?, lastSeenMs: UInt64?, shareNew: Bool?, receive: Bool?, editable: Bool) {
+    public init(id: String, name: String, 
+        /**
+         * This phone.
+         */local: Bool, 
+        /**
+         * `pc`, `laptop`, `iphone`, `ipad` or `server`; an open string.
+         */kind: String?, 
+        /**
+         * `desktop`, `mobile`, `gateway`, `gpu` or `home`; an open string.
+         */profile: String?, 
+        /**
+         * `record`, `compute`, `compute.external`, `router`, `cache`,
+         * `collection`; open strings.
+         */tasks: [String], 
+        /**
+         * `true`: it answered moments ago; `false`: the last attempt got no
+         * answer; `nil`: nothing recent, or this phone has no way to it.
+         */reachable: Bool?, lastSeenMs: UInt64?, 
+        /**
+         * Whether what it makes from now on is shared.
+         */shareNew: Bool?, 
+        /**
+         * Whether it receives what others share.
+         */receive: Bool?, shareNewStatus: RuleStatus?, receiveStatus: RuleStatus?, 
+        /**
+         * At least one rule can be changed from here: on this phone both ways,
+         * for another device only from `true` to `false`.
+         */editable: Bool) {
         self.id = id
         self.name = name
         self.local = local
+        self.kind = kind
         self.profile = profile
         self.tasks = tasks
         self.reachable = reachable
         self.lastSeenMs = lastSeenMs
         self.shareNew = shareNew
         self.receive = receive
+        self.shareNewStatus = shareNewStatus
+        self.receiveStatus = receiveStatus
         self.editable = editable
     }
 
@@ -5886,12 +6577,15 @@ public struct FfiConverterTypeSwarmDevice: FfiConverterRustBuffer {
                 id: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 local: FfiConverterBool.read(from: &buf), 
+                kind: FfiConverterOptionString.read(from: &buf), 
                 profile: FfiConverterOptionString.read(from: &buf), 
                 tasks: FfiConverterSequenceString.read(from: &buf), 
                 reachable: FfiConverterOptionBool.read(from: &buf), 
                 lastSeenMs: FfiConverterOptionUInt64.read(from: &buf), 
                 shareNew: FfiConverterOptionBool.read(from: &buf), 
                 receive: FfiConverterOptionBool.read(from: &buf), 
+                shareNewStatus: FfiConverterOptionTypeRuleStatus.read(from: &buf), 
+                receiveStatus: FfiConverterOptionTypeRuleStatus.read(from: &buf), 
                 editable: FfiConverterBool.read(from: &buf)
         )
     }
@@ -5900,12 +6594,15 @@ public struct FfiConverterTypeSwarmDevice: FfiConverterRustBuffer {
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterBool.write(value.local, into: &buf)
+        FfiConverterOptionString.write(value.kind, into: &buf)
         FfiConverterOptionString.write(value.profile, into: &buf)
         FfiConverterSequenceString.write(value.tasks, into: &buf)
         FfiConverterOptionBool.write(value.reachable, into: &buf)
         FfiConverterOptionUInt64.write(value.lastSeenMs, into: &buf)
         FfiConverterOptionBool.write(value.shareNew, into: &buf)
         FfiConverterOptionBool.write(value.receive, into: &buf)
+        FfiConverterOptionTypeRuleStatus.write(value.shareNewStatus, into: &buf)
+        FfiConverterOptionTypeRuleStatus.write(value.receiveStatus, into: &buf)
         FfiConverterBool.write(value.editable, into: &buf)
     }
 }
@@ -5923,6 +6620,179 @@ public func FfiConverterTypeSwarmDevice_lift(_ buf: RustBuffer) throws -> SwarmD
 #endif
 public func FfiConverterTypeSwarmDevice_lower(_ value: SwarmDevice) -> RustBuffer {
     return FfiConverterTypeSwarmDevice.lower(value)
+}
+
+
+/**
+ * How the exchange with the other devices stands.
+ */
+public struct SwarmSync: Equatable, Hashable {
+    public var running: Bool
+    /**
+     * The last exchange with any device that went through.
+     */
+    public var lastOkMs: UInt64?
+    /**
+     * The devices whose last exchange failed; empty when all is well.
+     */
+    public var failures: [SwarmSyncFailure]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(running: Bool, 
+        /**
+         * The last exchange with any device that went through.
+         */lastOkMs: UInt64?, 
+        /**
+         * The devices whose last exchange failed; empty when all is well.
+         */failures: [SwarmSyncFailure]) {
+        self.running = running
+        self.lastOkMs = lastOkMs
+        self.failures = failures
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SwarmSync: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwarmSync: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwarmSync {
+        return
+            try SwarmSync(
+                running: FfiConverterBool.read(from: &buf), 
+                lastOkMs: FfiConverterOptionUInt64.read(from: &buf), 
+                failures: FfiConverterSequenceTypeSwarmSyncFailure.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SwarmSync, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.running, into: &buf)
+        FfiConverterOptionUInt64.write(value.lastOkMs, into: &buf)
+        FfiConverterSequenceTypeSwarmSyncFailure.write(value.failures, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmSync_lift(_ buf: RustBuffer) throws -> SwarmSync {
+    return try FfiConverterTypeSwarmSync.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmSync_lower(_ value: SwarmSync) -> RustBuffer {
+    return FfiConverterTypeSwarmSync.lower(value)
+}
+
+
+public struct SwarmSyncFailure: Equatable, Hashable {
+    public var device: String
+    public var name: String
+    /**
+     * `unreachable` or `failed`; an open string.
+     */
+    public var reason: String
+    /**
+     * What only the user can clear: this phone was removed or unpaired there
+     * ([`BlockReason::TokenInvalid`]), or another machine answers.
+     */
+    public var block: BlockReason?
+    /**
+     * The HTTP status the device answered with.
+     */
+    public var status: UInt16?
+    /**
+     * The technical text, for a details view.
+     */
+    public var message: String
+    public var atMs: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(device: String, name: String, 
+        /**
+         * `unreachable` or `failed`; an open string.
+         */reason: String, 
+        /**
+         * What only the user can clear: this phone was removed or unpaired there
+         * ([`BlockReason::TokenInvalid`]), or another machine answers.
+         */block: BlockReason?, 
+        /**
+         * The HTTP status the device answered with.
+         */status: UInt16?, 
+        /**
+         * The technical text, for a details view.
+         */message: String, atMs: UInt64) {
+        self.device = device
+        self.name = name
+        self.reason = reason
+        self.block = block
+        self.status = status
+        self.message = message
+        self.atMs = atMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SwarmSyncFailure: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSwarmSyncFailure: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwarmSyncFailure {
+        return
+            try SwarmSyncFailure(
+                device: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                reason: FfiConverterString.read(from: &buf), 
+                block: FfiConverterOptionTypeBlockReason.read(from: &buf), 
+                status: FfiConverterOptionUInt16.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf), 
+                atMs: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SwarmSyncFailure, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.device, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.reason, into: &buf)
+        FfiConverterOptionTypeBlockReason.write(value.block, into: &buf)
+        FfiConverterOptionUInt16.write(value.status, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+        FfiConverterUInt64.write(value.atMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmSyncFailure_lift(_ buf: RustBuffer) throws -> SwarmSyncFailure {
+    return try FfiConverterTypeSwarmSyncFailure.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSwarmSyncFailure_lower(_ value: SwarmSyncFailure) -> RustBuffer {
+    return FfiConverterTypeSwarmSyncFailure.lower(value)
 }
 
 
@@ -7330,10 +8200,28 @@ enum MobileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     case Crypto(message: String
     )
     /**
+     * This phone may not change that.
+     */
+    case Forbidden(message: String
+    )
+    /**
+     * The core cannot do that yet, or not right now.
+     */
+    case Unavailable(message: String
+    )
+    /**
      * The app's secret store (the keychain) could not be read or written,
      * e.g. before the first unlock after a restart.
      */
     case Secrets(message: String
+    )
+    /**
+     * The node turned the pairing code down: expired, used already, or this
+     * phone was removed there. `renew`: a device that knew this phone
+     * may no longer do so, and [`NurVoiceCore::renew_device`] may be what
+     * helps; the same code still works after it.
+     */
+    case CodeRejected(renew: Bool
     )
 
     
@@ -7389,8 +8277,17 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
         case 8: return .Crypto(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 9: return .Secrets(
+        case 9: return .Forbidden(
             message: try FfiConverterString.read(from: &buf)
+            )
+        case 10: return .Unavailable(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 11: return .Secrets(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 12: return .CodeRejected(
+            renew: try FfiConverterBool.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -7446,9 +8343,24 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
             FfiConverterString.write(message, into: &buf)
             
         
-        case let .Secrets(message):
+        case let .Forbidden(message):
             writeInt(&buf, Int32(9))
             FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Unavailable(message):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Secrets(message):
+            writeInt(&buf, Int32(11))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .CodeRejected(renew):
+            writeInt(&buf, Int32(12))
+            FfiConverterBool.write(renew, into: &buf)
             
         }
     }
@@ -8613,6 +9525,30 @@ public func FfiConverterTypeWaitReason_lower(_ value: WaitReason) -> RustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt16: FfiConverterRustBuffer {
+    typealias SwiftType = UInt16?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt16.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt16.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionUInt32: FfiConverterRustBuffer {
     typealias SwiftType = UInt32?
 
@@ -8829,6 +9765,30 @@ fileprivate struct FfiConverterOptionTypeFetchProgress: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeSwarmObserver: FfiConverterRustBuffer {
+    typealias SwiftType = SwarmObserver?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSwarmObserver.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSwarmObserver.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeCloudTarget: FfiConverterRustBuffer {
     typealias SwiftType = CloudTarget?
 
@@ -8941,6 +9901,30 @@ fileprivate struct FfiConverterOptionTypeRouteInfo: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeRouteInfo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeRuleStatus: FfiConverterRustBuffer {
+    typealias SwiftType = RuleStatus?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRuleStatus.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRuleStatus.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -9540,6 +10524,31 @@ fileprivate struct FfiConverterSequenceTypeSwarmDevice: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeSwarmSyncFailure: FfiConverterRustBuffer {
+    typealias SwiftType = [SwarmSyncFailure]
+
+    public static func write(_ value: [SwarmSyncFailure], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSwarmSyncFailure.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SwarmSyncFailure] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SwarmSyncFailure]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSwarmSyncFailure.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTimedSegment: FfiConverterRustBuffer {
     typealias SwiftType = [TimedSegment]
 
@@ -9997,9 +11006,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_introduce_new() != 283) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_refresh_swarm_devices() != 42725) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_remove_device() != 47350) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10015,9 +11021,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_node_own() != 44251) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_swarm_devices() != 49768) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_sync_devices() != 43901) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10025,6 +11028,30 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_placement() != 50061) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_recording_share() != 41342) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_refresh_swarm_devices() != 47189) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_kind() != 24807) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_device_rules() != 51131) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_recording_share() != 47883) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_swarm_observer() != 50478) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_swarm_devices() != 36800) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_swarm_sync() != 57531) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_preview_station() != 42041) {
@@ -10066,6 +11093,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_retry() != 17484) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers() != 54700) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_urgent() != 24838) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10090,6 +11120,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_secretstore_delete() != 55426) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nurvoice_mobile_checksum_method_swarmobserver_swarm_changed() != 34738) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nurvoice_mobile_checksum_method_fetchprogress_progress() != 10429) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10099,6 +11132,7 @@ private let initializationResult: InitializationResult = {
 
     uniffiCallbackInitFetchProgress()
     uniffiCallbackInitSecretStore()
+    uniffiCallbackInitSwarmObserver()
     return InitializationResult.ok
 }()
 

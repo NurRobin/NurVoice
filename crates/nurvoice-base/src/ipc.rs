@@ -357,6 +357,10 @@ pub struct PairedClient {
     /// so; None before the first one, or from a daemon before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<i64>,
+    /// Its id on the device list, when the pairing is bound to one of the
+    /// own devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// A row of `List` to page from: the next page starts after it.
@@ -644,6 +648,12 @@ pub struct NetStatus {
     pub push: Option<PushStatus>,
     /// The `[[node.peers]]` entries, in the order of the config.
     pub peers: Vec<PeerStatus>,
+    /// A sync round with the peers runs.
+    pub syncing: bool,
+    /// Another number whenever `GET /local/v1/devices` would answer something
+    /// else: a device came, went, was added, removed or renamed. Starts anew
+    /// with the daemon.
+    pub devices_revision: u64,
 }
 
 /// The home network: whether the node is announced over Bonjour, and the
@@ -704,6 +714,10 @@ pub struct PeerStatus {
     pub last_try: i64,
     /// Why the last round failed; None when it went through.
     pub last_error: Option<String>,
+    /// The last round failed because there was no connection.
+    pub unreachable: bool,
+    /// Its id on the device list, once known.
+    pub device: Option<String>,
 }
 
 /// Sync with other devices in `StatusInfo`: the counts of ops that could
@@ -1236,8 +1250,8 @@ mod tests {
                 ..Default::default()
             }),
             Response::PairedClients(vec![
-                PairedClient { name: "Phone".into(), own: true, created_at: 5, last_seen: Some(9) },
-                PairedClient { name: "Old".into(), own: false, created_at: 5, last_seen: None },
+                PairedClient { name: "Phone".into(), own: true, created_at: 5, last_seen: Some(9), device: Some("0b6c1f2e-5a51-4c7e-9a70-1d2f3a4b5c01".into()) },
+                PairedClient { name: "Old".into(), own: false, created_at: 5, last_seen: None, device: None },
             ]),
             Response::Status(StatusInfo {
                 net: Some(Box::new(NetStatus {
@@ -1245,7 +1259,9 @@ mod tests {
                     relay: Some(RelayStatus { configured: true, connected: None, last_error: Some("dns".into()) }),
                     bridge: Some(BridgeStatus { ok: false, since: 3, next_try: Some(9), last_error: Some("502".into()) }),
                     push: Some(PushStatus { at: 4, sent: 1, failed: 1, error: Some("timeout".into()) }),
-                    peers: vec![PeerStatus { name: "https://10.0.0.2:47321".into(), last_ok: 1, last_try: 2, last_error: Some("refused".into()) }],
+                    peers: vec![PeerStatus { name: "https://10.0.0.2:47321".into(), last_ok: 1, last_try: 2, last_error: Some("refused".into()), unreachable: true, device: Some("d".into()) }],
+                    syncing: true,
+                    devices_revision: 3,
                 })),
                 ..Default::default()
             }),

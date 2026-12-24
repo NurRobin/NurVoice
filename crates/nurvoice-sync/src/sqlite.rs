@@ -456,6 +456,17 @@ impl Store for SqliteStore {
         Ok(out)
     }
 
+    fn blob_shared(&self, hash: &BlobHash) -> Result<bool> {
+        let shadow = DeviceId::from_bytes([0; 16]).local_shadow();
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM sync_blob_refs r JOIN sync_ops o ON o.recording = r.recording
+                  WHERE r.hash = ?1 AND substr(o.origin, 1, 9) <> substr(?2, 1, 9))",
+            )?
+            .query_row(params![hash.0, shadow.as_bytes()], |r| r.get(0))?)
+    }
+
     fn blob_state(&self, hash: &BlobHash) -> Result<Option<BlobState>> {
         let s: Option<String> = self
             .db

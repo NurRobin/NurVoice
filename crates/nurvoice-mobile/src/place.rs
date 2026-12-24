@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use hyper::Method;
-use nurvoice_proto::api::{Health, Roles};
+use nurvoice_proto::api::{Health, JobId, Roles};
 use nurvoice_proto::endpoints::HEALTH;
 use nurvoice_proto::placement::{
     self, BYTES_PER_AUDIO_S, Candidate, CandidateKind, ModelClass, NodeSpeed, UNKNOWN_AUDIO_S,
@@ -41,7 +41,8 @@ use serde::{Deserialize, Serialize};
 use crate::app::{NurVoiceCore, conn, runtime};
 use crate::cloud::CLOUD_ORIGIN;
 use crate::store;
-use crate::types::{LanService, PathKind, QueueItem};
+use crate::queue::{block_str, needs_user};
+use crate::types::{BlockReason, LanService, PathKind, QueueItem};
 use crate::MobileError;
 
 /// The `m_queue.node` value of a job placed on the cloud.
@@ -57,6 +58,8 @@ const CLOUD_MODEL: &str = "whisper-large-v3-turbo";
 const HEALTH_FRESH_MS: u64 = 30_000;
 /// A node that failed is left out this long, unless a probe reaches it.
 const DOWN_MS: u64 = 60_000;
+/// Jobs remembered per node in [`NodeStat::unanswered`].
+const MAX_UNANSWERED: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const ALPHA: f64 = 0.3;
 /// Uploads below this size say little about the rate.
@@ -125,6 +128,45 @@ pub(crate) fn kind_key(k: PathKind) -> &'static str {
     }
 }
 
+/// Why the last exchange with a node failed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SyncError {
+    pub at_ms: u64,
+    pub unreachable: bool,
+    pub message: String,
+    /// What only the user can clear, as [`crate::queue::block_str`].
+    #[serde(default)]
+    pub block: Option<String>,
+    /// What the node answered.
+    #[serde(default)]
+    pub status: Option<u16>,
+}
+
+impl SyncError {
+    pub fn of(e: &MobileError, at_ms: u64) -> Self {
+        let status = match e {
+            MobileError::Http { status, .. } => Some(*status),
+            _ => None,
+        };
+        let block = match e {
+            MobileError::Unreachable { reason, .. } if needs_user(*reason) => Some(*reason),
+            _ => (status == Some(401)).then_some(BlockReason::TokenInvalid),
+        };
+        Self {
+            at_ms,
+            unreachable: block.is_none() && matches!(e, MobileError::Unreachable { .. } | MobileError::Network { .. }),
+            message: e.to_string(),
+            block: block.map(|b| block_str(b).to_owned()),
+            status,
+        }
+    }
+
+    /// The node itself answered, if only to turn this phone away.
+    fn answered(&self) -> bool {
+        self.status.is_some() || self.block.as_deref() == Some(block_str(BlockReason::TokenInvalid))
+    }
+}
+
 /// What is known about one paired node.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct NodeStat {
@@ -137,7 +179,12 @@ pub(crate) struct NodeStat {
     #[serde(default)]
     pub list_ok_ms: u64,
     #[serde(default)]
-    pub list_down_ms: u64,
+    pub list_error: Option<SyncError>,
+    /// The archive sync with it, apart from the list.
+    #[serde(default)]
+    pub archive_ok_ms: u64,
+    #[serde(default)]
+    pub archive_error: Option<SyncError>,
     pub down_ms: u64,
     pub paths: BTreeMap<String, Path>,
     pub last_kind: Option<String>,
@@ -145,9 +192,33 @@ pub(crate) struct NodeStat {
     pub bound: bool,
     /// The node has no device list (a headless server, an older version).
     pub no_list: bool,
+    /// It said that it keeps a recording of this phone from every external
+    /// service (`Health::takes_no_external`). `false` until it was asked.
+    #[serde(default)]
+    pub no_external: bool,
+    /// Jobs taken back from it that it has not been heard to cancel. They are
+    /// cancelled there at the next contact ([`NurVoiceCore::cancel_recalled`]).
+    #[serde(default)]
+    pub recalled: Vec<JobId>,
+    /// Jobs sent there without an answer that went on to another place, with
+    /// their queue item: the node may have them all the same.
+    #[serde(default)]
+    pub unanswered: Vec<(i64, JobId)>,
 }
 
 impl NodeStat {
+    /// When it answered last, whatever it was asked, and when it last did not.
+    pub(crate) fn contact(&self) -> (u64, u64) {
+        let last = |of: fn(&SyncError) -> bool| {
+            let errors = [&self.archive_error, &self.list_error].into_iter().flatten();
+            errors.filter(|e| of(e)).map(|e| e.at_ms).max().unwrap_or(0)
+        };
+        (
+            self.ok_ms.max(self.list_ok_ms).max(self.archive_ok_ms).max(last(SyncError::answered)),
+            self.down_ms.max(last(|e| e.unreachable)),
+        )
+    }
+
     fn reachable(&self, now: u64) -> bool {
         !(self.down_ms > self.ok_ms && now.saturating_sub(self.down_ms) < DOWN_MS)
     }
@@ -402,11 +473,48 @@ impl NurVoiceCore {
         audio_seconds(ms, it.size)
     }
 
+    /// Whether the audio of `recording` may go to `node`. One that is kept on
+    /// this phone goes only to the user's own machines and only to be
+    /// transcribed: not to the cloud, not to someone else's machine, and only
+    /// to one that said it keeps such audio inside. An older one does not.
+    pub(crate) fn may_compute(r: &Replica<SqliteStore>, recording: &str, node: &str) -> bool {
+        if !Self::is_kept(r, recording) {
+            return true;
+        }
+        stats_in(r).nodes.get(node).is_some_and(|s| s.no_external)
+            && Self::compute_nodes_in(r).iter().any(|n| n.device == node && n.own)
+    }
+
+    pub(crate) fn is_kept(r: &Replica<SqliteStore>, recording: &str) -> bool {
+        nurvoice_proto::sync::Uid::parse(recording).is_ok_and(|id| r.is_kept_local(&id))
+    }
+
+    /// The own machines that may turn out to take a kept recording: those
+    /// that have not said yet that they do.
+    fn unasked_nodes(r: &Replica<SqliteStore>) -> Vec<String> {
+        let stats = stats_in(r);
+        Self::compute_nodes_in(r)
+            .into_iter()
+            .filter(|n| n.own && !stats.nodes.get(&n.device).is_some_and(|s| s.no_external))
+            .map(|n| n.device)
+            .collect()
+    }
+
+    /// Asks the own machines that have not said it yet whether they keep
+    /// audio inside, for a kept recording that needs a place now.
+    pub(crate) async fn ask_no_external(&self) {
+        let nodes = Self::unasked_nodes(&self.lock());
+        for node in nodes {
+            self.probe_node(node, Vec::new()).await;
+        }
+    }
+
     /// The best place for an item from what is kept: its id and the
     /// expected seconds until it is done.
     pub(crate) fn choose_cached(&self, r: &Replica<SqliteStore>, it: &QueueItem) -> Option<(String, f64)> {
-        let cloud = self.cloud_usable(r);
-        let cands = self.candidates_in(r, it.size, cloud, now_ms());
+        let cloud = self.cloud_usable(r) && !Self::is_kept(r, &it.recording);
+        let mut cands = self.candidates_in(r, it.size, cloud, now_ms());
+        cands.retain(|c| Self::may_compute(r, &it.recording, &c.id));
         placement::choose(&cands, Self::item_audio_s(r, it), None, cloud)
             .map(|(id, t)| (id.to_string(), t))
     }
@@ -415,8 +523,13 @@ impl NurVoiceCore {
     /// among the own nodes and the cloud (when on). `false`: nothing can
     /// take it now; it stays unplaced and is asked again.
     pub(crate) fn place_item(&self, r: &Replica<SqliteStore>, it: &mut QueueItem) -> bool {
-        if Self::item_node(r, it.id).is_some() {
-            return true;
+        if let Some(node) = Self::item_node(r, it.id) {
+            if Self::may_compute(r, &it.recording, &node) {
+                return true;
+            }
+            // kept on this phone since it was placed there, or the machine
+            // took it back
+            self.unplace(r, it, &node);
         }
         let Some((id, finish)) = self.choose_cached(r, it) else {
             return false;
@@ -447,19 +560,32 @@ impl NurVoiceCore {
             return;
         };
         let now = now_ms();
+        let sent = it.via.and_then(|_| JobId::parse(&it.job).ok()).map(|job| (it.id, job));
         with_stats(r, |s| {
             if node == CLOUD_NODE {
                 s.cloud.down_ms = now;
-            } else {
-                s.nodes.entry(node.clone()).or_default().down_ms = now;
+                return;
+            }
+            let st = s.nodes.entry(node.clone()).or_default();
+            st.down_ms = now;
+            if let Some(sent) = sent.filter(|s| !st.unanswered.contains(s)) {
+                if st.unanswered.len() >= MAX_UNANSWERED {
+                    st.unanswered.remove(0);
+                }
+                st.unanswered.push(sent);
             }
         });
+        self.unplace(r, it, &node);
+    }
+
+    /// Takes a job that was to go to `node` away from there.
+    fn unplace(&self, r: &Replica<SqliteStore>, it: &mut QueueItem, node: &str) {
         Self::set_item_node(r, it.id, None);
         if it.via == Some(crate::types::Via::Bridge) || node == CLOUD_NODE {
             // the node may hold or have run the first try: its result object
             // is written once, so the next try is a new job
             self.remove_staging(&format!("{}.nvb", it.job));
-            it.job = nurvoice_proto::api::JobId::new().to_string();
+            it.job = JobId::new().to_string();
             if let Err(e) = conn(r).execute("UPDATE m_queue SET job = ?2 WHERE id = ?1", params![it.id, it.job]) {
                 log::warn!("placement: item {}: {e}", it.id);
             }
@@ -567,6 +693,7 @@ impl NurVoiceCore {
                         let model = health.model.as_ref().map(|m| m.name.clone()).unwrap_or_default();
                         st.speeds = vec![NodeSpeed::assumed(model, true)];
                     }
+                    st.no_external = health.takes_no_external();
                     st.health_ms = now;
                     st.ok_ms = now;
                     st.paths.entry(kind.clone()).or_default().note_latency(rtt, now);
@@ -664,6 +791,7 @@ impl NurVoiceCore {
                     return Ok(0);
                 }
                 this.probe_nodes(lan).await;
+                this.swarm_moved();
                 let r = this.lock();
                 let mut placed = 0;
                 for id in Self::unplaced(&r) {

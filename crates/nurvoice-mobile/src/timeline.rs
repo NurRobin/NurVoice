@@ -49,10 +49,11 @@ pub(crate) fn outgoing(
 ) -> rusqlite::Result<Vec<PhoneTimeline>> {
     let mut statement = db.prepare(
         "SELECT uid, timeline FROM m_recordings WHERE deleted = 0 AND timeline != '[]'
+         AND (origin IS NULL OR origin NOT LIKE ?3)
          AND NOT EXISTS (SELECT 1 FROM m_timeline_sent WHERE recording = m_recordings.uid AND device = ?1)
          ORDER BY started_ms DESC LIMIT ?2",
     )?;
-    let rows = statement.query_map(params![to.to_string(), TIMELINE_BATCH as i64], |r| {
+    let rows = statement.query_map(params![to.to_string(), TIMELINE_BATCH as i64, crate::store::KEPT_HERE], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     let mut out = Vec::new();

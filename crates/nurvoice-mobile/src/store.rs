@@ -142,7 +142,19 @@ const MIGRATIONS: &[&str] = &[
     "UPDATE m_queue SET node = 'cloud' WHERE node IS NULL AND origin = 'cloud';
      UPDATE m_queue SET node = NULL WHERE stage = 'recorded'
          AND node IN (SELECT device FROM m_nodes WHERE own IS NULL);",
+    // The device that made the recording; NULL until the core filled it in.
+    "ALTER TABLE m_recordings ADD COLUMN origin TEXT;",
+    // The mark of one recording: 1 shared, 0 kept here, NULL as the rule
+    // for new ones had it. Whether it is kept here says `origin`.
+    "ALTER TABLE m_recordings ADD COLUMN share INTEGER;",
+    // How often the recording was kept here since the item exists: a
+    // transfer planned before the last time is taken back.
+    "ALTER TABLE m_queue ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;",
 ];
+
+/// `m_recordings.origin` of a recording kept on this phone: the shadow
+/// origins (`DeviceId::local_shadow`) as a LIKE pattern.
+pub const KEPT_HERE: &str = "6e762d6c-6f63-616c-2d%";
 
 pub fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
@@ -303,6 +315,11 @@ pub fn split_tags(s: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// How many steps come before the one that contains `text`.
+    fn before(text: &str) -> usize {
+        MIGRATIONS.iter().position(|step| step.contains(text)).unwrap()
+    }
+
     #[test]
     fn old_queue_failure_migrates_without_reclassification() {
         let mut db = Connection::open_in_memory().unwrap();
@@ -326,7 +343,7 @@ mod tests {
     fn pairings_from_before_keep_the_nodes_word_as_a_claim_and_are_asked_again() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 2;
+        let last = before("ADD COLUMN claims_own");
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }
@@ -362,7 +379,7 @@ mod tests {
     fn the_cloud_is_the_node_not_the_name_and_unasked_nodes_lose_their_unsent_jobs() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let last = MIGRATIONS.len() - 1;
+        let last = before("SET node = 'cloud'");
         for step in &MIGRATIONS[..last] {
             db.execute_batch(step).unwrap();
         }
@@ -485,6 +502,15 @@ mod tests {
             "audio/x.m4a"
         );
         assert_eq!(data_root(&Connection::open_in_memory().unwrap()), None);
+    }
+
+    #[test]
+    fn the_pattern_is_that_of_every_shadow_origin() {
+        use nurvoice_proto::sync::DeviceId;
+        let db = Connection::open_in_memory().unwrap();
+        let kept = |id: DeviceId| -> bool { db.query_row("SELECT ?1 LIKE ?2", [&id.to_string(), KEPT_HERE], |r| r.get(0)).unwrap() };
+        let id = DeviceId::new();
+        assert!(kept(id.local_shadow()) && !kept(id));
     }
 
     #[test]

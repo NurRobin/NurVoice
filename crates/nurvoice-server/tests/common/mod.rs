@@ -218,6 +218,7 @@ impl FakeNode {
                 target: self.target(),
                 foreign_token: None,
             },
+            own: true,
         }
     }
 }
@@ -290,15 +291,18 @@ impl Drop for RouterServer {
 }
 
 pub async fn router_server(nodes: Vec<NodeEntry>, cfg: RouterConfig) -> RouterServer {
-    let tokens = Arc::new(client_tokens());
-    let g = gate(&tokens);
     let node = Node::builder(NodeConfig::new(
         DeviceId::from_bytes([9; 16]),
         "router",
         Roles::ROUTER,
-    ))
-    .tokens(tokens.clone())
-    .build();
+    ));
+    router_server_of(node.tokens(Arc::new(client_tokens())).build(), nodes, cfg).await
+}
+
+/// The router role in front of `nodes` on the server of `node`.
+pub async fn router_server_of(node: Node, nodes: Vec<NodeEntry>, cfg: RouterConfig) -> RouterServer {
+    let tokens = Arc::new(client_tokens());
+    let g = gate(&tokens);
     let router = Router::new(cfg, nodes, Selector::new(Client::default()), g.clone());
     let app = nurvoice_server::app::compose(&node, Some(&router), None, g, tokens);
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -17,8 +17,11 @@ public enum TransferID: Equatable, Sendable {
         let kind = text[..<colon]
         let rest = text[text.index(after: colon)...]
         switch kind {
-        case "up", "res", "bup", "bres":
-            guard let item = Int64(rest) else { return nil }
+        case "up", "res", "bup", "bres", "bwait":
+            // ":<n>" follows once the recording was kept on this phone; only
+            // the core reads it
+            let parts = rest.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let item = Int64(parts[0]), parts.count == 1 || UInt64(parts[1]) != nil else { return nil }
             switch kind {
             case "up": self = .upload(item: item)
             case "res": self = .result(item: item)
@@ -68,6 +71,47 @@ public enum TransferID: Equatable, Sendable {
 
     static func isHash<S: StringProtocol>(_ s: S) -> Bool {
         s.count == 64 && s.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+}
+
+/// Session tasks that were cancelled because their recording stays on this
+/// phone. Until the session has let go of one it still counts as in flight, so
+/// that the job is not sent a second time beside it.
+public struct RevokedTransfers: Sendable {
+    public struct Entry: Sendable, Equatable {
+        public var task: Int
+        public var transfer: String
+        /// Not cancelled and not finished.
+        public var active: Bool
+
+        public init(task: Int, transfer: String, active: Bool) {
+            self.task = task
+            self.transfer = transfer
+            self.active = active
+        }
+    }
+
+    private var tasks: Set<Int> = []
+
+    public init() {}
+
+    /// The tasks to cancel now, given the transfers the core takes back.
+    public mutating func revoke(_ transfers: [String], among entries: [Entry]) -> Set<Int> {
+        let named = Set(transfers)
+        let ending = Set(entries.filter { $0.active && named.contains($0.transfer) }.map(\.task))
+        tasks.formUnion(ending)
+        return ending
+    }
+
+    /// What the core has to take as still running.
+    public func inFlight(_ entries: [Entry]) -> [String] {
+        entries.filter { $0.active || tasks.contains($0.task) }.map(\.transfer)
+    }
+
+    /// The session let go of a task. True: it was one of these, so its job
+    /// can be planned anew.
+    public mutating func ended(_ task: Int) -> Bool {
+        tasks.remove(task) != nil
     }
 }
 

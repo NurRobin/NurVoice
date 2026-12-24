@@ -261,6 +261,7 @@ pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
             out.push(NodeEntry {
                 name: n.name.clone(),
                 link: Link::Local(local.clone()),
+                own: true,
             });
             continue;
         }
@@ -271,6 +272,7 @@ pub fn node_entries(cfg: &Config, local: &Node) -> Result<Vec<NodeEntry>> {
                 target,
                 foreign_token: n.foreign_token.clone(),
             },
+            own: n.own,
         });
     }
     Ok(out)
@@ -415,10 +417,10 @@ pub fn build_locked(cfg: &Config, p2p: Option<P2p>, lock: DataLock) -> Result<Se
     let mut cache = None;
     if cfg.has(Role::Collection) {
         let blobs = blobs.clone().expect("blobs");
-        let c = Arc::new(Collection::open(&cfg.data_dir, device, blobs.clone())?);
+        let c = Arc::new(Collection::open(&cfg.data_dir, device, blobs)?);
         b = b
-            .sync(Arc::new(c.sync_store()))
-            .blobs(blobs)
+            .sync(c.clone())
+            .blobs(c.clone())
             .archive(c.clone());
         collection = Some(c);
     } else if cfg.has(Role::Cache) {
@@ -627,7 +629,7 @@ pub fn compose(
         }),
     );
     if let Some(r) = router {
-        app = app.merge(r.routes());
+        app = app.merge(r.routes(node));
     }
     let gate_for_blobs = gate.clone();
     if let Some(c) = cache {
@@ -676,6 +678,7 @@ async fn health(State(s): State<HealthState>, parts: Parts) -> Json<Health> {
         h.queue_len += r.active();
         if own {
             h.hosts = r.hosts().await;
+            h.no_external = Some(r.has_place_inside());
         }
     }
     Json(if !full {

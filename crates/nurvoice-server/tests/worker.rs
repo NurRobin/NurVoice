@@ -95,12 +95,13 @@ async fn gpu_wait_moves_a_foreign_job_once_to_the_local_asr_stub() {
     let remote = NodeEntry {
         name: "fast".into(),
         link: Link::Remote { target, foreign_token: None },
+        own: false,
     };
     let local = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
         .tokens(Arc::new(client_tokens()))
         .transcriber(stub_worker(Duration::from_secs(60)))
         .build();
-    let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()) };
+    let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()), own: true };
     let limit = Duration::from_secs(1);
     let cfg = RouterConfig { gpu_wait_max: limit, ..quick() };
     let rs = router_server(vec![remote, cpu], cfg).await;
@@ -168,8 +169,8 @@ async fn assert_gpu_wins(cpu: Node, gpu: Node) {
     use nurvoice_server::router::{Link, NodeEntry};
     // Put the CPU first so that a tie would fail this test.
     let rs = router_server(vec![
-        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()) },
-        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()) },
+        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()), own: true },
+        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()), own: true },
     ], quick()).await;
     let reply = upload(&rs.route, Some(FOREIGN), &[("async", "true")], &wav(15.8)).await;
     let id = serde_json::from_slice::<Job>(&reply.body).unwrap().id;
@@ -292,7 +293,7 @@ async fn a_short_wav_moves_to_the_measured_cpu_after_a_long_gpu_wait() {
     target.token = FOREIGN.into();
     let app = gpu.node.router().layer(map_response(replay));
     tokio::spawn(nurvoice_net::server::serve_tcp(listener, NetHandler::for_router(app)));
-    let remote = NodeEntry { name: "gpu".into(), link: Link::Remote { target, foreign_token: None } };
+    let remote = NodeEntry { name: "gpu".into(), link: Link::Remote { target, foreign_token: None }, own: true };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("speeds.json");
@@ -305,7 +306,7 @@ async fn a_short_wav_moves_to_the_measured_cpu_after_a_long_gpu_wait() {
         .transcriber(named_stub(MODEL, Duration::from_secs(60), false))
         .speeds(speeds.clone())
         .build();
-    let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()) };
+    let cpu = NodeEntry { name: "cpu".into(), link: Link::Local(local.clone()), own: true };
     let rs = router_server(vec![remote, cpu], quick()).await;
     let audio = wav(15.8345625);
     let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], &audio).await;
@@ -534,8 +535,8 @@ async fn waiting_benchmark_must_not_hide_the_gpu_from_router() {
     let cpu = Node::builder(NodeConfig::new(DeviceId::from_bytes([6; 16]), "cpu", Roles::COMPUTE))
         .tokens(Arc::new(client_tokens())).transcriber(Fake::new("cpu")).build();
     let rs = router_server(vec![
-        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()) },
-        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()) },
+        NodeEntry { name: "gpu".into(), link: Link::Local(gpu.clone()), own: true },
+        NodeEntry { name: "cpu".into(), link: Link::Local(cpu.clone()), own: true },
     ], RouterConfig { gpu_wait_max: Duration::from_secs(1), ..quick() }).await;
     let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], b"second").await;
     let id = serde_json::from_slice::<Job>(&r.body).unwrap().id;

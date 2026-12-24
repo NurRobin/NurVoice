@@ -147,6 +147,7 @@ async fn front(node: &FakeNode, stop: Stop) -> (NodeEntry, Arc<Front>) {
                 target,
                 foreign_token: None,
             },
+            own: true,
         },
         f,
     )

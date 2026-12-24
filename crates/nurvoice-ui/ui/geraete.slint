@@ -1,27 +1,41 @@
-// The settings page "geräte": whether other devices may connect (the node
-// API), a pairing ticket as QR code with its expiry, the paired devices,
-// the other nodes this one syncs with, and how the node's connections
-// stand (home network, relay, Connect bridge, notifications).
+// The settings page "geräte": the user's own devices with what they do,
+// whether they are there, share and receive; a page per device with its two
+// rules and its removal; pairing; the cloud; other people's access; how the
+// sync and the node's connections stand.
 // The state lives in the global `Geraete`; src/geraete.rs fills it and binds
-// the callbacks.
+// the callbacks. Which view is open is `Geraete.ansicht`.
 
-import { T, Label, Leise, Led, Optionen, EZeile, Abschnitt, Schalter } from "bausteine.slint";
+import { T, Label, Leise, Led, Optionen, EZeile, Abschnitt, Schalter, Taste, Fokus, Fokusrahmen, Klang, Schloss } from "bausteine.slint";
 import { Feld } from "ki.slint";
 
-// a paired device
-export struct GeraetZeile {
+// one of the user's own devices
+export struct SchwarmGeraet {
+    id: string,
     name: string,
-    // "own device" or "foreign service", with when it was last seen
+    // this computer
+    hier: bool,
+    // "pc", "laptop", "iphone", "ipad", "server"; "" not known
+    art: string,
+    art-text: string,
+    // what it does: in one line, and one by one
     text: string,
+    aufgaben: [string],
+    online: bool,
+    // when it was last there; "" not known
+    zuletzt: string,
+    // its rules: 1 yes, 0 no, -1 not known
+    teilt: int,
+    empfaengt: int,
+    // who has not confirmed the rule yet; "" nobody is missing
+    teilt-offen: string,
+    empfaengt-offen: string,
+    aenderbar: bool,
 }
 
-// another node this one syncs with
-export struct AbgleichZeile {
+// a pairing that is not a device of the list
+export struct Kopplung {
     name: string,
-    // when it last went through
     text: string,
-    // why the last round failed; "" when it went through
-    fehler: string,
 }
 
 // one of the node's connections
@@ -39,6 +53,54 @@ export global Geraete {
     in property <bool> laeuft;
     // the page is on screen (set by app.slint); the timers stop without it
     in-out property <bool> sichtbar;
+
+    // "" the list, "geraet" the page of `offen`, "koppeln"
+    in-out property <string> ansicht;
+    // the device last opened, and whether with the keyboard: the list gives
+    // its row the focus back
+    in-out property <string> zuletzt-offen;
+    in-out property <bool> per-taste;
+    // which part that can go away by itself has the keyboard: a device's id, a
+    // pairing's name, "abgleich", "abgleich-jetzt", "neustart" or "kopieren";
+    // "" none. When it went away, `fokus-weg` changes and the page takes the
+    // keyboard back.
+    in-out property <string> fokus-auf;
+    in-out property <int> fokus-weg;
+
+    in property <[SchwarmGeraet]> schwarm;
+    // why there is no list; "" when there is one
+    in property <string> liste-fehler;
+    in property <SchwarmGeraet> offen;
+    // a rule is being changed; `regel-fehler`: "teilt" or "empfaengt" failed
+    in property <bool> regel-laeuft;
+    in property <string> regel-fehler;
+    // the question before the removal is open; the device whose removal runs,
+    // "" none; that of the open one failed
+    in-out property <bool> frage-entfernen;
+    in property <string> entfernt;
+    in property <bool> entfernen-fehler;
+
+    in property <[Kopplung]> gaeste;
+    // own pairings the device list does not know
+    in property <[Kopplung]> weitere;
+    // name of the pairing whose end waits for a second click, and of the one
+    // whose end failed; "" none
+    in-out property <string> frage;
+    in property <string> entkoppeln-fehler;
+
+    // this device calls at least one other itself; if not, it has no sync to
+    // start and hears of none
+    in property <bool> partner;
+    // the last sync ("today, 08:15"), what failed, and whether that needs a
+    // look rather than being a device that is off
+    in property <string> abgleich;
+    in property <string> abgleich-fehler;
+    in property <bool> abgleich-gestoert;
+    in property <bool> gleicht-ab;
+    in property <[NetzZeile]> netz;
+    // what the last action failed with
+    in property <string> fehler;
+
     // the new pairing: name and kind (0 own device, 1 foreign service)
     in-out property <string> name;
     in-out property <int> art;
@@ -51,22 +113,324 @@ export global Geraete {
     in property <bool> abgelaufen;
     in property <bool> gekoppelt;
     in property <bool> arbeitet;
-    in property <string> fehler;
-    in property <[GeraetZeile]> geraete;
-    // the device whose unpairing waits for a second click; -1 none
-    in-out property <int> frage: -1;
-    in property <[AbgleichZeile]> abgleich;
-    in property <bool> gleicht-ab;
-    in property <[NetzZeile]> netz;
 
+    // the page came on screen; another of its views is shown
     callback zeigen();
+    callback gewechselt();
     callback schalten();
+    callback oeffnen(string);
+    // "teilt" or "empfaengt" of the open device
+    callback regel(string, bool);
+    callback entfernen();
     callback erstellen();
     callback kopieren();
     callback verwerfen();
-    callback entkoppeln(int);
+    callback entkoppeln(string);
     callback abgleichen();
     callback neustarten();
+
+    // the keyboard came to or left a part that can go away, see `fokus-auf`
+    public function fokus-meldet(wer: string, da: bool) {
+        if da {
+            self.fokus-auf = wer;
+        } else if self.fokus-auf == wer {
+            self.fokus-auf = "";
+        }
+    }
+
+    // one view back; false when the list is already shown
+    public function zurueck() -> bool {
+        if self.frage-entfernen {
+            self.frage-entfernen = false;
+            return true;
+        }
+        if self.ansicht != "" {
+            self.fokus-auf = "";
+            self.ansicht = "";
+            return true;
+        }
+        return false;
+    }
+}
+
+// the drawn sign of a kind of device (paths on 24×24)
+component Sinnbild inherits VerticalLayout {
+    in property <string> art;
+    in property <color> farbe: T.muted;
+    alignment: center;
+    horizontal-stretch: 0;
+    Path {
+        width: 26px;
+        height: 26px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.farbe;
+        stroke-width: 1.5px;
+        commands: root.art == "pc" ? "M2 4 H22 V17 H2 Z M8 21 H16 M12 17 V21"
+            : root.art == "laptop" ? "M4 5 H20 V17 H4 Z M1 19 H23 L21 20.5 H3 Z"
+            : root.art == "iphone" ? "M8 2 H16 Q18 2 18 4 V20 Q18 22 16 22 H8 Q6 22 6 20 V4 Q6 2 8 2 Z M10.5 4.5 H13.5"
+            : root.art == "ipad" ? "M6 2 H18 Q20 2 20 4 V20 Q20 22 18 22 H6 Q4 22 4 20 V4 Q4 2 6 2 Z M10 19 H14"
+            : root.art == "server" ? "M2 4 H22 V11 H2 Z M2 13 H22 V20 H2 Z M5.5 7.5 H7.5 M5.5 16.5 H7.5 M14 7.5 H18.5 M14 16.5 H18.5"
+            : root.art == "cloud" ? "M6.5 19 A4.8 4.8 0 0 1 5.5 9.5 A7 7 0 0 1 19 10 A4.6 4.6 0 0 1 18.4 19 Z"
+            : "M2 4 H16 V14 H2 Z M6 18.5 H12 M9 14 V18.5 M17.5 9 H22 V20 H17.5 Z";
+    }
+}
+
+// a small drawn sign in front of a word (a path on 16×16)
+component Merkmal inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> text;
+    in property <color> farbe: T.muted;
+    // the other devices do not all know it yet
+    in property <bool> offen;
+    spacing: 6px;
+    alignment: start;
+    VerticalLayout {
+        alignment: center;
+        Path {
+            width: 12px;
+            height: 12px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: root.icon;
+            stroke: root.farbe;
+            stroke-width: 1.4px;
+        }
+    }
+
+    Text {
+        text: root.text;
+        font-size: T.s-fein;
+        color: root.farbe;
+        vertical-alignment: center;
+    }
+
+    if root.offen: VerticalLayout {
+        alignment: center;
+        Led {
+            farbe: T.gelb;
+        }
+    }
+}
+
+// there now, or when it last was
+component Praesenz inherits VerticalLayout {
+    in property <bool> online;
+    in property <string> zuletzt;
+    alignment: center;
+    horizontal-stretch: 0;
+    spacing: 3px;
+    HorizontalLayout {
+        alignment: end;
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            Led {
+                farbe: root.online ? T.gruen : transparent;
+                border-width: root.online ? 0px : 1px;
+                border-color: T.led;
+            }
+        }
+
+        Label {
+            text: root.online ? @tr("ONLINE") : root.zuletzt != "" ? @tr("LAST ONLINE") : @tr("UNKNOWN");
+            color: root.online ? T.ink : T.muted;
+        }
+    }
+
+    if !root.online && root.zuletzt != "": Text {
+        text: root.zuletzt;
+        font-size: T.s-fein;
+        color: T.muted;
+        horizontal-alignment: right;
+    }
+}
+
+// a name with a line under it; both wrap (measured outside the row's layout,
+// see EZeile)
+component Benannt inherits Rectangle {
+    in property <string> titel;
+    in property <string> zusatz;
+    in property <string> text;
+    in property <bool> blass;
+    horizontal-stretch: 1;
+    min-width: 80px;
+    min-height: inhalt.preferred-height;
+    // no room for the addition beside the name: it gets its own line
+    property <bool> eng: root.width < mass-titel.preferred-width + mass-zusatz.preferred-width + 12px;
+    mass-titel := Text {
+        visible: false;
+        text: root.titel;
+        font-size: T.s-text;
+        font-weight: 350;
+    }
+
+    mass-zusatz := Label {
+        visible: false;
+        text: root.zusatz;
+    }
+
+    inhalt := VerticalLayout {
+        x: 0;
+        y: (parent.height - self.height) / 2;
+        width: parent.width;
+        height: self.preferred-height;
+        spacing: 3px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                horizontal-stretch: 0;
+                min-width: 0;
+                text: root.titel;
+                font-size: T.s-text;
+                font-weight: 350;
+                color: root.blass ? T.faint : T.ink;
+                overflow: elide;
+            }
+
+            if root.zusatz != "" && !root.eng: Label {
+                text: root.zusatz;
+                color: T.muted;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        if root.zusatz != "" && root.eng: Label {
+            text: root.zusatz;
+            color: T.muted;
+            horizontal-alignment: left;
+        }
+
+        if root.text != "": Text {
+            text: root.text;
+            font-size: T.s-fein;
+            color: root.blass ? T.faint : T.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// one of the own devices in the list; the whole row opens its page
+component GeraetReihe inherits VerticalLayout {
+    in property <SchwarmGeraet> g;
+    property <string> teilt: g.teilt == 1 ? @tr("shares new") : g.teilt == 0 ? @tr("new stays local") : "";
+    property <string> empfaengt: g.empfaengt == 1 ? @tr("receives") : g.empfaengt == 0 ? @tr("receives nothing") : "";
+    // a server has no rules of its own
+    property <string> regeln: g.art == "server" ? "" : root.teilt == "" && root.empfaengt == "" ? @tr("sharing unknown") : root.teilt + ", " + root.empfaengt;
+
+    init => {
+        if Geraete.per-taste && Geraete.zuletzt-offen == g.id {
+            fs.focus();
+        }
+    }
+
+    function oeffnen(taste: bool) {
+        Klang.spiel("press");
+        Geraete.per-taste = taste;
+        Geraete.oeffnen(g.id);
+    }
+
+    Rectangle {
+        accessible-role: button;
+        accessible-label: g.name;
+        accessible-description: (g.hier ? @tr("this device") + ", " : "") + g.text + ", " + (root.regeln != "" ? root.regeln + ", " : "") + (g.online ? @tr("online") : g.zuletzt != "" ? @tr("last online {}", g.zuletzt) : @tr("unknown"));
+        accessible-action-default => {
+            root.oeffnen(false);
+        }
+        Rectangle {
+            x: -12px;
+            width: parent.width + 24px;
+            border-radius: 2px;
+            background: ta.has-hover ? T.sunken : transparent;
+            animate background {
+                duration: T.schnell;
+                enabled: T.bewegt;
+            }
+            Fokusrahmen {
+                zeigen: fs.zeigen;
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 16px;
+            Sinnbild {
+                art: g.art;
+            }
+
+            Benannt {
+                titel: g.name;
+                zusatz: g.hier ? @tr("THIS DEVICE") : "";
+                text: g.text;
+            }
+
+            if g.art != "server": VerticalLayout {
+                width: 142px;
+                alignment: center;
+                spacing: 4px;
+                if root.teilt == "" && root.empfaengt == "": Merkmal {
+                    icon: "M5.5 6 C5.5 2.5 10.5 2.5 10.5 6 C10.5 8.2 8 8 8 10.5 M8 13 V13.6";
+                    text: @tr("sharing unknown");
+                }
+                if root.teilt != "": Merkmal {
+                    icon: g.teilt == 1 ? "M3 13 L13 3 M5.5 3 H13 V10.5" : "M3 8 H13";
+                    text: root.teilt;
+                    offen: g.teilt-offen != "";
+                }
+                if root.empfaengt != "": Merkmal {
+                    icon: g.empfaengt == 1 ? "M13 3 L3 13 M3 5.5 V13 H10.5" : "M3 8 H13";
+                    text: root.empfaengt;
+                    offen: g.empfaengt-offen != "";
+                }
+            }
+
+            Praesenz {
+                width: 144px;
+                online: g.online;
+                zuletzt: g.zuletzt;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 7px;
+                    height: 12px;
+                    viewbox-width: 7;
+                    viewbox-height: 12;
+                    commands: "M 1 1 L 6 6 L 1 11";
+                    stroke: ta.has-hover ? T.ink : T.faint;
+                    stroke-width: 1.3px;
+                }
+            }
+        }
+
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.oeffnen(false);
+            }
+        }
+
+        fs := Fokus {
+            ausloesen => {
+                root.oeffnen(true);
+            }
+            changed has-focus => {
+                Geraete.fokus-meldet(g.id, self.has-focus);
+                if !self.has-focus && Geraete.ansicht == "" {
+                    Geraete.per-taste = false;
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        height: 1px;
+        background: T.rule;
+    }
 }
 
 // a row with a name, a line under it that may wrap, and controls on the right
@@ -109,7 +473,7 @@ component Zeile inherits VerticalLayout {
                 if root.text != "": Text {
                     text: root.text;
                     font-size: T.s-fein;
-                    color: T.faint;
+                    color: T.muted;
                     wrap: word-wrap;
                 }
                 if root.fehler != "": Text {
@@ -134,49 +498,578 @@ component Zeile inherits VerticalLayout {
     }
 }
 
-export component GeraeteSeite inherits VerticalLayout {
-    init => {
-        Geraete.zeigen();
+// where one is: the page's number, and on a page below the list the way back
+component Krumen inherits Rectangle {
+    in property <string> nummer;
+    in property <string> hier;
+    height: 24px;
+    HorizontalLayout {
+        // the label's top where the other pages have theirs
+        y: -4px;
+        height: 22px;
+        spacing: 9px;
+        Label {
+            text: root.nummer;
+        }
+
+        if root.hier != "": Label {
+            text: "/";
+        }
+        if root.hier != "": Leise {
+            text: @tr("DEVICES");
+            aktiv: true;
+            clicked => {
+                Geraete.zurueck();
+            }
+        }
+        if root.hier != "": Label {
+            text: "/";
+        }
+        Label {
+            text: root.hier;
+            horizontal-stretch: 1;
+            min-width: 0;
+            overflow: elide;
+        }
+    }
+}
+
+component Titel inherits Text {
+    font-size: T.s-titel;
+    font-weight: 200;
+    letter-spacing: -0.8px;
+    color: T.ink;
+    overflow: elide;
+}
+
+// a line under a control, after a lock or a yellow LED; a long one wraps, so
+// it never pushes the control out of the window
+component Hinweis inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> schloss;
+    property <length> zeichen: root.schloss ? 20px : 15px;
+    alignment: end;
+    mass := Text {
+        visible: false;
+        width: 0px;
+        text: root.text;
+        font-size: T.s-fein;
     }
 
-    Abschnitt {
-        titel: @tr("NETWORK ACCESS");
-        erster: true;
-        EZeile {
-            titel: @tr("devices may connect");
-            schluessel: "node";
-            trenner: false;
-            HorizontalLayout {
-                alignment: end;
-                Schalter {
-                    an: Geraete.an;
-                    umschalten => {
-                        Geraete.schalten();
-                    }
+    // wrapping text beside a sign: measured outside the layout (see EZeile)
+    Rectangle {
+        width: min(ceil(mass.preferred-width / 1px) * 1px + root.zeichen, 320px);
+        min-height: wort.preferred-height;
+        if root.schloss: Schloss {
+            x: 0;
+            y: 0;
+            height: mass.preferred-height;
+        }
+        if !root.schloss: Led {
+            x: 0;
+            y: (mass.preferred-height - self.height) / 2;
+            farbe: T.gelb;
+        }
+        wort := Text {
+            x: root.zeichen;
+            y: 0;
+            width: parent.width - root.zeichen;
+            height: self.preferred-height;
+            text: root.text;
+            font-size: T.s-fein;
+            color: T.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// one rule of the open device: its control, and what is to say about it
+component Regel inherits EZeile {
+    // "teilt" or "empfaengt"
+    in property <string> regel;
+    in property <int> wert;
+    in property <string> offen;
+    // stricter goes from anywhere, looser only on the device itself
+    property <bool> zu: root.wert == 0 && !Geraete.offen.hier;
+    property <bool> frei: Geraete.offen.aenderbar && !Geraete.regel-laeuft;
+    VerticalLayout {
+        spacing: 8px;
+        if root.wert < 0: Label {
+            text: @tr("UNAVAILABLE");
+            color: T.muted;
+            horizontal-alignment: right;
+        }
+        if root.wert >= 0 && root.regel == "teilt": Optionen {
+            optionen: [@tr("LOCAL"), @tr("SHARED")];
+            gewaehlt: root.wert;
+            enabled: root.frei;
+            gesperrt: root.zu ? 1 : -1;
+            waehlen(i) => {
+                if i != root.wert {
+                    Geraete.regel(root.regel, i == 1);
+                }
+            }
+        }
+        if root.wert >= 0 && root.regel != "teilt": HorizontalLayout {
+            alignment: end;
+            spacing: 12px;
+            Label {
+                text: root.wert == 1 ? @tr("YES") : @tr("NO");
+                color: T.ink;
+            }
+
+            Schalter {
+                name: root.titel;
+                an: root.wert == 1;
+                enabled: root.frei && !root.zu;
+                umschalten => {
+                    Geraete.regel(root.regel, root.wert != 1);
+                }
+            }
+        }
+        if root.zu: Hinweis {
+            text: @tr("enable only on {}", Geraete.offen.name);
+            schloss: true;
+        }
+        if root.offen != "": Hinweis {
+            text: @tr("sync pending: {}", root.offen);
+        }
+        if Geraete.regel-fehler == root.regel: Text {
+            text: @tr("change failed");
+            font-size: T.s-fein;
+            color: T.signal;
+            horizontal-alignment: right;
+        }
+    }
+}
+
+// starts a sync, or shows that one runs
+component AbgleichTaste inherits Leise {
+    in property <string> wort;
+    // its name in `fokus-auf`
+    in property <string> stelle;
+    text: Geraete.gleicht-ab ? @tr("SYNCING …") : root.wort;
+    enabled: !Geraete.gleicht-ab;
+    aktiv: true;
+    mit-led: Geraete.gleicht-ab;
+    led-zustand: Geraete.gleicht-ab ? "lauf" : "";
+    changed hat-fokus => {
+        Geraete.fokus-meldet(self.stelle, self.hat-fokus);
+    }
+    clicked => {
+        Geraete.abgleichen();
+    }
+}
+
+component NeustartTaste inherits Leise {
+    text: @tr("RESTART");
+    changed hat-fokus => {
+        Geraete.fokus-meldet("neustart", self.hat-fokus);
+    }
+    clicked => {
+        Geraete.neustarten();
+    }
+}
+
+// why there is no list, or none that is up to date
+component ListeFehlt inherits Zeile {
+    titel: Geraete.liste-fehler;
+    zustand: "fehler";
+    NeustartTaste { }
+}
+
+component Netzzugriff inherits EZeile {
+    titel: @tr("devices may connect");
+    schluessel: "node";
+    HorizontalLayout {
+        alignment: end;
+        Schalter {
+            name: @tr("devices may connect");
+            an: Geraete.an;
+            umschalten => {
+                Geraete.schalten();
+            }
+        }
+    }
+}
+
+// a pairing outside the device list, ended with a second click
+component Zugang inherits Zeile {
+    in property <Kopplung> k;
+    property <bool> fragt: Geraete.frage == k.name;
+    titel: k.name;
+    text: k.text;
+    fehler: Geraete.entkoppeln-fehler == k.name ? @tr("unpairing failed") : "";
+    HorizontalLayout {
+        spacing: 20px;
+        if root.fragt: Leise {
+            text: @tr("CANCEL");
+            clicked => {
+                // this key goes away with the question
+                if self.hat-fokus {
+                    trennen.fokus();
+                }
+                Geraete.frage = "";
+            }
+        }
+        trennen := Leise {
+            text: root.fragt ? @tr("UNPAIR NOW") : @tr("UNPAIR");
+            warnend: root.fragt;
+            changed hat-fokus => {
+                Geraete.fokus-meldet(k.name, self.hat-fokus);
+            }
+            clicked => {
+                if root.fragt {
+                    Geraete.entkoppeln(k.name);
+                } else {
+                    Geraete.frage = k.name;
+                }
+            }
+        }
+    }
+}
+
+component Uebersicht inherits VerticalLayout {
+    in property <string> nummer;
+    // no other device yet: the key that adds the first one stands out
+    property <bool> allein: Geraete.schwarm.length < 2;
+
+    Krumen {
+        nummer: root.nummer;
+    }
+
+    HorizontalLayout {
+        Titel {
+            text: @tr("devices.");
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Taste {
+                eins: @tr("ADD DEVICE");
+                icon: "M2 2 H6.5 V6.5 H2 Z M9.5 2 H14 V6.5 H9.5 Z M2 9.5 H6.5 V14 H2 Z M9.5 9.5 H12 V12 H9.5 Z M14 9 V11 M11.5 14 H14 V13";
+                signal: root.allein && !Geraete.partner && Geraete.liste-fehler == "";
+                clicked => {
+                    Geraete.per-taste = false;
+                    Geraete.ansicht = "koppeln";
                 }
             }
         }
     }
 
+    if Geraete.abgleich-gestoert: VerticalLayout {
+        padding-top: 14px;
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 20px;
+                    height: 20px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: "M12 3 L22.5 21 H1.5 Z M12 9.5 V14.5 M12 17.2 V17.9";
+                    stroke: T.signal;
+                    stroke-width: 1.6px;
+                }
+            }
+
+            Benannt {
+                titel: @tr("sync failed");
+                text: Geraete.abgleich != "" ? @tr("{} · last sync: {}", Geraete.abgleich-fehler, Geraete.abgleich) : Geraete.abgleich-fehler;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                AbgleichTaste {
+                    wort: @tr("TRY AGAIN");
+                    stelle: "abgleich";
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: T.rule;
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("MY SWARM");
+        rechts: Geraete.schwarm.length > 0 ? @tr("{n} DEVICE" | "{n} DEVICES" % Geraete.schwarm.length) : "";
+        erster: true;
+        if Geraete.liste-fehler != "": ListeFehlt { }
+        for g in Geraete.schwarm: GeraetReihe {
+            g: g;
+        }
+        // this computer has no way to the cloud yet: shown, but not to switch
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 16px;
+            accessible-role: groupbox;
+            accessible-label: "NurVoice Cloud";
+            accessible-description: @tr("transcribes · no access");
+            Sinnbild {
+                art: "cloud";
+                farbe: T.led;
+            }
+
+            Benannt {
+                titel: "NurVoice Cloud";
+                text: @tr("transcribes · no access");
+                blass: true;
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 7px;
+                VerticalLayout {
+                    alignment: center;
+                    Led {
+                        farbe: transparent;
+                        border-width: 1px;
+                        border-color: T.led;
+                    }
+                }
+
+                Label {
+                    text: @tr("LOCKED");
+                    color: T.faint;
+                }
+
+                VerticalLayout {
+                    padding-left: 9px;
+                    alignment: center;
+                    Schalter {
+                        name: "NurVoice Cloud";
+                        enabled: false;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: T.rule;
+        }
+    }
+
+    if Geraete.gaeste.length > 0: Abschnitt {
+        titel: @tr("GUEST ACCESS");
+        for k in Geraete.gaeste: Zugang {
+            k: k;
+        }
+    }
+
+    if Geraete.weitere.length > 0: Abschnitt {
+        titel: @tr("OTHER PAIRINGS");
+        for k in Geraete.weitere: Zugang {
+            k: k;
+        }
+    }
+
+    if Geraete.an && Geraete.laeuft && Geraete.partner: Abschnitt {
+        titel: @tr("SYNC");
+        Zeile {
+            titel: Geraete.abgleich != "" ? Geraete.abgleich : @tr("last sync unknown");
+            text: Geraete.abgleich-gestoert ? "" : Geraete.abgleich-fehler;
+            fehler: Geraete.fehler;
+            AbgleichTaste {
+                wort: @tr("SYNC NOW");
+                stelle: "abgleich-jetzt";
+            }
+        }
+    }
+
+    Abschnitt {
+        titel: @tr("NETWORK ACCESS");
+        Netzzugriff { }
+    }
+
     if Geraete.an && Geraete.laeuft: Abschnitt {
-        titel: @tr("PAIR");
+        titel: @tr("CONNECTIONS");
+        for n[i] in Geraete.netz: Zeile {
+            titel: n.titel;
+            text: n.zustand == "fehler" ? "" : n.text;
+            fehler: n.zustand == "fehler" ? n.text : "";
+            zustand: n.zustand;
+            trenner: i < Geraete.netz.length - 1;
+        }
+    }
+
+    if Geraete.an && !Geraete.laeuft && Geraete.liste-fehler == "": Abschnitt {
+        titel: @tr("CONNECTIONS");
+        Zeile {
+            titel: @tr("not running");
+            zustand: "fehler";
+            trenner: false;
+            NeustartTaste { }
+        }
+    }
+}
+
+component GeraetSeite inherits VerticalLayout {
+    in property <string> nummer;
+    property <SchwarmGeraet> g: Geraete.offen;
+    property <bool> server: g.art == "server";
+
+    Krumen {
+        nummer: root.nummer;
+        hier: g.name.to-uppercase();
+    }
+
+    HorizontalLayout {
+        spacing: 18px;
+        Titel {
+            text: g.name + ".";
+            min-width: 0;
+            horizontal-stretch: 0;
+        }
+
+        if g.hier: Label {
+            text: @tr("THIS DEVICE");
+            color: T.muted;
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    HorizontalLayout {
+        padding-top: 22px;
+        spacing: 16px;
+        Sinnbild {
+            art: g.art;
+        }
+
+        Benannt {
+            titel: g.art-text;
+            text: root.server ? "" : g.text;
+        }
+
+        Praesenz {
+            online: g.online;
+            zuletzt: g.zuletzt;
+        }
+    }
+
+    if Geraete.liste-fehler != "": VerticalLayout {
+        padding-top: 14px;
+        ListeFehlt { }
+    }
+
+    if root.server: Abschnitt {
+        titel: @tr("ROLE");
+        erster: true;
+        if g.aufgaben.length == 0: Zeile {
+            titel: @tr("unknown");
+        }
+        for a in g.aufgaben: Zeile {
+            titel: a;
+        }
+    }
+
+    if !root.server: Abschnitt {
+        titel: @tr("SHARING");
+        erster: true;
+        Regel {
+            titel: @tr("new content");
+            regel: "teilt";
+            wert: g.teilt;
+            offen: g.teilt-offen;
+        }
+
+        Regel {
+            titel: @tr("receive shared recordings");
+            regel: "empfaengt";
+            wert: g.empfaengt;
+            offen: g.empfaengt-offen;
+        }
+    }
+
+    if !g.hier: Abschnitt {
+        titel: @tr("SWARM");
+        Zeile {
+            titel: g.name;
+            fehler: Geraete.entfernen-fehler ? @tr("removal failed") : "";
+            Leise {
+                text: Geraete.entfernt == g.id ? @tr("REMOVING …") : @tr("REMOVE");
+                warnend: true;
+                enabled: Geraete.entfernt == "";
+                clicked => {
+                    Geraete.frage-entfernen = true;
+                }
+            }
+        }
+    }
+}
+
+component KoppelnSeite inherits VerticalLayout {
+    in property <string> nummer;
+
+    Krumen {
+        nummer: root.nummer;
+        hier: @tr("PAIR");
+    }
+
+    Titel {
+        text: @tr("pair.");
+    }
+
+    if !Geraete.an: Abschnitt {
+        titel: @tr("NETWORK ACCESS");
+        erster: true;
+        Netzzugriff { }
+    }
+
+    if Geraete.an && !Geraete.laeuft: Abschnitt {
+        titel: @tr("NETWORK ACCESS");
+        erster: true;
+        Zeile {
+            titel: @tr("not running");
+            zustand: "fehler";
+            NeustartTaste { }
+        }
+    }
+
+    if Geraete.an && Geraete.laeuft: Abschnitt {
+        titel: @tr("DEVICE");
+        erster: true;
         HorizontalLayout {
             padding-top: 18px;
             padding-bottom: 18px;
             spacing: 20px;
-            Feld {
+            // typing can start at once; a tick later, so the view that just
+            // opened does not take the keyboard back
+            property <bool> neu: true;
+            Timer {
+                interval: 1ms;
+                running: parent.neu;
+                triggered => {
+                    parent.neu = false;
+                    feld.fokus();
+                }
+            }
+            feld := Feld {
                 text <=> Geraete.name;
                 platzhalter: @tr("device name");
                 enabled: !Geraete.arbeitet;
             }
 
-            Optionen {
+            VerticalLayout {
                 horizontal-stretch: 0;
-                optionen: [@tr("OWN"), @tr("FOREIGN")];
-                gewaehlt: Geraete.art;
-                enabled: !Geraete.arbeitet;
-                waehlen(i) => {
-                    Geraete.art = i;
+                alignment: center;
+                Optionen {
+                    optionen: [@tr("OWN"), @tr("FOREIGN")];
+                    gewaehlt: Geraete.art;
+                    enabled: !Geraete.arbeitet;
+                    waehlen(i) => {
+                        Geraete.art = i;
+                    }
                 }
             }
 
@@ -271,6 +1164,9 @@ export component GeraeteSeite inherits VerticalLayout {
                     alignment: start;
                     if !Geraete.abgelaufen && !Geraete.gekoppelt: Leise {
                         text: @tr("COPY");
+                        changed hat-fokus => {
+                            Geraete.fokus-meldet("kopieren", self.hat-fokus);
+                        }
                         clicked => {
                             Geraete.kopieren();
                         }
@@ -278,6 +1174,10 @@ export component GeraeteSeite inherits VerticalLayout {
                     Leise {
                         text: Geraete.abgelaufen || Geraete.gekoppelt ? @tr("CLOSE") : @tr("DISCARD");
                         clicked => {
+                            // this key goes away with the code
+                            if self.hat-fokus {
+                                feld.fokus();
+                            }
                             Geraete.verwerfen();
                         }
                     }
@@ -285,85 +1185,129 @@ export component GeraeteSeite inherits VerticalLayout {
             }
         }
     }
+}
 
-    if Geraete.an && Geraete.laeuft: Abschnitt {
-        titel: @tr("PAIRED");
-        if Geraete.geraete.length == 0: Zeile {
-            titel: @tr("no paired devices");
-            trenner: false;
+export component GeraeteSeite inherits VerticalLayout {
+    // "09 / 13"
+    in property <string> nummer;
+
+    // takes the keyboard after a change of view, so Escape and Tab go on
+    // from the top of the new one; back on the list, the row that was opened
+    // with the keyboard takes it itself
+    public function fokus() {
+        if !(Geraete.ansicht == "" && Geraete.per-taste) {
+            anfang.focus();
         }
-        for g[i] in Geraete.geraete: Zeile {
-            titel: g.name;
-            text: g.text;
-            trenner: i < Geraete.geraete.length - 1;
-            HorizontalLayout {
-                spacing: 20px;
-                if Geraete.frage == i: Leise {
-                    text: @tr("CANCEL");
-                    clicked => {
-                        Geraete.frage = -1;
-                    }
+    }
+
+    anfang := FocusScope {
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        accessible-role: text;
+        accessible-label: Geraete.ansicht == "geraet" ? Geraete.offen.name : Geraete.ansicht == "koppeln" ? @tr("pair.") : @tr("devices.");
+    }
+
+    if Geraete.ansicht == "": Uebersicht {
+        nummer: root.nummer;
+    }
+    if Geraete.ansicht == "geraet": GeraetSeite {
+        nummer: root.nummer;
+    }
+    if Geraete.ansicht == "koppeln": KoppelnSeite {
+        nummer: root.nummer;
+    }
+}
+
+// The question before a device leaves the swarm. Cancel has the keyboard at
+// first; Tab and the arrows go between the two answers only.
+export component GeraetEntfernen inherits Rectangle {
+    background: T.dunkel ? #000000b0 : #12121260;
+    accessible-role: groupbox;
+    accessible-label: frage.text;
+
+    public function fokus() {
+        abbrechen.fokus();
+    }
+
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if e.text == Key.Escape {
+                Geraete.frage-entfernen = false;
+                return accept;
+            }
+            if e.text == Key.Tab || e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.RightArrow {
+                if abbrechen.hat-fokus {
+                    ja.fokus();
+                } else {
+                    abbrechen.fokus();
                 }
-                Leise {
-                    text: Geraete.frage == i ? @tr("UNPAIR NOW") : @tr("UNPAIR");
-                    warnend: Geraete.frage == i;
-                    clicked => {
-                        if Geraete.frage == i {
-                            Geraete.entkoppeln(i);
-                        } else {
-                            Geraete.frage = i;
+                return accept;
+            }
+            reject
+        }
+
+        TouchArea {
+            clicked => {
+                Geraete.frage-entfernen = false;
+            }
+        }
+
+        Rectangle {
+            width: min(460px, root.width - 40px);
+            height: inhalt.preferred-height;
+            background: T.paper;
+            border-width: 2px;
+            border-color: T.ink;
+            TouchArea { }
+
+            inhalt := VerticalLayout {
+                padding: 30px;
+                padding-bottom: 26px;
+                frage := Text {
+                    text: @tr("remove “{}” from the swarm?", Geraete.offen.name);
+                    font-size: T.s-gross;
+                    font-weight: 300;
+                    color: T.ink;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 12px;
+                }
+
+                Text {
+                    text: @tr("{} loses access to the swarm and stops syncing.", Geraete.offen.name);
+                    font-size: T.s-klein;
+                    font-weight: 300;
+                    color: T.muted;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 26px;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 26px;
+                    abbrechen := Leise {
+                        text: @tr("CANCEL");
+                        aktiv: true;
+                        clicked => {
+                            Geraete.frage-entfernen = false;
                         }
                     }
-                }
-            }
-        }
-    }
 
-    if Geraete.an && Geraete.laeuft && Geraete.abgleich.length > 0: Abschnitt {
-        titel: @tr("SYNC");
-        for a[i] in Geraete.abgleich: Zeile {
-            titel: a.name;
-            text: a.text;
-            fehler: a.fehler;
-            zustand: a.fehler != "" ? "fehler" : a.text != "" ? "ok" : "";
-        }
-        HorizontalLayout {
-            padding-top: 18px;
-            alignment: end;
-            Leise {
-                text: Geraete.gleicht-ab ? @tr("SYNCING …") : @tr("SYNC NOW");
-                enabled: !Geraete.gleicht-ab;
-                mit-led: true;
-                aktiv: Geraete.gleicht-ab;
-                led-zustand: Geraete.gleicht-ab ? "lauf" : "";
-                clicked => {
-                    Geraete.abgleichen();
-                }
-            }
-        }
-    }
-
-    if Geraete.an && Geraete.laeuft: Abschnitt {
-        titel: @tr("CONNECTIONS");
-        for n[i] in Geraete.netz: Zeile {
-            titel: n.titel;
-            text: n.zustand == "fehler" ? "" : n.text;
-            fehler: n.zustand == "fehler" ? n.text : "";
-            zustand: n.zustand;
-            trenner: i < Geraete.netz.length - 1;
-        }
-    }
-
-    if Geraete.an && !Geraete.laeuft: Abschnitt {
-        titel: @tr("CONNECTIONS");
-        Zeile {
-            titel: @tr("not running");
-            zustand: "fehler";
-            trenner: false;
-            Leise {
-                text: @tr("RESTART");
-                clicked => {
-                    Geraete.neustarten();
+                    ja := Taste {
+                        eins: @tr("REMOVE");
+                        signal: true;
+                        clicked => {
+                            Geraete.entfernen();
+                        }
+                    }
                 }
             }
         }

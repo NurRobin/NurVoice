@@ -15,6 +15,10 @@ use nurvoice_base::ipc::{
     Response, StatusInfo, VERSION,
 };
 use nurvoice_base::i18n::{tr, trf};
+use nurvoice_base::ipc::ShareMark;
+use nurvoice_proto::api::{ApiError, ErrorCode};
+use nurvoice_proto::swarm::{Devices, RecordingShare, SharePut, SyncState};
+use nurvoice_proto::sync::DeviceId;
 
 use crate::archive::{Archive, Kind, Page, Status};
 use crate::asr::AsrParams;
@@ -639,19 +643,121 @@ impl Daemon {
     }
 }
 
+/// A body that has to be JSON of this shape.
+fn body_of<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::new(ErrorCode::BadRequest, format!("invalid body: {e}")))
+}
+
+fn no_list() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "no device list")
+}
+
+impl Daemon {
+    fn local_answer(&self, method: &str, path: &str, body: &[u8]) -> Result<serde_json::Value, ApiError> {
+        if !self.access.maintenance {
+            return Err(ApiError::new(ErrorCode::Busy, "config.toml: restricted mode"));
+        }
+        let unknown = || ApiError::new(ErrorCode::NotFound, "unknown path");
+        let parts: Vec<&str> = path.strip_prefix("/local/v1/").ok_or_else(unknown)?.split('/').collect();
+        let answer = match (method, parts.as_slice()) {
+            ("GET", ["devices"]) => serde_json::to_value(self.swarm()),
+            ("POST", ["devices", "refresh"]) => {
+                if let Some(node) = &self.node {
+                    node.refresh_devices();
+                }
+                serde_json::to_value(self.swarm())
+            }
+            ("POST", ["devices", "renew"]) => {
+                if body_of::<serde_json::Value>(body)? != serde_json::json!({"confirm":true}) {
+                    return Err(ApiError::new(ErrorCode::Forbidden, "renewal requires explicit local confirmation"));
+                }
+                let node = self.node.as_ref().ok_or_else(no_list)?;
+                node.request_renewal().map_err(|_| ApiError::new(ErrorCode::Busy, "cannot renew device identity"))?;
+                Ok(serde_json::json!({"restart_required":true}))
+            }
+            ("PATCH", ["devices", id, "rules"]) => {
+                let book = self.node.as_ref().and_then(|n| n.devices()).ok_or_else(no_list)?;
+                serde_json::to_value(book.set_rules(device_id(id)?, body_of(body)?)?)
+            }
+            ("DELETE", ["devices", id]) => {
+                let id = device_id(id)?;
+                let node = self.node.as_ref().ok_or_else(no_list)?;
+                let book = node.devices().ok_or_else(no_list)?;
+                if id == book.device() {
+                    return Err(ApiError::new(ErrorCode::BadRequest, "cannot remove this device locally"));
+                }
+                if book.live_record(&id).is_none() {
+                    return Err(ApiError::new(ErrorCode::NotFound, "no such device"));
+                }
+                node.remove_device(id).map_err(|e| {
+                    log::warn!("removing a device: {e:#}");
+                    ApiError::new(ErrorCode::Busy, "the removal could not be stored")
+                })?;
+                // the others hear of it with the round that starts now, or
+                // come for it when they wait here
+                Ok(serde_json::json!({"listed":true, "told":0}))
+            }
+            ("GET", ["recordings", id, "share"]) => serde_json::to_value(self.share(id)?),
+            ("PUT", ["recordings", id, "share"]) => {
+                let put: SharePut = body_of(body)?;
+                serde_json::to_value(self.set_share(id, put.shared)?)
+            }
+            _ => return Err(unknown()),
+        };
+        answer.map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
+    }
+
+    fn swarm(&self) -> Devices {
+        match &self.node {
+            Some(node) => node.swarm(),
+            None => {
+                let id = self.archive.lock().unwrap_or_else(|e| e.into_inner()).device();
+                let me = crate::node::only_device(id, crate::node::host_name(), &["collection", "compute"]);
+                Devices { devices: vec![me], sync: SyncState::default() }
+            }
+        }
+    }
+
+    fn share(&self, id: &str) -> Result<RecordingShare, ApiError> {
+        let missing = || ApiError::new(ErrorCode::NotFound, "no such recording");
+        let id: i64 = id.parse().map_err(|_| missing())?;
+        let archive = self.archive.lock().unwrap_or_else(|e| e.into_inner());
+        archive.sharing(id).map_err(archive_failed)?.ok_or_else(missing)
+    }
+
+    /// Marks one own recording; without a mark it follows the rule for new
+    /// ones as it is now.
+    fn set_share(&self, id: &str, shared: Option<bool>) -> Result<RecordingShare, ApiError> {
+        let now = self.share(id)?;
+        if !now.editable {
+            return Err(ApiError::new(ErrorCode::Forbidden, "only the device that made a recording decides about it"));
+        }
+        let mark = match shared {
+            Some(true) => Some(ShareMark::Shared),
+            Some(false) => Some(ShareMark::Local),
+            None if now.override_shared.is_none() => return Ok(now),
+            None => None,
+        };
+        let row: i64 = now.recording.parse().map_err(|_| ApiError::new(ErrorCode::NotFound, "no such recording"))?;
+        self.archive.lock().unwrap_or_else(|e| e.into_inner()).set_share(row, mark).map_err(archive_failed)?;
+        self.share(id)
+    }
+}
+
+fn device_id(id: &str) -> Result<DeviceId, ApiError> {
+    DeviceId::parse(id).map_err(|_| ApiError::new(ErrorCode::BadRequest, "invalid device id"))
+}
+
+fn archive_failed(e: anyhow::Error) -> ApiError {
+    log::warn!("sharing of a recording: {e:#}");
+    ApiError::new(ErrorCode::Internal, "the archive failed")
+}
+
 impl nurvoice_ipc::LocalApi for Daemon {
     fn local(&self, method: &str, path: &str, body: &[u8]) -> (u16, serde_json::Value) {
-        use serde_json::json;
-        if (method, path) != ("POST", "/local/v1/devices/renew") {
-            return (404, json!({"error":"unknown path"}));
-        }
-        if !self.access.maintenance || serde_json::from_slice::<serde_json::Value>(body).ok() != Some(json!({"confirm":true})) {
-            return (403, json!({"error":"renewal requires explicit local confirmation"}));
-        }
-        if self.node.as_ref().is_some_and(|node| node.request_renewal().is_ok()) {
-            (200, json!({"restart_required":true}))
-        } else {
-            (503, json!({"error":"cannot renew device identity"}))
+        match self.local_answer(method, path, body) {
+            Ok(v) => (200, v),
+            Err(e) => (e.code.http_status(), serde_json::json!({ "error": e })),
         }
     }
 }
@@ -849,7 +955,7 @@ impl Handler for Daemon {
                     .list()
                     .map_err(|e| Error::failed(format!("{e:#}")))?
                     .into_iter()
-                    .map(|p| PairedClient { name: p.name, own: p.own, created_at: p.created_at, last_seen: p.last_seen })
+                    .map(|p| PairedClient { name: p.name, own: p.own, created_at: p.created_at, last_seen: p.last_seen, device: p.device })
                     .collect(),
             ),
             Request::SyncNow => {

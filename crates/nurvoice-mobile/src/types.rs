@@ -480,6 +480,8 @@ pub struct RecordingSummary {
     pub excerpt: Option<String>,
     pub audio_on_device: bool,
     pub queue_stage: Option<QueueStage>,
+    /// Which device made it and whether the others get it.
+    pub share: crate::swarm::RecordingShare,
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]

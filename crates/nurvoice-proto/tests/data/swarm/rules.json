@@ -1,0 +1,5 @@
+{
+  "share_new": true, "receive": false,
+  "share_new_status": {"effective": true, "pending_devices": []},
+  "receive_status": {"effective": false, "pending_devices": ["2d8e3b4a-7c73-4e9a-9c92-3f4b5c6d7e03"]}
+}

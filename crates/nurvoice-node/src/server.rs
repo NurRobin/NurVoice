@@ -200,6 +200,7 @@ impl Shared {
             version: s.cfg.version.clone(),
             roles,
             external_processor: s.cfg.external_processor.then_some(true),
+            no_external: Some(true),
             device: Some(s.identity.device()),
             own: None,
             former_devices: s.identity.former(),
@@ -279,6 +280,7 @@ pub struct NodeBuilder {
     cloud: Option<Arc<Cloud>>,
     speeds: Option<Arc<crate::speed::SpeedBook>>,
     benchmark: bool,
+    away: Arc<crate::queue::JobsAway>,
 }
 
 impl NodeBuilder {
@@ -355,6 +357,11 @@ impl NodeBuilder {
         self.benchmark = on;
         self
     }
+    /// The own jobs that wait at other nodes; the node does not take them back.
+    pub fn jobs_away(mut self, jobs: Arc<crate::queue::JobsAway>) -> Self {
+        self.away = jobs;
+        self
+    }
     /// The runtime jobs run on; default: the one `build` is called in.
     pub fn runtime(mut self, h: tokio::runtime::Handle) -> Self {
         self.runtime = Some(h);
@@ -388,6 +395,7 @@ impl NodeBuilder {
             speeds,
             self.benchmark,
             rt,
+            self.away,
         ));
         if let Some(archive) = self.archive {
             let weak = Arc::downgrade(&queue);
@@ -448,6 +456,7 @@ impl Node {
             cloud: None,
             speeds: None,
             benchmark: false,
+            away: Arc::default(),
         }
     }
 
@@ -513,6 +522,15 @@ impl Node {
 
     pub fn cancel(&self, id: &JobId) -> Result<Job, ApiError> {
         self.shared.queue.cancel(id, &Caller::Local, None)
+    }
+
+    /// The same for a `caller` whose job a router in front does not know: it
+    /// came through the bridge, or is still to come from there.
+    pub fn cancel_unrouted(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        if !self.shared.has_engine {
+            return Err(crate::error::not_found("job").0);
+        }
+        self.shared.queue.cancel_unrouted(id, caller)
     }
 
     /// Takes a job out as if it had never been queued.
@@ -719,7 +737,8 @@ where
 fn router(shared: Arc<Shared>) -> Router {
     let upload_limit = DefaultBodyLimit::max(shared.cfg.max_upload_bytes);
     let sync_limit = DefaultBodyLimit::max(shared.cfg.max_sync_bytes);
-    let sync_limit_small = DefaultBodyLimit::max(256 * 1024);
+    // a full device list, each entry with rules and confirmations
+    let list_limit = DefaultBodyLimit::max(1 << 20);
     Router::new()
         .route(HEALTH, get(health))
         .route(TRANSCRIPTIONS, post(transcriptions).layer(upload_limit))
@@ -736,7 +755,7 @@ fn router(shared: Arc<Shared>) -> Router {
                 .head(replica::head_blob)
                 .put(replica::put_blob),
         )
-        .route(DEVICES, post(crate::devices::post_devices).layer(sync_limit_small))
+        .route(DEVICES, post(crate::devices::post_devices).layer(list_limit))
         .route(PAIR_INTRODUCE, post(crate::devices::post_introduce).layer(DefaultBodyLimit::max(4096)))
         .route(
             PUSH,

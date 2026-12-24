@@ -168,6 +168,9 @@ device = "00000000-0000-4000-8000-000000000002"
 urls = ["https://192.0.2.20:7473"]
 pin = "3333333333333333333333333333333333333333333333333333333333333333"
 token = "router-token-on-desk"
+# One of your own machines: it also gets recordings a phone keeps to itself.
+# A PC paired with join gets only what the phone shares.
+# own = true
 
 [[router.nodes]]
 name = "this server"

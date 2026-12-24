@@ -2,7 +2,8 @@
 // slides in from the right as a sheet: a recording with überblick,
 // transkript, its own notiz and the player, or a free notiz on its own.
 
-import { T, Label, Led, Leise, Zeichen, Schalter, Kappe, Optionen, EZeile, Abschnitt, Marke, Regler, Klang, Taste, Rueck, Lauflicht, Bewegung, Fokus, Fokusrahmen } from "bausteine.slint";
+import { Palette } from "std-widgets.slint";
+import { T, Label, Led, Leise, Zeichen, Schalter, Kappe, Optionen, EZeile, Abschnitt, Marke, Regler, Klang, Taste, Rueck, Lauflicht, Bewegung, Fokus, Fokusrahmen, Freigabe, Schloss } from "bausteine.slint";
 import { Ki, KiEinrichtung } from "ki.slint";
 import { KuerzelTafel, Pegelspur, Karte, Modellkarte, Buehne } from "teile.slint";
 import { Assistent, AssistentBogen, Posten } from "assistent.slint";
@@ -12,9 +13,9 @@ import { Daten, DatenSeite, Ort, Rueckfrage } from "daten.slint";
 import { Neuheit, NeuheitZeile, NeuheitSeite, UpdVersion } from "neuheit.slint";
 import { Lizenzen, LizenzZeile, LizenzenSeite } from "lizenzen.slint";
 import { Feedback, FeedbackSeite } from "feedback.slint";
-import { Geraete, GeraeteSeite, GeraetZeile, AbgleichZeile, NetzZeile } from "geraete.slint";
+import { Geraete, GeraeteSeite, GeraetEntfernen, SchwarmGeraet, Kopplung, NetzZeile } from "geraete.slint";
 
-export { T, Marke, Ki, Karte, Assistent, Posten, Klang, Gespraech, Sprecherzeile, Stimme, Gemerkt, Daten, Ort, Rechte, Neuheit, UpdVersion, Lizenzen, LizenzZeile, Feedback, Geraete, GeraetZeile, AbgleichZeile, NetzZeile }
+export { T, Marke, Ki, Karte, Assistent, Posten, Klang, Gespraech, Sprecherzeile, Stimme, Gemerkt, Daten, Ort, Rechte, Neuheit, UpdVersion, Lizenzen, LizenzZeile, Feedback, Geraete, SchwarmGeraet, Kopplung, NetzZeile }
 
 
 export struct Zeile {
@@ -35,6 +36,12 @@ export struct Zeile {
     neu: bool,
     // a recording of the daemon: it can be deleted from the row
     loeschbar: bool,
+    // on the other own devices too: 1 yes, 0 no, -1 not known
+    geteilt: int,
+    // that can be changed here
+    teilbar: bool,
+    // the other device it was made on; "" for this one, or not known
+    von: string,
 }
 
 export struct Fassung {
@@ -48,6 +55,8 @@ component Eintrag inherits Rectangle {
     in property <bool> kompakt;
     callback oeffnen(int);
     callback loeschen(int);
+    // a right click, with its place in the window
+    callback menue(length, length);
     background: ta.has-hover ? T.sunken : transparent;
     HorizontalLayout {
         spacing: 20px;
@@ -86,6 +95,13 @@ component Eintrag inherits Rectangle {
             color: T.faint;
             vertical-alignment: center;
         }
+        VerticalLayout {
+            alignment: center;
+            Freigabe {
+                geteilt: root.zeile.geteilt;
+            }
+        }
+
         HorizontalLayout {
             min-width: 76px;
             horizontal-stretch: 0;
@@ -136,6 +152,11 @@ component Eintrag inherits Rectangle {
         mouse-cursor: pointer;
         clicked => {
             root.oeffnen(root.zeile.id);
+        }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.menue(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
         }
         // on hover, over the right column: delete, after a question
         if ta.has-hover && root.zeile.loeschbar: Rectangle {
@@ -411,6 +432,15 @@ export component AppWindow inherits Window {
     in property <string> letzte-notiz;
     // the open recording is the daemon's: it can be deleted and exported
     in property <bool> d-loeschbar;
+    // whether the open recording is on the other own devices too, see `Zeile`
+    in property <int> d-geteilt: -1;
+    // what was asked for and has no answer yet: 1 shared, 0 local, -1 nothing
+    in property <int> d-freigabe-wartet: -1;
+    in property <bool> d-teilbar;
+    in property <string> d-von;
+    // recording, on the other own devices too
+    callback freigeben(int, bool);
+    in property <int> d-id;
 
     // the question before a deletion (Rueckfrage): "" closed, else what it
     // is about ("eine", "alles", "absturz"); `frage-wort` must be typed first
@@ -566,6 +596,15 @@ export component AppWindow inherits Window {
     callback markieren(int);
     callback oeffne-markiert();
 
+    // the menus are drawn by the widget style: it follows the app's theme
+    property <bool> dunkel: T.dunkel;
+    changed dunkel => {
+        Palette.color-scheme = self.dunkel ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        Palette.color-scheme = T.dunkel ? ColorScheme.dark : ColorScheme.light;
+    }
+
     property <length> rand: 28px;
     Timer {
         interval: 1s;
@@ -641,6 +680,47 @@ export component AppWindow inherits Window {
     property <bool> geraete-da: root.einstellungen-offen && root.e-seite == 8;
     changed geraete-da => {
         Geraete.sichtbar = root.geraete-da;
+        if root.geraete-da {
+            Geraete.zeigen();
+        } else {
+            Geraete.frage-entfernen = false;
+            Geraete.per-taste = false;
+            Geraete.ansicht = "";
+        }
+    }
+    // its views follow each other like pages; the list comes back where it was
+    property <string> geraete-ansicht: Geraete.ansicht;
+    property <length> geraete-oben;
+    changed geraete-ansicht => {
+        if !root.geraete-da {
+            return;
+        }
+        root.seite-richtung = self.geraete-ansicht == "" ? -1 : 1;
+        if self.geraete-ansicht == "" {
+            einst.content-y = root.geraete-oben;
+        } else {
+            root.geraete-oben = einst.content-y;
+            einst.content-y = 0;
+        }
+        Geraete.gewechselt();
+        if T.bewegt {
+            root.seite-da = false;
+        }
+    }
+    // what a click opens, closes or asks appears under the pointer: the second
+    // click of a double click must not press what is there now
+    property <string> unter-der-maus: (root.offen ? "blatt" : "") + "/" + Geraete.ansicht + "/" + Geraete.frage + (Geraete.frage-entfernen ? "?" : "");
+    changed unter-der-maus => {
+        // `restart` alone starts none that has run out
+        doppelklick.running = true;
+        doppelklick.restart();
+    }
+    doppelklick := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => {
+            self.running = false;
+        }
     }
     // page change in the settings: the new page moves in from the side it lies on
     property <int> seite-vorige: root.e-seite;
@@ -670,6 +750,13 @@ export component AppWindow inherits Window {
     public function zu-ki() {
         root.e-seite = 4;
     }
+    // a device's page goes back to the list of devices, every other page
+    // closes the settings
+    function einst-zurueck() {
+        if !(root.e-seite == 8 && Geraete.zurueck()) {
+            root.einstellungen-offen = false;
+        }
+    }
     // the keyboard goes to the rail of the settings: arrows switch the pages
     public function einst-fokus() {
         leiste.fokus();
@@ -695,7 +782,7 @@ export component AppWindow inherits Window {
     tasten := FocusScope {
         key-pressed(e) => {
             // the question has the keyboard while it is open
-            if root.frage != "" {
+            if root.frage != "" || Geraete.frage-entfernen {
                 return reject;
             }
             // the assistant's fields take their keys themselves; the list's
@@ -720,7 +807,7 @@ export component AppWindow inherits Window {
             }
             if root.einstellungen-offen {
                 if e.text == Key.Escape || e.text == Key.Backspace {
-                    root.einstellungen-offen = false;
+                    root.einst-zurueck();
                     return accept;
                 }
                 // Ctrl+Tab walks the pages, like the areas of the list
@@ -807,6 +894,37 @@ export component AppWindow inherits Window {
         // over what can be seen
         Rectangle {
             visible: !Assistent.offen && (schleier.deck < 0.9 && einst-schleier.deck < 0.9 && gespraech-schleier.deck < 0.9);
+            // the menu of a row, one for the whole list; the rows open it
+            zeilen-menue := ContextMenuArea {
+                property <Zeile> zeile;
+                enabled: false;
+                Menu {
+                    MenuItem {
+                        title: @tr("Open");
+                        activated => {
+                            root.oeffnen(zeilen-menue.zeile.id);
+                        }
+                    }
+                    if zeilen-menue.zeile.teilbar: MenuItem {
+                        title: zeilen-menue.zeile.geteilt == 1 ? @tr("Keep on this device only") : @tr("Share with my devices");
+                        activated => {
+                            root.freigeben(zeilen-menue.zeile.id, zeilen-menue.zeile.geteilt != 1);
+                        }
+                    }
+                    if zeilen-menue.zeile.von != "": MenuItem {
+                        title: @tr("Shared from {}", zeilen-menue.zeile.von);
+                        enabled: false;
+                    }
+                    if zeilen-menue.zeile.loeschbar: MenuSeparator { }
+                    if zeilen-menue.zeile.loeschbar: MenuItem {
+                        title: @tr("Delete …");
+                        activated => {
+                            root.loeschen(zeilen-menue.zeile.id);
+                        }
+                    }
+                }
+            }
+
             // placed, so the window's size does not follow the top bar, which folds by the window's width
             VerticalLayout {
                 x: 0;
@@ -1276,6 +1394,10 @@ export component AppWindow inherits Window {
                                 loeschen(id) => {
                                     root.loeschen(id);
                                 }
+                                menue(x, y) => {
+                                    zeilen-menue.zeile = z;
+                                    zeilen-menue.show({ x: x - zeilen-menue.absolute-position.x, y: y - zeilen-menue.absolute-position.y });
+                                }
                             }
                         }
                     }
@@ -1417,6 +1539,56 @@ export component AppWindow inherits Window {
                             letter-spacing: -0.8px;
                             wrap: word-wrap;
                             color: root.d-ohne-titel ? T.faint : T.ink;
+                        }
+                        if root.d-geteilt >= 0: HorizontalLayout {
+                            padding-top: 14px;
+                            height: 54px;
+                            spacing: 24px;
+                            Text {
+                                text: @tr("sharing");
+                                font-size: T.s-text;
+                                font-weight: 350;
+                                color: T.ink;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+
+                            if root.d-teilbar: VerticalLayout {
+                                alignment: center;
+                                Optionen {
+                                    optionen: [@tr("LOCAL"), @tr("SHARED")];
+                                    gewaehlt: root.d-geteilt;
+                                    wartet: root.d-freigabe-wartet;
+                                    waehlen(i) => {
+                                        if i != root.d-geteilt {
+                                            root.freigeben(root.d-id, i == 1);
+                                        }
+                                    }
+                                }
+                            }
+                            // only the device it was made on decides
+                            if !root.d-teilbar: HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 8px;
+                                Schloss { }
+
+                                Label {
+                                    text: root.d-geteilt == 1 ? @tr("SHARED") : @tr("LOCAL");
+                                    color: T.muted;
+                                }
+
+                                if root.d-von != "": Text {
+                                    text: @tr("from {}", root.d-von);
+                                    font-size: T.s-fein;
+                                    color: T.muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        if root.d-geteilt >= 0: Rectangle {
+                            height: 1px;
+                            background: T.rule;
                         }
                         HorizontalLayout {
                             padding-top: 10px;
@@ -1997,7 +2169,7 @@ export component AppWindow inherits Window {
                     Leise {
                         text: @tr("← BACK");
                         clicked => {
-                            root.einstellungen-offen = false;
+                            root.einst-zurueck();
                         }
                     }
 
@@ -2045,6 +2217,7 @@ export component AppWindow inherits Window {
                         seiten: root.einst-seiten;
                         seite: root.e-seite;
                         waehlen(i) => {
+                            Geraete.ansicht = "";
                             root.e-seite = i;
                         }
                     }
@@ -2087,13 +2260,15 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     ]
-                                    Label {
-                                        text: (root.e-seite < 9 ? "0" : "") + (root.e-seite + 1) + " / " + (root.einst-seiten.length < 10 ? "0" : "") + root.einst-seiten.length;
+                                    property <string> nummer: (root.e-seite < 9 ? "0" : "") + (root.e-seite + 1) + " / " + (root.einst-seiten.length < 10 ? "0" : "") + root.einst-seiten.length;
+                                    // "devices" has pages below it and draws its own head
+                                    if root.e-seite != 8: Label {
+                                        text: seite-inhalt.nummer;
                                         height: 24px;
                                         vertical-alignment: top;
                                     }
 
-                                    Text {
+                                    if root.e-seite != 8: Text {
                                         text: root.einst-seiten[root.e-seite].titel;
                                         font-size: T.s-titel;
                                         font-weight: 200;
@@ -2721,7 +2896,24 @@ export component AppWindow inherits Window {
                                     }
 
                                     // ----------------------------------- geräte
-                                    if root.e-seite == 8: GeraeteSeite { }
+                                    if root.e-seite == 8: geraete-seite := GeraeteSeite {
+                                        nummer: seite-inhalt.nummer;
+                                        // the view that is there now takes the keyboard
+                                        property <string> ansicht: Geraete.ansicht;
+                                        changed ansicht => {
+                                            self.fokus();
+                                        }
+                                        property <int> fokus-weg: Geraete.fokus-weg;
+                                        changed fokus-weg => {
+                                            self.fokus();
+                                        }
+                                        property <bool> fragt: Geraete.frage-entfernen;
+                                        changed fragt => {
+                                            if !self.fragt {
+                                                self.fokus();
+                                            }
+                                        }
+                                    }
 
                                     // ------------------------------------ daten
                                     if root.e-seite == 9: DatenSeite { }
@@ -2862,6 +3054,14 @@ export component AppWindow inherits Window {
             }
         }
 
+        if Geraete.frage-entfernen: GeraetEntfernen {
+            width: root.width;
+            height: root.height;
+            init => {
+                self.fokus();
+            }
+        }
+
         if root.frage != "": Rueckfrage {
             width: root.width;
             height: root.height;
@@ -2897,9 +3097,10 @@ export component AppWindow inherits Window {
                 }
             }
             x: (root.width - self.width) / 2;
-            y: root.height - 120px + (self.da ? 0px : 8px);
-            width: meldung-text.preferred-width + 44px;
-            height: 34px;
+            // a text too long for the window wraps, and the box grows upwards
+            y: root.height - 86px - self.height + (self.da ? 0px : 8px);
+            width: min(meldung-text.preferred-width + 44px, root.width - 96px);
+            height: max(34px, meldung-text.preferred-height + 20px);
             border-radius: 3px;
             // fades through its colours' alpha (no `opacity`, see Led)
             property <float> sicht: self.da ? 1 : 0;
@@ -2932,8 +3133,15 @@ export component AppWindow inherits Window {
                 meldung-text := Label {
                     text: meldung.da ? root.toast : meldung.zuletzt;
                     color: T.paper.transparentize(1 - meldung.sicht);
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
                 }
             }
+        }
+
+        if doppelklick.running: TouchArea {
+            width: root.width;
+            height: root.height;
         }
     }
 }

@@ -33,6 +33,16 @@ final class AppModel {
     /// measured for each, and the places a job may go (the cloud among them).
     private(set) var devices: [DeviceInfo] = []
     private(set) var places: [PlaceCandidate] = []
+    /// The user's own devices with contact and sharing rules, this one first.
+    private(set) var schwarm: [SwarmMember] = []
+    /// How the exchange with them went last.
+    /// The note being typed on a recording's page.
+    @ObservationIgnored var notiz = NoteDraft()
+    private(set) var schwarmAbgleich = SwarmSync(running: false, lastOkMs: nil, failures: [])
+    /// The device beside the list where the page has two columns
+    /// (`zweispaltig`); with one column a device is a page of `settingsPath`.
+    var geraetAuswahl: String?
+    private(set) var zweispaltig = false
     private(set) var route: RouteInfo?
     private(set) var routeProblem: BlockReason?
     /// A route check (`connect`) is running.
@@ -62,6 +72,10 @@ final class AppModel {
     private(set) var conflicts: [NoteConflict] = []
     private(set) var projects: [String] = []
     private(set) var syncing = false
+    /// The user's "sync now" is running, the search for the way included.
+    private(set) var gleichtAb = false
+    /// Recordings whose audio is being fetched so that they can be kept here.
+    private(set) var holtAudio: Set<String> = []
     private(set) var lastSync: SyncReport?
     /// The cloud switch and where the cloud stands (see `AppModel+Cloud`).
     private(set) var cloud = CloudSnapshot()
@@ -72,6 +86,10 @@ final class AppModel {
     /// The processor the user is asked to agree to, once, when the grant
     /// names another than the one agreed to.
     var consentFrage: String?
+    /// The gate knows this installation, so it keeps something that can be deleted.
+    var cloudAngemeldet = false
+    /// Whether this copy came from TestFlight, once the store has said so.
+    var ausTestFlight: Bool?
     /// "delete my data on the server" is running.
     var vergisst = false
     /// A short message for the banner at the bottom.
@@ -291,6 +309,7 @@ final class AppModel {
             archiveUnavailable = true
             return
         }
+        beobachteSchwarm()
         // a restored archive takes a new device id before anything syncs;
         // the marker is only set once it has one, so a start that could not
         // do it asks again
@@ -373,21 +392,46 @@ final class AppModel {
         guard let core else { return }
         // trash, deletion or a tombstone from the sync took the shown recording
         recorder.pruefeErgebnis { Self.recordingIsValid($0, in: core) }
-        allNodes = (try? core.pairedNodes()) ?? []
-        // someone else's machine is a place like the cloud, not a PC of the user
-        nodes = allNodes.filter { $0.own != false }
-        devices = (try? core.devices()) ?? []
-        places = (try? core.placement()) ?? []
+        route = core.route()
+        ladeGeraete()
         adoptConnectServer()
         conflicts = (try? core.conflicts()) ?? []
         projects = (try? core.projects()) ?? []
-        route = core.route()
         reloadCloud()
         if !ownershipChecked {
             ownershipChecked = true
             showOwnership = !unaskedNodes.isEmpty
         }
         revision += 1
+    }
+
+    /// The devices as the core has them now. No network.
+    func ladeGeraete() {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core else { return }
+        allNodes = (try? core.pairedNodes()) ?? []
+        // someone else's machine is a place like the cloud, not a PC of the user
+        nodes = allNodes.filter { $0.own != false }
+        devices = (try? core.devices()) ?? []
+        places = (try? core.placement()) ?? []
+        schwarm = SwarmMember.all(listed: (try? core.swarmDevices()) ?? [], devices: devices, nodes: nodes,
+                                  route: route != nil)
+        schwarmAbgleich = core.swarmSync()
+    }
+
+    /// Tells the core what this device is, and listens for its devices.
+    private func beobachteSchwarm() {
+        guard let core else { return }
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            try? core.setDeviceKind(kind: "ipad")
+            // the core's name for a device the app has not named
+            if core.deviceName() == "iphone" { try? core.setDeviceName(name: "ipad") }
+        } else {
+            try? core.setDeviceKind(kind: "iphone")
+        }
+        core.setSwarmObserver(observer: SchwarmBeobachter())
     }
 
     /// Paired nodes the user has not said anything about (pairings from
@@ -470,14 +514,26 @@ final class AppModel {
 
     // MARK: - Edits (each reloads what it touched)
 
-    func perform(_ action: (NurVoiceCore) throws -> Void) {
-        guard let core else { return }
+    /// False when it failed; the reason is shown.
+    @discardableResult
+    func perform(_ action: (NurVoiceCore) throws -> Void) -> Bool {
+        guard let core else { return false }
         do {
             try action(core)
             reloadAll()
+            return true
         } catch {
             toast = userMessage(error)
+            return false
         }
+    }
+
+    /// Writes the note being typed on `recording`, if one waits. False when
+    /// that failed.
+    @discardableResult
+    func sichereNotiz(_ recording: String) -> Bool {
+        guard notiz.waits(for: recording) else { return true }
+        return perform { try notiz.save(of: recording, in: $0) }
     }
 
     // MARK: - Network and queue
@@ -803,8 +859,10 @@ final class AppModel {
         }
     }
 
-    func syncNow(quiet: Bool = false) async {
-        guard let core, !syncing else { return }
+    /// False when it failed or another one is running.
+    @discardableResult
+    func syncNow(quiet: Bool = false) async -> Bool {
+        guard let core, !syncing else { return false }
         syncing = true
         defer { syncing = false }
         do {
@@ -812,6 +870,8 @@ final class AppModel {
             // the device list goes level with every PC, and the phone's
             // token binds to its device where a PC has listed it
             _ = try? await core.syncDevices()
+            // a machine removed elsewhere gets no upload that still waits for it
+            await transfers.endRevoked()
             if secondMic.link() > 0 {
                 toast = String(localized: "Second microphone added to the PC's conversation.")
                 // the new tracks go to the PC with the next round
@@ -825,8 +885,10 @@ final class AppModel {
                 case .synced: toast = String(localized: "Synced: \(s.receivedOps) received, \(s.sentOps) sent.")
                 }
             }
+            return true
         } catch {
             if !quiet { toast = userMessage(error) }
+            return false
         }
     }
 
@@ -858,24 +920,205 @@ final class AppModel {
 
     // MARK: - Devices
 
-    /// Removes a device of the user for all of them: the removal is signed
-    /// here and handed to the PCs, which end the device's pairing.
-    func removeDevice(_ device: DeviceInfo) async {
+    func geraet(_ id: String) -> SwarmMember? { schwarm.first { $0.id == id } }
+
+    /// Opens a device from the devices page: beside the list where there is
+    /// room, else as a page of its own.
+    func oeffne(geraet id: String) {
+        if zweispaltig {
+            geraetAuswahl = geraetAuswahl == id ? nil : id
+        } else {
+            settingsPath.append(.geraet(id))
+        }
+    }
+
+    /// Takes a device's page away (removed, here or elsewhere).
+    func schliesse(geraet id: String) {
+        settingsPath.removeAll { $0 == .geraet(id) || $0 == .verbindung(id) }
+        if geraetAuswahl == id { geraetAuswahl = nil }
+    }
+
+    /// The window got wide enough for two columns, or too narrow: the opened
+    /// device moves between its page and the second column.
+    func setzeZweispaltig(_ an: Bool) {
+        guard an != zweispaltig else { return }
+        zweispaltig = an
+        guard settingsPath.first == .seite(.geraete) else {
+            geraetAuswahl = nil
+            return
+        }
+        if an, settingsPath.count > 1, case .geraet(let id) = settingsPath[1], geraet(id) != nil {
+            settingsPath.remove(at: 1)
+            geraetAuswahl = id
+        } else if !an, let id = geraetAuswahl {
+            geraetAuswahl = nil
+            settingsPath.insert(.geraet(id), at: 1)
+        }
+    }
+
+    /// Changes one rule of a device. The core decides whether it may; what
+    /// went wrong comes back in words.
+    func setzeRegel(_ rule: SwarmMember.Rule, _ an: Bool, geraet id: String) -> String? {
+        #if DEBUG
+        if SampleData.active != nil { return nil }
+        #endif
+        guard let core else { return Self.archivZu }
+        defer { ladeGeraete() }
+        do {
+            _ = try core.setDeviceRules(device: id, shareNew: rule == .shareNew ? an : nil,
+                                        receive: rule == .receive ? an : nil)
+        } catch {
+            return userMessage(error)
+        }
+        // the others hear of it now, also when the app is left right after
+        let zeit = HintergrundAufgabe()
+        zeit.beginne(name: "rules")
+        Task {
+            _ = try? await core.refreshSwarmDevices()
+            await transfers.endRevoked()
+            ladeGeraete()
+            zeit.beende()
+        }
+        return nil
+    }
+
+    private static var archivZu: String { String(localized: "Couldn’t open the archive") }
+
+    /// Finds the way and brings recordings and device list level. One at a time.
+    func gleicheAb() async {
         #if DEBUG
         if SampleData.active != nil { return }
         #endif
-        guard let core else { return }
+        guard !gleichtAb, !prueft, !syncing else { return }
+        gleichtAb = true
+        defer { gleichtAb = false }
+        if route == nil { await connect() }
+        // without the active PC the others still exchange the device list
+        if await !syncNow(quiet: true) { await frageGeraete() }
+    }
+
+    /// Reads the contacts anew from the paired devices, for the page that shows them.
+    func frageGeraete() async {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core, !syncing else { return }
+        _ = try? await core.refreshSwarmDevices()
+        await transfers.endRevoked()
+        ladeGeraete()
+    }
+
+    /// Where a recording is, with the present name of the device it came from.
+    func freigabe(_ share: RecordingShare) -> ShareMark? {
+        ShareMark(shared: share.shared, madeHere: share.madeHere,
+                  originName: share.origin.flatMap { geraet($0)?.name } ?? share.originName)
+    }
+
+    /// Shares a recording of this device or keeps it here. It may get a new
+    /// id with that; pages that show it go on with the new one.
+    func teile(_ recording: String, _ shared: Bool) {
+        #if DEBUG
+        if SampleData.active != nil { return }
+        #endif
+        guard let core, !holtAudio.contains(recording) else { return }
         do {
-            let report = try await core.removeDevice(device: device.id)
+            try stelleUm(recording, shared, core)
+        } catch MobileError.Unavailable where !shared {
+            // the other copies go with it: the audio has to be here first
+            holtAudio.insert(recording)
+            Task {
+                do {
+                    try await holeAudio(recording, core)
+                    try stelleUm(recording, shared, core)
+                } catch {
+                    toast = String(localized: "The audio could not be loaded from the PC: \(userMessage(error))")
+                }
+                holtAudio.remove(recording)
+            }
+        } catch {
+            toast = userMessage(error)
+        }
+    }
+
+    private func stelleUm(_ recording: String, _ shared: Bool, _ core: NurVoiceCore) throws {
+        // the id from before takes no more changes
+        try notiz.save(of: recording, in: core)
+        let neu = try core.setRecordingShare(recording: recording, shared: shared).recording
+        if neu != recording {
+            for item in queue where item.recording == recording { hochgeladen[item.id] = nil }
+            collectionPath = collectionPath.map { $0 == .recording(recording) ? .recording(neu) : $0 }
+            suchPfad = suchPfad.map { $0 == recording ? neu : $0 }
+            recorder.ersetze(recording, durch: neu)
+            secondMic.replace(recording: recording, with: neu)
+        }
+        reloadAll()
+        // also when the app is left right after: an upload in the background
+        // session goes on without the app
+        let zeit = HintergrundAufgabe()
+        zeit.beginne(name: "share")
+        Task {
+            await transfers.endRevoked()
+            await pump()
+            // the others get it, or lose their copy, with the next exchange
+            if route != nil { await syncNow(quiet: true) }
+            zeit.beende()
+        }
+    }
+
+    /// Brings the audio of a recording onto this device.
+    private func holeAudio(_ recording: String, _ core: NurVoiceCore) async throws {
+        if core.route() == nil { await connect() }
+        for t in try core.recording(id: recording)?.tracks ?? [] where t.localPath == nil {
+            let file = try await core.fetchAudio(hash: t.hash, dir: PlayerModel.cacheDirectory.path, progress: nil)
+            _ = try core.adoptAudio(hash: t.hash, path: file)
+        }
+    }
+
+    /// Gives this device a new identity, so that it can join again after it
+    /// was removed. Its own pairings end; the recordings stay.
+    func erneuereGeraet() async -> String? {
+        guard let core else { return Self.archivZu }
+        guard !recorder.isRecording else { return String(localized: "A recording is running. Stop it first.") }
+        do {
+            _ = try await core.renewDevice(confirm: true)
+        } catch {
+            return userMessage(error)
+        }
+        lastSync = nil
+        routeProblem = nil
+        reloadAll()
+        return nil
+    }
+
+    /// Removes a device of the user for all of them: the removal is signed
+    /// here and handed to the PCs, which end the device's pairing. What went
+    /// wrong comes back in words; the device is still there then.
+    func removeDevice(_ id: String) async -> String? {
+        #if DEBUG
+        if SampleData.active != nil { return nil }
+        #endif
+        guard let core else { return Self.archivZu }
+        do {
+            let report = try await core.removeDevice(device: id)
             // the removal is signed and kept here, but no other PC took it yet:
             // it reaches them with the next exchange, and until then the device
             // still works there
             if report.told == 0 { toast = String(localized: "No PC reached.") }
         } catch {
-            toast = userMessage(error)
+            return userMessage(error)
         }
+        await transfers.endRevoked()
+        schliesse(geraet: id)
         reloadAll()
-        await connect()
+        Task { await connect() }
+        return nil
+    }
+
+    /// Forgets a machine and its token; uploads of kept recordings that still
+    /// wait for it end.
+    func unpair(_ device: String) {
+        guard perform({ try $0.unpair(device: device) }) else { return }
+        Task { await transfers.endRevoked() }
     }
 
     // MARK: - Pairing
@@ -921,6 +1164,7 @@ final class AppModel {
         }
         reloadAll()
         guard own else {
+            await transfers.endRevoked()
             route = nil
             await connect()
             await pump()
@@ -952,7 +1196,10 @@ final class AppModel {
         }
         guard own || foreign else { return }
         reloadAll()
-        if foreign { route = nil }
+        if foreign {
+            await transfers.endRevoked()
+            route = nil
+        }
         await connect()
         await pump()
         if own { await syncNow(quiet: true) }
@@ -992,7 +1239,14 @@ final class AppModel {
 
     /// Shows a recording in the collection tab, from a notification tap,
     /// the queue or any other screen, whether or not that tab was shown yet.
-    func showRecording(_ id: String) {
+    /// `job`: what the notice was about. A recording whose sharing changed
+    /// since has a new id, and its job knows it.
+    func showRecording(_ id: String, job: String? = nil) {
+        var id = id
+        if let job, detail(id) == nil,
+           let item = try? core?.queue(includeFinished: true).first(where: { $0.job == job }) {
+            id = item.recording
+        }
         tab = .collection
         if collectionPath != [.recording(id)] { collectionPath = [.recording(id)] }
     }
@@ -1139,6 +1393,7 @@ final class AppModel {
                 await core.suspend()
                 do {
                     box.set(try CoreHost.open(dataDir: AppGroup.coreDirectory, settings: settings, secrets: secrets))
+                    beobachteSchwarm()
                     openError = nil
                     archiveUnavailable = false
                 } catch {
@@ -1169,6 +1424,14 @@ extension AppModel {
     func openSettings(_ seite: Seite) {
         tab = .settings
         settingsPath = [.seite(seite)]
+        geraetAuswahl = nil
+    }
+}
+
+/// Passes on that the core's devices or their sync changed.
+private final class SchwarmBeobachter: SwarmObserver {
+    func swarmChanged() {
+        Task { @MainActor in AppModel.shared.ladeGeraete() }
     }
 }
 
@@ -1180,6 +1443,10 @@ extension AppModel {
         nodes = allNodes.filter { $0.own != false }
         devices = sample.devices
         places = sample.places
+        schwarm = sample.schwarm
+        schwarmAbgleich = sample.schwarmAbgleich
+        ausTestFlight = sample.ausTestFlight
+        cloudAngemeldet = sample.cloud.enabled
         applyCloud(sample.cloud)
         if sample == .cloudabo || sample == .cloudprobe { store.showSample([SampleData.abo], entitled: false) }
         route = sample.route
@@ -1188,6 +1455,7 @@ extension AppModel {
         geprueftMs = sample == .standweg ? nowMs() - 90_000 : nil
         if sample.mitWeg { abgebrochen = 7 }
         prueft = sample == .standprueft
+        if sample == .schwarmLaden { holtAudio = ["s-woche"] }
         if sample == .unterwegs { hochgeladen[1] = (4_300_000, 12_000_000) }
         if sample == .erweitert {
             pushStand = .abgelehnt("push gateway https://push.example.org is not allowed")
@@ -1220,13 +1488,16 @@ extension AppModel {
 
     /// Selects the tab, path and sheet of a scene once at launch.
     func openSample(_ sample: SampleData) {
+        // read by scripts/shots.sh
+        try? "\(UIApplication.shared.supportsMultipleScenes)"
+            .write(to: FileManager.default.temporaryDirectory.appendingPathComponent("several-windows"), atomically: true, encoding: .utf8)
         showSample(sample)
         switch sample {
         case .sammlung, .unterwegs, .offline: tab = .collection
         case .stand, .standweg, .standprueft:
             tab = .collection
             collectionPath = [.stand]
-        case .koppeln, .gekoppelt, .zuordnung: showPairing = true
+        case .koppeln, .koppelnEntfernt, .gekoppelt, .zuordnung, .scannen: showPairing = true
         case .zuordnungBlatt: showOwnership = true
         case .detail, .jog, .scheibezu, .detailvorab, .detailwartet, .export:
             tab = .collection
@@ -1242,9 +1513,17 @@ extension AppModel {
             einweisung = Einweisung(schritt: .datenschutz)
         case .einstellungen: tab = .settings
         case .cloudwartet, .cloudprobe: tab = .collection
-        case .cloudgeraete, .cloudabo, .geraete, .verteilung:
+        case .cloudgeraete, .cloudabo, .geraete, .verteilung, .schwarm, .schwarmEinzeln, .schwarmFehler, .schwarmEntfernt, .schwarmUnten,
+             .schwarmAlt:
             tab = .settings
             settingsPath = [.seite(.geraete)]
+        case .schwarmFern, .schwarmEigen, .schwarmServer, .schwarmEntfernen, .schwarmAusstehend, .schwarmErneuern:
+            tab = .settings
+            settingsPath = [.seite(.geraete), .geraet(sample.offenesGeraet)]
+        case .schwarmListe: tab = .collection
+        case .schwarmAufnahme, .schwarmEmpfangen, .schwarmLaden:
+            tab = .collection
+            collectionPath = [.recording(sample == .schwarmAufnahme ? "s-licht" : sample == .schwarmLaden ? "s-woche" : "s-aufbau")]
         case .aufnahmeseite:
             tab = .settings
             settingsPath = [.seite(.aufnahme)]

@@ -201,8 +201,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     struct Pipe(UnixStream);
 
@@ -224,8 +224,9 @@ mod tests {
         }
     }
 
-    /// Context switches of the thread named `name` in this process.
-    fn switches(name: &str) -> Option<u64> {
+    /// Whether the thread named `name` in this process sleeps, and its context
+    /// switches so far.
+    fn thread(name: &str) -> Option<(bool, u64)> {
         for t in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
             let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
             if comm.trim() == name {
@@ -237,59 +238,79 @@ mod tests {
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or(0)
                 };
-                return Some(n("voluntary_ctxt_switches:") + n("nonvoluntary_ctxt_switches:"));
+                let sleeps = status
+                    .lines()
+                    .any(|l| l.strip_prefix("State:").is_some_and(|v| v.trim().starts_with('S')));
+                return Some((sleeps, n("voluntary_ctxt_switches:") + n("nonvoluntary_ctxt_switches:")));
             }
         }
         None
     }
 
-    fn counting_watch(name: &str) -> (UnixStream, Arc<AtomicUsize>, AddrWatch) {
+    /// Waits until `f` gives a value; how long that takes is up to the
+    /// scheduler.
+    fn eventually<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..600 {
+            if let Some(v) = f() {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("never: {what}");
+    }
+
+    /// A watch on a pipe and the times at which it told of a change.
+    fn watch_pipe(name: &str, settle: Duration) -> (UnixStream, Arc<Mutex<Vec<Instant>>>, AddrWatch) {
         let (tx, rx) = UnixStream::pair().unwrap();
         rx.set_nonblocking(true).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let c = calls.clone();
-        let w = watch_source(Pipe(rx), Duration::from_millis(200), name, move || {
-            c.fetch_add(1, Ordering::SeqCst);
-        })
-        .unwrap();
+        let w = watch_source(Pipe(rx), settle, name, move || c.lock().unwrap().push(Instant::now())).unwrap();
         (tx, calls, w)
     }
 
     #[test]
     fn a_burst_of_notifications_is_one_change() {
-        let (mut tx, calls, w) = counting_watch("nv-aw-burst");
-        for _ in 0..5 {
-            tx.write_all(b"x").unwrap();
-            std::thread::sleep(Duration::from_millis(30));
+        // far longer than a busy machine holds up the loop below
+        const SETTLE: Duration = Duration::from_secs(1);
+        let (mut tx, calls, w) = watch_pipe("nv-aw-burst", SETTLE);
+        for (n, notifications) in [5, 1].into_iter().enumerate() {
+            let mut last = Instant::now();
+            for _ in 0..notifications {
+                std::thread::sleep(Duration::from_millis(30));
+                last = Instant::now();
+                tx.write_all(b"x").unwrap();
+            }
+            let heard = eventually("the change is heard", || calls.lock().unwrap().get(n).copied());
+            assert!(heard >= last + SETTLE, "not before it settled");
+            std::thread::sleep(SETTLE + Duration::from_millis(200));
+            assert_eq!(calls.lock().unwrap().len(), n + 1, "heard once");
         }
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "not before it settled");
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        tx.write_all(b"x").unwrap();
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "a later change is heard again"
-        );
         drop(w);
     }
 
     #[test]
     fn a_quiet_watch_does_not_wake_and_stops_on_drop() {
-        let (_tx, calls, w) = counting_watch("nv-aw-quiet");
-        std::thread::sleep(Duration::from_millis(100));
-        let before = switches("nv-aw-quiet").expect("the watch thread");
+        let (_tx, calls, w) = watch_pipe("nv-aw-quiet", Duration::from_millis(200));
+        // started and waiting: asleep, with no switch between two looks
+        let mut last = None;
+        let before = eventually("the watch thread waits", || {
+            let now = thread("nv-aw-quiet").filter(|(sleeps, _)| *sleeps);
+            let settled = now.filter(|_| now == last);
+            last = now;
+            settled
+        });
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(
-            switches("nv-aw-quiet"),
+            thread("nv-aw-quiet"),
             Some(before),
             "woke without a notification"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(calls.lock().unwrap().is_empty());
+        // returns once the thread is done; the kernel takes its entry out of
+        // /proc a moment later
         drop(w);
-        assert_eq!(switches("nv-aw-quiet"), None, "the thread ended");
+        eventually("the thread is gone", || thread("nv-aw-quiet").is_none().then_some(()));
     }
 
     #[test]

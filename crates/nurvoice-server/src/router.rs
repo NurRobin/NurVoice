@@ -11,7 +11,7 @@
 //! its `/health`, asked only when a job comes in and reused for
 //! [`RouterConfig::health_ttl`]. Free nodes come first, then nodes with a
 //! short queue. Prefer a node not dictating or waiting for GPU admission.
-//! Skip non-compute nodes and full queues. When no node can take the job, a
+//! Skip non-compute nodes, full queues and the device that sent the job. When no node can take the job, a
 //! fallback the client named in the [`FALLBACK_HEADER`] header is tried.
 //!
 //! Failover: when a node fails (unreachable, `503`, `500`, lost the job,
@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use axum::Json;
+use axum::{Extension, Json};
 use axum::extract::multipart::{MultipartError, MultipartRejection};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Multipart, Path, Query, State};
@@ -49,7 +49,7 @@ use nurvoice_proto::api::{
 };
 use nurvoice_proto::endpoints::{
     ATTEMPT_HEADER, HEALTH, IDEMPOTENCY_KEY, JOBS, JOBS_PREFIX, MAX_WAIT_SECS, RETRY_AFTER, TRANSCRIPTIONS, WANTS_HEADER,
-    WANTS_SPEAKERS, job_path, job_result_path,
+    WANTS_NO_EXTERNAL, WANTS_SPEAKERS, job_path, job_result_path,
 };
 use nurvoice_proto::pairing::parse_hex32;
 use nurvoice_proto::placement::{self, Candidate, CandidateKind, NodeSpeed};
@@ -161,6 +161,9 @@ pub enum Link {
 pub struct NodeEntry {
     pub name: String,
     pub link: Link,
+    /// The configuration calls it a machine of the user's own. Nothing else
+    /// does: a joined machine names its device id itself.
+    pub own: bool,
 }
 
 #[derive(Default)]
@@ -198,6 +201,9 @@ struct Sender {
     auth: Option<HeaderValue>,
     /// A gespräch ([`WANTS_HEADER`]): a node with speaker separation first.
     speakers: bool,
+    /// Only to the user's own machines, away from external services
+    /// ([`WANTS_NO_EXTERNAL`]).
+    no_external: bool,
     /// Audio seconds the upload probably holds, from its size: the router
     /// places the job while the body still arrives.
     audio_s: f64,
@@ -212,12 +218,14 @@ impl Sender {
                 v
             }),
         };
-        let speakers = headers
-            .get_all(WANTS_HEADER)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(','))
-            .any(|w| w.trim().eq_ignore_ascii_case(WANTS_SPEAKERS));
+        let wants = |what: &str| {
+            headers
+                .get_all(WANTS_HEADER)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|w| w.trim().eq_ignore_ascii_case(what))
+        };
         let audio_s = headers
             .get(axum::http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
@@ -227,7 +235,8 @@ impl Sender {
             device: caller.client().and_then(|c| c.device),
             foreign: !caller.own(),
             auth,
-            speakers,
+            speakers: wants(WANTS_SPEAKERS),
+            no_external: wants(WANTS_NO_EXTERNAL),
             audio_s,
         }
     }
@@ -420,21 +429,64 @@ struct Inner {
     gate: Gate,
     jobs: Mutex<HashMap<JobId, Arc<RJob>>>,
     /// Uploads being received that are not a job yet, per owner.
-    arriving: Mutex<HashMap<Owner, usize>>,
+    arriving: Mutex<HashMap<Owner, Vec<Arc<Incoming>>>>,
+}
+
+/// Cancellations kept for an upload that did not name its job in the header.
+const MAX_CANCELS_PER_UPLOAD: usize = 128;
+
+/// An upload whose body is still being read. A cancellation of its job
+/// overtakes it and finds no job yet, so it is noted here.
+struct Incoming {
+    /// The job, when the header names it.
+    id: Option<JobId>,
+    /// Which try of a router in front this is.
+    attempt: Option<HeaderValue>,
+    cancelled: Mutex<Vec<JobId>>,
+    /// What a node is getting meanwhile.
+    body: Arc<Upload>,
+}
+
+impl Incoming {
+    /// `running`: the job is there already and ends by itself.
+    fn cancel(&self, id: JobId, attempt: Option<&HeaderValue>, running: bool) {
+        // a late cancellation of an earlier try is not meant for this one
+        let other_try = attempt.is_some() && self.attempt.is_some() && attempt != self.attempt.as_ref();
+        if other_try || self.id.is_some_and(|own| own != id) {
+            return;
+        }
+        if self.id.is_some() && !running {
+            // what still arrives goes to no node any more
+            self.body.fail("the job was cancelled");
+        }
+        let mut ids = self.cancelled.lock().unwrap_or_else(|p| p.into_inner());
+        if ids.contains(&id) {
+            return;
+        }
+        if ids.len() >= MAX_CANCELS_PER_UPLOAD {
+            ids.remove(0);
+        }
+        ids.push(id);
+    }
+
+    fn is_cancelled(&self, id: &JobId) -> bool {
+        self.cancelled.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+    }
 }
 
 /// One upload being received; dropping it frees the place.
 struct Arriving {
     router: Router,
     owner: Owner,
+    upload: Arc<Incoming>,
 }
 
 impl Drop for Arriving {
     fn drop(&mut self) {
         let mut m = self.router.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(n) = m.get_mut(&self.owner) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(uploads) = m.get_mut(&self.owner) {
+            uploads.retain(|u| !Arc::ptr_eq(u, &self.upload));
+            if uploads.is_empty() {
                 m.remove(&self.owner);
             }
         }
@@ -537,6 +589,12 @@ impl Router {
         !self.revoked_ids.contains(&id) && self.devices.as_ref().is_none_or(|book| id == book.device() || !book.is_removed(&id))
     }
 
+    /// Whether slot `i` is the device that sent the job. It gave the job away,
+    /// and its worker may be waiting for this very answer.
+    fn is_sender(&self, i: usize, sender: &Sender) -> bool {
+        matches!(&self.slots[i].entry.link, Link::Remote { target, .. } if Some(target.device) == sender.device)
+    }
+
     fn permitted_slot(&self, i: usize) -> bool {
         match &self.slots[i].entry.link {
             Link::Local(_) => true,
@@ -600,7 +658,7 @@ impl Router {
     /// A place for one more upload of `caller`, before its body is read:
     /// every job that is not final holds its upload in memory, so their
     /// number is bounded in all and per client.
-    fn admit(&self, caller: &Caller) -> Result<Arriving, Failure> {
+    fn admit(&self, caller: &Caller, id: Option<JobId>, headers: &HeaderMap, body: &Arc<Upload>) -> Result<Arriving, Failure> {
         let owner = caller.owner();
         let busy = |msg: &str| {
             Failure(ApiError::new(ErrorCode::Busy, msg).with_retry(self.inner.cfg.poll_hint_s.max(1)))
@@ -614,18 +672,20 @@ impl Router {
             }
         }
         let mut arriving = self.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
-        all += arriving.values().sum::<usize>();
-        own += arriving.get(&owner).copied().unwrap_or(0);
+        all += arriving.values().map(Vec::len).sum::<usize>();
+        own += arriving.get(&owner).map_or(0, Vec::len);
         if all >= self.inner.cfg.max_active_jobs.max(1) {
             return Err(busy("too many jobs at once"));
         }
         if !matches!(caller, Caller::Local) && own >= self.inner.cfg.max_active_per_client.max(1) {
             return Err(busy("too many jobs of this client at once"));
         }
-        *arriving.entry(owner.clone()).or_insert(0) += 1;
+        let upload = Arc::new(Incoming { id, attempt: headers.get(ATTEMPT_HEADER).cloned(), cancelled: Mutex::default(), body: body.clone() });
+        arriving.entry(owner.clone()).or_default().push(upload.clone());
         Ok(Arriving {
             router: self.clone(),
             owner,
+            upload,
         })
     }
 
@@ -633,15 +693,15 @@ impl Router {
         self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The paths the router takes over from the node.
-    pub fn routes(&self) -> axum::Router {
+    /// The paths the router takes over from `node`, the one in this process.
+    pub fn routes(&self, node: &Node) -> axum::Router {
         let limit = DefaultBodyLimit::max(self.inner.cfg.max_upload_bytes.saturating_add(1 << 20));
         axum::Router::new()
             .route(TRANSCRIPTIONS, post(post_transcriptions).layer(limit))
             .route(JOBS, get(list_jobs))
             .route(
                 &format!("{JOBS_PREFIX}{{id}}"),
-                get(get_job).delete(cancel_job),
+                get(get_job).delete(cancel_job).layer(Extension(node.clone())),
             )
             .route(&format!("{JOBS_PREFIX}{{id}}/result"), get(get_job))
             .with_state(self.clone())
@@ -697,6 +757,10 @@ impl Router {
                 s.route = Some(sel.route.clone());
                 s.down_until = None;
                 s.sent = 0;
+                drop(s);
+                if let (Some(book), Some(id)) = (&self.devices, sel.health.device) {
+                    book.contacts().reached(id);
+                }
                 Some((sel.health, Some(sel.route)))
             }
             Err(u) => {
@@ -707,6 +771,9 @@ impl Router {
                     log::debug!("node {}: {u}", slot.entry.name);
                 }
                 self.mark_down(i);
+                if let Some(book) = &self.devices {
+                    book.contacts().missed(target.device);
+                }
                 None
             }
         }
@@ -717,6 +784,38 @@ impl Router {
     /// answer waits for them at most `health_timeout`, then gives what it has.
     pub async fn hosts(&self) -> Vec<Host> {
         self.snapshot().probe_hosts().await
+    }
+
+    /// Whether a machine of the user behind this router can take audio that
+    /// is to stay on their own machines, as [`Self::hosts`] saw them last.
+    pub fn has_place_inside(&self) -> bool {
+        let r = self.snapshot();
+        (0..r.slots.len()).any(|i| {
+            r.permitted_slot(i)
+                && r.last_health(i).0.is_some_and(|h| h.roles.contains(Roles::COMPUTE) && r.keeps_inside(Pick::Slot(i), &h))
+        })
+    }
+
+    /// The node's `/health` as it was last answered, and when.
+    fn last_health(&self, i: usize) -> (Option<Health>, Option<u64>) {
+        match &self.slots[i].entry.link {
+            Link::Local(node) => (Some(node.health()), Some(nurvoice_sync::now_ms())),
+            Link::Remote { .. } => {
+                let s = self.seen(i);
+                (s.health.clone(), s.answered_ms)
+            }
+        }
+    }
+
+    /// Whether audio that is to stay on the user's own machines may go
+    /// there: the node says that it keeps to that, and it is the user's.
+    /// That is known of this process and of a node the configuration says it
+    /// of ([`NodeEntry::own`]). A device id on the signed list shows nothing:
+    /// it comes with the ticket or from the node, without the device's key.
+    fn keeps_inside(&self, pick: Pick, h: &Health) -> bool {
+        let Pick::Slot(i) = pick else { return false };
+        let entry = &self.slots[i].entry;
+        (entry.own || matches!(entry.link, Link::Local(_))) && h.takes_no_external()
     }
 
     async fn probe_hosts(&self) -> Vec<Host> {
@@ -734,13 +833,7 @@ impl Router {
             .enumerate()
             .filter(|(i, _)| self.permitted_slot(*i))
             .map(|(i, slot)| {
-                let (health, seen_ms) = match &slot.entry.link {
-                    Link::Local(node) => (Some(node.health()), Some(nurvoice_sync::now_ms())),
-                    Link::Remote { .. } => {
-                        let s = self.seen(i);
-                        (s.health.clone(), s.answered_ms)
-                    }
-                };
+                let (health, seen_ms) = self.last_health(i);
                 Host {
                     name: slot.entry.name.clone(),
                     health,
@@ -827,6 +920,9 @@ impl Router {
         attempts: &Attempts,
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<(Rank, Candidate)> {
+        if sender.no_external && !self.keeps_inside(pick, h) {
+            return None;
+        }
         let sent = match pick {
             Pick::Slot(i) => self.seen(i).sent,
             Pick::Fallback => 0,
@@ -857,7 +953,7 @@ impl Router {
         replacing: Option<(&Placement, Duration)>,
     ) -> Option<Placement> {
         let probes = (0..self.slots.len())
-            .filter(|&i| attempts.allows(Pick::Slot(i), replacing))
+            .filter(|&i| attempts.allows(Pick::Slot(i), replacing) && !self.is_sender(i, sender))
             .map(|i| async move {
                 let returning = attempts.left.contains(&Pick::Slot(i));
                 (i, self.health_of(i, returning).await)
@@ -865,7 +961,7 @@ impl Router {
         let mut seen = Vec::new();
         for (i, got) in join_all(probes).await {
             let Some((h, route)) = got else { continue };
-            if !self.permitted_slot(i) || h.device.is_some_and(|id| !self.permitted(id)) { continue; }
+            if !self.permitted_slot(i) || h.device.is_some_and(|id| !self.permitted(id) || Some(id) == sender.device) { continue; }
             let pick = Pick::Slot(i);
             if let Some((rank, candidate)) = self.assess(pick, &h, sender, attempts, replacing) {
                 let node = match &self.slots[i].entry.link {
@@ -959,7 +1055,7 @@ impl Router {
     /// Ends when the node of `pl` is removed.
     async fn revoked(&self, pl: &Placement) {
         let Some(book) = &self.devices else { return std::future::pending().await };
-        let mut changes = book.revocations();
+        let mut changes = book.changes();
         while self.still_permitted(pl) && changes.changed().await.is_ok() {}
     }
 
@@ -997,11 +1093,16 @@ impl Router {
         } else {
             upload.body_telling(body_sent.clone())
         };
-        let req = Request::post(TRANSCRIPTIONS)
+        let mut req = Request::post(TRANSCRIPTIONS)
             .header(CONTENT_TYPE, upload.content_type())
-            .header(ATTEMPT_HEADER, target.attempt.to_string())
-            .body(body)
-            .expect("static request");
+            .header(ATTEMPT_HEADER, target.attempt.to_string());
+        // the node may be a router itself and picks before it reads the form
+        for (wanted, what) in [(sender.speakers, WANTS_SPEAKERS), (sender.no_external, WANTS_NO_EXTERNAL)] {
+            if wanted {
+                req = req.header(WANTS_HEADER, what);
+            }
+        }
+        let req = req.body(body).expect("static request");
         // the client's upload and the node's answer have separate limits:
         // a slow client is no reason to give up on the node. The node's
         // limit starts once it has the whole body, not when the client is
@@ -1087,7 +1188,8 @@ impl Router {
         if let Some(pl) = self.choose(attempts, sender, replacing).await {
             return Some(pl);
         }
-        let fallback = fallback?;
+        // nothing says what the fallback does with the audio
+        let fallback = fallback.filter(|_| !sender.no_external)?;
         let pick = Pick::Fallback;
         if !attempts.allows(pick, replacing) {
             return None;
@@ -1578,21 +1680,28 @@ impl Router {
     }
 
     /// Adds the job, or returns the one that already has this id. A failed
-    /// or cancelled job of the same caller is replaced (a retry).
+    /// or cancelled job of the same caller is replaced (a retry), unless this
+    /// very upload was cancelled while it arrived.
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
         id: JobId,
+        arriving: &Incoming,
         caller: &Caller,
         req: &TranscriptionRequest,
         upload: &Arc<Upload>,
         fallback: Option<Fallback>,
         sender: Sender,
-    ) -> (Arc<RJob>, bool) {
+    ) -> Result<(Arc<RJob>, bool), Failure> {
+        // held against `take_to_cancel`: it finds the job or the upload
         let mut jobs = self.jobs();
+        if arriving.is_cancelled(&id) {
+            return Err(Failure::new(ErrorCode::Cancelled, "the job was cancelled"));
+        }
         if let Some(j) = jobs.get(&id)
             && !(j.retired() && j.owner == caller.owner())
         {
-            return (j.clone(), false);
+            return Ok((j.clone(), false));
         }
         self.prune(&mut jobs);
         let job = Job {
@@ -1629,7 +1738,20 @@ impl Router {
             sender,
         });
         jobs.insert(id, j.clone());
-        (j, true)
+        Ok((j, true))
+    }
+
+    /// The job `caller` cancels, if it is one already. Uploads of it that are
+    /// still arriving will not become one; an upload that begins later will.
+    fn take_to_cancel(&self, id: &JobId, caller: &Caller, attempt: Option<&HeaderValue>) -> Option<Arc<RJob>> {
+        let jobs = self.jobs();
+        let job = jobs.get(id).filter(|j| caller.may_access(&j.owner)).cloned();
+        let running = job.as_ref().is_some_and(|j| !j.retired());
+        let arriving = self.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
+        for u in arriving.iter().filter(|(owner, _)| caller.may_access(owner)).flat_map(|(_, u)| u) {
+            u.cancel(*id, attempt, running);
+        }
+        job
     }
 
     fn prune(&self, jobs: &mut HashMap<JobId, Arc<RJob>>) {
@@ -2003,12 +2125,6 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
     let mut mp = mp.map_err(|e| bad_request(e.body_text()))?;
     let max = r.inner.cfg.max_upload_bytes;
     let header_key = idempotency_key(&headers)?;
-    let fallback = if r.inner.cfg.allow_fallback && caller.own() {
-        let internal_ok = r.inner.cfg.fallback_loopback || matches!(caller, Caller::Local);
-        parse_fallback(&headers, internal_ok).await?
-    } else {
-        None
-    };
     let mut sender = Sender::of(caller, &headers);
     // a repeated upload: answer from the job there is, send nothing on;
     // after a failure or a cancel it is a retry and goes out again
@@ -2022,9 +2138,16 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
         let (req, _) = ingest(&mut mp, None, max, header_key).await?;
         return r.answer(j, &req, caller).await;
     }
-    let arriving = r.admit(caller)?;
-    let r = r.snapshot();
+    // before anything is awaited: from here on a cancellation finds the upload
     let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
+    let arriving = r.admit(caller, header_key, &headers, &upload)?;
+    let fallback = if r.inner.cfg.allow_fallback && caller.own() {
+        let internal_ok = r.inner.cfg.fallback_loopback || matches!(caller, Caller::Local);
+        parse_fallback(&headers, internal_ok).await?
+    } else {
+        None
+    };
+    let r = r.snapshot();
     let mut guard = FailOnDrop(Some(upload.clone()));
     let first = tokio::spawn({
         let (r, up, fb, sender) = (r.clone(), upload.clone(), fallback.clone(), sender.clone());
@@ -2045,7 +2168,7 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
     }
     caller.restrict(&mut req)?;
     let id = req.job_id.expect("ingest sets the job id");
-    let (job, new) = r.register(id, caller, &req, &upload, fallback, sender);
+    let (job, new) = r.register(id, &arriving.upload, caller, &req, &upload, fallback, sender)?;
     // from here on the job itself counts
     drop(arriving);
     if !new {
@@ -2108,11 +2231,16 @@ async fn get_job(
 
 async fn cancel_job(
     State(r): State<Router>,
+    Extension(node): Extension<Node>,
     Who(caller): Who,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Job>, Failure> {
     let id = JobId::parse(&id).map_err(|_| bad_request("invalid job id"))?;
-    let j = r.visible(&id, &caller)?;
+    let Some(j) = r.take_to_cancel(&id, &caller, headers.get(ATTEMPT_HEADER)) else {
+        // a job from the bridge runs on the node here, past the router
+        return node.cancel_unrouted(&id, &caller).map(Json).map_err(Failure);
+    };
     j.cancel.cancel();
     j.finish(JobState::Cancelled, None, None);
     Ok(Json(j.for_caller(&caller)))

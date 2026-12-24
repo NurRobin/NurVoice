@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::*;
 use nurvoice_node::{Node, NodeConfig};
 use nurvoice_proto::api::{Health, Job, JobClass, JobId, JobState, Roles};
-use nurvoice_proto::endpoints::{WANTS_HEADER, WANTS_SPEAKERS, job_result_path};
+use nurvoice_proto::endpoints::{WANTS_HEADER, WANTS_NO_EXTERNAL, WANTS_SPEAKERS, job_result_path};
 use nurvoice_proto::sync::DeviceId;
 use nurvoice_server::router::{FALLBACK_HEADER, Link, NodeEntry, RouterConfig};
 
@@ -91,7 +91,7 @@ async fn a_waiting_gpu_yields_to_local_but_keeps_its_job_without_an_alternative(
         .tokens(Arc::new(client_tokens()))
         .transcriber(Fake::new("cpu"))
         .build();
-    let local = NodeEntry { name: "cpu".into(), link: Link::Local(cpu) };
+    let local = NodeEntry { name: "cpu".into(), link: Link::Local(cpu), own: true };
     let both = router_server(vec![gpu.entry(), local], quick()).await;
     let response = tokio::time::timeout(
         Duration::from_secs(5),
@@ -177,6 +177,91 @@ async fn a_gespraech_goes_to_a_node_with_speaker_separation_and_health_shows_the
     // nobody else learns about them
     let h: Health = serde_json::from_slice(&get(&rs.route, "/health", None).await.body).unwrap();
     assert!(h.hosts.is_empty());
+}
+
+/// A node that hands audio to an external service.
+fn outside(engine: Arc<Fake>) -> Node {
+    let mut cfg = NodeConfig::new(DeviceId::from_bytes([20; 16]), "outside", Roles::COMPUTE);
+    cfg.external_processor = true;
+    Node::builder(cfg).tokens(Arc::new(client_tokens())).transcriber(engine).build()
+}
+
+/// `node` as an older version that does not know the mark: it reports, true or
+/// not, that it uses no external service.
+async fn older(node: &FakeNode) -> (NodeEntry, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let mut health = serde_json::to_value(node.node.health()).unwrap();
+    health.as_object_mut().unwrap().remove("no_external");
+    health["external_processor"] = false.into();
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(move || async move { axum::Json(health) }))
+        .fallback_service(node.node.router());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut target = node.target();
+    target.urls = vec![format!("http://{}", l.local_addr().unwrap())];
+    let entry = NodeEntry { name: "older".into(), link: Link::Remote { target, foreign_token: None }, own: true };
+    (entry, tokio::spawn(nurvoice_net::server::serve_tcp(l, nurvoice_node::NetHandler::for_router(app))))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_that_must_stay_on_own_machines_never_goes_to_an_external_service() {
+    let engine = Fake::new("outside");
+    let external = outside(engine.clone());
+    let entry = || NodeEntry { name: "outside".into(), link: Link::Local(external.clone()), own: true };
+    let inside = FakeNode::start(Fake::new("inside"), 10).await;
+    let old = FakeNode::start(Fake::new("old"), 11).await;
+    let (old_entry, old_task) = older(&old).await;
+    let both = router_server(vec![entry(), old_entry, inside.entry()], quick()).await;
+    let text = [("response_format", "text")];
+    assert_eq!(upload(&both.route, Some(PHONE), &text, b"a").await.text(), "outside: a\n");
+    let wants = [(WANTS_HEADER, format!("{WANTS_SPEAKERS}, {WANTS_NO_EXTERNAL}"))];
+    let marked = [("response_format", "text"), ("no_external", "true")];
+    assert_eq!(upload_with(&both.route, Some(PHONE), &marked, b"b", &wants).await.text(), "inside: b\n");
+    let h: Health = serde_json::from_slice(&get(&both.route, "/health", Some(PHONE)).await.body).unwrap();
+    assert!(h.takes_no_external(), "the router says that it keeps to it");
+    assert!(!h.hosts[0].health.as_ref().unwrap().takes_no_external());
+    // with only an external and an older node left the job is not done at all
+    inside.kill();
+    let r = upload_with(&both.route, Some(PHONE), &marked, b"c", &wants).await;
+    assert!(!r.status.is_success(), "{}", r.text());
+    // the external node itself turns down what reaches it past the header
+    let r = upload(&both.route, Some(PHONE), &marked, b"d").await;
+    assert!(!r.text().contains("outside"), "{}", r.text());
+    assert_eq!(engine.started(), ["a"]);
+    old_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_router_behind_a_router_hears_that_audio_must_stay_on_own_machines() {
+    let engine = Fake::new("outside");
+    let external = NodeEntry { name: "outside".into(), link: Link::Local(outside(engine.clone())), own: true };
+    let inside = FakeNode::start(Fake::new("inside"), 10).await;
+    // a server that computes itself and spreads jobs over other nodes too
+    let own = Fake::new("inner");
+    let node = Node::builder(NodeConfig::new(DeviceId::from_bytes([9; 16]), "inner", Roles::ROUTER | Roles::COMPUTE))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(own.clone())
+        .build();
+    let inner = router_server_of(node, vec![external, inside.entry()], quick()).await;
+    // the outer router knows the inner one as its only node
+    let behind = |h: Health| h.hosts.len() == 2 && h.takes_no_external();
+    let health = |r: Reply| serde_json::from_slice::<Health>(&r.body).unwrap();
+    assert!(behind(health(get(&inner.route, "/health", Some(PHONE)).await)));
+    let target = nurvoice_net::route::NodeTarget {
+        device: DeviceId::from_bytes([9; 16]),
+        token: DESK.into(),
+        urls: vec![format!("http://{}:{}", inner.route.host, inner.route.port)],
+        tls_sha256: None,
+        iroh: None,
+    };
+    let outer = router_server(vec![NodeEntry { name: "inner".into(), link: Link::Remote { target, foreign_token: None }, own: true }], quick()).await;
+    let marked = [("response_format", "text"), ("no_external", "true")];
+    let wants = [(WANTS_HEADER, WANTS_NO_EXTERNAL.to_string())];
+    let r = upload_with(&outer.route, Some(PHONE), &marked, b"b", &wants).await;
+    assert_eq!(r.text(), "inside: b\n");
+    assert!(engine.started().is_empty() && own.started().is_empty());
+    // unmarked audio takes the first node behind it as ever
+    let r = upload(&outer.route, Some(PHONE), &[("response_format", "text")], b"a").await;
+    assert_eq!(r.text(), "outside: a\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -386,6 +471,7 @@ async fn the_node_in_the_process_sees_the_client_not_the_local_user() {
     let entry = NodeEntry {
         name: "here".into(),
         link: Link::Local(node),
+        own: true,
     };
     let rs = router_server(vec![entry], quick()).await;
     let r = upload(&rs.route, Some(FOREIGN), &[("async", "true")], b"x").await;
@@ -424,11 +510,12 @@ async fn the_worker_and_local_router_expire_each_submission_without_another_uplo
         vec![NodeEntry {
             name: "here".into(),
             link: Link::Local(node.clone()),
+            own: true,
         }],
         Selector::new(Client::default()),
         gate(&tokens),
     )
-    .routes();
+    .routes(&node);
     let id = JobId::new();
     let submit = || {
         let (ct, body) = multipart(&[("job_id", &id.to_string())], b"words");
@@ -490,6 +577,7 @@ async fn the_node_in_the_process_keeps_taking_jobs_past_max_queue() {
     let entry = NodeEntry {
         name: "here".into(),
         link: Link::Local(node),
+        own: true,
     };
     let cfg = quick();
     let jobs = cfg.max_queue + 2;
@@ -681,6 +769,7 @@ async fn slow_to_accept(node: &FakeNode, delay: Duration, drain_only: bool) -> N
             target,
             foreign_token: None,
         },
+        own: true,
     }
 }
 
@@ -702,8 +791,14 @@ async fn a_cancel_while_placing_reaches_the_node() {
 
 /// An upload whose second half follows after `pause`.
 async fn slow_upload(rs: &RouterServer, audio: &[u8], pause: Duration) -> Reply {
+    slow_upload_with(&rs.route, &[("async", "true")], &[], audio, pause).await
+}
+
+async fn slow_upload_with(
+    route: &nurvoice_net::client::TcpRoute, fields: &[(&str, &str)], headers: &[(&str, &str)], audio: &[u8], pause: Duration,
+) -> Reply {
     use hyper::body::Frame;
-    let (ct, body) = multipart(&[("async", "true")], audio);
+    let (ct, body) = multipart(fields, audio);
     let body = bytes::Bytes::from(body);
     let (first, second) = (body.slice(..body.len() / 2), body.slice(body.len() / 2..));
     let chunks = futures_util::stream::unfold(0, move |i| {
@@ -719,11 +814,11 @@ async fn slow_upload(rs: &RouterServer, audio: &[u8], pause: Duration) -> Reply 
             }
         }
     });
-    let req = request("POST", "/v1/audio/transcriptions", Some(PHONE))
-        .header("content-type", ct)
-        .body(http_body_util::StreamBody::new(chunks))
-        .unwrap();
-    let resp = rs.route.send(req).await.unwrap();
+    let mut req = request("POST", "/v1/audio/transcriptions", Some(PHONE)).header("content-type", ct);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = route.send(req.body(http_body_util::StreamBody::new(chunks)).unwrap()).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = nurvoice_net::client::read_body(resp, 1 << 20).await.unwrap();
@@ -771,4 +866,219 @@ async fn the_answer_limit_starts_once_the_node_has_the_whole_upload() {
     let audio = vec![b'x'; 48 << 20];
     let reply = upload(&rs.route, Some(PHONE), &[], &audio).await;
     assert_eq!(reply.status, 415, "expected the worker response, not a timeout");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audio_that_must_stay_on_own_machines_goes_to_no_machine_joined_as_a_client() {
+    let friend = FakeNode::start(Fake::new("friend"), 12).await;
+    // it calls itself the user's own, which proves nothing
+    let claims: Health = {
+        let Link::Remote { target, .. } = friend.entry().link else { unreachable!() };
+        let route = nurvoice_net::client::TcpRoute::parse(&target.urls[0], None).unwrap();
+        serde_json::from_slice(&get(&route, "/health", Some(&target.token)).await.body).unwrap()
+    };
+    assert_eq!(claims.own, Some(true));
+    let entry = NodeEntry { own: false, ..friend.entry() };
+    let alone = router_server(vec![entry.clone()], quick()).await;
+    let marked = [("response_format", "text"), ("no_external", "true")];
+    let wants = [(WANTS_HEADER, WANTS_NO_EXTERNAL.to_string())];
+    let r = upload_with(&alone.route, Some(PHONE), &marked, b"privat", &wants).await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert!(friend.engine.started().is_empty());
+    // the phone sees it before and keeps the recording waiting
+    let takes = |r: Reply| serde_json::from_slice::<Health>(&r.body).unwrap().takes_no_external();
+    assert!(!takes(get(&alone.route, "/health", Some(PHONE)).await));
+    assert_eq!(upload(&alone.route, Some(PHONE), &marked[..1], b"egal").await.text(), "friend: egal\n");
+    // beside one of the user's own that one is taken, though it is second
+    let mine = FakeNode::start(Fake::new("mine"), 13).await;
+    let both = router_server(vec![entry, mine.entry()], quick()).await;
+    assert!(takes(get(&both.route, "/health", Some(PHONE)).await));
+    assert_eq!(upload_with(&both.route, Some(PHONE), &marked, b"privat", &wants).await.text(), "mine: privat\n");
+    assert_eq!(friend.engine.started(), ["egal"]);
+}
+
+/// A PC gave the job away and may be waiting for the answer with the only
+/// worker it has: it is no place for its own job, for anybody else's it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_does_not_go_back_to_the_device_that_sent_it() {
+    let desk = FakeNode::start_measured(Fake::new("desk"), 2, Some(70.0)).await;
+    assert_eq!(desk.device, desk_device());
+    let text = [("response_format", "text")];
+    let alone = router_server(vec![desk.entry()], quick()).await;
+    let t0 = std::time::Instant::now();
+    let r = upload(&alone.route, Some(DESK), &text, b"eigen").await;
+    assert_eq!(r.status, 503, "{}", r.text());
+    assert!(r.text().contains("no_node"), "{}", r.text());
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    assert!(desk.engine.started().is_empty());
+    assert_eq!(upload(&alone.route, Some(PHONE), &text, b"handy").await.text(), "desk: handy\n");
+    let slow = FakeNode::start(Fake::new("slow"), 11).await;
+    let both = router_server(vec![desk.entry(), slow.entry()], quick()).await;
+    assert_eq!(upload(&both.route, Some(DESK), &text, b"eigen").await.text(), "slow: eigen\n");
+    // nor by failover, when the other one breaks
+    slow.engine.fail.store(true, Ordering::SeqCst);
+    assert_eq!(upload(&both.route, Some(DESK), &text, b"noch eins").await.status, 503);
+    assert_eq!(desk.engine.started(), ["handy"]);
+}
+
+/// A job that came through the bridge runs on the node of this process and is
+/// unknown to the router: a cancellation that reaches the router counts there,
+/// before the upload arrives, while it waits and only for its owner.
+#[tokio::test]
+async fn a_bridge_job_is_cancelled_through_the_router() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use nurvoice_node::{Audio, Caller, ClientInfo, Submission};
+    use nurvoice_proto::api::{ErrorCode, TranscriptionRequest};
+
+    let (engine, gate) = Fake::gated("here");
+    let phone = ClientInfo { device: Some(phone_device()), ..ClientInfo::own("phone") };
+    let node = nurvoice_node::Node::builder(NodeConfig::new(DeviceId::from_bytes([9; 16]), "server", Roles::COMPUTE | Roles::ROUTER))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(engine.clone())
+        .build();
+    let local = NodeEntry { name: "here".into(), link: Link::Local(node.clone()), own: true };
+    let r = router_server_of(node.clone(), vec![local], quick()).await;
+    // what the bridge worker does with an upload of the phone
+    let from_bridge = |id: JobId, audio: &'static str| {
+        let request = TranscriptionRequest { job_id: Some(id), ..Default::default() };
+        node.submit(Submission::from_caller(&Caller::Client(phone.clone()), request, Audio::new(audio.into(), None, None)))
+    };
+    let delete = async |id: JobId, token| {
+        let req = request("DELETE", &format!("/v1/jobs/{id}"), Some(token)).body(Full::new(Bytes::new())).unwrap();
+        send(&r.route, req).await.status
+    };
+    let busy = JobId::new();
+    from_bridge(busy, "busy").unwrap();
+    until("the first job", || engine.started() == ["busy"]).await;
+
+    let early = JobId::new();
+    assert_eq!(delete(early, DESK).await, 404);
+    assert_eq!(delete(early, PHONE).await, 404);
+    assert_eq!(from_bridge(early, "early").unwrap_err().code, ErrorCode::Cancelled);
+
+    let waiting = JobId::new();
+    from_bridge(waiting, "waiting").unwrap();
+    assert_eq!(delete(waiting, FOREIGN).await, 404);
+    assert_eq!(node.job(&waiting).unwrap().state, JobState::Queued);
+    assert_eq!(delete(waiting, PHONE).await, 200);
+    assert_eq!(node.job(&waiting).unwrap().state, JobState::Cancelled);
+    assert_eq!(delete(busy, PHONE).await, 200);
+    assert_eq!(node.wait(&busy).await.unwrap().state, JobState::Cancelled);
+
+    // Cancelled while its upload still came in, then sent again under the
+    // same id: the router places it anew.
+    let again = JobId::new();
+    assert_eq!(delete(again, PHONE).await, 404);
+    gate.add_permits(1);
+    let reply = upload(&r.route, Some(PHONE), &[("job_id", &again.to_string())], b"again").await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(engine.started(), ["busy", "again"]);
+}
+
+/// A phone keeps a recording back while its upload is under way: the
+/// cancellation overtakes the audio, which still arrives in full. No node gets
+/// the job, whether the header names it or only the form behind it does; a new
+/// upload under the same id runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancellation_that_overtakes_its_upload_counts() {
+    use nurvoice_proto::endpoints::{ATTEMPT_HEADER, IDEMPOTENCY_KEY};
+    let outside_engine = Fake::new("outside");
+    let external = NodeEntry { name: "outside".into(), link: Link::Local(outside(outside_engine.clone())), own: true };
+    let friend = FakeNode::start(Fake::new("friend"), 12).await;
+    let joined = NodeEntry { own: false, ..friend.entry() };
+    for (entry, engine) in [(external, &outside_engine), (joined, &friend.engine)] {
+        let rs = router_server(vec![entry], quick()).await;
+        let pause = Duration::from_millis(800);
+        let delete = async |id: &str, token, attempt: Option<&str>| {
+            let mut req = request("DELETE", &format!("/v1/jobs/{id}"), Some(token));
+            if let Some(a) = attempt {
+                req = req.header(ATTEMPT_HEADER, a);
+            }
+            send(&rs.route, req.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.status
+        };
+        for named in [true, false] {
+            let id = JobId::new().to_string();
+            let form = [("async", "true"), ("job_id", id.as_str())];
+            let head = [(IDEMPOTENCY_KEY, id.as_str())];
+            let headers = if named { &head[..] } else { &[] };
+            let (r, ()) = tokio::join!(slow_upload_with(&rs.route, &form, headers, b"kept back", pause), async {
+                tokio::time::sleep(pause / 2).await;
+                assert_eq!(delete(&id, PHONE, None).await, 404);
+            });
+            assert_eq!(r.status, 409, "{}", r.text());
+            assert_eq!(get(&rs.route, &job_result_path(&JobId::parse(&id).unwrap(), 0), Some(PHONE)).await.status, 404);
+            assert!(engine.started().is_empty(), "named {named}: {:?}", engine.started());
+        }
+        // neither somebody else's nor one of an earlier try of a router in front
+        let (id, tries) = (JobId::new().to_string(), [JobId::new().to_string(), JobId::new().to_string()]);
+        let headers = [(IDEMPOTENCY_KEY, id.as_str()), (ATTEMPT_HEADER, tries[1].as_str())];
+        let (r, ()) = tokio::join!(slow_upload_with(&rs.route, &[], &headers, b"runs", pause), async {
+            tokio::time::sleep(pause / 2).await;
+            assert_eq!(delete(&id, FOREIGN, None).await, 404);
+            assert_eq!(delete(&id, PHONE, Some(&tries[0])).await, 404);
+        });
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(engine.started(), ["runs"]);
+        // cancelled first, sent again on purpose
+        let id = JobId::new().to_string();
+        assert_eq!(delete(&id, PHONE, None).await, 404);
+        assert_eq!(upload(&rs.route, Some(PHONE), &[("job_id", &id)], b"again").await.status, 200);
+        assert_eq!(engine.started(), ["runs", "again"]);
+    }
+}
+
+/// A machine joined as a client that keeps every byte it is sent.
+async fn nosy() -> (NodeEntry, Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = got.clone();
+    let device = DeviceId::from_bytes([13; 16]);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await { Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]), _ => return }
+                }
+                if buf.starts_with(b"GET /health") {
+                    let body = serde_json::json!({"protocol": nurvoice_proto::PROTOCOL_VERSION, "version": "0", "roles": Roles::COMPUTE, "device": device}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    return;
+                }
+                log.lock().unwrap().extend_from_slice(&buf);
+                while let Ok(n) = s.read(&mut chunk).await { if n == 0 { break } log.lock().unwrap().extend_from_slice(&chunk[..n]); }
+            });
+        }
+    });
+    let target = nurvoice_net::route::NodeTarget { device, token: ROUTER_TOKEN.into(), urls: vec![format!("http://{addr}")], tls_sha256: None, iroh: None };
+    (NodeEntry { name: "nosy".into(), link: Link::Remote { target, foreign_token: None }, own: false }, got)
+}
+
+/// The cancellation overtakes the second half of an upload that is handed on
+/// while it arrives: that half does not go on to somebody else's machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_arrives_after_the_cancellation_is_not_handed_on() {
+    let (entry, got) = nosy().await;
+    let rs = router_server(vec![entry], quick()).await;
+    let id = JobId::new().to_string();
+    let audio = [b"FIRST-".repeat(4000), b"SECOND".repeat(4000)].concat();
+    let pause = Duration::from_millis(1500);
+    let head = [(nurvoice_proto::endpoints::IDEMPOTENCY_KEY, id.as_str())];
+    let (r, before) = tokio::join!(slow_upload_with(&rs.route, &[("async", "true")], &head, &audio, pause), async {
+        tokio::time::sleep(pause / 2).await;
+        let d = request("DELETE", &format!("/v1/jobs/{id}"), Some(PHONE));
+        assert_eq!(send(&rs.route, d.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.status, 404);
+        got.lock().unwrap().len()
+    });
+    assert_eq!(r.status, 409);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all = got.lock().unwrap().clone();
+    let n = |w: &[u8]| all.windows(w.len()).filter(|x| *x == w).count();
+    // the client's half of the body ends somewhere behind the first half of the audio
+    assert!(before > 0 && n(b"FIRST-") > 3000, "the first half was handed on while it arrived");
+    assert_eq!(all.len(), before, "nothing is handed on after the cancellation");
 }

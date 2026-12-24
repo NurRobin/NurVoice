@@ -33,10 +33,24 @@ public final class PreviewLifecycle {
     public var station: ((String, PreviewOutcome?) -> Void)?
     private var started: Set<String> = []
     private var tasks: [String: Task<PreviewOutcome, Never>] = [:]
+    /// The present id of each recording a run began with.
+    private var names: [String: String] = [:]
 
     public init() {}
 
     public func isRunning(_ recording: String) -> Bool { running.contains(recording) }
+
+    /// The id the recording of a run has now.
+    public func current(_ recording: String) -> String { names[recording] ?? recording }
+
+    /// A recording got another id: its run and its marks go on with it.
+    public func rename(_ old: String, to new: String) {
+        for (start, name) in names where name == old { names[start] = new }
+        if let task = tasks.removeValue(forKey: old) { tasks[new] = task }
+        if started.remove(old) != nil { started.insert(new) }
+        if running.contains(old) { running = running.subtracting([old]).union([new]) }
+        if failed.contains(old) { failed = failed.subtracting([old]).union([new]) }
+    }
 
     /// Runs one preview. `transcribe` gets a callback it must call with
     /// `true` when the analysis starts and with `false` when it ends;
@@ -50,10 +64,13 @@ public final class PreviewLifecycle {
     ) async -> PreviewOutcome {
         if let existing = tasks[recording] { return await existing.value }
         failed.remove(recording)
+        names[recording] = recording
         let task = Task { @MainActor [weak self] () -> PreviewOutcome in
-            defer { self?.running.remove(recording) }
+            @MainActor func now() -> String { self?.current(recording) ?? recording }
+            defer { self?.running.remove(now()) }
             do {
                 let lines = try await transcribe { on in
+                    let recording = now()
                     // a cancelled run does not light the signal again
                     if on, !Task.isCancelled {
                         if self?.started.insert(recording).inserted == true { self?.station?(recording, nil) }
@@ -67,15 +84,17 @@ public final class PreviewLifecycle {
                 return .cancelled
             } catch {
                 if Task.isCancelled { return .cancelled }
-                self?.failed.insert(recording)
+                self?.failed.insert(now())
                 return .failed
             }
         }
         tasks[recording] = task
         let outcome = await task.value
-        tasks[recording] = nil
-        started.remove(recording)
-        station?(recording, outcome)
+        let last = current(recording)
+        names[recording] = nil
+        tasks[last] = nil
+        started.remove(last)
+        station?(last, outcome)
         return outcome
     }
 

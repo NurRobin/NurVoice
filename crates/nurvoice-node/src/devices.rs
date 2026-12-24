@@ -35,13 +35,15 @@ use std::time::Duration;
 
 use nurvoice_proto::api::{ApiError, ErrorCode};
 use nurvoice_proto::devices::{
-    BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, IntroduceAnswer, NewDevice, WriteError,
+    BindProof, DeviceList, DeviceRecord, DeviceRole, DevicesMessage, IntroduceAnswer, NewDevice, RuleError, WriteError,
 };
 use nurvoice_proto::grant::SigningKey;
+use nurvoice_proto::swarm;
 use nurvoice_proto::sync::DeviceId;
 use std::sync::Arc;
 
 use crate::auth::{ClientInfo, PairKind};
+use crate::contacts::Contacts;
 
 /// How long an introduction code works.
 pub const INTRODUCE_VALID: Duration = Duration::from_secs(10 * 60);
@@ -113,7 +115,12 @@ impl DeviceRows for MemoryRows {
 
 /// The node's copy of the device list.
 pub struct DeviceBook {
-    revocations: tokio::sync::watch::Sender<()>,
+    contacts: Arc<Contacts>,
+    /// Counts the changes of the list.
+    changes: tokio::sync::watch::Sender<u64>,
+    /// The count each device was given the list at, or told that there is a
+    /// newer one ([`Self::news_for`]).
+    told: Mutex<std::collections::HashMap<DeviceId, u64>>,
     // Removed devices whose tokens could not be struck yet; the next change
     // tries again. The removal itself is stored and already counts.
     cleanup: Mutex<std::collections::BTreeSet<DeviceId>>,
@@ -202,7 +209,7 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        let book = Self { me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), revocations: tokio::sync::watch::channel(()).0 };
+        let book = Self { contacts: Arc::default(), me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), changes: tokio::sync::watch::channel(0).0, told: Mutex::default() };
         book.migrate()?;
         Ok(book)
     }
@@ -226,25 +233,56 @@ impl DeviceBook {
         self.commit(&mut current, l).map_err(|e| e.message)
     }
 
-    /// Changes whenever a device was removed (after it was stored).
-    pub fn revocations(&self) -> tokio::sync::watch::Receiver<()> {
-        self.revocations.subscribe()
+    /// Changes whenever the list did (after it was stored).
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn note_told(&self, id: DeviceId) {
+        self.told.lock().unwrap_or_else(|p| p.into_inner()).insert(id, *self.changes.borrow());
+    }
+
+    /// Ends when the list is another than the one `device` got last, once per
+    /// change: the device waits here and has to come for it, this node may
+    /// have no way to it. Never ends for an older version (it has no rules),
+    /// which would not come.
+    pub async fn news_for(book: Option<&Self>, device: Option<DeviceId>) {
+        let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
+        let mut changes = book.changes();
+        loop {
+            {
+                // an exchange that is still running notes its answer before
+                // it lets go of the list
+                let list = book.lock();
+                let now = *changes.borrow_and_update();
+                if list.live(&id).is_some_and(|r| r.shares_new().is_some()) {
+                    let mut told = book.told.lock().unwrap_or_else(|p| p.into_inner());
+                    if std::mem::replace(told.entry(id).or_insert(now), now) < now {
+                        return;
+                    }
+                }
+            }
+            if changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     /// Ends when `device` is removed. Subscribes before the first look, so a
     /// removal in between is not missed. Never ends without a device.
     pub async fn wait_removed(book: Option<&Self>, device: Option<DeviceId>) {
         let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
-        let mut changes = book.revocations();
+        let mut changes = book.changes();
         while !book.is_removed(&id) && changes.changed().await.is_ok() {}
     }
 
     /// Runs `work` for `caller` and ends it when the caller's device is
-    /// removed meanwhile.
+    /// removed meanwhile. The device is in contact as long as it runs.
     pub async fn while_authorized<T>(book: Option<&Self>, caller: &crate::Caller,
         work: impl std::future::Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
         let Some(id) = caller.client().and_then(|c| c.device) else { return work.await };
         let Some(book) = book else { return work.await };
+        let _open = book.contacts.open(id);
         let denied = || Failure::new(ErrorCode::InvalidToken, "device removed");
         tokio::select! {
             biased;
@@ -255,6 +293,68 @@ impl DeviceBook {
 
     pub fn device(&self) -> DeviceId {
         self.me
+    }
+
+    /// Who was in contact with this node, and who hears of a change.
+    pub fn contacts(&self) -> &Arc<Contacts> {
+        &self.contacts
+    }
+
+    /// The own devices for an app: this one first, then by id. No tickets,
+    /// no keys; an entry nobody countersigned is not shown.
+    pub fn view(&self) -> Vec<swarm::Device> {
+        let list = self.snapshot();
+        let mut rows: Vec<_> = list.live_records()
+            .filter(|r| r.id == self.me || list.is_listed(&r.id))
+            .map(|r| {
+                let (reachable, last_seen_ms) = if r.id == self.me { (Some(true), None) } else { self.contacts.state(&r.id) };
+                let mut d = swarm::Device { reachable, last_seen_ms, editable: list.rules_editable(self.me, r.id), ..swarm::Device::of(r, self.me) };
+                if let Some(rules) = list.rules_of(r.id) {
+                    (d.share_new, d.receive) = (Some(rules.share_new), Some(rules.receive));
+                    (d.share_new_status, d.receive_status) = (rules.share_new_status, rules.receive_status);
+                }
+                d
+            })
+            .collect();
+        rows.sort_by_key(|r| !r.local);
+        rows
+    }
+
+    /// Changes the rules of a device: this one's both ways, another one's
+    /// only to `false`. The others hear of it with the next list exchange.
+    pub fn set_rules(&self, id: DeviceId, patch: swarm::RulesPatch) -> Result<swarm::Rules, ApiError> {
+        let mut current = self.lock();
+        let mut l = current.clone();
+        l.set_rules(self.me, &self.key, id, patch).map_err(|e| match e {
+            RuleError::Empty => ApiError::new(ErrorCode::BadRequest, "share_new or receive is missing"),
+            RuleError::Unknown => ApiError::new(ErrorCode::NotFound, "no such device"),
+            RuleError::Forbidden => ApiError::new(ErrorCode::Forbidden, "only the device itself allows this"),
+            RuleError::Unavailable => ApiError::new(ErrorCode::Busy, "the device has no rules"),
+        })?;
+        self.commit(&mut current, l).map_err(|_| ApiError::new(ErrorCode::Busy, "the rules could not be stored"))?;
+        current.rules_of(id).ok_or_else(|| internal("rules went missing"))
+    }
+
+    /// The first rules of this device; nothing when it has some.
+    pub fn init_rules(&self, share_new: bool) -> Result<(), ApiError> {
+        let mut current = self.lock();
+        let mut l = current.clone();
+        if l.live(&self.me).is_none() {
+            return Ok(());
+        }
+        l.init_rules(self.me, &self.key, share_new, true).map_err(write_error)?;
+        self.commit(&mut current, l)
+    }
+
+    /// Whether recordings may be handed to the device `id`; `None` is one
+    /// nobody knows. Asked again before every piece that goes out.
+    pub fn may_receive(&self, id: Option<DeviceId>) -> bool {
+        self.lock().may_receive(id)
+    }
+
+    /// Whether this device takes in what others share.
+    pub fn receives(&self) -> bool {
+        self.may_receive(Some(self.me))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DeviceList> {
@@ -309,7 +409,13 @@ impl DeviceBook {
         let mut current = self.lock();
         let mut candidate = Enrollment { book: self, next: current.clone() };
         let value = persist(&mut candidate)?;
+        let changed = *current != candidate.next;
         *current = candidate.next;
+        drop(current);
+        if changed {
+            self.changes.send_modify(|n| *n += 1);
+            self.contacts.changed();
+        }
         Ok(value)
     }
 
@@ -322,16 +428,22 @@ impl DeviceBook {
 
     /// Stores `next`, then makes it visible. When storing fails nothing
     /// changed, and the same change may be tried again.
-    fn commit(&self, current: &mut DeviceList, next: DeviceList) -> Result<(), ApiError> {
+    fn commit(&self, current: &mut DeviceList, mut next: DeviceList) -> Result<(), ApiError> {
+        if next.live(&self.me).is_some()
+            && let Err(e) = next.confirm_rules(self.me, &self.key)
+        {
+            log::warn!("device list: the rules are not confirmed: {e:?}");
+        }
         let mut cleanup = self.cleanup.lock().unwrap_or_else(|p| p.into_inner());
         if *current != next {
             self.rows.save(&next.message(self.me).records).map_err(internal)?;
-            let count = cleanup.len();
             cleanup.extend(next.records()
                 .filter(|r| !r.is_live() && current.get(&r.id).is_none_or(DeviceRecord::is_live))
                 .map(|r| r.id));
             *current = next;
-            if cleanup.len() != count { self.revocations.send_replace(()); }
+            for id in cleanup.iter() { self.contacts.forget(id); }
+            self.changes.send_modify(|n| *n += 1);
+            self.contacts.changed();
         }
         let mut result = Ok(());
         cleanup.retain(|id| match self.tokens.revoke(*id) {
@@ -515,6 +627,7 @@ impl DeviceBook {
             }
             self.commit(&mut current, l)?;
             self.tokens.bind_device(&caller.id, claimed).map_err(internal)?;
+            self.note_told(claimed);
             return Ok(current.message(self.me));
         }
         self.check_member_in(&l, caller)?;
@@ -535,6 +648,9 @@ impl DeviceBook {
         }
         self.sign_own_start(&mut l)?;
         self.commit(&mut current, l)?;
+        if let Some(d) = caller.device {
+            self.note_told(d);
+        }
         Ok(current.message(self.me))
     }
 
@@ -545,8 +661,9 @@ impl DeviceBook {
 
     /// The answer of `peer` to our own list message: joined only when the
     /// peer is an own device of the list (live, full role) and the message
-    /// says it is that device. Not when this node is removed itself.
-    pub fn absorb(&self, peer: ListPeer, msg: DevicesMessage) -> Result<(), ApiError> {
+    /// says it is that device. Not when this node is removed itself. `true`:
+    /// this node confirmed rules it did not know, which the peer has to hear.
+    pub fn absorb(&self, peer: ListPeer, msg: DevicesMessage) -> Result<bool, ApiError> {
         let mut current = self.lock();
         let mut l = current.clone();
         if l.get(&self.me).is_some() && l.live(&self.me).is_none() {
@@ -557,7 +674,10 @@ impl DeviceBook {
         }
         l.merge_from(Some(msg.device), msg.records);
         self.sign_own_start(&mut l)?;
-        self.commit(&mut current, l)
+        let confirmed = |l: &DeviceList| l.get(&self.me).and_then(|r| r.rules_seen.clone());
+        let before = confirmed(&current);
+        self.commit(&mut current, l)?;
+        Ok(before != confirmed(&current))
     }
 
     /// Whether the list knows anything of `peer`: an entry for the device,

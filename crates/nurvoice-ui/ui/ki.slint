@@ -67,6 +67,9 @@ export component Feld inherits Rectangle {
     in property <bool> verdeckt;
     in property <bool> mehrzeilig;
     callback bearbeitet();
+    public function fokus() {
+        ti.focus();
+    }
     min-height: mehrzeilig ? max(110px, ti.preferred-height + 20px) : 36px;
     horizontal-stretch: 1;
     border-radius: 3px;

@@ -1,0 +1,48 @@
+{
+  "devices": [
+    {
+      "id": "0b6c1f2e-5a51-4c7e-9a70-1d2f3a4b5c01", "name": "Falter", "local": true,
+      "kind": "laptop", "profile": "desktop", "tasks": ["collection", "compute"],
+      "reachable": true, "last_seen_ms": null,
+      "share_new": false, "receive": true,
+      "share_new_status": {"effective": true, "pending_devices": []},
+      "receive_status": {"effective": true, "pending_devices": []},
+      "editable": true
+    },
+    {
+      "id": "1c7d2a3f-6b62-4d8f-8b81-2e3a4b5c6d02", "name": "Mohn", "local": false,
+      "kind": "iphone", "profile": "mobile", "tasks": ["record", "collection"],
+      "reachable": null, "last_seen_ms": 1797912300000,
+      "share_new": true, "receive": false,
+      "share_new_status": {"effective": true, "pending_devices": []},
+      "receive_status": {"effective": false, "pending_devices": ["2d8e3b4a-7c73-4e9a-9c92-3f4b5c6d7e03"]},
+      "editable": true
+    },
+    {
+      "id": "2d8e3b4a-7c73-4e9a-9c92-3f4b5c6d7e03", "name": "Folio", "local": false,
+      "kind": "pc", "profile": "desktop", "tasks": ["collection", "compute"],
+      "reachable": false, "last_seen_ms": 1797825900000,
+      "share_new": true, "receive": true,
+      "share_new_status": null, "receive_status": null,
+      "editable": true
+    },
+    {
+      "id": "3e9f4c5b-8d84-4fab-8da3-4a5c6d7e8f04", "name": "Echo", "local": false,
+      "kind": "server", "profile": "gpu", "tasks": ["compute"],
+      "reachable": true, "last_seen_ms": 1797998700000,
+      "share_new": null, "receive": null,
+      "share_new_status": null, "receive_status": null,
+      "editable": false
+    }
+  ],
+  "sync": {
+    "running": false,
+    "last_ok_ms": 1797998700000,
+    "failures": [
+      {
+        "device": "2d8e3b4a-7c73-4e9a-9c92-3f4b5c6d7e03", "name": "Folio",
+        "reason": "unreachable", "message": "no answer in time", "at_ms": 1797998705000
+      }
+    ]
+  }
+}

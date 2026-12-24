@@ -34,6 +34,7 @@ struct SearchView: View {
                 }
             }
             .listStyle(.plain)
+            .lesespalte()
             .scrollContentBackground(.hidden)
             .background(T.canvas)
             .overlay {

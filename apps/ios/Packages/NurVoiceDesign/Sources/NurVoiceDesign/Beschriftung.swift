@@ -88,13 +88,18 @@ public struct Abschnitt: View {
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
-            Rectangle().fill(T.ink).frame(width: 6, height: 6)
-            Beschriftung(titel, farbe: T.ink, gruppe: true)
-            Spacer(minLength: 8)
-            if let rechts {
-                Beschriftung(rechts)
+        // with large text the figure goes under the title before a word breaks
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                name
+                Spacer(minLength: 8)
+                if let rechts { Beschriftung(rechts) }
             }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) { name }
+                if let rechts { Beschriftung(rechts) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(minHeight: 30)
         .padding(.bottom, 2)
@@ -103,6 +108,12 @@ public struct Abschnitt: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder
+    private var name: some View {
+        Rectangle().fill(T.ink).frame(width: 6, height: 6)
+        Beschriftung(titel, farbe: T.ink, gruppe: true)
     }
 }
 

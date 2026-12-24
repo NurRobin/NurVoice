@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import NurVoiceDesign
 import NurVoiceKit
 import SwiftUI
@@ -27,6 +28,7 @@ struct PairingView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.haptikAn) private var haptikAn
+    @Environment(\.dynamicTypeSize) private var typeSize
     let initialCode: String?
 
     enum Schritt: Int { case scannen = 0, vergleichen, zuordnung, mitteilungen, fertig }
@@ -42,9 +44,15 @@ struct PairingView: View {
     /// The lamp where the last attempt failed.
     @State private var fehlerBei: ModemLampen.Stand?
     @State private var pairing = false
+    /// The PC turned the code down, maybe because this device was removed:
+    /// a new identity lets it in with the same code.
+    @State private var erneuerbar = false
+    @State private var erneuern = false
     @State private var details = false
     @State private var eingeben = false
     @State private var kameraVerweigert = false
+    /// Why the camera shows no picture right now.
+    @State private var kameraAus: QRScannerView.Ausfall?
 
     /// The code on the table came with a `nurvoice://pair/` link (a web
     /// page, another app, a QR code read by the camera app), not from this
@@ -75,6 +83,12 @@ struct PairingView: View {
         .safeAreaInset(edge: .bottom) { unten }
         .background(T.canvas)
         .interactiveDismissDisabled(pairing)
+        .alert("Renew this device?", isPresented: $erneuern) {
+            Button("Cancel", role: .cancel) {}
+            Button("Renew", role: .destructive) { erneuere() }
+        } message: {
+            Text("\(model.schwarm.first(where: \.local)?.name ?? UIDevice.current.name) gets a new identity and has to be paired again. The recordings stay.")
+        }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button(role: .close) { dismiss() }
@@ -95,6 +109,14 @@ struct PairingView: View {
         .onAppear {
             kameraVerweigert = [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .video))
             #if DEBUG
+            if SampleData.active == .scannen {
+                kameraVerweigert = false
+                kameraAus = .nurVollbild
+            }
+            if SampleData.active == .koppelnEntfernt, preview == nil {
+                preview = SampleData.node
+                gescheitert(MobileError.CodeRejected(renew: true))
+            }
             if SampleData.active == .koppeln, preview == nil {
                 preview = SampleData.node
                 schritt = .vergleichen
@@ -120,7 +142,7 @@ struct PairingView: View {
 
     private static var ersterSchritt: Schritt {
         #if DEBUG
-        if SampleData.active == .koppeln { return .vergleichen }
+        if SampleData.active == .koppeln || SampleData.active == .koppelnEntfernt { return .vergleichen }
         if SampleData.active == .gekoppelt { return .fertig }
         if SampleData.active == .zuordnung { return .zuordnung }
         #endif
@@ -132,7 +154,7 @@ struct PairingView: View {
     private var lampen: [Lampe] {
         switch schritt {
         case .scannen:
-            if kameraVerweigert { return ModemLampen.reihe(an: .strom, fehlerBei: fehlerBei ?? .kamera) }
+            if ohneKamera { return ModemLampen.reihe(an: .strom, fehlerBei: fehlerBei ?? .kamera) }
             return ModemLampen.reihe(an: .strom, wartet: fehlerBei == nil ? .kamera : nil, fehlerBei: fehlerBei)
         case .vergleichen:
             return ModemLampen.reihe(an: .code, wartet: fehlerBei == nil ? .link : nil, fehlerBei: fehlerBei)
@@ -152,8 +174,8 @@ struct PairingView: View {
                     PagerZeile(String(localized: "no link"), groesse: 34, farbe: T.signal)
                     fehlerText(error)
                 } else {
-                    PagerZeile(kameraVerweigert ? "code?" : String(localized: "scanning"), groesse: 40, cursor: true)
-                    Beschriftung(kameraVerweigert ? String(localized: "camera off") : String(localized: "qr code at the pc"),
+                    PagerZeile(ohneKamera ? "code?" : String(localized: "scanning"), groesse: 40, cursor: true)
+                    Beschriftung(ohneKamera ? String(localized: "camera off") : String(localized: "qr code at the pc"),
                                  farbe: T.ink)
                         .padding(.top, 8)
                 }
@@ -212,6 +234,8 @@ struct PairingView: View {
 
     // MARK: step 1: scan
 
+    private var ohneKamera: Bool { kameraVerweigert || kameraAus != nil }
+
     private var scannen: some View {
         VStack(alignment: .leading, spacing: 10) {
             if kameraVerweigert {
@@ -224,13 +248,30 @@ struct PairingView: View {
                 QRScannerView { scanned in
                     code = scanned
                     check()
+                } onAusfall: { ausfall in
+                    kameraAus = ausfall
+                    // the field stays when the camera comes back meanwhile
+                    if ausfall != nil { eingeben = true }
                 }
-                .frame(height: 220)
+                // without a picture the field below has to fit on an iPad's sheet
+                .frame(height: kameraAus == nil || typeSize.isAccessibilitySize ? 220 : 110)
+                .accessibilityLabel("Camera for the QR code")
+                .accessibilityHidden(kameraAus != nil)
+                .overlay {
+                    if let kameraAus {
+                        Text(kameraAus.text)
+                            .nvStil(.fein)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(T.Raum.x4)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(.black)
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: T.Radius.karte))
                 .overlay(RoundedRectangle(cornerRadius: T.Radius.karte).strokeBorder(T.ink, lineWidth: 1))
-                .accessibilityLabel("Camera for the QR code")
             }
-            if eingeben || kameraVerweigert {
+            if eingeben || ohneKamera {
                 TextField("NV1…", text: $code, axis: .vertical)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
@@ -317,12 +358,18 @@ struct PairingView: View {
             case .scannen:
                 EmptyView()
             case .vergleichen:
-                Taste(pairing ? String(localized: "pairing …") : String(localized: "pair"), art: .primary, breit: true,
-                      hoehe: 47) { pair() }
-                    .disabled(pairing)
-                Button("code doesn’t match") { verwerfen() }
-                    .buttonStyle(.textknopf(.warnung))
-                    .disabled(pairing)
+                if erneuerbar {
+                    Taste(String(localized: "renew device"), art: .primary, breit: true, hoehe: 47) { erneuern = true }
+                    Button("scan again") { zurueck() }
+                        .buttonStyle(.textknopf)
+                } else {
+                    Taste(pairing ? String(localized: "pairing …") : String(localized: "pair"), art: .primary, breit: true,
+                          hoehe: 47) { pair() }
+                        .disabled(pairing)
+                    Button("code doesn’t match") { verwerfen() }
+                        .buttonStyle(.textknopf(.warnung))
+                        .disabled(pairing)
+                }
             case .zuordnung:
                 Taste(pairing ? String(localized: "pairing …") : String(localized: "continue"), art: .primary, breit: true,
                       hoehe: 47) { antworten() }
@@ -345,6 +392,8 @@ struct PairingView: View {
         }
         .padding(.horizontal, T.Raum.rand)
         .padding(.top, 8)
+        // the sheet of an iPad ends without a safe area below the key
+        .padding(.bottom, UIDevice.current.userInterfaceIdiom == .pad ? T.Raum.x4 : 0)
         .background(T.canvas)
     }
 
@@ -390,12 +439,46 @@ struct PairingView: View {
 
     /// The codes differ: nothing is paired, back to scanning.
     private func verwerfen() {
+        zurueck(String(localized: "Not paired: the code doesn’t match. Scan the QR code directly at the PC again."))
+        melde(.fehler)
+    }
+
+    /// Back to scanning; the code on the table is done with.
+    private func zurueck(_ grund: String? = nil) {
         preview = nil
         code = ""
-        error = String(localized: "Not paired: the code doesn’t match. Scan the QR code directly at the PC again.")
-        fehlerBei = .code
-        melde(.fehler)
+        erneuerbar = false
+        error = grund
+        fehlerBei = grund == nil ? nil : .code
         weiter(.scannen)
+    }
+
+    private func gescheitert(_ e: Error) {
+        if case MobileError.CodeRejected(let renew) = e {
+            // no use to send the same code again as it is
+            guard renew else { return zurueck(userMessage(e)) }
+            erneuerbar = true
+        }
+        error = userMessage(e)
+        fehlerBei = .link
+    }
+
+    /// A new identity, then the same code once more: a PC does not use up
+    /// the code of a removed device.
+    private func erneuere() {
+        pairing = true
+        erneuerbar = false
+        error = nil
+        Task {
+            if let grund = await model.erneuereGeraet() {
+                pairing = false
+                erneuerbar = true
+                error = grund
+                melde(.fehler)
+            } else {
+                pair()
+            }
+        }
     }
 
     private func pair() {
@@ -416,8 +499,7 @@ struct PairingView: View {
                     weiter(.zuordnung)
                 }
             case .failure(let e):
-                error = userMessage(e)
-                fehlerBei = .link
+                gescheitert(e)
                 melde(.fehler)
             }
         }
@@ -462,11 +544,29 @@ struct PairingView: View {
 
 /// Camera preview that reports the first QR code it reads.
 struct QRScannerView: UIViewControllerRepresentable {
+    /// Why there is no picture. The camera comes back by itself when the
+    /// reason is gone.
+    enum Ausfall {
+        case keine
+        /// An iPad that gives the camera only to an app that fills the screen.
+        case nurVollbild
+
+        var text: String {
+            switch self {
+            case .keine: String(localized: "Camera not available. Enter the code by hand.")
+            case .nurVollbild: String(localized: "Camera only in full screen. Enlarge the window or enter the code by hand.")
+            }
+        }
+    }
+
     let onCode: (String) -> Void
+    /// `nil`: the picture is there (again).
+    let onAusfall: (Ausfall?) -> Void
 
     func makeUIViewController(context: Context) -> ScannerController {
         let c = ScannerController()
         c.onCode = onCode
+        c.onAusfall = onAusfall
         return c
     }
 
@@ -474,8 +574,11 @@ struct QRScannerView: UIViewControllerRepresentable {
 
     final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
         var onCode: ((String) -> Void)?
+        var onAusfall: ((Ausfall?) -> Void)?
         private let session = AVCaptureSession()
         private var preview: AVCaptureVideoPreviewLayer?
+        private var drehung: AVCaptureDevice.RotationCoordinator?
+        private var beobachtet: Set<AnyCancellable> = []
         private var reported = false
         private static let sessionQueue = DispatchQueue(label: "nurvoice.camera")
 
@@ -489,16 +592,25 @@ struct QRScannerView: UIViewControllerRepresentable {
         }
 
         private func setUp() async {
+            #if DEBUG
+            // no permission prompt over a scene
+            if SampleData.active != nil { return }
+            #endif
             guard await AVCaptureDevice.requestAccess(for: .video),
                   let camera = AVCaptureDevice.default(for: .video),
                   let input = try? AVCaptureDeviceInput(device: camera),
                   session.canAddInput(input) else {
-                showMessage(String(localized: "Camera not available. Enter the code by hand."))
+                onAusfall?(.keine)
                 return
             }
             session.addInput(input)
+            // beside another app, on the iPads that can
+            if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
             let output = AVCaptureMetadataOutput()
-            guard session.canAddOutput(output) else { return }
+            guard session.canAddOutput(output) else {
+                onAusfall?(.keine)
+                return
+            }
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: .main)
             output.metadataObjectTypes = [.qr]
@@ -507,8 +619,47 @@ struct QRScannerView: UIViewControllerRepresentable {
             layer.frame = view.bounds
             view.layer.addSublayer(layer)
             preview = layer
+            drehe(layer, camera)
+            beobachteAusfall()
+            // an earlier scanner of this sheet may have reported a failure;
+            // one that still holds comes again with the start
+            onAusfall?(nil)
             let s = SessionRef(session: session)
             Self.sessionQueue.async { s.session.startRunning() }
+        }
+
+        /// The picture stays upright however the iPad is held.
+        private func drehe(_ layer: AVCaptureVideoPreviewLayer, _ camera: AVCaptureDevice) {
+            let d = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: layer)
+            drehung = d
+            d.publisher(for: \.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new])
+                .receive(on: DispatchQueue.main)
+                .sink { [weak layer] winkel in
+                    guard let c = layer?.connection, c.isVideoRotationAngleSupported(winkel) else { return }
+                    c.videoRotationAngle = winkel
+                }
+                .store(in: &beobachtet)
+        }
+
+        private func beobachteAusfall() {
+            let mitte = NotificationCenter.default
+            mitte.publisher(for: AVCaptureSession.wasInterruptedNotification, object: session)
+                .compactMap { $0.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int }
+                .compactMap(AVCaptureSession.InterruptionReason.init(rawValue:))
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] grund in
+                    switch grund {
+                    // the app itself is out of sight, it goes on when it is back
+                    case .videoDeviceNotAvailableInBackground: break
+                    case .videoDeviceNotAvailableWithMultipleForegroundApps: self?.onAusfall?(.nurVollbild)
+                    default: self?.onAusfall?(.keine)
+                    }
+                }
+                .store(in: &beobachtet)
+            mitte.publisher(for: AVCaptureSession.interruptionEndedNotification, object: session)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.onAusfall?(nil) }
+                .store(in: &beobachtet)
         }
 
         override func viewDidLayoutSubviews() {
@@ -532,17 +683,6 @@ struct QRScannerView: UIViewControllerRepresentable {
                 HaptikGeber.shared.spiele(.lampe, an: AppModel.shared.settings.haptics)
                 onCode?(value)
             }
-        }
-
-        private func showMessage(_ text: String) {
-            let label = UILabel()
-            label.text = text
-            label.textColor = .white
-            label.numberOfLines = 0
-            label.textAlignment = .center
-            label.frame = view.bounds.insetBy(dx: 16, dy: 16)
-            label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            view.addSubview(label)
         }
     }
 }

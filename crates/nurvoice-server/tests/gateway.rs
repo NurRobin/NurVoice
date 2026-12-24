@@ -107,6 +107,52 @@ async fn gateway_owner_can_remove_a_device_without_a_cache() {
     local_request(&s, "GET", "/local/v1/devices", Some(token), 403).await;
     let devices = local_request(&s, "GET", "/local/v1/devices", None, 200).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    let refreshed: nurvoice_proto::swarm::Devices =
+        serde_json::from_value(local_request(&s, "POST", "/local/v1/devices/refresh", None, 200).await).unwrap();
+    assert!(refreshed.devices[0].local && refreshed.devices[0].kind.as_deref() == Some("server"));
+    let phone = refreshed.devices.iter().find(|r| r.id == id.to_string()).unwrap();
+    assert!(phone.reachable == Some(true) && phone.last_seen_ms.is_some());
+    assert!(phone.receive.is_none() && phone.share_new.is_none() && !phone.editable);
+    let rules = format!("{path}/rules");
+    let patch = |body: &'static str, token: Option<&'static str>, status: u16| {
+        let (app, rules) = (s.app.clone(), rules.clone());
+        async move {
+            let mut request = Request::patch(rules).extension(if token.is_some() { Peer::network() } else { Peer::local() });
+            if let Some(t) = token {
+                request = request.header("Authorization", format!("Bearer {t}"));
+            }
+            let response = app.oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status, "{body}");
+        }
+    };
+    // an older app has no rules
+    patch(r#"{"receive":false}"#, None, 503).await;
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let exchange = |list: &nurvoice_proto::devices::DeviceList| {
+        post(&s, "/v1/devices", Peer::network(), Some(token), serde_json::to_value(list.message(id)).unwrap(), 200)
+    };
+    let known = |answer: Value| {
+        let m: nurvoice_proto::devices::DevicesMessage = serde_json::from_value(answer).unwrap();
+        nurvoice_proto::devices::DeviceList::from_records(m.records)
+    };
+    let mut list = known(exchange(&Default::default()).await);
+    list.init_rules(id, &key, true, true).unwrap();
+    exchange(&list).await;
+    patch(r#"{"receive":false}"#, Some("static"), 403).await;
+    patch(r#"{"receive":false}"#, None, 200).await;
+    patch(r#"{"receive":true}"#, None, 403).await;
+    patch(r#"{"share_new":false,"receive":true}"#, None, 403).await;
+    let row = |v: Value| v["devices"].as_array().unwrap().iter().find(|d| d["id"] == id.to_string()).unwrap().clone();
+    let phone = row(local_request(&s, "GET", "/local/v1/devices", None, 200).await);
+    assert_eq!((&phone["share_new"], &phone["receive"], &phone["editable"]), (&json!(true), &json!(false), &json!(true)));
+    // the device hears of it and is the only one who can take it back
+    let mut list = known(exchange(&Default::default()).await);
+    assert_eq!(list.live(&id).unwrap().receives(), Some(false));
+    list.set_rules(id, &key, id, nurvoice_proto::swarm::RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    exchange(&list).await;
+    assert_eq!(row(local_request(&s, "GET", "/local/v1/devices", None, 200).await)["receive"], json!(true));
+    patch("{}", None, 400).await;
+    patch(r#"{"tasks":[]}"#, None, 400).await;
     assert!(!devices.to_string().contains("ticket"));
     local_request(&s, "DELETE", &path, Some("static"), 403).await;
     local_request(
@@ -176,24 +222,72 @@ async fn removal_also_revokes_explicitly_bound_client_tokens() {
     );
 }
 
+/// `[[nodes]]` of joined.toml for `node` behind TLS; the task serves it.
+async fn joined(node: &FakeNode) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let cert = nurvoice_net::tls::NodeCert::generate(&[]).unwrap();
+    let pin = nurvoice_proto::pairing::fingerprint_hex(&cert.fingerprint());
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), node.node.net_handler()));
+    let data = format!(
+        "[[nodes]]\nname = '{}'\ndevice = '{}'\nurls = ['{url}']\ntoken = '{ROUTER_TOKEN}'\npin = '{pin}'",
+        node.engine.name, node.device
+    );
+    (data, task)
+}
+
+/// A machine that runs the gateway's jobs as a client may be anybody's, also
+/// when its ticket names the id of a listed device: nothing shows that it has
+/// that device's key. It gets what is shared, and audio kept on the phone
+/// only once the configuration calls it the user's own.
+#[tokio::test]
+async fn a_machine_with_the_id_of_a_listed_device_gets_no_kept_audio() {
+    let desk = FakeNode::start(Fake::new("desk"), 23).await;
+    let (joined, task) = joined(&desk).await;
+    for how in ["joined", "configured", "own"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir);
+        if how == "joined" {
+            write_private(&dir.path().join("joined.toml"), joined.as_bytes()).unwrap();
+        } else {
+            cfg.router.nodes.push(
+                toml::from_str(&format!(
+                    "name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{ROUTER_TOKEN}'\nown = {}",
+                    desk.device, desk.addr, how == "own"
+                ))
+                .unwrap(),
+            );
+        }
+        let s = build(&cfg, None).unwrap();
+        // the listed device is another machine: its key is not the node's
+        pair_device(&s, desk.device, 23).await;
+        let upload = |kept: bool| {
+            let fields: &[_] = if kept { &[("no_external", "true")] } else { &[] };
+            let (ct, body) = common::multipart(fields, format!("{how} {kept}").as_bytes());
+            let mut req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+                .extension(Peer::network())
+                .header("content-type", ct);
+            if kept {
+                req = req.header("NurVoice-Wants", "no-external");
+            }
+            s.app.clone().oneshot(req.body(Body::from(body)).unwrap())
+        };
+        let own = how == "own";
+        assert_eq!(upload(false).await.unwrap().status(), 200, "{how}");
+        assert_eq!(upload(true).await.unwrap().status(), if own { 200 } else { 503 }, "{how}");
+        assert_eq!(desk.engine.started().contains(&format!("{how} true")), own, "{how}");
+        let health = local_request(&s, "GET", "/health", Some("static"), 200).await;
+        assert_eq!(health["no_external"], json!(own), "{how}");
+    }
+    task.abort();
+}
+
 #[tokio::test]
 async fn removed_joined_and_static_targets_get_no_new_audio() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
     let dest = FakeNode::start(Fake::new("desk"), 23).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("https://{}", listener.local_addr().unwrap());
-    let cert = nurvoice_net::tls::NodeCert::generate(&[]).unwrap();
-    let pin = nurvoice_proto::pairing::fingerprint_hex(&cert.fingerprint());
-    let task = tokio::spawn(nurvoice_net::server::serve_tls(
-        listener,
-        cert.acceptor().unwrap(),
-        dest.node.net_handler(),
-    ));
-    let data = format!(
-        "[[nodes]]\nname = 'desk'\ndevice = '{}'\nurls = ['{url}']\ntoken = '{}'\npin = '{pin}'",
-        dest.device, ROUTER_TOKEN
-    );
+    let (data, task) = joined(&dest).await;
     write_private(&dir.path().join("joined.toml"), data.as_bytes()).unwrap();
     let fixed = FakeNode::start(Fake::new("fixed"), 24).await;
     cfg.router.nodes.push(
