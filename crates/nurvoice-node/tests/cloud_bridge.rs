@@ -321,7 +321,8 @@ async fn a_cloud_upload_runs_and_the_log_holds_only_the_bucket_label() {
 
     let log = logged();
     assert!(!log.contains(secret), "the transcript is in the log:\n{log}");
-    assert!(!log.contains("4711"), "part of the transcript is in the log");
+    // a word, not the number: ids and addresses in the log can hold those digits
+    assert!(!log.contains("Geheimer"), "part of the transcript is in the log");
     let bucket = bucket_hex(0xab);
     assert!(!log.contains(&bucket), "the whole bucket is in the log");
     assert!(
