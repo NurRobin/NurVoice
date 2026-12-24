@@ -2282,6 +2282,10 @@ impl ListLink {
         }
     }
 
+    async fn exchange(&self, i: usize, client: &nurvoice_net::client::Client, p: &Remote) -> Result<()> {
+        crate::sync::exchange_devices(client, p, &self.book, &self.key, self.idents[i]).await
+    }
+
     fn directions(&self, i: usize) -> crate::sync::Directions {
         crate::sync::Directions { give: self.book.may_receive(self.device(i)), take: self.book.receives() }
     }
@@ -2319,7 +2323,7 @@ async fn peer_sync(
     }
     let client = nurvoice_net::client::Client::new(p2p);
     let (rounds, _) = tokio::sync::watch::channel(0u64);
-    let mut waiters: Vec<Option<tokio::task::JoinHandle<()>>> = peers.iter().map(|_| None).collect();
+    let mut waiters: Vec<Option<tokio::task::JoinHandle<PollPace>>> = peers.iter().map(|_| None).collect();
     // after a failure: whether its one retry ran already
     let (mut failed, mut retried) = (false, false);
     // per peer: whether the last round failed, so a peer that stays away is reported once
@@ -2349,7 +2353,7 @@ async fn peer_sync(
                 }
                 // the list goes first: a token from before the list is bound by it, and
                 // removals and new devices travel the same way
-                let exchange = crate::sync::exchange_devices(&client, p, &l.book, &l.key, l.idents[i]).await;
+                let exchange = l.exchange(i, &client, p).await;
                 let device = l.device(i);
                 if let Some(id) = device {
                     note_contact(l.book.contacts(), id, &exchange);
@@ -2387,7 +2391,8 @@ async fn peer_sync(
             match r {
                 Ok(r) => {
                     let idle = r.sent_ops == 0 && r.received_ops == 0 && r.changes.is_empty() && r.blobs_up == 0 && r.blobs_down == 0;
-                    if std::mem::take(&mut down[i]) {
+                    let back = std::mem::take(&mut down[i]);
+                    if back {
                         log::info!("sync with {}: works again", p.route);
                     }
                     log::log!(
@@ -2406,7 +2411,14 @@ async fn peer_sync(
                     if lists.as_ref().is_some_and(|l| !l.syncs_with(i)) {
                         if let Some(w) = waiter.take() { w.abort(); }
                     } else if waiter.as_ref().is_none_or(|w| w.is_finished()) {
+                        // a round for nothing, as the one waiting at another peer
+                        // may start, is no reason to count from the start again
+                        let pace = match waiter.take() {
+                            Some(w) if idle && !back => w.await.unwrap_or_default(),
+                            _ => PollPace::default(),
+                        };
                         *waiter = Some(tokio::spawn(wait_at_peer(
+                            pace,
                             archive.clone(),
                             client.clone(),
                             p.clone(),
@@ -2470,36 +2482,42 @@ impl PollPace {
 }
 
 /// The long poll at one peer: asks it to answer once it holds ops this
-/// archive lacks, then nudges a sync round and waits for it. A peer whose
-/// device list changed answers with nothing before the time is up; the round
-/// fetches that list, also for a device that takes no recordings in. When the
-/// way to the peer breaks off it is asked again a few times (`PollPace`): it
-/// may only have restarted. Ends when it stays away or turns this device
-/// down, when a round after a wake brought nothing (ops the archive cannot
-/// take would wake it again at once), and after a run of answers that came
-/// back at once for nothing.
+/// archive lacks, then nudges a sync round and waits for it. An answer with
+/// nothing before the time is up says that the device list there changed, or
+/// comes from an older version, which holds no poll: only the list is fetched
+/// then, and a change of it starts a round by itself. When the way to the peer
+/// breaks off it is asked again a few times (`PollPace`): it may only have
+/// restarted. Ends when it stays away or turns this device down, when a round
+/// after a wake brought nothing (ops the archive cannot take would wake it
+/// again at once), and after a run of answers that came back at once for
+/// nothing. Answers with the pace it ended at.
 async fn wait_at_peer(
+    mut pace: PollPace,
     archive: Arc<Mutex<Archive>>,
     client: nurvoice_net::client::Client,
     peer: Remote,
     nudge: Arc<tokio::sync::Notify>,
     mut rounds: tokio::sync::watch::Receiver<u64>,
     list: Option<(Arc<ListLink>, usize)>,
-) {
+) -> PollPace {
     let state = || crate::sync::on_archive(&archive, |a| a.version_vector().map(|v| (a.device(), v)));
-    let mut pace = PollPace::default();
     // the way broke off: what changed there meanwhile woke nobody
     let mut lost = false;
     loop {
         if list.as_ref().is_some_and(|(l, i)| !l.syncs_with(*i)) {
-            return;
+            return pace;
         }
         let (device, have) = match state().await {
             Ok(s) => s,
-            Err(e) => return log::warn!("waiting at {}: {e:#}", peer.route),
+            Err(e) => {
+                log::warn!("waiting at {}: {e:#}", peer.route);
+                return pace;
+            }
         };
         let asked = std::time::Instant::now();
         let open = list.as_ref().and_then(|(l, i)| Some(l.book.contacts().open(l.device(*i)?)));
+        let listed = list.as_ref().map(|(l, _)| l.book.changes());
+        let news = || listed.as_ref().is_some_and(|n| n.has_changed().unwrap_or(false));
         let wait_s = if lost { 0 } else { PEER_WAIT_S };
         let waited = crate::sync::wait_for_ops(&client, &peer, device, have.clone(), wait_s).await;
         match open {
@@ -2508,53 +2526,63 @@ async fn wait_at_peer(
         }
         let took = asked.elapsed();
         rounds.mark_unchanged();
-        let rest = match waited {
+        let ops = match waited {
             Err(e) if crate::sync::unreachable(&e) => {
                 lost = true;
                 let Some(rest) = pace.after_empty(took) else {
-                    return log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route);
+                    log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route);
+                    return pace;
                 };
-                rest.max(FIRST_REST)
-            }
-            Err(e) => return log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route),
-            Ok(ops) => {
-                // ops of this device itself: a round brought them there
-                if ops && state().await.is_ok_and(|(_, now)| now != have) {
-                    continue;
+                // a round meanwhile may have found it again
+                if matches!(tokio::time::timeout(rest.max(FIRST_REST), rounds.changed()).await, Ok(Err(_))) {
+                    return pace;
                 }
-                let back = std::mem::take(&mut lost);
-                if ops || back || (list.is_some() && took < Duration::from_secs(PEER_WAIT_S.into())) {
-                    let news = list.as_ref().map(|(l, _)| l.book.changes());
-                    nudge.notify_one();
-                    if rounds.changed().await.is_err() {
-                        return;
-                    }
-                    let gained = ops && !state().await.is_ok_and(|(_, now)| now == have);
-                    if gained || news.is_some_and(|n| n.has_changed().unwrap_or(false)) {
-                        pace = PollPace::default();
-                        continue;
-                    }
-                    if back {
-                        // the count goes on: something between may cut every held poll
-                        continue;
-                    }
-                    if ops && list.as_ref().is_none_or(|(l, _)| l.book.receives()) {
-                        return log::warn!("{} holds ops this archive cannot take; no more waiting there until the next change", peer.route);
-                    }
-                }
-                let Some(rest) = pace.after_empty(took) else {
-                    return log::warn!(
-                        "{} keeps answering the long poll at once with nothing; no more waiting there until the next change",
-                        peer.route
-                    );
-                };
-                rest
+                continue;
             }
+            Err(e) => {
+                log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route);
+                return pace;
+            }
+            Ok(ops) => ops,
         };
-        // a round meanwhile may have found it again
-        if !rest.is_zero() && matches!(tokio::time::timeout(rest, rounds.changed()).await, Ok(Err(_))) {
-            return;
+        // ops of this device itself: a round brought them there
+        if ops && state().await.is_ok_and(|(_, now)| now != have) {
+            continue;
         }
+        let ops = ops && list.as_ref().is_none_or(|(l, _)| l.book.receives());
+        let back = std::mem::take(&mut lost);
+        if ops || back {
+            nudge.notify_one();
+            if rounds.changed().await.is_err() {
+                return pace;
+            }
+            if news() || ops && !state().await.is_ok_and(|(_, now)| now == have) {
+                pace = PollPace::default();
+            } else if ops && !back {
+                log::warn!("{} holds ops this archive cannot take; no more waiting there until the next change", peer.route);
+                return pace;
+            }
+            // else the count goes on: something between may cut every held poll
+            continue;
+        }
+        if took < Duration::from_secs(PEER_WAIT_S.into())
+            && let Some((l, i)) = &list
+            && let Err(e) = l.exchange(*i, &client, &peer).await
+        {
+            log::debug!("device list with {}: {e:#}", peer.route);
+        }
+        if news() {
+            pace = PollPace::default();
+            continue;
+        }
+        let Some(rest) = pace.after_empty(took) else {
+            log::warn!(
+                "{} keeps answering the long poll at once with nothing; no more waiting there until the next change",
+                peer.route
+            );
+            return pace;
+        };
+        tokio::time::sleep(rest).await;
     }
 }
 

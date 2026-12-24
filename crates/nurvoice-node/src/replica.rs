@@ -324,13 +324,14 @@ async fn sync_round(
         rx.mark_unchanged();
     }
     let again = req.clone();
-    let resp = round(s, &**store, &from, req).await?;
+    let mut resp = round(s, &**store, &from, req).await?;
     let Some(mut rx) = arrivals.filter(|_| resp.ops.is_empty() && !resp.more) else {
         return Ok(Json(resp));
     };
-    // nothing for the client yet: hold the answer until ops arrive, or until
-    // the device list is a newer one than it has (no timer runs while nobody
-    // waits)
+    // nothing for the client yet: hold the answer until there are ops for it,
+    // or until the device list is a newer one than it has (no timer runs while
+    // nobody waits). What stays on this node is no reason to answer: the
+    // client takes empty answers for a node that does not hold them.
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(wait.into());
     let device = from.caller.client().and_then(|c| c.device);
     loop {
@@ -346,9 +347,9 @@ async fn sync_round(
         s.still_paired(&from.caller, &headers)?;
         own_only(s, &from.caller)?;
         if gives(s, &from.caller) {
-            return Ok(Json(round(s, &**store, &from, again).await?));
+            resp = round(s, &**store, &from, again.clone()).await?;
         }
-        if news {
+        if news || !resp.ops.is_empty() || resp.more {
             break;
         }
     }

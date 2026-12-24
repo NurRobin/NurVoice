@@ -300,6 +300,76 @@ async fn a_change_of_the_list_reaches_a_device_that_waits_here() {
     until("a rule after the restart", 20, || there.live_record(&pc_id).filter(|r| r.shares_new() == Some(false))).await;
 }
 
+/// A peer from before this version: it answers the long poll at once. Counts
+/// the sync requests.
+struct AnswersAtOnce(nurvoice_node::ReplicaSync<nurvoice_sync::MemoryStore>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl nurvoice_node::SyncStore for AnswersAtOnce {
+    fn sync<'a>(
+        &'a self, from: &'a nurvoice_node::SyncCaller, req: nurvoice_proto::sync::SyncRequest,
+    ) -> nurvoice_node::BoxFuture<'a, Result<nurvoice_proto::sync::SyncResponse, nurvoice_proto::api::ApiError>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.sync(from, req)
+    }
+}
+
+/// This PC is updated first, the two it syncs with are not, and nobody has
+/// anything to say. What one of them answers is no reason to ask the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_updated_pc_comes_to_rest_at_two_older_peers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut peers = Vec::new();
+    for n in 0..2 {
+        let device = nurvoice_proto::sync::DeviceId::new();
+        let replica = nurvoice_sync::Replica::open_with_device(nurvoice_sync::MemoryStore::new(), device).unwrap();
+        let store = AnswersAtOnce(nurvoice_node::ReplicaSync::shared(Arc::new(Mutex::new(replica))), asked.clone());
+        let token = format!("token-of-peer-{n}");
+        let tokens = nurvoice_node::StaticTokens::new().with(&token, nurvoice_node::ClientInfo::own("pc"));
+        let config = nurvoice_node::NodeConfig::new(device, format!("peer-{n}"), nurvoice_proto::api::Roles::COLLECTION);
+        let older = nurvoice_node::Node::builder(config).tokens(Arc::new(tokens)).sync(Arc::new(store)).build();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        peers.push(PeerSettings { url: format!("http://{}", l.local_addr().unwrap()), token, ..Default::default() });
+        tokio::spawn(async move { older.serve(l, std::future::pending()).await });
+    }
+    let _pc = start(dir.path(), NodeSettings { peers, ..node("pc") }, None);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let n = asked.load(Ordering::SeqCst);
+    assert!(n >= 4, "it did sync: {n}");
+    assert!(n < 30, "{n} sync requests in 10 s with nothing to say");
+}
+
+/// The PC keeps what it records, and the laptop waits there. That is nothing
+/// for the laptop, and it goes on waiting: it hears of a rule at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recordings_the_pc_keeps_do_not_turn_a_waiting_device_away() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_proto::swarm::RulesPatch;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (pc, laptop) = (issuer(a.path(), free_port()), start(b.path(), node("laptop"), None));
+    let ticket = code(&pc, "laptop", true);
+    tokio::task::block_in_place(|| laptop.redeem_peer(&ticket)).unwrap();
+    drop(laptop);
+    let laptop = start(b.path(), node("laptop"), None);
+    let (here, there) = (pc.devices().unwrap().clone(), laptop.devices().unwrap());
+    let (pc_id, laptop_id) = (here.device(), there.device());
+    until("the lists", 20, || (here.live_record(&laptop_id).is_some() && there.live_record(&pc_id).is_some()).then_some(())).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    here.set_rules(pc_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("the PC's rule", 4, || there.live_record(&pc_id).filter(|r| r.shares_new() == Some(false))).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (at_pc, archive) = (Archive::open(a.path()).unwrap(), Archive::open(b.path()).unwrap());
+    for _ in 0..2 {
+        at_pc.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+        // longer than the first rest after an answer for nothing; the second is 10 s
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    }
+    assert!(archive.list(10).unwrap().is_empty(), "kept at the PC");
+    here.set_rules(laptop_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("the laptop's rule", 4, || there.live_record(&laptop_id).filter(|r| r.shares_new() == Some(false))).await;
+}
+
 #[test]
 fn removed_desktop_cannot_redeem_as_an_unbound_app() {
     use nurvoice_node::TokenStore;
