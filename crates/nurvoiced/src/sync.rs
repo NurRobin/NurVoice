@@ -48,6 +48,9 @@ pub struct ReplicaCell {
     /// Called after a local change went into the op log (not for ops from
     /// other devices): the peer sync's nudge.
     on_local: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Counts what went into the op log, from here or from others: what a
+    /// device that waits here for ops wakes on.
+    arrived: tokio::sync::watch::Sender<u64>,
     /// What a new recording of this device does about leaving it; unknown
     /// until the daemon or node applies its setting, and a recording made
     /// while it is unknown stays on this device.
@@ -65,7 +68,12 @@ impl ReplicaCell {
         }
     }
 
+    fn arrived(&self) {
+        self.arrived.send_modify(|n| *n += 1);
+    }
+
     pub(crate) fn local_change(&self) {
+        self.arrived();
         let f = self.on_local.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(f) = f {
             f();
@@ -122,7 +130,7 @@ pub(crate) fn replica_for(db_path: &Path) -> Result<SharedReplica> {
     // the archive rows are a view of the merged states: changes from peers
     // stay marked until they are in the rows
     let store = SqliteStore::open(&key).context("sync tables")?.tracking_projection();
-    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), on_purge: Mutex::new(None), share: Mutex::new(None), origins: Mutex::default() });
+    let r = Arc::new(ReplicaCell { rep: Mutex::new(Replica::open(store).context("sync replica")?), on_local: Mutex::new(None), arrived: tokio::sync::watch::Sender::new(0), on_purge: Mutex::new(None), share: Mutex::new(None), origins: Mutex::default() });
     reg.push((key, Arc::downgrade(&r)));
     Ok(r)
 }
@@ -1466,6 +1474,9 @@ pub fn serve_round(archive: &Archive, req: SyncRequest) -> Result<(SyncResponse,
     let mut changes = archive.project_pending()?;
     let peer = req.device.to_string();
     let (resp, report) = lock(&archive.replica).handle_sync_report(req, nurvoice_sync::now_ms())?;
+    if report.applied > 0 {
+        archive.replica.arrived();
+    }
     note_round(&peer, &report, archive.outbox_len());
     merge_changes(&mut changes, archive.apply_remote(report.changed)?);
     Ok((resp, changes))
@@ -1549,6 +1560,8 @@ fn note_failure(peer: &str, e: &anyhow::Error) {
 
 struct Shared {
     archive: Mutex<Archive>,
+    /// That of `archive`, which a round may hold for long.
+    replica: SharedReplica,
     on_remote: OnRemote,
     /// Bytes announced for uploads in progress (`Upload-Length`).
     lengths: Mutex<HashMap<BlobHash, u64>>,
@@ -1563,7 +1576,8 @@ pub struct ArchiveSync {
 impl ArchiveSync {
     /// `archive`: a connection of its own (`Archive::reopen`).
     pub fn new(archive: Archive, on_remote: OnRemote) -> Self {
-        Self { shared: Arc::new(Shared { archive: Mutex::new(archive), on_remote, lengths: Mutex::new(HashMap::new()) }) }
+        let replica = archive.replica.clone();
+        Self { shared: Arc::new(Shared { archive: Mutex::new(archive), replica, on_remote, lengths: Mutex::new(HashMap::new()) }) }
     }
 }
 
@@ -1682,6 +1696,10 @@ impl SyncStore for ArchiveSync {
                 Err(e) => Err(internal(e)),
             }
         })
+    }
+
+    fn arrivals(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.shared.replica.arrived.subscribe())
     }
 }
 
@@ -1848,6 +1866,9 @@ async fn sync_rounds(
         // later round breaks off (and stays marked if this fails)
         let (applied, projected) = on_archive(archive, move |a| {
             let mut applied = lock(&a.replica).absorb(resp, nurvoice_sync::now_ms())?;
+            if applied.applied > 0 {
+                a.replica.arrived();
+            }
             let changed = std::mem::take(&mut applied.changed);
             Ok((applied, a.apply_remote(changed)?))
         })

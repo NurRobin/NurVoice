@@ -769,3 +769,66 @@ async fn a_device_that_receives_nothing_gets_it_on_no_way_and_still_hands_over()
     assert!(!r.ops.is_empty(), "handing out goes on");
     assert_eq!(call(&node, From::Net(Some(OWN)), put(b"late", BlobHash::of(b"late"))).await.status, StatusCode::FORBIDDEN);
 }
+
+/// A device that only waits here has no other way to hear of a removal or a
+/// rule: its poll ends with every change of the list it does not have yet, also
+/// with one from just before the poll, and only once each. An older version
+/// would not come for the list and goes on waiting.
+#[tokio::test]
+async fn a_held_poll_ends_when_the_device_list_is_a_newer_one() {
+    use nurvoice_proto::swarm::RulesPatch;
+    let (phone, me) = (DeviceId::from_bytes(PHONE), DeviceId::from_bytes(PC));
+    let book = Arc::new(DeviceBook::open(me, Arc::new(key(9)), Arc::new(MemoryRows::default()), Arc::new(Tokens::default())).unwrap());
+    book.announce_self(new_device(9, DeviceRole::Full), &key(9), 1).unwrap();
+    book.init_rules(true).unwrap();
+    book.adopt(new_device(1, DeviceRole::Full), 2).unwrap();
+    book.adopt(new_device(3, DeviceRole::Full), 3).unwrap();
+    let replica = nurvoice_sync::Replica::open_with_device(nurvoice_sync::MemoryStore::new(), me).unwrap();
+    let store = Holding(nurvoice_node::ReplicaSync::shared(Arc::new(Mutex::new(replica))), tokio::sync::watch::channel(0).0);
+    let node = Node::builder(config()).tokens(tokens()).sync(Arc::new(store)).devices(book.clone()).build();
+    // the phone's side of the list
+    let mut theirs = DeviceList::new();
+    theirs.announce_self(new_device(1, DeviceRole::Full), &key(1), 2).unwrap();
+    let exchange = async |list: &DeviceList| {
+        let r = call(&node, From::Net(Some(OWN)), json_post("/v1/devices", &list.message(phone))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    };
+    let wait = || {
+        let body = SyncRequest {
+            timelines: Vec::new(), device: phone, have: VersionVector::default(), ops: Vec::new(), limit: Some(1), wait: Some(60), tips: Vec::new(),
+        };
+        let (node, req) = (node.clone(), json_post("/v1/sync", &body));
+        tokio::spawn(async move { call(&node, From::Net(Some(OWN)), req).await })
+    };
+    let held = async |poll: tokio::task::JoinHandle<Reply>| {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!poll.is_finished(), "nothing new");
+        poll
+    };
+    let answered = async |poll: tokio::task::JoinHandle<Reply>| {
+        let r = tokio::time::timeout(Duration::from_secs(5), poll).await.expect("the poll ends").unwrap();
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(serde_json::from_value::<SyncResponse>(r.json()).unwrap().ops, []);
+    };
+
+    // without rules on its entry it is an older version
+    exchange(&theirs).await;
+    let old = held(wait()).await;
+    book.set_rules(me, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    held(old).await.abort();
+
+    theirs.init_rules(phone, &key(1), true, true).unwrap();
+    theirs.confirm_rules(phone, &key(1)).unwrap();
+    exchange(&theirs).await;
+    let poll = held(wait()).await;
+    book.set_rules(phone, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    answered(poll).await;
+    // told: it does not ask for the list in vain over and over
+    held(wait()).await.abort();
+    exchange(&theirs).await;
+    // between its exchange and its poll
+    book.remove_other(DeviceId::from_bytes([3; 16])).unwrap();
+    answered(wait()).await;
+    exchange(&theirs).await;
+    held(wait()).await.abort();
+}

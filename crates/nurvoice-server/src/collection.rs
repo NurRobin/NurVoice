@@ -29,6 +29,8 @@ pub struct Collection {
     /// Held from storing a job's audio until its recording names it, so
     /// that it is not taken for left over in between.
     filing: Mutex<()>,
+    /// Counts what went into the log, for devices that wait here for ops.
+    arrived: tokio::sync::watch::Sender<u64>,
 }
 
 fn store_failed(e: impl std::fmt::Display) -> ApiError {
@@ -56,7 +58,7 @@ impl Collection {
                 log::warn!("collection: marking blob {h} stored: {e}");
             }
         }));
-        let this = Self { replica, blobs, filing: Mutex::new(()) };
+        let this = Self { replica, blobs, filing: Mutex::new(()), arrived: tokio::sync::watch::Sender::new(0) };
         this.drop_unnamed(this.stored());
         Ok(this)
     }
@@ -112,6 +114,9 @@ impl Collection {
             for rec in &report.changed {
                 purged = purged || r.recording(*rec).map_err(store_failed)?.is_some_and(|s| s.is_purged());
             }
+            if report.applied > 0 {
+                self.arrived.send_modify(|n| *n += 1);
+            }
             (resp, purged)
         };
         if purged {
@@ -134,6 +139,7 @@ impl Collection {
         });
         // its recording was purged before, or did not come about
         self.drop_unnamed([job.audio.hash]);
+        self.arrived.send_modify(|n| *n += 1);
         filed
     }
 
@@ -259,6 +265,10 @@ impl ArchiveHook for Collection {
 impl SyncStore for Collection {
     fn sync<'a>(&'a self, _from: &'a SyncCaller, req: SyncRequest) -> BoxFuture<'a, Result<SyncResponse, ApiError>> {
         Box::pin(async move { crate::blobs::blocking(|| self.sync_round(req)) })
+    }
+
+    fn arrivals(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.arrived.subscribe())
     }
 }
 

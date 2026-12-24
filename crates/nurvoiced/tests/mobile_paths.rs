@@ -227,6 +227,79 @@ fn pinned_desktop_pairing_lists_both_endpoints() {
     assert_eq!(third.redeem_peer(&fresh.to_uri()).unwrap().device,Some(ticket.device),"Code blieb unbenutzt");
 }
 
+/// The laptop scanned the code of the PC, so only the laptop calls, and then it
+/// waits at the PC. What is new at the PC reaches it there: a recording, rules,
+/// also one that lets out what was held back, and a removal, also while the
+/// laptop takes no recordings in and after the PC was started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_the_list_reaches_a_device_that_waits_here() {
+    use nurvoice_base::audio::Source;
+    use nurvoice_proto::swarm::RulesPatch;
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let port = free_port();
+    let (pc, laptop) = (issuer(a.path(), port), start(b.path(), node("laptop"), None));
+    let ticket = code(&pc, "laptop", true);
+    tokio::task::block_in_place(|| laptop.redeem_peer(&ticket)).unwrap();
+    drop(laptop);
+    let laptop = start(b.path(), node("laptop"), None);
+    let (here, there) = (pc.devices().unwrap().clone(), laptop.devices().unwrap());
+    let (pc_id, laptop_id) = (here.device(), there.device());
+    let key = nurvoice_proto::grant::SigningKey::from_bytes(&[3; 32]);
+    let third_id = nurvoice_proto::sync::DeviceId::new();
+    let third = nurvoice_proto::devices::NewDevice {
+        id: third_id,
+        key: key.verifying_key().to_bytes(),
+        name: "third".into(),
+        role: nurvoice_proto::devices::DeviceRole::Full,
+        ticket: String::new(),
+    };
+    here.adopt(third.clone(), nurvoice_sync::now_ms()).unwrap();
+    let mut its_list = here.snapshot();
+    its_list.announce_self(third, &key, nurvoice_sync::now_ms()).unwrap();
+    here.absorb(nurvoice_node::ListPeer::Device(third_id), its_list.message(third_id)).unwrap();
+    until("the third device", 20, || there.live_record(&third_id)).await;
+    // nobody has anything left to say, and the laptop is still there
+    let quiet = async || {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(here.contacts().state(&laptop_id).0, Some(true));
+    };
+    quiet().await;
+
+    let (at_pc, archive) = (Archive::open(a.path()).unwrap(), Archive::open(b.path()).unwrap());
+    let record = |archive: &Archive| {
+        let id = archive.add_recording(nurvoiced::archive::Kind::Memo, 1, &[(Source::Mic { target: None }, vec![0.0; 1600])]).unwrap();
+        archive.row(id, false).unwrap().unwrap().uid.unwrap()
+    };
+    let arrived = |archive: &Archive, uid: &str| archive.id_of(nurvoice_proto::sync::Uid::parse(uid).unwrap()).unwrap();
+    let made_there = record(&at_pc);
+    until("the PC's recording", 4, || arrived(&archive, &made_there)).await;
+    quiet().await;
+
+    here.set_rules(pc_id, RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    until("the PC's block", 4, || (!there.may_receive(Some(pc_id))).then_some(())).await;
+    let held_back = record(&archive);
+    quiet().await;
+    assert!(arrived(&at_pc, &held_back).is_none());
+    here.set_rules(pc_id, RulesPatch { share_new: None, receive: Some(true) }).unwrap();
+    until("what was held back", 4, || arrived(&at_pc, &held_back)).await;
+    quiet().await;
+
+    here.set_rules(laptop_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("the laptop's rule", 4, || there.live_record(&laptop_id).filter(|r| r.shares_new() == Some(false))).await;
+
+    there.set_rules(laptop_id, RulesPatch { share_new: None, receive: Some(false) }).unwrap();
+    until("the laptop's block", 4, || (!here.may_receive(Some(laptop_id))).then_some(())).await;
+    quiet().await;
+    pc.remove_device(third_id).unwrap();
+    until("the removal", 4, || there.is_removed(&third_id).then_some(())).await;
+    quiet().await;
+
+    drop((here, pc));
+    let pc = issuer(a.path(), port);
+    pc.devices().unwrap().set_rules(pc_id, RulesPatch { share_new: Some(false), receive: None }).unwrap();
+    until("a rule after the restart", 20, || there.live_record(&pc_id).filter(|r| r.shares_new() == Some(false))).await;
+}
+
 #[test]
 fn removed_desktop_cannot_redeem_as_an_unbound_app() {
     use nurvoice_node::TokenStore;

@@ -693,7 +693,8 @@ impl Daemon {
                     log::warn!("removing a device: {e:#}");
                     ApiError::new(ErrorCode::Busy, "the removal could not be stored")
                 })?;
-                // the others hear of it with the round that starts now
+                // the others hear of it with the round that starts now, or
+                // come for it when they wait here
                 Ok(serde_json::json!({"listed":true, "told":0}))
             }
             ("GET", ["recordings", id, "share"]) => serde_json::to_value(self.share(id)?),

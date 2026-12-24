@@ -116,7 +116,11 @@ impl DeviceRows for MemoryRows {
 /// The node's copy of the device list.
 pub struct DeviceBook {
     contacts: Arc<Contacts>,
-    changes: tokio::sync::watch::Sender<()>,
+    /// Counts the changes of the list.
+    changes: tokio::sync::watch::Sender<u64>,
+    /// The count each device was given the list at, or told that there is a
+    /// newer one ([`Self::news_for`]).
+    told: Mutex<std::collections::HashMap<DeviceId, u64>>,
     // Removed devices whose tokens could not be struck yet; the next change
     // tries again. The removal itself is stored and already counts.
     cleanup: Mutex<std::collections::BTreeSet<DeviceId>>,
@@ -205,7 +209,7 @@ impl DeviceBook {
         tokens: Arc<dyn Introductions>,
     ) -> Result<Self, String> {
         let list = DeviceList::from_records(rows.load()?);
-        let book = Self { contacts: Arc::default(), me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), changes: tokio::sync::watch::channel(()).0 };
+        let book = Self { contacts: Arc::default(), me, key, list: Mutex::new(list), rows, tokens, cleanup: Mutex::default(), changes: tokio::sync::watch::channel(0).0, told: Mutex::default() };
         book.migrate()?;
         Ok(book)
     }
@@ -230,8 +234,38 @@ impl DeviceBook {
     }
 
     /// Changes whenever the list did (after it was stored).
-    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    fn note_told(&self, id: DeviceId) {
+        self.told.lock().unwrap_or_else(|p| p.into_inner()).insert(id, *self.changes.borrow());
+    }
+
+    /// Ends when the list is another than the one `device` got last, once per
+    /// change: the device waits here and has to come for it, this node may
+    /// have no way to it. Never ends for an older version (it has no rules),
+    /// which would not come.
+    pub async fn news_for(book: Option<&Self>, device: Option<DeviceId>) {
+        let (Some(book), Some(id)) = (book, device) else { return std::future::pending().await };
+        let mut changes = book.changes();
+        loop {
+            {
+                // an exchange that is still running notes its answer before
+                // it lets go of the list
+                let list = book.lock();
+                let now = *changes.borrow_and_update();
+                if list.live(&id).is_some_and(|r| r.shares_new().is_some()) {
+                    let mut told = book.told.lock().unwrap_or_else(|p| p.into_inner());
+                    if std::mem::replace(told.entry(id).or_insert(now), now) < now {
+                        return;
+                    }
+                }
+            }
+            if changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
     }
 
     /// Ends when `device` is removed. Subscribes before the first look, so a
@@ -379,7 +413,7 @@ impl DeviceBook {
         *current = candidate.next;
         drop(current);
         if changed {
-            self.changes.send_replace(());
+            self.changes.send_modify(|n| *n += 1);
             self.contacts.changed();
         }
         Ok(value)
@@ -408,7 +442,7 @@ impl DeviceBook {
                 .map(|r| r.id));
             *current = next;
             for id in cleanup.iter() { self.contacts.forget(id); }
-            self.changes.send_replace(());
+            self.changes.send_modify(|n| *n += 1);
             self.contacts.changed();
         }
         let mut result = Ok(());
@@ -593,6 +627,7 @@ impl DeviceBook {
             }
             self.commit(&mut current, l)?;
             self.tokens.bind_device(&caller.id, claimed).map_err(internal)?;
+            self.note_told(claimed);
             return Ok(current.message(self.me));
         }
         self.check_member_in(&l, caller)?;
@@ -613,6 +648,9 @@ impl DeviceBook {
         }
         self.sign_own_start(&mut l)?;
         self.commit(&mut current, l)?;
+        if let Some(d) = caller.device {
+            self.note_told(d);
+        }
         Ok(current.message(self.me))
     }
 

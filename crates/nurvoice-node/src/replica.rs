@@ -328,16 +328,28 @@ async fn sync_round(
     let Some(mut rx) = arrivals.filter(|_| resp.ops.is_empty() && !resp.more) else {
         return Ok(Json(resp));
     };
-    // nothing for the client yet: hold the answer until ops arrive (no
-    // timer runs while nobody waits)
+    // nothing for the client yet: hold the answer until ops arrive, or until
+    // the device list is a newer one than it has (no timer runs while nobody
+    // waits)
     let until = tokio::time::Instant::now() + std::time::Duration::from_secs(wait.into());
-    while let Ok(Ok(())) = tokio::time::timeout_at(until, rx.changed()).await {
+    let device = from.caller.client().and_then(|c| c.device);
+    loop {
+        let news = tokio::select! {
+            r = tokio::time::timeout_at(until, rx.changed()) => match r {
+                Ok(Ok(())) => false,
+                _ => break,
+            },
+            () = DeviceBook::news_for(s.devices.as_deref(), device) => true,
+        };
         // the pairing may have been removed while the answer was held:
         // a client that is no longer paired gets nothing of what came
         s.still_paired(&from.caller, &headers)?;
         own_only(s, &from.caller)?;
         if gives(s, &from.caller) {
             return Ok(Json(round(s, &**store, &from, again).await?));
+        }
+        if news {
+            break;
         }
     }
     Ok(Json(resp))

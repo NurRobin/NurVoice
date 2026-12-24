@@ -2282,11 +2282,6 @@ impl ListLink {
         }
     }
 
-    /// Whether this node waits there for ops of others.
-    fn waits_at(&self, i: usize) -> bool {
-        self.syncs_with(i) && self.book.receives()
-    }
-
     fn directions(&self, i: usize) -> crate::sync::Directions {
         crate::sync::Directions { give: self.book.may_receive(self.device(i)), take: self.book.receives() }
     }
@@ -2297,9 +2292,9 @@ impl ListLink {
 /// peer. At start once, for what changed while the daemon was off. A failed
 /// round is tried once more after `retry`, then not until the next
 /// change. After a good round a long poll waits at each peer for ops from
-/// other devices (a phone that went through the swarm cache), which start
-/// the next round; it ends when the peer is gone and comes back with the
-/// next good round.
+/// other devices (a phone that went through the swarm cache) and for a change
+/// of the device list there, which start the next round; it ends when the peer
+/// is gone and comes back with the next good round.
 #[allow(clippy::too_many_arguments)]
 async fn peer_sync(
     root: PathBuf,
@@ -2408,7 +2403,7 @@ async fn peer_sync(
                     if !r.changes.is_empty() {
                         on_remote(&r.changes);
                     }
-                    if lists.as_ref().is_some_and(|l| !l.waits_at(i)) {
+                    if lists.as_ref().is_some_and(|l| !l.syncs_with(i)) {
                         if let Some(w) = waiter.take() { w.abort(); }
                     } else if waiter.as_ref().is_none_or(|w| w.is_finished()) {
                         *waiter = Some(tokio::spawn(wait_at_peer(
@@ -2475,10 +2470,14 @@ impl PollPace {
 }
 
 /// The long poll at one peer: asks it to answer once it holds ops this
-/// archive lacks, then nudges a sync round and waits for it. Ends on any
-/// error, when a round after a wake brought nothing (ops the archive
-/// cannot take would wake it again at once), and after a run of empty
-/// answers that came back at once (`PollPace`).
+/// archive lacks, then nudges a sync round and waits for it. A peer whose
+/// device list changed answers with nothing before the time is up; the round
+/// fetches that list, also for a device that takes no recordings in. When the
+/// way to the peer breaks off it is asked again a few times (`PollPace`): it
+/// may only have restarted. Ends when it stays away or turns this device
+/// down, when a round after a wake brought nothing (ops the archive cannot
+/// take would wake it again at once), and after a run of answers that came
+/// back at once for nothing.
 async fn wait_at_peer(
     archive: Arc<Mutex<Archive>>,
     client: nurvoice_net::client::Client,
@@ -2489,8 +2488,10 @@ async fn wait_at_peer(
 ) {
     let state = || crate::sync::on_archive(&archive, |a| a.version_vector().map(|v| (a.device(), v)));
     let mut pace = PollPace::default();
+    // the way broke off: what changed there meanwhile woke nobody
+    let mut lost = false;
     loop {
-        if list.as_ref().is_some_and(|(l, i)| !l.waits_at(*i)) {
+        if list.as_ref().is_some_and(|(l, i)| !l.syncs_with(*i)) {
             return;
         }
         let (device, have) = match state().await {
@@ -2499,34 +2500,60 @@ async fn wait_at_peer(
         };
         let asked = std::time::Instant::now();
         let open = list.as_ref().and_then(|(l, i)| Some(l.book.contacts().open(l.device(*i)?)));
-        let waited = crate::sync::wait_for_ops(&client, &peer, device, have.clone(), PEER_WAIT_S).await;
+        let wait_s = if lost { 0 } else { PEER_WAIT_S };
+        let waited = crate::sync::wait_for_ops(&client, &peer, device, have.clone(), wait_s).await;
         match open {
             Some(open) if waited.as_ref().is_err_and(crate::sync::unreachable) => open.lost(),
             open => drop(open),
         }
-        match waited {
-            Ok(false) => match pace.after_empty(asked.elapsed()) {
-                Some(rest) if rest.is_zero() => {}
-                Some(rest) => tokio::time::sleep(rest).await,
-                None => {
+        let took = asked.elapsed();
+        rounds.mark_unchanged();
+        let rest = match waited {
+            Err(e) if crate::sync::unreachable(&e) => {
+                lost = true;
+                let Some(rest) = pace.after_empty(took) else {
+                    return log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route);
+                };
+                rest.max(FIRST_REST)
+            }
+            Err(e) => return log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route),
+            Ok(ops) => {
+                // ops of this device itself: a round brought them there
+                if ops && state().await.is_ok_and(|(_, now)| now != have) {
+                    continue;
+                }
+                let back = std::mem::take(&mut lost);
+                if ops || back || (list.is_some() && took < Duration::from_secs(PEER_WAIT_S.into())) {
+                    let news = list.as_ref().map(|(l, _)| l.book.changes());
+                    nudge.notify_one();
+                    if rounds.changed().await.is_err() {
+                        return;
+                    }
+                    let gained = ops && !state().await.is_ok_and(|(_, now)| now == have);
+                    if gained || news.is_some_and(|n| n.has_changed().unwrap_or(false)) {
+                        pace = PollPace::default();
+                        continue;
+                    }
+                    if back {
+                        // the count goes on: something between may cut every held poll
+                        continue;
+                    }
+                    if ops && list.as_ref().is_none_or(|(l, _)| l.book.receives()) {
+                        return log::warn!("{} holds ops this archive cannot take; no more waiting there until the next change", peer.route);
+                    }
+                }
+                let Some(rest) = pace.after_empty(took) else {
                     return log::warn!(
                         "{} keeps answering the long poll at once with nothing; no more waiting there until the next change",
                         peer.route
                     );
-                }
-            },
-            Ok(true) => {
-                pace = PollPace::default();
-                rounds.mark_unchanged();
-                nudge.notify_one();
-                if rounds.changed().await.is_err() {
-                    return;
-                }
-                if state().await.is_ok_and(|(_, now)| now == have) {
-                    return log::warn!("{} holds ops this archive cannot take; no more waiting there until the next change", peer.route);
-                }
+                };
+                rest
             }
-            Err(e) => return log::debug!("no more waiting at {} until the next good sync: {e:#}", peer.route),
+        };
+        // a round meanwhile may have found it again
+        if !rest.is_zero() && matches!(tokio::time::timeout(rest, rounds.changed()).await, Ok(Err(_))) {
+            return;
         }
     }
 }
