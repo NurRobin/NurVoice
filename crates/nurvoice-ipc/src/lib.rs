@@ -128,7 +128,12 @@ pub fn local_call(addr: &str, method: &str, path: &str, body: Option<&Value>) ->
         let (head, body) = response.split_once("\r\n\r\n")?;
         Some((head.split_whitespace().nth(1)?.parse().ok()?, serde_json::from_str(body).ok()?))
     };
-    answer().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid response"))
+    let (status, body): (u16, Value) = answer().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid response"))?;
+    // versions that knew only the renewal say it in one word, later ones in an object
+    if status == 404 && body["error"] == "unknown path" {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the daemon does not support this call"));
+    }
+    Ok((status, body))
 }
 
 /// The message of an error answer of [`local_call`].
@@ -722,6 +727,34 @@ mod tests {
     #[test]
     fn sddl_names_the_user_as_owner_and_only_entry() {
         assert_eq!(owner_only_sddl("S-1-5-21-1-2-3-1001"), "O:S-1-5-21-1-2-3-1001D:P(A;;GA;;;S-1-5-21-1-2-3-1001)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_from_before_a_local_call_is_told_from_one_that_refuses_it() {
+        let dir = std::env::temp_dir().join(format!("nurvoice-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let answers = [r#"{"error":"unknown path"}"#, r#"{"error":{"code":"not_found","message":"no such device","type":"x"}}"#];
+        let daemon = std::thread::spawn(move || {
+            for body in answers {
+                let mut s = BufReader::new(listener.accept().unwrap().0);
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    s.read_line(&mut line).unwrap();
+                }
+                write!(s.get_mut(), "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let call = || local_call(path.to_str().unwrap(), "GET", "/local/v1/devices", None);
+        assert_eq!(call().unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let (status, body) = call().unwrap();
+        assert_eq!((status, local_error(&body)), (404, "no such device"));
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
