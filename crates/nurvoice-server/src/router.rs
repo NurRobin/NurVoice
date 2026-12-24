@@ -429,21 +429,57 @@ struct Inner {
     gate: Gate,
     jobs: Mutex<HashMap<JobId, Arc<RJob>>>,
     /// Uploads being received that are not a job yet, per owner.
-    arriving: Mutex<HashMap<Owner, usize>>,
+    arriving: Mutex<HashMap<Owner, Vec<Arc<Incoming>>>>,
+}
+
+/// Cancellations kept for an upload that did not name its job in the header.
+const MAX_CANCELS_PER_UPLOAD: usize = 128;
+
+/// An upload whose body is still being read. A cancellation of its job
+/// overtakes it and finds no job yet, so it is noted here.
+struct Incoming {
+    /// The job, when the header names it.
+    id: Option<JobId>,
+    /// Which try of a router in front this is.
+    attempt: Option<HeaderValue>,
+    cancelled: Mutex<Vec<JobId>>,
+}
+
+impl Incoming {
+    fn cancel(&self, id: JobId, attempt: Option<&HeaderValue>) {
+        // a late cancellation of an earlier try is not meant for this one
+        let other_try = attempt.is_some() && self.attempt.is_some() && attempt != self.attempt.as_ref();
+        if other_try || self.id.is_some_and(|own| own != id) {
+            return;
+        }
+        let mut ids = self.cancelled.lock().unwrap_or_else(|p| p.into_inner());
+        if ids.contains(&id) {
+            return;
+        }
+        if ids.len() >= MAX_CANCELS_PER_UPLOAD {
+            ids.remove(0);
+        }
+        ids.push(id);
+    }
+
+    fn is_cancelled(&self, id: &JobId) -> bool {
+        self.cancelled.lock().unwrap_or_else(|p| p.into_inner()).contains(id)
+    }
 }
 
 /// One upload being received; dropping it frees the place.
 struct Arriving {
     router: Router,
     owner: Owner,
+    upload: Arc<Incoming>,
 }
 
 impl Drop for Arriving {
     fn drop(&mut self) {
         let mut m = self.router.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(n) = m.get_mut(&self.owner) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(uploads) = m.get_mut(&self.owner) {
+            uploads.retain(|u| !Arc::ptr_eq(u, &self.upload));
+            if uploads.is_empty() {
                 m.remove(&self.owner);
             }
         }
@@ -615,7 +651,7 @@ impl Router {
     /// A place for one more upload of `caller`, before its body is read:
     /// every job that is not final holds its upload in memory, so their
     /// number is bounded in all and per client.
-    fn admit(&self, caller: &Caller) -> Result<Arriving, Failure> {
+    fn admit(&self, caller: &Caller, id: Option<JobId>, headers: &HeaderMap) -> Result<Arriving, Failure> {
         let owner = caller.owner();
         let busy = |msg: &str| {
             Failure(ApiError::new(ErrorCode::Busy, msg).with_retry(self.inner.cfg.poll_hint_s.max(1)))
@@ -629,18 +665,20 @@ impl Router {
             }
         }
         let mut arriving = self.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
-        all += arriving.values().sum::<usize>();
-        own += arriving.get(&owner).copied().unwrap_or(0);
+        all += arriving.values().map(Vec::len).sum::<usize>();
+        own += arriving.get(&owner).map_or(0, Vec::len);
         if all >= self.inner.cfg.max_active_jobs.max(1) {
             return Err(busy("too many jobs at once"));
         }
         if !matches!(caller, Caller::Local) && own >= self.inner.cfg.max_active_per_client.max(1) {
             return Err(busy("too many jobs of this client at once"));
         }
-        *arriving.entry(owner.clone()).or_insert(0) += 1;
+        let upload = Arc::new(Incoming { id, attempt: headers.get(ATTEMPT_HEADER).cloned(), cancelled: Mutex::default() });
+        arriving.entry(owner.clone()).or_default().push(upload.clone());
         Ok(Arriving {
             router: self.clone(),
             owner,
+            upload,
         })
     }
 
@@ -1635,21 +1673,28 @@ impl Router {
     }
 
     /// Adds the job, or returns the one that already has this id. A failed
-    /// or cancelled job of the same caller is replaced (a retry).
+    /// or cancelled job of the same caller is replaced (a retry), unless this
+    /// very upload was cancelled while it arrived.
+    #[allow(clippy::too_many_arguments)]
     fn register(
         &self,
         id: JobId,
+        arriving: &Incoming,
         caller: &Caller,
         req: &TranscriptionRequest,
         upload: &Arc<Upload>,
         fallback: Option<Fallback>,
         sender: Sender,
-    ) -> (Arc<RJob>, bool) {
+    ) -> Result<(Arc<RJob>, bool), Failure> {
+        // held against `take_to_cancel`: it finds the job or the upload
         let mut jobs = self.jobs();
+        if arriving.is_cancelled(&id) {
+            return Err(Failure::new(ErrorCode::Cancelled, "the job was cancelled"));
+        }
         if let Some(j) = jobs.get(&id)
             && !(j.retired() && j.owner == caller.owner())
         {
-            return (j.clone(), false);
+            return Ok((j.clone(), false));
         }
         self.prune(&mut jobs);
         let job = Job {
@@ -1686,7 +1731,18 @@ impl Router {
             sender,
         });
         jobs.insert(id, j.clone());
-        (j, true)
+        Ok((j, true))
+    }
+
+    /// The job `caller` cancels, if it is one already. Uploads of it that are
+    /// still arriving will not become one; an upload that begins later will.
+    fn take_to_cancel(&self, id: &JobId, caller: &Caller, attempt: Option<&HeaderValue>) -> Option<Arc<RJob>> {
+        let jobs = self.jobs();
+        let arriving = self.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
+        for u in arriving.iter().filter(|(owner, _)| caller.may_access(owner)).flat_map(|(_, u)| u) {
+            u.cancel(*id, attempt);
+        }
+        jobs.get(id).filter(|j| caller.may_access(&j.owner)).cloned()
     }
 
     fn prune(&self, jobs: &mut HashMap<JobId, Arc<RJob>>) {
@@ -2060,12 +2116,6 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
     let mut mp = mp.map_err(|e| bad_request(e.body_text()))?;
     let max = r.inner.cfg.max_upload_bytes;
     let header_key = idempotency_key(&headers)?;
-    let fallback = if r.inner.cfg.allow_fallback && caller.own() {
-        let internal_ok = r.inner.cfg.fallback_loopback || matches!(caller, Caller::Local);
-        parse_fallback(&headers, internal_ok).await?
-    } else {
-        None
-    };
     let mut sender = Sender::of(caller, &headers);
     // a repeated upload: answer from the job there is, send nothing on;
     // after a failure or a cancel it is a retry and goes out again
@@ -2079,7 +2129,14 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
         let (req, _) = ingest(&mut mp, None, max, header_key).await?;
         return r.answer(j, &req, caller).await;
     }
-    let arriving = r.admit(caller)?;
+    // before anything is awaited: from here on a cancellation finds the upload
+    let arriving = r.admit(caller, header_key, &headers)?;
+    let fallback = if r.inner.cfg.allow_fallback && caller.own() {
+        let internal_ok = r.inner.cfg.fallback_loopback || matches!(caller, Caller::Local);
+        parse_fallback(&headers, internal_ok).await?
+    } else {
+        None
+    };
     let r = r.snapshot();
     let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
     let mut guard = FailOnDrop(Some(upload.clone()));
@@ -2102,7 +2159,7 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
     }
     caller.restrict(&mut req)?;
     let id = req.job_id.expect("ingest sets the job id");
-    let (job, new) = r.register(id, caller, &req, &upload, fallback, sender);
+    let (job, new) = r.register(id, &arriving.upload, caller, &req, &upload, fallback, sender)?;
     // from here on the job itself counts
     drop(arriving);
     if !new {
@@ -2168,9 +2225,10 @@ async fn cancel_job(
     Extension(node): Extension<Node>,
     Who(caller): Who,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Job>, Failure> {
     let id = JobId::parse(&id).map_err(|_| bad_request("invalid job id"))?;
-    let Ok(j) = r.visible(&id, &caller) else {
+    let Some(j) = r.take_to_cancel(&id, &caller, headers.get(ATTEMPT_HEADER)) else {
         // a job from the bridge runs on the node here, past the router
         return node.cancel_unrouted(&id, &caller).map(Json).map_err(Failure);
     };

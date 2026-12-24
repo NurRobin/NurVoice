@@ -791,8 +791,14 @@ async fn a_cancel_while_placing_reaches_the_node() {
 
 /// An upload whose second half follows after `pause`.
 async fn slow_upload(rs: &RouterServer, audio: &[u8], pause: Duration) -> Reply {
+    slow_upload_with(&rs.route, &[("async", "true")], &[], audio, pause).await
+}
+
+async fn slow_upload_with(
+    route: &nurvoice_net::client::TcpRoute, fields: &[(&str, &str)], headers: &[(&str, &str)], audio: &[u8], pause: Duration,
+) -> Reply {
     use hyper::body::Frame;
-    let (ct, body) = multipart(&[("async", "true")], audio);
+    let (ct, body) = multipart(fields, audio);
     let body = bytes::Bytes::from(body);
     let (first, second) = (body.slice(..body.len() / 2), body.slice(body.len() / 2..));
     let chunks = futures_util::stream::unfold(0, move |i| {
@@ -808,11 +814,11 @@ async fn slow_upload(rs: &RouterServer, audio: &[u8], pause: Duration) -> Reply 
             }
         }
     });
-    let req = request("POST", "/v1/audio/transcriptions", Some(PHONE))
-        .header("content-type", ct)
-        .body(http_body_util::StreamBody::new(chunks))
-        .unwrap();
-    let resp = rs.route.send(req).await.unwrap();
+    let mut req = request("POST", "/v1/audio/transcriptions", Some(PHONE)).header("content-type", ct);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let resp = route.send(req.body(http_body_util::StreamBody::new(chunks)).unwrap()).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
     let body = nurvoice_net::client::read_body(resp, 1 << 20).await.unwrap();
@@ -968,4 +974,56 @@ async fn a_bridge_job_is_cancelled_through_the_router() {
     let reply = upload(&r.route, Some(PHONE), &[("job_id", &again.to_string())], b"again").await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert_eq!(engine.started(), ["busy", "again"]);
+}
+
+/// A phone keeps a recording back while its upload is under way: the
+/// cancellation overtakes the audio, which still arrives in full. No node gets
+/// the job, whether the header names it or only the form behind it does; a new
+/// upload under the same id runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancellation_that_overtakes_its_upload_counts() {
+    use nurvoice_proto::endpoints::{ATTEMPT_HEADER, IDEMPOTENCY_KEY};
+    let outside_engine = Fake::new("outside");
+    let external = NodeEntry { name: "outside".into(), link: Link::Local(outside(outside_engine.clone())), own: true };
+    let friend = FakeNode::start(Fake::new("friend"), 12).await;
+    let joined = NodeEntry { own: false, ..friend.entry() };
+    for (entry, engine) in [(external, &outside_engine), (joined, &friend.engine)] {
+        let rs = router_server(vec![entry], quick()).await;
+        let pause = Duration::from_millis(800);
+        let delete = async |id: &str, token, attempt: Option<&str>| {
+            let mut req = request("DELETE", &format!("/v1/jobs/{id}"), Some(token));
+            if let Some(a) = attempt {
+                req = req.header(ATTEMPT_HEADER, a);
+            }
+            send(&rs.route, req.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.status
+        };
+        for named in [true, false] {
+            let id = JobId::new().to_string();
+            let form = [("async", "true"), ("job_id", id.as_str())];
+            let head = [(IDEMPOTENCY_KEY, id.as_str())];
+            let headers = if named { &head[..] } else { &[] };
+            let (r, ()) = tokio::join!(slow_upload_with(&rs.route, &form, headers, b"kept back", pause), async {
+                tokio::time::sleep(pause / 2).await;
+                assert_eq!(delete(&id, PHONE, None).await, 404);
+            });
+            assert_eq!(r.status, 409, "{}", r.text());
+            assert_eq!(get(&rs.route, &job_result_path(&JobId::parse(&id).unwrap(), 0), Some(PHONE)).await.status, 404);
+            assert!(engine.started().is_empty(), "named {named}: {:?}", engine.started());
+        }
+        // neither somebody else's nor one of an earlier try of a router in front
+        let (id, tries) = (JobId::new().to_string(), [JobId::new().to_string(), JobId::new().to_string()]);
+        let headers = [(IDEMPOTENCY_KEY, id.as_str()), (ATTEMPT_HEADER, tries[1].as_str())];
+        let (r, ()) = tokio::join!(slow_upload_with(&rs.route, &[], &headers, b"runs", pause), async {
+            tokio::time::sleep(pause / 2).await;
+            assert_eq!(delete(&id, FOREIGN, None).await, 404);
+            assert_eq!(delete(&id, PHONE, Some(&tries[0])).await, 404);
+        });
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(engine.started(), ["runs"]);
+        // cancelled first, sent again on purpose
+        let id = JobId::new().to_string();
+        assert_eq!(delete(&id, PHONE, None).await, 404);
+        assert_eq!(upload(&rs.route, Some(PHONE), &[("job_id", &id)], b"again").await.status, 200);
+        assert_eq!(engine.started(), ["runs", "again"]);
+    }
 }
