@@ -59,6 +59,10 @@ use crate::{MobileError, upload};
 /// pumps run at once. A plan the app never started is planned again after.
 const PLANNED_GRACE_MS: u64 = 5 * 60 * 1000;
 
+/// How long finding the way to a node may take longer for the jobs that are
+/// still to be cancelled there.
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Transfers the core handed to the app and has not heard back about, by
 /// id, with the time they were last seen planned or running.
 #[derive(Default)]
@@ -1827,9 +1831,16 @@ impl NurVoiceCore {
             // a retry given to the session with a start time may be under way
             // while the item still says recorded. A job sent through the
             // bridge is cancelled too: the node turns it down when it comes.
-            let link = self.link_of_item(r, id).filter(|_| it.via.is_some() && (again || unanswered));
-            if let (Some(link), Ok(job)) = (link, JobId::parse(&it.job)) {
-                Self::cancel_on(link, job, r.device());
+            // The node may be off just now, so it is noted for the next contact.
+            let node = Self::item_node(r, id).or_else(|| Self::active_device_in(r)).filter(|n| Self::paired_devices(r).contains(n));
+            if it.via.is_some()
+                && (again || unanswered)
+                && let (Some(node), Ok(job)) = (node, JobId::parse(&it.job))
+            {
+                crate::place::with_stats(r, |s| s.nodes.entry(node).or_default().recalled.push(job));
+                if let Some(link) = self.link_of_item(r, id) {
+                    Self::cancel_on(link, job, r.device());
+                }
             }
             self.remove_staging(&body);
             self.remove_staging(&format!("{}.nvb", it.job));
@@ -1888,6 +1899,37 @@ impl NurVoiceCore {
                 Err(e) => log::info!("cancel of job {job} on the node: {e}"),
             }
         });
+    }
+
+    /// Cancels the jobs taken back from the node of `link`, which has just
+    /// answered. What it does not answer for stays noted.
+    pub(crate) async fn cancel_recalled(&self, link: &crate::net::Link) {
+        let node = link.target.device.to_string();
+        let (jobs, me) = {
+            let r = self.lock();
+            let jobs = crate::place::stats_in(&r).nodes.remove(&node).map_or_else(Vec::new, |s| s.recalled);
+            (jobs, r.device())
+        };
+        let cancel = async {
+            for job in jobs {
+                let a = link.json(Method::DELETE, &nurvoice_proto::endpoints::job_path(&job), me, None).await?;
+                // 404: it does not have the job and turns a late upload down
+                if a.status.is_server_error() || a.status == 401 {
+                    return Err(a.error());
+                }
+                crate::place::with_stats(&self.lock(), |s| {
+                    if let Some(st) = s.nodes.get_mut(&node) {
+                        st.recalled.retain(|j| *j != job);
+                    }
+                });
+            }
+            Ok::<_, MobileError>(())
+        };
+        match tokio::time::timeout(CANCEL_TIMEOUT, cancel).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::info!("cancelling at {node}: {e}; again at the next contact"),
+            Err(_) => log::info!("cancelling at {node}: no answer; again at the next contact"),
+        }
     }
 
     /// The id of a transfer of `item` planned now.

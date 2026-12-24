@@ -928,6 +928,7 @@ impl NurVoiceCore {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(key, link.clone());
+                    self.cancel_recalled(&link).await;
                     return Ok(link);
                 }
                 *self.link.lock().unwrap_or_else(|e| e.into_inner()) = Some(link.clone());
@@ -938,6 +939,7 @@ impl NurVoiceCore {
                 *self.last_block.lock().unwrap_or_else(|e| e.into_inner()) =
                     (link.info.base_url.is_none()).then_some(BlockReason::ForegroundOnly);
                 self.update_route_blocks(Some(&link.info), None)?;
+                self.cancel_recalled(&link).await;
                 Ok(link)
             }
             Err(u) => {

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use hyper::Method;
-use nurvoice_proto::api::{Health, Roles};
+use nurvoice_proto::api::{Health, JobId, Roles};
 use nurvoice_proto::endpoints::HEALTH;
 use nurvoice_proto::placement::{
     self, BYTES_PER_AUDIO_S, Candidate, CandidateKind, ModelClass, NodeSpeed, UNKNOWN_AUDIO_S,
@@ -194,6 +194,10 @@ pub(crate) struct NodeStat {
     /// service (`Health::takes_no_external`). `false` until it was asked.
     #[serde(default)]
     pub no_external: bool,
+    /// Jobs taken back from it that it has not been heard to cancel. They are
+    /// cancelled there at the next contact ([`NurVoiceCore::cancel_recalled`]).
+    #[serde(default)]
+    pub recalled: Vec<JobId>,
 }
 
 impl NodeStat {
@@ -567,7 +571,7 @@ impl NurVoiceCore {
             // the node may hold or have run the first try: its result object
             // is written once, so the next try is a new job
             self.remove_staging(&format!("{}.nvb", it.job));
-            it.job = nurvoice_proto::api::JobId::new().to_string();
+            it.job = JobId::new().to_string();
             if let Err(e) = conn(r).execute("UPDATE m_queue SET job = ?2 WHERE id = ?1", params![it.id, it.job]) {
                 log::warn!("placement: item {}: {e}", it.id);
             }

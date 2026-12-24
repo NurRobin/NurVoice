@@ -918,8 +918,9 @@ async fn a_received_recording_names_the_device_that_made_it() {
     pc.task.abort();
 }
 
-/// A machine that answers `/health` with what a test says and takes uploads
-/// without ever answering them, until the phone lets go.
+/// A machine that answers `/health` with what a test says, knows no job that
+/// is cancelled and takes uploads without ever answering them, until the phone
+/// lets go.
 struct Silent {
     port: u16,
     /// Head and, once it is there whole, body of every request but `/health`.
@@ -931,12 +932,15 @@ struct Silent {
 
 impl Silent {
     async fn start(roles: Roles, more: serde_json::Value) -> Self {
+        Self::start_on(TcpListener::bind("127.0.0.1:0").await.unwrap(), roles, more)
+    }
+
+    fn start_on(listener: TcpListener, roles: Roles, more: serde_json::Value) -> Self {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut said = serde_json::json!({
             "protocol": nurvoice_proto::PROTOCOL_VERSION, "version": "0", "roles": roles, "device": PC, "own": true,
         });
         said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen, health, delay) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(said)), Arc::new(Mutex::new(Duration::ZERO)));
         let (log, says, wait) = (seen.clone(), health.clone(), delay.clone());
@@ -965,6 +969,11 @@ impl Silent {
                         log.push((String::from_utf8_lossy(&buf).into_owned(), false));
                         log.len() - 1
                     };
+                    if buf.starts_with(b"DELETE ") {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+                        log.lock().unwrap()[at].1 = true;
+                        return;
+                    }
                     // no answer: only the end of the connection is of interest
                     while let Ok(n) = sock.read(&mut chunk).await {
                         if n == 0 {
@@ -981,6 +990,12 @@ impl Silent {
 
     fn posts(&self) -> Vec<(String, bool)> {
         self.seen.lock().unwrap().iter().filter(|(t, _)| t.starts_with("POST /v1/audio")).cloned().collect()
+    }
+
+    /// How often the job was cancelled here.
+    fn cancels(&self, job: &str) -> usize {
+        let head = format!("DELETE /v1/jobs/{job}");
+        self.seen.lock().unwrap().iter().filter(|(t, _)| t.starts_with(&head)).count()
     }
 
     async fn until(&self, what: &str, f: impl Fn(&Self) -> bool) {
@@ -1371,6 +1386,50 @@ async fn a_job_sent_through_the_bridge_is_cancelled_at_a_node_with_an_external_s
         } else {
             assert_eq!((now.stage, now.job), (QueueStage::Waiting, item.job));
         }
+        node.task.abort();
+    }
+}
+
+/// The node that has the job is off when its recording is kept back: with a
+/// way still known to the phone, and with none. The job is cancelled there at
+/// the next contact, also after a relaunch of the app, and then no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_at_a_node_that_is_off_is_cancelled_at_the_next_contact() {
+    for (way, relaunch) in [(true, false), (false, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let says = serde_json::json!({"no_external": true});
+        let node = Silent::start(Roles::ROUTER, says.clone()).await;
+        let secrets = MemorySecrets::new();
+        let mut core = phone_with(dir.path(), secrets.clone());
+        let ticket = PairingTicket { roles: Roles::ROUTER, ..ticket_of(node.port, TOKEN) };
+        core.clone().pair(ticket.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(PC.to_string(), true).unwrap();
+        let id = memo(&core, dir.path(), "wartet dort");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let first = upload(&core, &[]).unwrap().transfer_id;
+        let job = core.queue(false).unwrap().remove(0).job;
+        core.transfer_finished(first, report(&job, "queued")).unwrap();
+
+        let port = node.port;
+        node.task.abort();
+        let _ = node.task.await;
+        if !way {
+            core.clone().suspend().await;
+        }
+        core.set_recording_share(id, Some(false)).unwrap();
+        assert!(core.clone().connect(vec![]).await.is_err());
+        if relaunch {
+            drop(core);
+            core = phone_with(dir.path(), secrets);
+        }
+        let node = Silent::start_on(port_again(port).await, Roles::ROUTER, says);
+        core.clone().connect(vec![]).await.unwrap();
+        node.until("cancel", |n| n.cancels(&job) == 1).await;
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        assert_eq!(node.cancels(&job), 1, "the node has answered: way {way}, relaunch {relaunch}");
+        assert_ne!(core.queue(false).unwrap()[0].job, job);
         node.task.abort();
     }
 }
