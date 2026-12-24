@@ -957,13 +957,17 @@ fn free_port() -> u16 {
 
 /// A node the others reach over pinned HTTPS at `port`.
 fn issuer(root: &Path, port: u16) -> NodeHost {
+    issuer_with(root, port, None)
+}
+
+fn issuer_with(root: &Path, port: u16, daemon: Option<Arc<FakeDaemon>>) -> NodeHost {
     nurvoice_connect::install_crypto();
     let https = NodeSettings {
         tls_bind: vec![format!("127.0.0.1:{port}")],
         urls: vec![format!("https://127.0.0.1:{port}")],
         ..node("desk")
     };
-    start(root, https, None)
+    start(root, https, daemon)
 }
 
 fn two_desks(a: &Path, b: &Path) -> (NodeHost, NodeHost) {
@@ -1183,7 +1187,8 @@ where
 async fn a_dictation_ends_when_its_phone_is_removed() {
     use nurvoice_proto::devices::RedeemProof;
     let a = tempfile::tempdir().unwrap();
-    let desk = issuer(a.path(), free_port());
+    // without a daemon the node turns a dictation down before it reads the body
+    let desk = issuer_with(a.path(), free_port(), Some(Arc::default()));
     let phone = nurvoice_proto::sync::DeviceId::new();
     let key = nurvoice_proto::grant::SigningKey::from_bytes(&[21; 32]);
     let ticket: nurvoice_proto::pairing::PairingTicket = code(&desk, "phone", true).parse().unwrap();
@@ -1198,10 +1203,11 @@ async fn a_dictation_ends_when_its_phone_is_removed() {
     let running = tokio::spawn(async move {
         send(&ticket, "/v1/dictation", "audio/wav", &token, Fed(rx)).await
     });
-    // the second frame leaves the channel only when the first was sent on
     for _ in 0..3 {
         tx.send(bytes::Bytes::from_static(b"RIFF")).await.unwrap();
     }
+    // all of it is sent: what is still on its way would meet a closed connection
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!running.is_finished());
     desk.remove_device(phone).unwrap();
     let (status, _) = tokio::time::timeout(Duration::from_secs(10), running).await.unwrap().unwrap();
