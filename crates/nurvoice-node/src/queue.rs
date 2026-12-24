@@ -169,6 +169,8 @@ struct Benchmark {
 #[derive(Default)]
 struct State {
     early_cancels: EarlyCancels,
+    /// Those of [`Queue::cancel_unrouted`].
+    bridge_cancels: EarlyCancels,
     jobs: HashMap<JobId, Entry>,
     pending: BTreeSet<(JobClass, u64, JobId)>,
     /// Running jobs other than dictations.
@@ -383,7 +385,9 @@ impl Queue {
         let job = {
             let mut st = self.lock();
             self.prune(&mut st);
-            if st.early_cancels.contains(&sub.owner, id, attempt) {
+            if st.early_cancels.contains(&sub.owner, id, attempt)
+                || (attempt.is_none() && st.bridge_cancels.contains(&sub.owner, id, None))
+            {
                 return Err(cancelled_error());
             }
             let progress = Progress::for_job(id);
@@ -636,7 +640,11 @@ impl Queue {
     /// under the name next finds nothing of its predecessor.
     pub(crate) fn forget_owner(&self, client: &str) {
         let owner = Owner::Client(client.to_string());
-        self.lock().early_cancels.0.retain(|c| c.owner != owner);
+        {
+            let mut st = self.lock();
+            st.early_cancels.0.retain(|c| c.owner != owner);
+            st.bridge_cancels.0.retain(|c| c.owner != owner);
+        }
         self.forget(|e| e.owner == owner);
     }
 
@@ -871,6 +879,21 @@ impl Queue {
         }
         let e = &st.jobs[id];
         Ok(self.view(&st, e, caller.own()))
+    }
+
+    /// [`Self::cancel`] for a job the router in this process does not know. An
+    /// upload that comes later is turned down only without an attempt, as from
+    /// the bridge: the router tags its own, and a client whose upload it was
+    /// still reading may send the same job again.
+    pub(crate) fn cancel_unrouted(self: &Arc<Self>, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        {
+            let mut st = self.lock();
+            if !st.jobs.contains_key(id) {
+                st.bridge_cancels.remember(caller.owner(), *id, None)?;
+                return Err(job_not_found());
+            }
+        }
+        self.cancel(id, caller, None)
     }
 
     fn view(&self, st: &State, e: &Entry, own: bool) -> Job {

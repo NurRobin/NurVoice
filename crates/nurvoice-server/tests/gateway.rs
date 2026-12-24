@@ -222,46 +222,64 @@ async fn removal_also_revokes_explicitly_bound_client_tokens() {
     );
 }
 
-/// A machine that runs the gateway's jobs as a client may be anybody's: audio
-/// kept on the phone goes there only once it is on the device list.
+/// `[[nodes]]` of joined.toml for `node` behind TLS; the task serves it.
+async fn joined(node: &FakeNode) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let cert = nurvoice_net::tls::NodeCert::generate(&[]).unwrap();
+    let pin = nurvoice_proto::pairing::fingerprint_hex(&cert.fingerprint());
+    let task = tokio::spawn(nurvoice_net::server::serve_tls(listener, cert.acceptor().unwrap(), node.node.net_handler()));
+    let data = format!(
+        "[[nodes]]\nname = '{}'\ndevice = '{}'\nurls = ['{url}']\ntoken = '{ROUTER_TOKEN}'\npin = '{pin}'",
+        node.engine.name, node.device
+    );
+    (data, task)
+}
+
+/// A machine that runs the gateway's jobs as a client may be anybody's, also
+/// when its ticket names the id of a listed device: nothing shows that it has
+/// that device's key. It gets what is shared, and audio kept on the phone
+/// only once the configuration calls it the user's own.
 #[tokio::test]
-async fn a_joined_pc_takes_kept_audio_only_as_an_own_device() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = config(&dir);
+async fn a_machine_with_the_id_of_a_listed_device_gets_no_kept_audio() {
     let desk = FakeNode::start(Fake::new("desk"), 23).await;
-    // its /health calls it the user's own; only the list or the configuration counts
-    let node = |more: &str| {
-        toml::from_str(&format!("name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{ROUTER_TOKEN}'\n{more}", desk.device, desk.addr)).unwrap()
-    };
-    {
+    let (joined, task) = joined(&desk).await;
+    for how in ["joined", "configured", "own"] {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(&dir);
-        cfg.router.nodes.push(node("own = true"));
+        if how == "joined" {
+            write_private(&dir.path().join("joined.toml"), joined.as_bytes()).unwrap();
+        } else {
+            cfg.router.nodes.push(
+                toml::from_str(&format!(
+                    "name = 'desk'\ndevice = '{}'\nurls = ['http://{}']\ntoken = '{ROUTER_TOKEN}'\nown = {}",
+                    desk.device, desk.addr, how == "own"
+                ))
+                .unwrap(),
+            );
+        }
         let s = build(&cfg, None).unwrap();
-        assert_eq!(local_request(&s, "GET", "/health", Some("static"), 200).await["no_external"], json!(true));
+        // the listed device is another machine: its key is not the node's
+        pair_device(&s, desk.device, 23).await;
+        let upload = |kept: bool| {
+            let fields: &[_] = if kept { &[("no_external", "true")] } else { &[] };
+            let (ct, body) = common::multipart(fields, format!("{how} {kept}").as_bytes());
+            let mut req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
+                .extension(Peer::network())
+                .header("content-type", ct);
+            if kept {
+                req = req.header("NurVoice-Wants", "no-external");
+            }
+            s.app.clone().oneshot(req.body(Body::from(body)).unwrap())
+        };
+        let own = how == "own";
+        assert_eq!(upload(false).await.unwrap().status(), 200, "{how}");
+        assert_eq!(upload(true).await.unwrap().status(), if own { 200 } else { 503 }, "{how}");
+        assert_eq!(desk.engine.started().contains(&format!("{how} true")), own, "{how}");
+        let health = local_request(&s, "GET", "/health", Some("static"), 200).await;
+        assert_eq!(health["no_external"], json!(own), "{how}");
     }
-    cfg.router.nodes.push(node(""));
-    let s = build(&cfg, None).unwrap();
-    let upload = || {
-        let (ct, body) = common::multipart(&[("no_external", "true")], b"privat");
-        let req = common::request("POST", "/v1/audio/transcriptions", Some("static"))
-            .extension(Peer::network())
-            .header("content-type", ct)
-            .header("NurVoice-Wants", "no-external")
-            .body(Body::from(body))
-            .unwrap();
-        s.app.clone().oneshot(req)
-    };
-    let health = || local_request(&s, "GET", "/health", Some("static"), 200);
-    assert_eq!(health().await["no_external"], json!(false));
-    assert_eq!(upload().await.unwrap().status(), 503);
-    assert!(desk.engine.started().is_empty());
-    pair_device(&s, desk.device, 23).await;
-    assert_eq!(health().await["no_external"], json!(true));
-    assert_eq!(upload().await.unwrap().status(), 200);
-    assert_eq!(desk.engine.started(), ["privat"]);
-    local_request(&s, "DELETE", &format!("/local/v1/devices/{}", desk.device), None, 200).await;
-    assert_eq!(upload().await.unwrap().status(), 503);
+    task.abort();
 }
 
 #[tokio::test]
@@ -269,19 +287,7 @@ async fn removed_joined_and_static_targets_get_no_new_audio() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(&dir);
     let dest = FakeNode::start(Fake::new("desk"), 23).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("https://{}", listener.local_addr().unwrap());
-    let cert = nurvoice_net::tls::NodeCert::generate(&[]).unwrap();
-    let pin = nurvoice_proto::pairing::fingerprint_hex(&cert.fingerprint());
-    let task = tokio::spawn(nurvoice_net::server::serve_tls(
-        listener,
-        cert.acceptor().unwrap(),
-        dest.node.net_handler(),
-    ));
-    let data = format!(
-        "[[nodes]]\nname = 'desk'\ndevice = '{}'\nurls = ['{url}']\ntoken = '{}'\npin = '{pin}'",
-        dest.device, ROUTER_TOKEN
-    );
+    let (data, task) = joined(&dest).await;
     write_private(&dir.path().join("joined.toml"), data.as_bytes()).unwrap();
     let fixed = FakeNode::start(Fake::new("fixed"), 24).await;
     cfg.router.nodes.push(

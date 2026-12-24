@@ -629,7 +629,7 @@ pub fn compose(
         }),
     );
     if let Some(r) = router {
-        app = app.merge(r.routes());
+        app = app.merge(r.routes(node));
     }
     let gate_for_blobs = gate.clone();
     if let Some(c) = cache {

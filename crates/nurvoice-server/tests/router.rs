@@ -515,7 +515,7 @@ async fn the_worker_and_local_router_expire_each_submission_without_another_uplo
         Selector::new(Client::default()),
         gate(&tokens),
     )
-    .routes();
+    .routes(&node);
     let id = JobId::new();
     let submit = || {
         let (ct, body) = multipart(&[("job_id", &id.to_string())], b"words");
@@ -913,4 +913,59 @@ async fn a_job_does_not_go_back_to_the_device_that_sent_it() {
     slow.engine.fail.store(true, Ordering::SeqCst);
     assert_eq!(upload(&both.route, Some(DESK), &text, b"noch eins").await.status, 503);
     assert_eq!(desk.engine.started(), ["handy"]);
+}
+
+/// A job that came through the bridge runs on the node of this process and is
+/// unknown to the router: a cancellation that reaches the router counts there,
+/// before the upload arrives, while it waits and only for its owner.
+#[tokio::test]
+async fn a_bridge_job_is_cancelled_through_the_router() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use nurvoice_node::{Audio, Caller, ClientInfo, Submission};
+    use nurvoice_proto::api::{ErrorCode, TranscriptionRequest};
+
+    let (engine, gate) = Fake::gated("here");
+    let phone = ClientInfo { device: Some(phone_device()), ..ClientInfo::own("phone") };
+    let node = nurvoice_node::Node::builder(NodeConfig::new(DeviceId::from_bytes([9; 16]), "server", Roles::COMPUTE | Roles::ROUTER))
+        .tokens(Arc::new(client_tokens()))
+        .transcriber(engine.clone())
+        .build();
+    let local = NodeEntry { name: "here".into(), link: Link::Local(node.clone()), own: true };
+    let r = router_server_of(node.clone(), vec![local], quick()).await;
+    // what the bridge worker does with an upload of the phone
+    let from_bridge = |id: JobId, audio: &'static str| {
+        let request = TranscriptionRequest { job_id: Some(id), ..Default::default() };
+        node.submit(Submission::from_caller(&Caller::Client(phone.clone()), request, Audio::new(audio.into(), None, None)))
+    };
+    let delete = async |id: JobId, token| {
+        let req = request("DELETE", &format!("/v1/jobs/{id}"), Some(token)).body(Full::new(Bytes::new())).unwrap();
+        send(&r.route, req).await.status
+    };
+    let busy = JobId::new();
+    from_bridge(busy, "busy").unwrap();
+    until("the first job", || engine.started() == ["busy"]).await;
+
+    let early = JobId::new();
+    assert_eq!(delete(early, DESK).await, 404);
+    assert_eq!(delete(early, PHONE).await, 404);
+    assert_eq!(from_bridge(early, "early").unwrap_err().code, ErrorCode::Cancelled);
+
+    let waiting = JobId::new();
+    from_bridge(waiting, "waiting").unwrap();
+    assert_eq!(delete(waiting, FOREIGN).await, 404);
+    assert_eq!(node.job(&waiting).unwrap().state, JobState::Queued);
+    assert_eq!(delete(waiting, PHONE).await, 200);
+    assert_eq!(node.job(&waiting).unwrap().state, JobState::Cancelled);
+    assert_eq!(delete(busy, PHONE).await, 200);
+    assert_eq!(node.wait(&busy).await.unwrap().state, JobState::Cancelled);
+
+    // Cancelled while its upload still came in, then sent again under the
+    // same id: the router places it anew.
+    let again = JobId::new();
+    assert_eq!(delete(again, PHONE).await, 404);
+    gate.add_permits(1);
+    let reply = upload(&r.route, Some(PHONE), &[("job_id", &again.to_string())], b"again").await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(engine.started(), ["busy", "again"]);
 }

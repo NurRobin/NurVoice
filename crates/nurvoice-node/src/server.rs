@@ -524,6 +524,15 @@ impl Node {
         self.shared.queue.cancel(id, &Caller::Local, None)
     }
 
+    /// The same for a `caller` whose job a router in front does not know: it
+    /// came through the bridge, or is still to come from there.
+    pub fn cancel_unrouted(&self, id: &JobId, caller: &Caller) -> Result<Job, ApiError> {
+        if !self.shared.has_engine {
+            return Err(crate::error::not_found("job").0);
+        }
+        self.shared.queue.cancel_unrouted(id, caller)
+    }
+
     /// Takes a job out as if it had never been queued.
     pub(crate) fn drop_job(&self, id: &JobId) {
         self.shared.queue.forget_job(id);

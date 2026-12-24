@@ -781,7 +781,8 @@ pub struct NodeConfigEntry {
     #[serde(default)]
     pub local: bool,
     /// A machine of the user's own: it also takes recordings that must not
-    /// leave the user's machines. Not needed for one on the device list.
+    /// leave the user's machines. Neither a joined machine nor an id on the
+    /// device list counts as one.
     #[serde(default)]
     pub own: bool,
     /// A pairing ticket of the node (`NV1...`) that carries a token (a

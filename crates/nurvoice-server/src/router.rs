@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use axum::Json;
+use axum::{Extension, Json};
 use axum::extract::multipart::{MultipartError, MultipartRejection};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{DefaultBodyLimit, FromRef, FromRequestParts, Multipart, Path, Query, State};
@@ -161,7 +161,8 @@ pub enum Link {
 pub struct NodeEntry {
     pub name: String,
     pub link: Link,
-    /// The configuration calls it a machine of the user's own.
+    /// The configuration calls it a machine of the user's own. Nothing else
+    /// does: a joined machine names its device id itself.
     pub own: bool,
 }
 
@@ -647,15 +648,15 @@ impl Router {
         self.inner.jobs.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The paths the router takes over from the node.
-    pub fn routes(&self) -> axum::Router {
+    /// The paths the router takes over from `node`, the one in this process.
+    pub fn routes(&self, node: &Node) -> axum::Router {
         let limit = DefaultBodyLimit::max(self.inner.cfg.max_upload_bytes.saturating_add(1 << 20));
         axum::Router::new()
             .route(TRANSCRIPTIONS, post(post_transcriptions).layer(limit))
             .route(JOBS, get(list_jobs))
             .route(
                 &format!("{JOBS_PREFIX}{{id}}"),
-                get(get_job).delete(cancel_job),
+                get(get_job).delete(cancel_job).layer(Extension(node.clone())),
             )
             .route(&format!("{JOBS_PREFIX}{{id}}/result"), get(get_job))
             .with_state(self.clone())
@@ -763,18 +764,13 @@ impl Router {
 
     /// Whether audio that is to stay on the user's own machines may go
     /// there: the node says that it keeps to that, and it is the user's.
-    /// That is known of this process, of a node the configuration says it of
-    /// and of one on the signed device list, never of what the node answers.
-    /// A machine joined as a client only may be anybody's.
+    /// That is known of this process and of a node the configuration says it
+    /// of ([`NodeEntry::own`]). A device id on the signed list shows nothing:
+    /// it comes with the ticket or from the node, without the device's key.
     fn keeps_inside(&self, pick: Pick, h: &Health) -> bool {
         let Pick::Slot(i) = pick else { return false };
-        let own = match &self.slots[i].entry.link {
-            Link::Local(_) => true,
-            Link::Remote { target, .. } => {
-                self.slots[i].entry.own || self.devices.as_ref().is_some_and(|book| book.snapshot().is_listed(&target.device))
-            }
-        };
-        own && h.takes_no_external()
+        let entry = &self.slots[i].entry;
+        (entry.own || matches!(entry.link, Link::Local(_))) && h.takes_no_external()
     }
 
     async fn probe_hosts(&self) -> Vec<Host> {
@@ -2169,11 +2165,15 @@ async fn get_job(
 
 async fn cancel_job(
     State(r): State<Router>,
+    Extension(node): Extension<Node>,
     Who(caller): Who,
     Path(id): Path<String>,
 ) -> Result<Json<Job>, Failure> {
     let id = JobId::parse(&id).map_err(|_| bad_request("invalid job id"))?;
-    let j = r.visible(&id, &caller)?;
+    let Ok(j) = r.visible(&id, &caller) else {
+        // a job from the bridge runs on the node here, past the router
+        return node.cancel_unrouted(&id, &caller).map(Json).map_err(Failure);
+    };
     j.cancel.cancel();
     j.finish(JobState::Cancelled, None, None);
     Ok(Json(j.for_caller(&caller)))
