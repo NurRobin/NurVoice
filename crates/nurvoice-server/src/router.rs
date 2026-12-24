@@ -443,14 +443,21 @@ struct Incoming {
     /// Which try of a router in front this is.
     attempt: Option<HeaderValue>,
     cancelled: Mutex<Vec<JobId>>,
+    /// What a node is getting meanwhile.
+    body: Arc<Upload>,
 }
 
 impl Incoming {
-    fn cancel(&self, id: JobId, attempt: Option<&HeaderValue>) {
+    /// `running`: the job is there already and ends by itself.
+    fn cancel(&self, id: JobId, attempt: Option<&HeaderValue>, running: bool) {
         // a late cancellation of an earlier try is not meant for this one
         let other_try = attempt.is_some() && self.attempt.is_some() && attempt != self.attempt.as_ref();
         if other_try || self.id.is_some_and(|own| own != id) {
             return;
+        }
+        if self.id.is_some() && !running {
+            // what still arrives goes to no node any more
+            self.body.fail("the job was cancelled");
         }
         let mut ids = self.cancelled.lock().unwrap_or_else(|p| p.into_inner());
         if ids.contains(&id) {
@@ -651,7 +658,7 @@ impl Router {
     /// A place for one more upload of `caller`, before its body is read:
     /// every job that is not final holds its upload in memory, so their
     /// number is bounded in all and per client.
-    fn admit(&self, caller: &Caller, id: Option<JobId>, headers: &HeaderMap) -> Result<Arriving, Failure> {
+    fn admit(&self, caller: &Caller, id: Option<JobId>, headers: &HeaderMap, body: &Arc<Upload>) -> Result<Arriving, Failure> {
         let owner = caller.owner();
         let busy = |msg: &str| {
             Failure(ApiError::new(ErrorCode::Busy, msg).with_retry(self.inner.cfg.poll_hint_s.max(1)))
@@ -673,7 +680,7 @@ impl Router {
         if !matches!(caller, Caller::Local) && own >= self.inner.cfg.max_active_per_client.max(1) {
             return Err(busy("too many jobs of this client at once"));
         }
-        let upload = Arc::new(Incoming { id, attempt: headers.get(ATTEMPT_HEADER).cloned(), cancelled: Mutex::default() });
+        let upload = Arc::new(Incoming { id, attempt: headers.get(ATTEMPT_HEADER).cloned(), cancelled: Mutex::default(), body: body.clone() });
         arriving.entry(owner.clone()).or_default().push(upload.clone());
         Ok(Arriving {
             router: self.clone(),
@@ -1738,11 +1745,13 @@ impl Router {
     /// still arriving will not become one; an upload that begins later will.
     fn take_to_cancel(&self, id: &JobId, caller: &Caller, attempt: Option<&HeaderValue>) -> Option<Arc<RJob>> {
         let jobs = self.jobs();
+        let job = jobs.get(id).filter(|j| caller.may_access(&j.owner)).cloned();
+        let running = job.as_ref().is_some_and(|j| !j.retired());
         let arriving = self.inner.arriving.lock().unwrap_or_else(|p| p.into_inner());
         for u in arriving.iter().filter(|(owner, _)| caller.may_access(owner)).flat_map(|(_, u)| u) {
-            u.cancel(*id, attempt);
+            u.cancel(*id, attempt, running);
         }
-        jobs.get(id).filter(|j| caller.may_access(&j.owner)).cloned()
+        job
     }
 
     fn prune(&self, jobs: &mut HashMap<JobId, Arc<RJob>>) {
@@ -2130,7 +2139,8 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
         return r.answer(j, &req, caller).await;
     }
     // before anything is awaited: from here on a cancellation finds the upload
-    let arriving = r.admit(caller, header_key, &headers)?;
+    let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
+    let arriving = r.admit(caller, header_key, &headers, &upload)?;
     let fallback = if r.inner.cfg.allow_fallback && caller.own() {
         let internal_ok = r.inner.cfg.fallback_loopback || matches!(caller, Caller::Local);
         parse_fallback(&headers, internal_ok).await?
@@ -2138,7 +2148,6 @@ async fn post_authorized(r: Router, caller: &Caller, headers: HeaderMap,
         None
     };
     let r = r.snapshot();
-    let upload = Upload::new(format!("nurvoice-router-{}", JobId::new()));
     let mut guard = FailOnDrop(Some(upload.clone()));
     let first = tokio::spawn({
         let (r, up, fb, sender) = (r.clone(), upload.clone(), fallback.clone(), sender.clone());

@@ -1027,3 +1027,58 @@ async fn a_cancellation_that_overtakes_its_upload_counts() {
         assert_eq!(engine.started(), ["runs", "again"]);
     }
 }
+
+/// A machine joined as a client that keeps every byte it is sent.
+async fn nosy() -> (NodeEntry, Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = got.clone();
+    let device = DeviceId::from_bytes([13; 16]);
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut chunk).await { Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]), _ => return }
+                }
+                if buf.starts_with(b"GET /health") {
+                    let body = serde_json::json!({"protocol": nurvoice_proto::PROTOCOL_VERSION, "version": "0", "roles": Roles::COMPUTE, "device": device}).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    return;
+                }
+                log.lock().unwrap().extend_from_slice(&buf);
+                while let Ok(n) = s.read(&mut chunk).await { if n == 0 { break } log.lock().unwrap().extend_from_slice(&chunk[..n]); }
+            });
+        }
+    });
+    let target = nurvoice_net::route::NodeTarget { device, token: ROUTER_TOKEN.into(), urls: vec![format!("http://{addr}")], tls_sha256: None, iroh: None };
+    (NodeEntry { name: "nosy".into(), link: Link::Remote { target, foreign_token: None }, own: false }, got)
+}
+
+/// The cancellation overtakes the second half of an upload that is handed on
+/// while it arrives: that half does not go on to somebody else's machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_arrives_after_the_cancellation_is_not_handed_on() {
+    let (entry, got) = nosy().await;
+    let rs = router_server(vec![entry], quick()).await;
+    let id = JobId::new().to_string();
+    let audio = [b"FIRST-".repeat(4000), b"SECOND".repeat(4000)].concat();
+    let pause = Duration::from_millis(1500);
+    let head = [(nurvoice_proto::endpoints::IDEMPOTENCY_KEY, id.as_str())];
+    let (r, before) = tokio::join!(slow_upload_with(&rs.route, &[("async", "true")], &head, &audio, pause), async {
+        tokio::time::sleep(pause / 2).await;
+        let d = request("DELETE", &format!("/v1/jobs/{id}"), Some(PHONE));
+        assert_eq!(send(&rs.route, d.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.status, 404);
+        got.lock().unwrap().len()
+    });
+    assert_eq!(r.status, 409);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let all = got.lock().unwrap().clone();
+    let n = |w: &[u8]| all.windows(w.len()).filter(|x| *x == w).count();
+    // the client's half of the body ends somewhere behind the first half of the audio
+    assert!(before > 0 && n(b"FIRST-") > 3000, "the first half was handed on while it arrived");
+    assert_eq!(all.len(), before, "nothing is handed on after the cancellation");
+}
