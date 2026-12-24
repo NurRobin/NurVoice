@@ -1755,3 +1755,115 @@ async fn an_old_pc_that_is_off_is_named_by_its_name() {
     assert_eq!(core.swarm_sync().failures, [], "it is there again");
     task.abort();
 }
+
+/// The upload of a kept recording waits in the background session, which would
+/// send it even days later, or its job waits at the machine; then the user
+/// removes the machine or says that it is not theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_recording_leaves_a_machine_that_is_no_longer_the_users() {
+    for (how, taken) in ["removed", "unpaired", "not mine"].into_iter().flat_map(|h| [(h, false), (h, true)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Silent::start(Roles::COMPUTE, serde_json::json!({"no_external": true})).await;
+        let core = node.phone(dir.path(), Roles::COMPUTE).await;
+        let id = memo(&core, dir.path(), "geheim");
+        core.set_recording_share(id, Some(false)).unwrap();
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let up = upload(&core, &[]).unwrap();
+        assert!(no_external(&up));
+        let job = core.queue(false).unwrap().remove(0).job;
+        let mut flight = vec![up.transfer_id.clone()];
+        if taken {
+            let out = core.transfer_finished(flight.remove(0), report(&job, "queued")).unwrap();
+            flight.push(out.follow_up[0].transfer_id.clone());
+        }
+        assert!(core.revoked_transfers(flight.clone()).unwrap().is_empty());
+        match how {
+            "removed" => drop(core.clone().remove_device(PC.to_string()).await.unwrap()),
+            "unpaired" => core.unpair(PC.to_string()).unwrap(),
+            _ => core.set_node_own(PC.to_string(), false).unwrap(),
+        }
+        assert_eq!(core.revoked_transfers(flight).unwrap().len(), 1, "{how}, taken: {taken}");
+        assert!(!std::path::Path::new(up.body_file.as_ref().unwrap()).exists());
+        let item = core.queue(false).unwrap().remove(0);
+        assert_eq!((item.stage, item.job == job), (QueueStage::Recorded, false), "{how}, taken: {taken}");
+        node.until("cancel", |n| n.cancels(&job) > 0).await;
+        core.clone().place_jobs(vec![]).await.unwrap();
+        assert!(upload(&core, &[]).is_none(), "no machine is left for it");
+        node.task.abort();
+    }
+}
+
+/// An upload in the foreground ends like one in the session; that of a shared
+/// recording is not touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_in_the_foreground_ends_when_its_machine_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = Silent::start(Roles::COMPUTE, serde_json::json!({"no_external": true})).await;
+    let core = node.phone(dir.path(), Roles::COMPUTE).await;
+    let shared = memo(&core, dir.path(), "geteilt");
+    core.clone().connect(vec![]).await.unwrap();
+    core.clone().place_jobs(vec![]).await.unwrap();
+    let up = upload(&core, &[]).unwrap();
+    let kept = memo(&core, dir.path(), "geheim");
+    core.set_recording_share(kept, Some(false)).unwrap();
+    let item = core.queue(false).unwrap().into_iter().find(|i| i.recording != shared).unwrap();
+    let running = tokio::spawn(core.clone().upload_now(item.id));
+    node.until("upload", |n| n.posts().iter().any(|(t, _)| t.contains("geheim"))).await;
+    core.set_node_own(PC.to_string(), false).unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(5), running).await.expect("the upload ends").unwrap().unwrap_err();
+    assert!(matches!(e, MobileError::Unavailable { .. }), "{e:?}");
+    assert!(core.revoked_transfers(vec![up.transfer_id]).unwrap().is_empty());
+    node.task.abort();
+}
+
+/// Only the answer of the first machine is lost and the job goes on to the
+/// next one, where it waits or is done; then its recording is kept back. The
+/// first one may have it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_moved_on_is_cancelled_at_the_first_machine_too() {
+    for (state, stage) in [("", QueueStage::Recorded), ("queued", QueueStage::Recorded), ("done", QueueStage::Transcribed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let other = DeviceId::from_bytes([8; 16]);
+        let says = serde_json::json!({"no_external": true, "external_processor": true});
+        let mut second = says.clone();
+        second["device"] = other.to_string().into();
+        let a = Silent::start(Roles::COMPUTE, says).await;
+        let b = Silent::start(Roles::COMPUTE, second).await;
+        let core = a.phone(dir.path(), Roles::COMPUTE).await;
+        let t = PairingTicket { roles: Roles::COMPUTE, ..ticket_for(other, "zweiter", b.port, TOKEN) };
+        core.clone().pair(t.to_uri(), vec![]).await.unwrap();
+        core.set_node_own(other.to_string(), true).unwrap();
+        let id = memo(&core, dir.path(), "wartet dort");
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let up = upload(&core, &[]).unwrap();
+        let job = core.queue(false).unwrap().remove(0).job;
+        let at = |t: &TransferRequest, n: &Silent| t.url.contains(&format!(":{}/", n.port));
+        let (first, next) = if at(&up, &a) { (&a, &b) } else { (&b, &a) };
+        core.transfer_failed(up.transfer_id, "timed out".into(), false).unwrap();
+        if std::ptr::eq(next, &a) {
+            // the way to the node that syncs is looked for again
+            core.clone().connect(vec![]).await.unwrap();
+        }
+        let again = upload(&core, &[]).unwrap();
+        assert!(at(&again, next));
+        assert_eq!(core.queue(false).unwrap()[0].job, job);
+        if !state.is_empty() {
+            core.transfer_finished(again.transfer_id, report(&job, state)).unwrap();
+        }
+        core.set_recording_share(id, Some(false)).unwrap();
+        assert_eq!(core.queue(true).unwrap()[0].stage, stage);
+        // the way to the first one is gone; it hears of it with the next contact
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let contact = tokio::spawn(core.clone().sync_devices());
+        first.until("cancel at the first", |n| n.cancels(&job) == 1).await;
+        contact.abort();
+        if stage == QueueStage::Recorded {
+            next.until("cancel at the next", |n| n.cancels(&job) > 0).await;
+        }
+        a.task.abort();
+        b.task.abort();
+    }
+}

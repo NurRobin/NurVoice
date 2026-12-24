@@ -557,6 +557,9 @@ impl NurVoiceCore {
             if own && Self::stored_ticket_for(&r, &device)?.is_some() {
                 self.accept_pending(&r, &device)?;
             }
+            if !own {
+                self.recall_from(&r, &device)?;
+            }
             let n = conn(&r)
                 .execute("UPDATE m_nodes SET own = ?2 WHERE device = ?1", rusqlite::params![device, own])
                 .map_err(storage)?;

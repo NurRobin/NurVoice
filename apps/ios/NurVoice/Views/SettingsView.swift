@@ -498,7 +498,7 @@ struct NodeDetail: View {
         }
         .confirmationDialog("Unpair \(node.name)?", isPresented: $confirmUnpair, titleVisibility: .visible) {
             Button("Unpair", role: .destructive) {
-                model.perform { try $0.unpair(device: node.device) }
+                model.unpair(node.device)
                 dismiss()
             }
         }

@@ -1540,8 +1540,10 @@ impl NurVoiceCore {
 
     /// The transfers among `in_flight` (the session's `taskDescription`s) the
     /// app has to cancel now: those of a recording that is kept on this
-    /// phone since they were planned, also by an earlier run of the app. Ask
-    /// after every [`Self::set_recording_share`] and before every
+    /// phone since they were planned, or whose machine was removed, unpaired
+    /// or is not the user's any more, also by an earlier run of the app. Ask
+    /// after every [`Self::set_recording_share`], [`Self::remove_device`],
+    /// [`Self::unpair`] and [`Self::set_node_own`] and before every
     /// [`Self::next_transfers`], which plans their jobs anew once the tasks
     /// are gone.
     pub fn revoked_transfers(&self, in_flight: Vec<String>) -> Result<Vec<String>, MobileError> {
@@ -1795,12 +1797,12 @@ impl NurVoiceCore {
         Ok(out)
     }
 
-    /// Ends when the upload of `item` was taken back ([`Self::recall`]):
-    /// keeping a recording gives it a new id, so it is no longer `recording`.
-    async fn recalled(&self, item: i64, recording: &str) {
+    /// Ends when `transfer`, an upload of `item`, was taken back
+    /// ([`Self::recall`]).
+    async fn recalled(&self, item: i64, transfer: &str) {
         let runs = || {
             let r = self.lock();
-            Self::item_in(&r, item).is_ok_and(|it| it.recording == recording || !Self::is_kept(&r, &it.recording))
+            Self::item_in(&r, item).is_ok() && !Self::is_revoked(&r, transfer)
         };
         let mut changes = self.recalls.subscribe();
         while runs() {
@@ -1811,56 +1813,103 @@ impl NurVoiceCore {
     }
 
     /// The transfers of a recording that is kept on this phone from now on
-    /// end: they were meant for any place and did not carry the mark. An item
-    /// can have an upload at any stage, because its result may come another
-    /// way first. A job goes back to be placed again unless it is done or
-    /// [stays](Self::job_stays) where it is; under a new id, so that nothing
-    /// of the old one is taken for its result.
+    /// end: they were meant for any place and did not carry the mark.
     pub(crate) fn recall(&self, r: &Replica<SqliteStore>, recording: &str) -> Result<(), MobileError> {
         let ids: Vec<i64> = {
             let mut st = conn(r).prepare("SELECT id FROM m_queue WHERE recording = ?1").map_err(storage)?;
             st.query_map([recording], |row| row.get(0)).map_err(storage)?.collect::<Result<_, _>>().map_err(storage)?
         };
         for id in ids {
-            let mut it = Self::item_in(r, id)?;
-            let again = queue::is_open(it.stage) && !(awaiting_result(it.stage) && Self::job_stays(r, &it));
-            let body = format!("{}.multipart", it.job);
-            // the body goes with the answer: while it is there, a node may be
-            // getting a job whose result nobody waits for any more
-            let unanswered = !awaiting_result(it.stage) && self.staging(&body).exists();
-            // a retry given to the session with a start time may be under way
-            // while the item still says recorded. A job sent through the
-            // bridge is cancelled too: the node turns it down when it comes.
-            // The node may be off just now, so it is noted for the next contact.
-            let node = Self::item_node(r, id).or_else(|| Self::active_device_in(r)).filter(|n| Self::paired_devices(r).contains(n));
-            if it.via.is_some()
-                && (again || unanswered)
-                && let (Some(node), Ok(job)) = (node, JobId::parse(&it.job))
-            {
-                crate::place::with_stats(r, |s| s.nodes.entry(node).or_default().recalled.push(job));
-                if let Some(link) = self.link_of_item(r, id) {
-                    Self::cancel_on(link, job, r.device());
-                }
-            }
-            self.remove_staging(&body);
-            self.remove_staging(&format!("{}.nvb", it.job));
-            self.planned.forget_item(id);
-            if !again {
-                continue;
-            }
-            Self::set_item_node(r, id, None);
-            it.job = JobId::new().to_string();
-            conn(r)
-                .execute("UPDATE m_queue SET job = ?2 WHERE id = ?1", params![id, it.job])
-                .map_err(storage)?;
-            it.stage = QueueStage::Recorded;
-            (it.sent, it.via, it.origin, it.retry_at_ms, it.blocked) = (0, None, None, None, None);
-            (it.position, it.progress, it.wait_reason) = (None, None, None);
-            it.node_confirmed = false;
-            Self::save_item(r, &it)?;
+            self.recall_item(r, id, false)?;
         }
         self.recalls.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// `node` is about to be no machine of the user's any more: the uploads
+    /// and jobs there of recordings kept on this phone are taken back. The
+    /// background session would send them even days later.
+    pub(crate) fn recall_from(&self, r: &Replica<SqliteStore>, node: &str) -> Result<(), MobileError> {
+        let mut items: Vec<(i64, String)> = {
+            let mut st = conn(r)
+                .prepare("SELECT id, recording FROM m_queue WHERE node = ?1 AND via IS NOT NULL")
+                .map_err(storage)?;
+            st.query_map([node], |row| Ok((row.get(0)?, row.get(1)?))).map_err(storage)?.collect::<Result<_, _>>().map_err(storage)?
+        };
+        items.retain(|(_, recording)| Self::is_kept(r, recording));
+        for (id, _) in &items {
+            conn(r).execute("UPDATE m_queue SET revoked = revoked + 1 WHERE id = ?1", [id]).map_err(storage)?;
+            self.recall_item(r, *id, true)?;
+        }
+        if !items.is_empty() {
+            self.recalls.send_modify(|n| *n += 1);
+        }
+        Ok(())
+    }
+
+    /// Takes the transfers of one item back. It can have an upload at any
+    /// stage, because its result may come another way first. A job goes back
+    /// to be placed again unless it is done or [stays](Self::job_stays) where
+    /// it is, which it cannot when its place is `gone`; under a new id, so
+    /// that nothing of the old one is taken for its result.
+    fn recall_item(&self, r: &Replica<SqliteStore>, id: i64, gone: bool) -> Result<(), MobileError> {
+        let mut it = Self::item_in(r, id)?;
+        let again = queue::is_open(it.stage) && (gone || !(awaiting_result(it.stage) && Self::job_stays(r, &it)));
+        let body = format!("{}.multipart", it.job);
+        // the body goes with the answer: while it is there, a node may be
+        // getting a job whose result nobody waits for any more
+        let unanswered = !awaiting_result(it.stage) && self.staging(&body).exists();
+        let (placed, job) = (Self::item_node(r, id), JobId::parse(&it.job).ok());
+        let mut cancel: Vec<(String, JobId)> = Vec::new();
+        // a retry given to the session with a start time may be under way
+        // while the item still says recorded. A job sent through the
+        // bridge is cancelled too: the node turns it down when it comes.
+        if it.via.is_some()
+            && (again || unanswered)
+            && let (Some(node), Some(job)) = (placed.clone().or_else(|| Self::active_device_in(r)), job)
+        {
+            cancel.push((node, job));
+        }
+        let paired = Self::paired_devices(r);
+        crate::place::with_stats(r, |s| {
+            // and where it was sent before, without an answer
+            for (node, st) in &mut s.nodes {
+                st.unanswered.retain(|(item, sent)| {
+                    let here = placed.as_ref() == Some(node) && job == Some(*sent);
+                    let at = (node.clone(), *sent);
+                    if *item == id && !here && !cancel.contains(&at) {
+                        cancel.push(at);
+                    }
+                    *item != id
+                });
+            }
+            cancel.retain(|(node, _)| paired.contains(node));
+            // a node may be off just now, so it is noted for the next contact
+            for (node, job) in &cancel {
+                s.nodes.entry(node.clone()).or_default().recalled.push(*job);
+            }
+        });
+        for (node, job) in cancel {
+            if let Some(link) = self.link_of_in(r, &node) {
+                Self::cancel_on(link, job, r.device());
+            }
+        }
+        self.remove_staging(&body);
+        self.remove_staging(&format!("{}.nvb", it.job));
+        self.planned.forget_item(id);
+        if !again {
+            return Ok(());
+        }
+        Self::set_item_node(r, id, None);
+        it.job = JobId::new().to_string();
+        conn(r)
+            .execute("UPDATE m_queue SET job = ?2 WHERE id = ?1", params![id, it.job])
+            .map_err(storage)?;
+        it.stage = QueueStage::Recorded;
+        (it.sent, it.via, it.origin, it.retry_at_ms, it.blocked) = (0, None, None, None, None);
+        (it.position, it.progress, it.wait_reason) = (None, None, None);
+        it.node_confirmed = false;
+        Self::save_item(r, &it)
     }
 
     /// Whether a job whose audio has arrived may end where it is although its
@@ -1913,7 +1962,8 @@ impl NurVoiceCore {
         let cancel = async {
             for job in jobs {
                 let a = link.json(Method::DELETE, &nurvoice_proto::endpoints::job_path(&job), me, None).await?;
-                // 404: it does not have the job and turns a late upload down
+                // 404: it does not have the job and turns down an upload of it
+                // that is still arriving
                 if a.status.is_server_error() || a.status == 401 {
                     return Err(a.error());
                 }
@@ -2013,8 +2063,9 @@ impl NurVoiceCore {
         };
         let sent = tokio::select! {
             biased;
-            // dropped with the connection: the node never has all of it
-            _ = self.recalled(item, &it.recording) => return Err(taken_back()),
+            // what is on its way still arrives there; the cancellation
+            // reaches the node before it has all of it, or cancels the job
+            _ = self.recalled(item, &transfer) => return Err(taken_back()),
             sent = sending => sent,
         };
         self.planned.done(&transfer);

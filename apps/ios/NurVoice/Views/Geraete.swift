@@ -447,7 +447,7 @@ private struct FremdeZeile: View {
         }
         .contextMenu {
             Button { ziel = .mine } label: { Label("my pc", systemImage: "desktopcomputer") }
-            Button(role: .destructive) { model.perform { try $0.unpair(device: device.id) } } label: {
+            Button(role: .destructive) { model.unpair(device.id) } label: {
                 Label("unpair", systemImage: "trash")
             }
         }

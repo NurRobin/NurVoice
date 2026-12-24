@@ -1544,6 +1544,7 @@ impl NurVoiceCore {
     /// Forgets a node and its token (the archive stays).
     pub fn unpair(&self, device: String) -> Result<(), MobileError> {
         let r = self.lock();
+        self.recall_from(&r, &device)?;
         if let Ok(d) = DeviceId::parse(&device) {
             self.secrets.delete(secrets::token_key(&d))?;
         }

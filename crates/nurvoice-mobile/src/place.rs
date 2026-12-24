@@ -58,6 +58,8 @@ const CLOUD_MODEL: &str = "whisper-large-v3-turbo";
 const HEALTH_FRESH_MS: u64 = 30_000;
 /// A node that failed is left out this long, unless a probe reaches it.
 const DOWN_MS: u64 = 60_000;
+/// Jobs remembered per node in [`NodeStat::unanswered`].
+const MAX_UNANSWERED: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const ALPHA: f64 = 0.3;
 /// Uploads below this size say little about the rate.
@@ -198,6 +200,10 @@ pub(crate) struct NodeStat {
     /// cancelled there at the next contact ([`NurVoiceCore::cancel_recalled`]).
     #[serde(default)]
     pub recalled: Vec<JobId>,
+    /// Jobs sent there without an answer that went on to another place, with
+    /// their queue item: the node may have them all the same.
+    #[serde(default)]
+    pub unanswered: Vec<(i64, JobId)>,
 }
 
 impl NodeStat {
@@ -554,11 +560,19 @@ impl NurVoiceCore {
             return;
         };
         let now = now_ms();
+        let sent = it.via.and_then(|_| JobId::parse(&it.job).ok()).map(|job| (it.id, job));
         with_stats(r, |s| {
             if node == CLOUD_NODE {
                 s.cloud.down_ms = now;
-            } else {
-                s.nodes.entry(node.clone()).or_default().down_ms = now;
+                return;
+            }
+            let st = s.nodes.entry(node.clone()).or_default();
+            st.down_ms = now;
+            if let Some(sent) = sent.filter(|s| !st.unanswered.contains(s)) {
+                if st.unanswered.len() >= MAX_UNANSWERED {
+                    st.unanswered.remove(0);
+                }
+                st.unanswered.push(sent);
             }
         });
         self.unplace(r, it, &node);

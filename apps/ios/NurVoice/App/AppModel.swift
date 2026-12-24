@@ -1103,10 +1103,18 @@ final class AppModel {
         } catch {
             return userMessage(error)
         }
+        await transfers.endRevoked()
         schliesse(geraet: id)
         reloadAll()
         Task { await connect() }
         return nil
+    }
+
+    /// Forgets a machine and its token; uploads of kept recordings that still
+    /// wait for it end.
+    func unpair(_ device: String) {
+        guard perform({ try $0.unpair(device: device) }) else { return }
+        Task { await transfers.endRevoked() }
     }
 
     // MARK: - Pairing
@@ -1152,6 +1160,7 @@ final class AppModel {
         }
         reloadAll()
         guard own else {
+            await transfers.endRevoked()
             route = nil
             await connect()
             await pump()
@@ -1183,7 +1192,10 @@ final class AppModel {
         }
         guard own || foreign else { return }
         reloadAll()
-        if foreign { route = nil }
+        if foreign {
+            await transfers.endRevoked()
+            route = nil
+        }
         await connect()
         await pump()
         if own { await syncNow(quiet: true) }
