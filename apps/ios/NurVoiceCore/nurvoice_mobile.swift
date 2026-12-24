@@ -1405,7 +1405,8 @@ public protocol NurVoiceCoreProtocol: AnyObject, Sendable {
      * phone since they were planned, or whose machine was removed, unpaired
      * or is not the user's any more, also by an earlier run of the app. Ask
      * after every [`Self::set_recording_share`], [`Self::remove_device`],
-     * [`Self::unpair`] and [`Self::set_node_own`] and before every
+     * [`Self::unpair`], [`Self::set_node_own`], [`Self::sync_devices`] and
+     * [`Self::refresh_swarm_devices`] (a removal made elsewhere) and before every
      * [`Self::next_transfers`], which plans their jobs anew once the tasks
      * are gone.
      */
@@ -2855,7 +2856,8 @@ open func retry(item: Int64)throws  -> QueueItem  {
      * phone since they were planned, or whose machine was removed, unpaired
      * or is not the user's any more, also by an earlier run of the app. Ask
      * after every [`Self::set_recording_share`], [`Self::remove_device`],
-     * [`Self::unpair`] and [`Self::set_node_own`] and before every
+     * [`Self::unpair`], [`Self::set_node_own`], [`Self::sync_devices`] and
+     * [`Self::refresh_swarm_devices`] (a removal made elsewhere) and before every
      * [`Self::next_transfers`], which plans their jobs anew once the tasks
      * are gone.
      */
@@ -11091,7 +11093,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_retry() != 17484) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers() != 25604) {
+    if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_revoked_transfers() != 54700) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nurvoice_mobile_checksum_method_nurvoicecore_set_urgent() != 24838) {

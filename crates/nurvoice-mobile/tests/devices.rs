@@ -1817,6 +1817,47 @@ async fn an_upload_in_the_foreground_ends_when_its_machine_goes() {
     node.task.abort();
 }
 
+/// The same after a first try that failed. The machine counts as down for a
+/// minute, but it is the active one, and what is sent by hand goes there all the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_after_a_failed_try_ends_when_its_machine_goes() {
+    for how in ["unpaired", "not mine", "unpaired as the second one"] {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Silent::start(Roles::COMPUTE, serde_json::json!({"no_external": true})).await;
+        let core = node.phone(dir.path(), Roles::COMPUTE).await;
+        let id = memo(&core, dir.path(), "geheim");
+        core.set_recording_share(id, Some(false)).unwrap();
+        core.clone().connect(vec![]).await.unwrap();
+        core.clone().place_jobs(vec![]).await.unwrap();
+        let up = upload(&core, &[]).unwrap();
+        core.transfer_failed(up.transfer_id, "timed out".into(), false).unwrap();
+        let item = core.queue(false).unwrap().remove(0);
+        let running = tokio::spawn(core.clone().upload_now(item.id));
+        node.until("upload", |n| n.posts().iter().any(|(t, _)| t.contains("geheim"))).await;
+        let job = core.queue(false).unwrap().remove(0).job;
+        if how == "unpaired as the second one" {
+            let other = DeviceId::from_bytes([8; 16]);
+            let t = PairingTicket { roles: Roles::COMPUTE, ..ticket_for(other, "zweiter", node.port, TOKEN) };
+            core.clone().pair(t.to_uri(), vec![]).await.unwrap();
+            core.set_node_own(other.to_string(), true).unwrap();
+            core.set_active_node(other.to_string()).unwrap();
+        }
+        match how {
+            "not mine" => core.set_node_own(PC.to_string(), false).unwrap(),
+            _ => core.unpair(PC.to_string()).unwrap(),
+        }
+        let e = tokio::time::timeout(Duration::from_secs(5), running).await.expect(how).unwrap().unwrap_err();
+        assert!(matches!(e, MobileError::Unavailable { .. }), "{how}: {e:?}");
+        let again = core.queue(false).unwrap().remove(0);
+        assert!(again.job != job && again.stage == QueueStage::Recorded, "{how}: {again:?}");
+        if how != "unpaired as the second one" {
+            node.until("cancellation", |n| n.cancels(&job) > 0).await;
+        }
+        node.task.abort();
+    }
+}
+
 /// Only the answer of the first machine is lost and the job goes on to the
 /// next one, where it waits or is done; then its recording is kept back. The
 /// first one may have it all the same.

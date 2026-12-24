@@ -870,6 +870,8 @@ final class AppModel {
             // the device list goes level with every PC, and the phone's
             // token binds to its device where a PC has listed it
             _ = try? await core.syncDevices()
+            // a machine removed elsewhere gets no upload that still waits for it
+            await transfers.endRevoked()
             if secondMic.link() > 0 {
                 toast = String(localized: "Second microphone added to the PC's conversation.")
                 // the new tracks go to the PC with the next round
@@ -973,6 +975,7 @@ final class AppModel {
         zeit.beginne(name: "rules")
         Task {
             _ = try? await core.refreshSwarmDevices()
+            await transfers.endRevoked()
             ladeGeraete()
             zeit.beende()
         }
@@ -1001,6 +1004,7 @@ final class AppModel {
         #endif
         guard let core, !syncing else { return }
         _ = try? await core.refreshSwarmDevices()
+        await transfers.endRevoked()
         ladeGeraete()
     }
 

@@ -1543,7 +1543,8 @@ impl NurVoiceCore {
     /// phone since they were planned, or whose machine was removed, unpaired
     /// or is not the user's any more, also by an earlier run of the app. Ask
     /// after every [`Self::set_recording_share`], [`Self::remove_device`],
-    /// [`Self::unpair`] and [`Self::set_node_own`] and before every
+    /// [`Self::unpair`], [`Self::set_node_own`], [`Self::sync_devices`] and
+    /// [`Self::refresh_swarm_devices`] (a removal made elsewhere) and before every
     /// [`Self::next_transfers`], which plans their jobs anew once the tasks
     /// are gone.
     pub fn revoked_transfers(&self, in_flight: Vec<String>) -> Result<Vec<String>, MobileError> {
@@ -2045,6 +2046,13 @@ impl NurVoiceCore {
             }
             up.stage = QueueStage::Uploading;
             up.via = Some(Via::Direct);
+            // sent to the active node although no place could take it (that
+            // one just failed): it is known there from now on, see `recall_from`
+            if Self::item_node(&r, item).is_none() {
+                let node = link.target.device.to_string();
+                Self::set_item_node(&r, item, Some(&node));
+                up.origin = Some(self.place_name(&r, &node));
+            }
             Self::save_item(&r, &up)?;
             let start = self.upload_station(up.via, None);
             let mut timing = Timing::planned(start);
