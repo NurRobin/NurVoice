@@ -248,8 +248,6 @@ struct Meeting {
     names: Vec<String>,
     /// the user's name for the microphone track; None: the default
     me: Option<String>,
-    /// the microphone runs through echo cancellation
-    echo: bool,
     /// the output is a loudspeaker; None until the check is back or unknown
     speaker: Option<bool>,
     /// both tracks go to disk as they come in (spool.rs)
@@ -2381,7 +2379,6 @@ impl Service {
             source,
             names,
             me,
-            echo,
             speaker: None,
             spool: key,
         });
@@ -2740,7 +2737,8 @@ impl Service {
             names: m.names.clone(),
             my_name: m.me.clone(),
             started_at: m.started_at,
-            echo_cancel: m.echo,
+            // asked now: it ends when its output is unplugged
+            echo_cancel: self.audio.echo_cancelled(&m.mic),
             output_speaker: m.speaker,
             consent_key: mtg::CONSENT_KEY.into(),
             consent_text: mtg::CONSENT_TEXT.into(),
