@@ -944,6 +944,10 @@ impl Transcriber for DaemonEngine {
             }
             let duration = samples.len() as f64 / nurvoice_base::audio::RATE as f64;
             let mut params = self.params.clone();
+            if job.foreign_client().is_some() {
+                // the user's own names are neither a guest's business nor their words
+                params.initial_prompt = None;
+            }
             if let Some(l) = job.request.language.as_deref().filter(|l| !l.trim().is_empty()) {
                 params.language = Some(l.trim().to_string());
             }
@@ -3081,6 +3085,32 @@ mod tests {
             assert!(a.id_of(uid).unwrap().is_none());
             assert_eq!(node.job(&done.id).unwrap_err().code, ErrorCode::NotFound);
         }
+    }
+
+    #[tokio::test]
+    async fn the_own_vocabulary_is_not_used_for_guests() {
+        #[derive(Default)]
+        struct Asked(std::sync::Mutex<Vec<Option<String>>>);
+        impl Daemon for Asked {
+            fn transcribe(&self, work: NodeWork) {
+                self.0.lock().unwrap().push(work.params.initial_prompt);
+                let _ = work.reply.send(Ok(Transcript { text: "x".into(), segments: vec![], elapsed: Duration::ZERO }));
+            }
+            fn cancel(&self, _: u64) {}
+            fn dictation(&self, _: Vec<f32>, _: Option<String>, _: mpsc::Sender<Result<String, String>>) {}
+            fn synced(&self, _: Vec<RemoteChange>) {}
+            fn engine_state(&self) -> EngineState { EngineState::default() }
+        }
+        let asked = Arc::new(Asked::default());
+        let params = AsrParams { initial_prompt: Some("Kranich.".into()), ..AsrParams::default() };
+        let engine = DaemonEngine::new(asked.clone(), params, "fake".into(), Default::default());
+        for (client, prompt) in [(None, None), (Some(ClientInfo::own("iphone")), None), (Some(ClientInfo::foreign("n8n")), None), (Some(ClientInfo::foreign("n8n")), Some("Storch"))] {
+            let mut j = job(JobId::new(), client, false, None);
+            j.request.prompt = prompt.map(str::to_string);
+            engine.transcribe(&j, CancelToken::new()).await.unwrap();
+        }
+        let own = Some("Kranich.".to_string());
+        assert_eq!(*asked.0.lock().unwrap(), [own.clone(), own, None, Some("Storch".into())]);
     }
 
     #[tokio::test]

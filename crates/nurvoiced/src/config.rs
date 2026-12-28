@@ -247,7 +247,7 @@ impl ConfigExt for Config {
         AsrParams {
             language: nurvoice_base::lang::effective(self.language.as_deref(), system, None),
             beam_size: self.beam_size,
-            initial_prompt: None,
+            initial_prompt: vocabulary_prompt(&self.vocabulary),
             vad_model: self.vad_model.exists().then(|| self.vad_model.to_string_lossy().into_owned()),
             threads: self.threads,
         }
@@ -323,6 +323,15 @@ impl ConfigExt for Config {
     fn model_name(&self) -> String {
         self.asr_child().model_name()
     }
+}
+
+/// The own names as the text Whisper reads before it listens: a plain list,
+/// so it fits every language. None when there are none.
+fn vocabulary_prompt(words: &[String]) -> Option<String> {
+    // a NUL would make whisper-rs panic, a line break reads as a new passage
+    let clean = |w: &String| w.split(|c: char| c.is_whitespace() || c.is_control()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+    let words: Vec<String> = words.iter().map(clean).filter(|w| !w.is_empty()).collect();
+    (!words.is_empty()).then(|| format!("{}.", words.join(", ")))
 }
 
 /// `p` with a leading `~` replaced by the user's home folder.
@@ -589,6 +598,14 @@ mod tests {
         assert!(parse("").replacements.is_empty());
         let c = parse("[[replacements]]\nfrom = \"Git Hub\"\nto = \"GitHub\"\n");
         assert_eq!((c.replacements[0].from.as_str(), c.replacements[0].to.as_str()), ("Git Hub", "GitHub"));
+    }
+
+    #[test]
+    fn the_vocabulary_becomes_the_prompt_of_every_transcription() {
+        assert_eq!(parse("").asr_params_with(None).initial_prompt, None);
+        assert_eq!(parse("vocabulary = [\"\", \" \"]\n").asr_params_with(None).initial_prompt, None);
+        let c = parse("vocabulary = [\"Kranich\", \" Git\\nHub \", \"a\\u0000b\"]\n");
+        assert_eq!(c.asr_params_with(None).initial_prompt.as_deref(), Some("Kranich, Git Hub, a b."));
     }
 
     #[test]
