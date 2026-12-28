@@ -42,6 +42,8 @@ mods+=("$(pactl load-module module-null-sink sink_name=$SINK)")
 mods+=("$(pactl load-module module-remap-source master=$SINK.monitor source_name=$MIC)")
 sleep 0.5
 
+# there, or the daemon refuses the dictation before it records; the stub fails to load it
+echo "no model" >"$WORK/fail-load.bin"
 cat >"$WORK/config.toml" <<EOF
 mic = "$MIC"
 model = "$WORK/fail-load.bin"

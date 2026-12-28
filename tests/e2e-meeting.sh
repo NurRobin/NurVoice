@@ -217,13 +217,13 @@ segs = json.loads(c.execute("SELECT segments FROM transcripts WHERE recording_id
 assert {s["side"] for s in segs} == {"me", "other"} and all(s["speaker"] in ("Me", "Sam") for s in segs), segs
 PY
 pass "gespräch with one app: only TestCall linked and recorded (OtherApp not), transcript labelled Me / Sam in time order"
-grep -q "gespräch $ID: no speaker model at $WORK/no-speaker-model, the other side keeps one label" "$WORK/daemon.log" \
+grep -q "gespräch $ID: no speaker model at $WORK/no-speaker-model, one label for all voices" "$WORK/daemon.log" \
   || fail "without the speaker model the gespräch did not say so"
 pass "without the speaker model: the other side keeps its one label (Sam), the log says why"
 TWO_ID=$ID
 NOTE=$(grep -rl "^id: $ID\$" "$WORK/vault" | head -1)
 STEM=$(basename "$NOTE" .md)
-[ -n "$NOTE" ] && grep -q '^\[00:[0-9][0-9]\] Sam: ' "$NOTE" && grep -qx "!\[\[$STEM\.ogg\]\]" "$NOTE" \
+[ -n "$NOTE" ] && grep -q '^\\\[00:[0-9][0-9]\] Sam: ' "$NOTE" && grep -qx "!\[\[$STEM\.ogg\]\]" "$NOTE" \
   || fail "note of the gespräch: $(cat "$NOTE" 2>/dev/null)"
 MIX=$(find "$WORK/vault/audio" -name "$STEM.ogg"); TMIC=$(find "$WORK/vault/audio" -name "$STEM mic.ogg"); TAPP=$(find "$WORK/vault/audio" -name "$STEM app.ogg")
 [ -n "$MIX" ] && [ -n "$TMIC" ] && [ -n "$TAPP" ] || fail "mix and tracks of the gespräch in the note folder"
@@ -551,8 +551,8 @@ import re, sys
 names = {n for n in re.findall(r"^\[\d+:\d\d\] ([^:]+): ", sys.argv[1], re.M)}
 assert names == {"Mia", "Anna", "Ben", "Carla"}, names' "$T" || fail "renamed transcript: $T"
 NOTE=$(grep -rl "^id: $ID\$" "$WORK/vault" | head -1)
-for _ in $(seq 50); do grep -q '^\[[0-9:]*\] Carla: ' "$NOTE" 2>/dev/null && break; sleep 0.1; done
-grep -q '^\[[0-9:]*\] Carla: ' "$NOTE" && ! grep -q "Speaker [123]" "$NOTE" || fail "note file not renamed: $(head -40 "$NOTE")"
+for _ in $(seq 50); do grep -q '^\\\[[0-9:]*\] Carla: ' "$NOTE" 2>/dev/null && break; sleep 0.1; done
+grep -q '^\\\[[0-9:]*\] Carla: ' "$NOTE" && ! grep -q "Speaker [123]" "$NOTE" || fail "note file not renamed: $(head -40 "$NOTE")"
 ctl meeting-defaults desktop | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert {"Anna","Ben","Carla"} <= set(d["names"]) and d["recent"][:3] == ["Anna","Ben","Carla"], d' \
   || fail "names given afterwards not remembered"
 ctl speakers "$ID" voices=Anna,Ben,Carla,Dora >/dev/null 2>&1 && fail "a fourth name for three voices was taken"
@@ -564,8 +564,8 @@ import re, sys
 names = {n for n in re.findall(r"^\[\d+:\d\d\] ([^:]+): ", sys.argv[1], re.M)}
 assert names == {"Alex", "Samuel"}, names' "$T2" || fail "renamed two-track transcript: $T2"
 NOTE2=$(grep -rl "^id: $TWO_ID\$" "$WORK/vault" | head -1)
-for _ in $(seq 50); do grep -q '^\[00:[0-9][0-9]\] Samuel: ' "$NOTE2" 2>/dev/null && break; sleep 0.1; done
-grep -q '^\[00:[0-9][0-9]\] Samuel: ' "$NOTE2" || fail "note of the two-track gespräch not renamed"
+for _ in $(seq 50); do grep -q '^\\\[00:[0-9][0-9]\] Samuel: ' "$NOTE2" 2>/dev/null && break; sleep 0.1; done
+grep -q '^\\\[00:[0-9][0-9]\] Samuel: ' "$NOTE2" || fail "note of the two-track gespräch not renamed"
 pass "names given afterwards (three voices; me and the other side of a two-track gespräch): transcript, note file, remembered for the source"
 
 # a new version of the same audio takes the stored speakers, the names stay
