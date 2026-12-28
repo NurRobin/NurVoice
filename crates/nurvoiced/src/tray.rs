@@ -22,7 +22,7 @@ pub fn start(hub: &Arc<Hub>, events: Sender<Ev>) -> Option<Arc<Tray>> {
         };
         match cmd {
             TrayCommand::OpenApp => {
-                if let Err(e) = tray::launch_app() {
+                if let Err(e) = tray::launch_app(None, None) {
                     log::warn!("tray: the app does not start: {e:#}");
                 }
             }

@@ -9,6 +9,7 @@ pub mod audio;
 pub mod desktop;
 pub use nurvoice_gpu::linux as gpu;
 pub mod hotkeys;
+pub mod notices;
 pub mod overlay;
 pub mod overlay_x11;
 pub mod session;
@@ -50,7 +51,7 @@ pub fn native(opts: &Options) -> Result<Platform> {
         audio: Box::new(audio),
         clipboard: crate::clipboard::system(),
         overlay: Box::new(overlay),
-        notifier: Box::new(desktop::NotifySend),
+        notifier: Box::new(notices::Notices::new(None)),
         gpu: Box::new(gpu::GpuWatch::default()),
         sound: sound(opts),
     })

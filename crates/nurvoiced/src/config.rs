@@ -73,6 +73,7 @@ impl Access {
         self.maintenance || matches!(request,
             Request::Ping | Request::Status | Request::List { .. } | Request::Timeline { .. }
             | Request::Transcripts { .. } | Request::Subscribe { .. } | Request::Shutdown
+            | Request::Recording { .. } | Request::Shown { .. }
             | Request::GpuInfo | Request::ListMicrophones | Request::ListAudioApps
             | Request::TranscribeNow { .. } | Request::TranscribeFile { .. } | Request::Retranscribe { .. }
             | Request::MicTestStart { .. } | Request::MicTestLevel | Request::MicTestStop

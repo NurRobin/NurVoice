@@ -29,7 +29,7 @@ use nurvoice_base::i18n::tr;
 use nurvoice_base::ipc::OverlayKind;
 use nurvoice_base::overlay::{Anim, Frame, HEIGHT, MARGIN_BOTTOM, WIDTH, paint};
 pub use nurvoice_base::overlay::State;
-use nurvoice_base::ports::{Notifier, OverlaySink, OverlayWatch};
+use nurvoice_base::ports::{OverlaySink, OverlayWatch};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};

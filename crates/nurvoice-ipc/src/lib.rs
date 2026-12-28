@@ -389,8 +389,14 @@ impl Client {
     /// Turns this connection into an event stream. A daemon from before
     /// events answers with `ClientError::Daemon` (kind `InvalidArgs`); keep
     /// asking in intervals then.
-    pub fn subscribe(mut self, levels: bool) -> Result<Events> {
-        let req = Request::Subscribe { levels };
+    pub fn subscribe(self, levels: bool) -> Result<Events> {
+        self.subscribe_as(levels, false)
+    }
+
+    /// `app`: as the app's window, which clicks on notifications go to
+    /// (`Event::Open`).
+    pub fn subscribe_as(mut self, levels: bool, app: bool) -> Result<Events> {
+        let req = Request::Subscribe { levels, app };
         expect!(self.call(&req)?, Response::Done => ())?;
         let reader = self.reader.take().ok_or_else(|| ClientError::Io(io::ErrorKind::NotConnected.into()))?;
         // events come whenever they come: no timeout from here on
@@ -631,8 +637,8 @@ fn connection(stream: Stream, handler: Arc<dyn Handler>, mut api: Option<Arc<dyn
             continue;
         }
         let req = decode_request(text);
-        if let Ok(Request::Subscribe { levels }) = req {
-            match handler.subscribe(levels) {
+        if let Ok(Request::Subscribe { levels, app }) = req {
+            match handler.subscribe(levels, app) {
                 Ok(events) => return stream_events(&stream, events),
                 Err(e) => {
                     let mut out = encode_response(Err(e));

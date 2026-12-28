@@ -4,12 +4,14 @@
 use std::path::PathBuf;
 use std::thread;
 
-use nurvoice_base::ports::Notifier;
+use notify_rust::NotificationResponse;
+use nurvoice_base::ports::{Notice, NoticeClick, Notifier, OnNoticeClick};
 
 use crate::toast;
 
 pub struct Toast {
     app_id: Option<&'static str>,
+    on_click: Option<OnNoticeClick>,
 }
 
 impl Toast {
@@ -19,7 +21,7 @@ impl Toast {
         if !exists {
             log::info!("no Start menu shortcut with AppUserModelID {}: toasts appear as Windows PowerShell", toast::APP_ID);
         }
-        Self { app_id: toast::app_id(exists) }
+        Self { app_id: toast::app_id(exists), on_click: None }
     }
 }
 
@@ -30,20 +32,32 @@ impl Default for Toast {
 }
 
 impl Notifier for Toast {
-    fn notify(&self, summary: &str, body: &str) {
+    fn notify(&self, notice: Notice<'_>) {
         let mut n = notify_rust::Notification::new();
-        n.summary(summary).body(body);
+        n.summary(notice.summary).body(notice.body);
         if let Some(id) = self.app_id {
             n.app_id(id);
         }
-        // WinRT activation can take a moment; the control loop never waits
+        let (recording, on_click) = (notice.recording, self.on_click.clone());
+        // WinRT activation can take a moment; the control loop never waits.
+        // The thread stays until the toast is clicked or gone.
         let spawned = thread::Builder::new().name("toast".into()).spawn(move || {
-            if let Err(e) = n.show() {
+            let shown = n.show().and_then(|h| {
+                h.wait_for_response(|r: &NotificationResponse| {
+                    if let (NotificationResponse::Default, Some(f)) = (r, &on_click) {
+                        f(NoticeClick { recording, token: None });
+                    }
+                })
+            });
+            if let Err(e) = shown {
                 log::warn!("toast: {e}");
             }
         });
         if let Err(e) = spawned {
             log::warn!("toast thread: {e}");
         }
+    }
+    fn on_click(&mut self, f: OnNoticeClick) {
+        self.on_click = Some(f);
     }
 }

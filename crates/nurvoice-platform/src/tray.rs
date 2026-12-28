@@ -265,26 +265,31 @@ impl Tray {
 }
 
 /// Starts the app (nurvoice-ui) next to the running daemon, else the one on
-/// the PATH. Linux, inside the systemd unit: in a scope of its own, so a
+/// the PATH; with `recording` it opens that one. `token`: what a clicked
+/// notification brought along so the new window gets the focus. Linux, inside the systemd unit: in a scope of its own, so a
 /// restart of the service does not end the app with it.
-pub fn launch_app() -> Result<()> {
+pub fn launch_app(recording: Option<i64>, token: Option<&str>) -> Result<()> {
     let name = format!("nurvoice-ui{}", std::env::consts::EXE_SUFFIX);
     let next_to = std::env::current_exe().ok().map(|e| e.with_file_name(&name)).filter(|p| p.exists());
-    launch(next_to.unwrap_or_else(|| name.into()).as_os_str(), &[])
+    let id = recording.map(|id| id.to_string());
+    let args: Vec<&std::ffi::OsStr> = id.iter().flat_map(|id| ["--recording".as_ref(), id.as_ref()]).collect();
+    // Wayland and X11 name the same thing differently
+    let env: Vec<_> = token.iter().flat_map(|t| [("XDG_ACTIVATION_TOKEN", *t), ("DESKTOP_STARTUP_ID", *t)]).collect();
+    launch(next_to.unwrap_or_else(|| name.into()).as_os_str(), &args, &env)
 }
 
 /// Opens `dir` in the file manager.
 pub fn open_folder(dir: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
-    return launch("explorer.exe".as_ref(), &[dir.as_os_str()]);
+    return launch("explorer.exe".as_ref(), &[dir.as_os_str()], &[]);
     #[cfg(target_os = "macos")]
-    return launch("open".as_ref(), &[dir.as_os_str()]);
+    return launch("open".as_ref(), &[dir.as_os_str()], &[]);
     #[cfg(not(any(windows, target_os = "macos")))]
-    return launch("xdg-open".as_ref(), &[dir.as_os_str()]);
+    return launch("xdg-open".as_ref(), &[dir.as_os_str()], &[]);
 }
 
 /// Starts `program` detached from the daemon; never waits for it.
-fn launch(program: &std::ffi::OsStr, args: &[&std::ffi::OsStr]) -> Result<()> {
+fn launch(program: &std::ffi::OsStr, args: &[&std::ffi::OsStr], env: &[(&str, &str)]) -> Result<()> {
     use std::process::{Command, Stdio};
     let mut cmd;
     #[cfg(target_os = "linux")]
@@ -309,7 +314,17 @@ fn launch(program: &std::ffi::OsStr, args: &[&std::ffi::OsStr]) -> Result<()> {
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // the daemon blocks SIGTERM and SIGINT for its signal thread; a child
+    // would inherit that and could not be ended
+    #[cfg(all(target_os = "linux", feature = "backends"))]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: sigprocmask is async-signal-safe
+        unsafe {
+            cmd.pre_exec(|| nix::sys::signal::SigSet::empty().thread_set_mask().map_err(Into::into));
+        }
+    }
+    cmd.args(args).envs(env.iter().copied()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("{}: {e}", std::path::Path::new(program).display()))?;
     // reaps it when it ends; the thread sleeps in wait() until then
     std::thread::Builder::new().name("launched".into()).spawn(move || {

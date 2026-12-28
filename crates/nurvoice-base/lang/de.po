@@ -973,6 +973,9 @@ msgstr "wartende werden transkribiert."
 msgid "summarizing again."
 msgstr "wird neu zusammengefasst."
 
+msgid "this recording was deleted."
+msgstr "diese aufnahme wurde gelöscht."
+
 msgid "service not reachable."
 msgstr "dienst nicht erreichbar."
 
