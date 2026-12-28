@@ -33,7 +33,7 @@ use nurvoice_base::keys::Key;
 use nurvoice_base::meeting::{self as mtg, MeetingDefaults, MeetingInfo, MeetingSource, MeetingStatus, NameMemory};
 use nurvoice_base::overlay;
 use nurvoice_base::ports::{
-    AudioBackend, Clipboard, GpuProbe, HotkeySource, InputDevice, Notifier, OverlaySink, PasteBlocked, Paster,
+    AudioBackend, Clipboard, GpuProbe, HotkeySource, InputDevice, Notice, NoticeClick, Notifier, OverlaySink, PasteBlocked, Paster,
     Platform,
 };
 use nurvoice_base::sound::{Sound, Sounds};
@@ -83,6 +83,8 @@ pub enum Ev {
     /// A recording or its audio was deleted (ipc.rs did the files): forget
     /// it in the queues; after `audio_only` the note shows no audio any more.
     Deleted { id: i64, audio_only: bool },
+    /// The app shows this recording: its notification is done with.
+    Shown(i64),
     /// Put a recording into the note folder (vault.rs); the note's path.
     KeepAsNote { id: i64, reply: Sender<Result<String, String>> },
     /// Tags or the shown version changed (ipc.rs wrote the archive): the
@@ -1398,6 +1400,18 @@ impl Service {
         let watch = Some(hub.archive_watch());
         let open = || Archive::open(&root).map(|a| a.watched(watch.clone()));
         let archive = open()?;
+        // on a thread of its own: a click never holds up a recording
+        let clicked = hub.clone();
+        platform.notifier.on_click(Arc::new(move |c: NoticeClick| {
+            let hub = clicked.clone();
+            let spawned = thread::Builder::new().name("open-app".into()).spawn(move || {
+                let token = c.token.clone();
+                hub.open_app(c.recording, c.token, || nurvoice_platform::tray::launch_app(c.recording, token.as_deref()));
+            });
+            if let Err(e) = spawned {
+                log::warn!("opening the app: {e}");
+            }
+        }));
         // before anything records: what a new recording does about leaving this device
         archive.configure_sharing(access.share);
         if access.maintenance {
@@ -1917,7 +1931,7 @@ impl Service {
                     self.prune_if_due();
                     match result {
                         Ok(text) if text.trim().is_empty() => {
-                            self.notify(tr("Nothing recognized"), "");
+                            self.notify_as(Some(id), false, tr("Nothing recognized"), "");
                         }
                         Ok(_) if !self.access.clipboard => {
                             if self.short_pending == 0 && self.short.is_none() {
@@ -1936,10 +1950,10 @@ impl Service {
                                 Some(p) => {
                                     paste_later(p.clone(), paste_chord(&self.cfg.paste_keys), self.events.clone())
                                 }
-                                None => self.notify(tr("In the clipboard"), &text),
+                                None => self.notify_as(Some(id), false, tr("In the clipboard"), &text),
                             }
                         }
-                        Err(e) => self.notify(tr("Snippet failed"), &e),
+                        Err(e) => self.notify_as(Some(id), false, tr("Snippet failed"), &e),
                     }
                 } else {
                     self.vault_refresh(id);
@@ -1969,9 +1983,9 @@ impl Service {
                         }
                     }
                     match &result {
-                        Ok(text) if copy => self.notify(tr("Memo in the clipboard"), text),
-                        Ok(text) => self.notify(tr("Transcript ready"), text),
-                        Err(e) if e != "aborted" => self.notify(tr("Transcription failed"), e),
+                        Ok(text) if copy => self.notify_about(id, tr("Memo in the clipboard"), text),
+                        Ok(text) => self.notify_about(id, tr("Transcript ready"), text),
+                        Err(e) if e != "aborted" => self.notify_about(id, tr("Transcription failed"), e),
                         Err(_) => {}
                     }
                 }
@@ -2029,10 +2043,12 @@ impl Service {
                     m.speaker = speaker;
                 }
             }
+            Ev::Shown(id) => self.notifier.close(id),
             Ev::Deleted { id, audio_only } => {
                 if audio_only {
                     self.vault_refresh(id);
                 } else {
+                    self.notifier.close(id);
                     self.forced.remove(&id);
                     self.retranscribe.remove(&id);
                     self.notes_queue.retain(|n| *n != id);
@@ -2104,6 +2120,7 @@ impl Service {
                         crate::sync::Change::Updated { .. } => self.vault_refresh(c.id),
                         crate::sync::Change::Removed => {
                             self.hub.recording_removed(c.id);
+                            self.notifier.close(c.id);
                             self.forced.remove(&c.id);
                             self.retranscribe.remove(&c.id);
                             self.notes_queue.retain(|n| *n != c.id);
@@ -2471,7 +2488,7 @@ impl Service {
         } else {
             log::info!("{kind:?} {id} saved ({secs:.1} s, {tracks} tracks), queued");
             let title = if kind == Kind::Meeting { tr("Conversation saved") } else { tr("Memo saved") };
-            self.notify(title, &trf("{secs} s. Transcribed once the graphics card is free.", &[("secs", &format!("{secs:.0}"))]));
+            self.notify_about(id, title, &trf("{secs} s. Transcribed once the graphics card is free.", &[("secs", &format!("{secs:.0}"))]));
         }
     }
 
@@ -2668,8 +2685,20 @@ impl Service {
     }
 
     fn notify(&self, summary: &str, body: &str) {
+        self.notify_as(None, false, summary, body);
+    }
+
+    /// A notice about a memo or gespräch `id`: it takes the place of the last
+    /// one about it, a click opens the recording, and it stays until then.
+    fn notify_about(&self, id: i64, summary: &str, body: &str) {
+        self.notify_as(Some(id), true, summary, body);
+    }
+
+    fn notify_as(&self, id: Option<i64>, stays: bool, summary: &str, body: &str) {
         if self.cfg.notify {
-            self.notifier.notify(summary, &notice(body));
+            // 0: a dictation that never got a row
+            let recording = id.filter(|id| *id > 0);
+            self.notifier.notify(Notice { recording, stays, summary, body: &notice(body) });
         }
     }
 

@@ -18,6 +18,11 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 - **Breaking, Linux**: the D-Bus interface of the service (`dbus = true`, `org.nurrobin.NurVoice1`) is gone. It reached further than the local socket and was off by default. Scripts use `nurvoicectl`, which offers every call. An old `dbus` line in `config.toml` is ignored and logged.
 
+### Fixed
+
+- **Desktop**: a click on a notification opens the recording it is about, in the window that is open or in a new one, and the notification goes away. "Transcript ready" takes the place of the notice that the memo waits for the graphics card, and a notice also goes when its recording is opened or deleted. Notices about memos and conversations stay until then. On Windows a click opens the recording too; replacing works on Linux only.
+- **Linux**: an app started from the tray symbol ends when the session asks it to.
+
 ### Changed
 
 - **Linux**: zbus 5.19.1 and 6.9.0 (RUSTSEC-2026-0724). A single D-Bus message with an unknown header field could cut the service or the app off from the bus, which carries the tray symbol.

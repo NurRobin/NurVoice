@@ -780,6 +780,12 @@ impl Handler for Daemon {
                 let rows = self.archive.lock().unwrap().list_page(&page).map_err(Error::failed)?;
                 Response::Recordings(serde_json::to_value(rows).map_err(Error::failed)?)
             }
+            Request::Recording { id } => {
+                let archive = self.archive.lock().unwrap();
+                let trashed = archive.trashed_ids().map_err(Error::failed)?.contains(&id);
+                let row = archive.row(id, true).map_err(Error::failed)?.filter(|_| !trashed);
+                Response::Recordings(serde_json::to_value(Vec::from_iter(row)).map_err(Error::failed)?)
+            }
             Request::TranscribeFile { path, language, model, keep } => self.transcribe_file(&path, language, model, keep, connected)?,
             Request::TranscribeNow { id } => {
                 self.send(Ev::TranscribeNow(id.filter(|i| *i > 0)))?;
@@ -878,6 +884,14 @@ impl Handler for Daemon {
                 Response::Done
             }
             Request::MeetingLevels => Response::MeetingLevels(self.hub.meeting_levels()),
+            Request::Shown { id } => {
+                log::debug!("the app shows recording {id:?}");
+                self.hub.shown(id);
+                if let Some(id) = id {
+                    self.send(Ev::Shown(id))?;
+                }
+                Response::Done
+            }
             // the socket transport answers it through `subscribe`
             Request::Subscribe { .. } => return Err(Error::invalid("events need a connection of their own")),
             Request::MeetingStop => {
@@ -984,8 +998,8 @@ impl Handler for Daemon {
         })
     }
 
-    fn subscribe(&self, levels: bool) -> Result<Receiver<Event>, Error> {
-        Ok(self.hub.subscribe(levels))
+    fn subscribe(&self, levels: bool, app: bool) -> Result<Receiver<Event>, Error> {
+        Ok(self.hub.subscribe_as(levels, app))
     }
 }
 
@@ -1039,7 +1053,7 @@ mod tests {
             a.set_status(busy, Status::Transcribing).unwrap();
             (done, bare, busy)
         };
-        let events = d.subscribe(false).unwrap();
+        let events = d.subscribe(false, false).unwrap();
         assert!(matches!(events.recv_timeout(Duration::from_secs(1)), Ok(Event::Status(_))));
 
         let e = d.handle(Request::DeleteAudio { id: bare }).unwrap_err();
@@ -1087,7 +1101,7 @@ mod tests {
         let cursor = Cursor { created_at: last["created_at"].as_i64().unwrap(), id: last["id"].as_i64().unwrap() };
         let p2 = rows(Request::List { limit: 2, brief: true, before: Some(cursor), query: None });
         assert_eq!(p2.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), [ids[0]]);
-        assert!(d.handle(Request::Subscribe { levels: false }).is_err(), "Subscribe goes through the transport");
+        assert!(d.handle(Request::Subscribe { levels: false, app: false }).is_err(), "Subscribe goes through the transport");
     }
 
     // both tests touch the global chord::CAPTURE

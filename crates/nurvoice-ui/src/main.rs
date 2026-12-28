@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod assistent;
 mod daten;
 mod feedback;
+mod fenster;
 mod dienst;
 mod eigenes;
 mod geraete;
@@ -1091,7 +1092,19 @@ fn nachricht(ui: &AppWindow, s: &Rc<RefCell<State>>, n: dienst::AboNachricht) {
         }
         Nachricht::Ereignis(Event::Status(status)) => kopf_zeigen(ui, Some(&status)),
         Nachricht::Ereignis(Event::Recording(v)) => match serde_json::from_value::<dienst::Aufnahme>(v) {
-            Ok(z) => zeilen_einpflegen(ui, s, vec![z], vec![]),
+            Ok(z) => {
+                let (id, fertig) = (z.id, matches!(z.status.as_str(), "done" | "failed"));
+                zeilen_einpflegen(ui, s, vec![z], vec![]);
+                if fertig && s.borrow().offen == Some(id) {
+                    // the notification comes right after this event
+                    let s = s.clone();
+                    Timer::single_shot(Duration::from_secs(1), move || {
+                        if fenster::aktiv() {
+                            offene_gelesen(&s);
+                        }
+                    });
+                }
+            }
             Err(e) => eprintln!("event: {e}"),
         },
         Nachricht::Ereignis(Event::Transcript { id }) => {
@@ -1114,7 +1127,53 @@ fn nachricht(ui: &AppWindow, s: &Rc<RefCell<State>>, n: dienst::AboNachricht) {
             gespraech::konfig_neu(ui);
         }
         Nachricht::Ereignis(Event::Removed { id }) => entfernen(ui, s, id),
+        Nachricht::Ereignis(Event::Open { id, token }) => {
+            fenster::nach_vorn(ui, token.as_deref());
+            aufnahme_zeigen(ui, id);
+        }
         Nachricht::Ereignis(Event::Levels(_) | Event::Lagged) => {}
+    }
+}
+
+/// Opens recording `id` for a click on its notification, over whatever the
+/// window shows; it may be older than the rows loaded. None: only answers.
+fn aufnahme_zeigen(ui: &AppWindow, id: Option<i64>) {
+    let w = ui.as_weak();
+    std::thread::spawn(move || {
+        // first: the daemon starts a second window when nobody answers
+        let _ = DIENST.gezeigt(id);
+        let Some(id) = id else { return };
+        let zeile = DIENST.aufnahme(id);
+        let _ = slint::invoke_from_event_loop(move || {
+            let (Some(ui), Some((_, s))) = (w.upgrade(), UI_STATE.with(|u| u.borrow().clone())) else { return };
+            match zeile {
+                Ok(Some(z)) => {
+                    // the list goes on loading where it was, not after this one
+                    let vor = s.borrow().vor;
+                    zeilen_einpflegen(&ui, &s, vec![z], vec![]);
+                    if vor.is_some() {
+                        s.borrow_mut().vor = vor;
+                    }
+                }
+                Ok(None) => return hinweis(&ui, &s.borrow(), tr("this recording was deleted.")),
+                Err(e) => return fehler(&ui, &s.borrow(), &trf("service: {error}", &[("error", &e)])),
+            }
+            ui.set_einstellungen_offen(false);
+            ui.set_anleitung_offen(false);
+            if ui.global::<Gespraech>().get_offen() {
+                // only the sheet; a running gespräch goes on
+                gespraech::schliessen(&ui);
+            }
+            ui.invoke_oeffnen(id as i32);
+        });
+    });
+}
+
+/// The open sheet's recording is in front of the user: its notification goes.
+fn offene_gelesen(s: &Rc<RefCell<State>>) {
+    let Ok(st) = s.try_borrow() else { return };
+    if let Some(id) = st.offen.filter(|id| st.recs.iter().any(|r| r.id == *id && r.quelle.is_some())) {
+        std::thread::spawn(move || DIENST.gezeigt(Some(id)));
     }
 }
 
@@ -2595,6 +2654,12 @@ fn beispiel_spur() -> Vec<f32> {
 /// The choices of the interface language, in the order of the settings row.
 pub(crate) const OBERFLAECHE: [&str; 3] = [nurvoice_base::i18n::SYSTEM, "en", "de"];
 
+/// `--recording ID` among the arguments.
+fn aufnahme_aus(mut args: impl Iterator<Item = String>) -> Option<i64> {
+    args.find(|a| a == "--recording")?;
+    args.next()?.parse().ok()
+}
+
 fn main() {
     nurvoice_platform::harden_dll_search();
     if std::env::args().nth(1).as_deref() == Some("--version") {
@@ -2693,6 +2758,8 @@ fn main() {
             zeichne_blatt(&ui, &st);
             ui.set_offen(true);
             if frei { ui.invoke_notiz_fokus() } else { ui.invoke_liste_fokus() }
+            drop(st);
+            offene_gelesen(&s);
         }
     };
     {
@@ -2738,6 +2805,8 @@ fn main() {
                 modelle_auffrischen(&ui, &mut st);
                 ui.set_d_reiter(erster_reiter(&st, id).into());
                 zeichne_blatt(&ui, &st);
+                drop(st);
+                offene_gelesen(&s);
             }
         });
     }
@@ -3213,6 +3282,23 @@ fn main() {
     // status, new recordings and finished transcriptions come as events; a
     // daemon from before events is asked in intervals instead (abgleich_planen)
     abo_starten(ui.as_weak());
+    {
+        let s = s.clone();
+        fenster::beobachten(&ui, move || {
+            // a click on a notification brings the focus first and its
+            // recording a moment later: the one still open was not looked at
+            let s = s.clone();
+            Timer::single_shot(Duration::from_secs(1), move || {
+                if fenster::aktiv() {
+                    offene_gelesen(&s);
+                }
+            });
+        });
+    }
+    // started by a click on a notification (nurvoice_platform::tray::launch_app)
+    if let Some(id) = aufnahme_aus(std::env::args().skip(1)) {
+        aufnahme_zeigen(&ui, Some(id));
+    }
     if !erreichbar {
         hinweis(&ui, &s.borrow(), tr("service not reachable."));
     }

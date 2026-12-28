@@ -208,9 +208,37 @@ pub trait SoundSink: Send + Sync {
     fn play(&self, sound: Sound, gain: f32);
 }
 
+/// One desktop notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Notice<'a> {
+    /// The recording it is about: a new notice about it takes the place of
+    /// the last one, and a click opens it. None: a click opens the app.
+    pub recording: Option<i64>,
+    /// Stays until it is clicked, read or replaced; else gone in seconds.
+    pub stays: bool,
+    pub summary: &'a str,
+    pub body: &'a str,
+}
+
+/// The user clicked a notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeClick {
+    pub recording: Option<i64>,
+    /// What the desktop hands out so the app may come to the front
+    /// (xdg-activation, or a startup id on X11).
+    pub token: Option<String>,
+}
+
+/// Called on the backend's thread; must not block.
+pub type OnNoticeClick = Arc<dyn Fn(NoticeClick) + Send + Sync>;
+
 /// Desktop notifications; failures are ignored.
 pub trait Notifier: Send {
-    fn notify(&self, summary: &str, body: &str);
+    fn notify(&self, notice: Notice<'_>);
+    /// Takes the notice about `recording` away, if one shows.
+    fn close(&self, _recording: i64) {}
+    /// Who hears about clicks; set once, before the first notice.
+    fn on_click(&mut self, _f: OnNoticeClick) {}
 }
 
 /// One utilization sample from the past.

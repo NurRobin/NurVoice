@@ -20,7 +20,8 @@ nurvoice-ai = { path = "../nurvoice-ai", default-features = false }
 nurvoice-models = { path = "../nurvoice-models" }
 # only ServiceControl, the key labels, the sound output and the clipboard; the daemon's backends stay out
 nurvoice-platform = { path = "../nurvoice-platform", default-features = false, features = ["keylabels", "sound", "clipboard"] }
-slint = "1.18"
+# unstable-winit-030: the window itself, for the focus and to come to the front (fenster.rs)
+slint = { version = "1.18", features = ["unstable-winit-030"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
@@ -36,6 +37,10 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # (smol-rs/blocking#83). Drop this pin once upstream has fixed it.
 [target.'cfg(target_os = "linux")'.dependencies]
 blocking = "=1.6.2"
+# brings the open window to the front with a notification's activation token (fenster.rs)
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [build-dependencies]
 slint-build = "1.18"

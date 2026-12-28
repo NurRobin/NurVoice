@@ -297,9 +297,22 @@ pub enum Request {
     /// Turns this connection into an event stream (see the module docs). The
     /// first event is the current `Status`. `levels`: also the levels of a
     /// running gespräch, in steps and only when one changes.
+    /// `app`: this is the app's window, which `Event::Open` may ask to show a
+    /// recording; it answers that with `Shown`.
     Subscribe {
         #[serde(default)]
         levels: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        app: bool,
+    },
+    /// One recording as `List` with `brief` shows it (`Response::Recordings`,
+    /// empty when there is none).
+    Recording { id: i64 },
+    /// The app shows recording `id` to the user, so a notification about it
+    /// is done with; None: its window came to the front without one.
+    Shown {
+        #[serde(default)]
+        id: Option<i64>,
     },
 }
 
@@ -482,6 +495,14 @@ pub enum Event {
     /// Levels of the running gespräch in steps of the meter, only to
     /// subscribers that asked for them, and only when a step changes.
     Levels(LevelSteps),
+    /// The user clicked a notification: come to the front and show this
+    /// recording (None: just come). `token` lets the window take the focus.
+    /// Only to the app (`Subscribe` with `app`), which answers with `Shown`.
+    Open {
+        id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
     /// The client did not keep up; the daemon ends the stream after this.
     /// Reconnect and fetch the state once.
     Lagged,
@@ -934,8 +955,8 @@ pub trait Handler: Send + Sync + 'static {
     /// Events for one subscribed connection, until the receiver is dropped
     /// or the sender side gives up on it. The socket transport calls this for
     /// `Subscribe`; `handle` never sees that request.
-    fn subscribe(&self, levels: bool) -> Result<std::sync::mpsc::Receiver<Event>, Error> {
-        let _ = levels;
+    fn subscribe(&self, levels: bool, app: bool) -> Result<std::sync::mpsc::Receiver<Event>, Error> {
+        let _ = (levels, app);
         Err(Error::invalid("this transport sends no events"))
     }
 }
@@ -1035,8 +1056,11 @@ mod tests {
             Request::list(20),
             Request::List { limit: 200, brief: true, before: Some(Cursor { created_at: 1_700_000_000, id: 42 }), query: None },
             Request::List { limit: 50, brief: true, before: None, query: Some("Release".into()) },
-            Request::Subscribe { levels: false },
-            Request::Subscribe { levels: true },
+            Request::Subscribe { levels: false, app: false },
+            Request::Subscribe { levels: true, app: true },
+            Request::Recording { id: 7 },
+            Request::Shown { id: Some(7) },
+            Request::Shown { id: None },
             Request::TranscribeNow { id: None },
             Request::TranscribeNow { id: Some(7) },
             Request::TranscribeFile { path: "/tmp/a b.opus".into(), language: Some("de".into()), model: Some("tiny".into()), keep: true },
@@ -1103,7 +1127,7 @@ mod tests {
             encode_request(&Request::List { limit: 3, brief: true, before: Some(Cursor { created_at: 5, id: 9 }), query: None }),
             r#"{"v":1,"method":"List","params":{"limit":3,"brief":true,"before":{"created_at":5,"id":9}}}"#
         );
-        assert_eq!(decode_request(r#"{"v":1,"method":"Subscribe","params":{}}"#).unwrap(), Request::Subscribe { levels: false });
+        assert_eq!(decode_request(r#"{"v":1,"method":"Subscribe","params":{}}"#).unwrap(), Request::Subscribe { levels: false, app: false });
         // hand-written lines without optional parts
         assert_eq!(decode_request(r#"{"v":1,"method":"Status"}"#).unwrap(), Request::Status);
         assert_eq!(decode_request(r#"{"v":1,"method":"Diagnose","params":{}}"#).unwrap(), Request::Diagnose { log_lines: None });

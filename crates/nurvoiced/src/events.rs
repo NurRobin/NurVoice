@@ -10,7 +10,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,31 @@ fn worth_sending(last: LevelSteps, now: LevelSteps) -> bool {
 struct Sub {
     tx: SyncSender<Event>,
     levels: bool,
+    /// The app's window, by a number of its own (`Hub::open_in_app`).
+    app: Option<u64>,
 }
+
+/// What the app's windows reported last.
+#[derive(Default)]
+struct Apps {
+    /// windows that ever subscribed
+    opened: u64,
+    /// `Shown` requests so far, and the last one's recording
+    shown: (u64, Option<i64>),
+}
+
+/// How long the app may take to answer a click, in growing steps: about 3 s.
+const ANSWER_STEPS: [Duration; 6] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+];
+
+/// How long a started app may take until it is there for the next click.
+const APP_START: Duration = Duration::from_secs(5);
 
 pub struct Hub {
     subs: Mutex<Vec<Sub>>,
@@ -74,6 +98,10 @@ pub struct Hub {
     model: Mutex<Option<std::path::PathBuf>>,
     /// What config.toml is at the moment (`config_watch`).
     config: Mutex<crate::config_watch::ConfigState>,
+    apps: Mutex<Apps>,
+    apps_changed: Condvar,
+    /// One click after the other: the second finds the window the first opened.
+    opening: Mutex<()>,
 }
 
 pub type StatusWatch = Box<dyn Fn(&StatusInfo) + Send + Sync>;
@@ -103,6 +131,9 @@ impl Hub {
             net: Mutex::new(None),
             model: Mutex::new(None),
             config: Mutex::new(crate::config_watch::ConfigState::Fine),
+            apps: Default::default(),
+            apps_changed: Condvar::new(),
+            opening: Mutex::new(()),
         });
         let weak: Weak<Hub> = Arc::downgrade(&hub);
         hotkeys.on_change(move || {
@@ -249,13 +280,79 @@ impl Hub {
 
     /// A new subscriber; its first event is the current status.
     pub fn subscribe(self: &Arc<Self>, levels: bool) -> Receiver<Event> {
+        self.subscribe_as(levels, false)
+    }
+
+    /// `app`: the subscriber is the app's window (`open_in_app`).
+    pub fn subscribe_as(self: &Arc<Self>, levels: bool, app: bool) -> Receiver<Event> {
         let (tx, rx) = sync_channel(QUEUE);
         let _ = tx.try_send(Event::Status(self.status()));
-        self.subs.lock().unwrap().push(Sub { tx, levels });
+        let app = app.then(|| {
+            let mut apps = self.apps.lock().unwrap();
+            apps.opened += 1;
+            apps.opened
+        });
+        self.subs.lock().unwrap().push(Sub { tx, levels, app });
+        self.apps_changed.notify_all();
         if levels {
             self.levels_changed();
         }
         rx
+    }
+
+    /// The app reported that it shows `recording`.
+    pub fn shown(&self, recording: Option<i64>) {
+        let mut apps = self.apps.lock().unwrap();
+        apps.shown = (apps.shown.0 + 1, recording);
+        self.apps_changed.notify_all();
+    }
+
+    /// The user clicked a notification: the open window shows `recording`,
+    /// or `launch` starts the app with it. Blocks until the app is there; not
+    /// for the control loop.
+    pub fn open_app(&self, recording: Option<i64>, token: Option<String>, launch: impl FnOnce() -> anyhow::Result<()>) {
+        let _one = self.opening.lock().unwrap();
+        if self.open_in_app(recording, token) {
+            return;
+        }
+        let before = self.apps.lock().unwrap().opened;
+        if let Err(e) = launch() {
+            log::warn!("the app does not start: {e:#}");
+            return;
+        }
+        let apps = self.apps.lock().unwrap();
+        let _ = self.apps_changed.wait_timeout_while(apps, APP_START, |a| a.opened == before);
+    }
+
+    /// Asks the window opened last to show `recording`; false when no window
+    /// answers. A closed window stays subscribed until something is written
+    /// to it, so only its `Shown` counts.
+    fn open_in_app(&self, recording: Option<i64>, token: Option<String>) -> bool {
+        loop {
+            let newest = self.subs.lock().unwrap().iter().filter_map(|s| Some((s.app?, s.tx.clone()))).max_by_key(|(n, _)| *n);
+            let Some((n, tx)) = newest else { return false };
+            let before = self.apps.lock().unwrap().shown.0;
+            let mut ev = Event::Open { id: recording, token: token.clone() };
+            for step in ANSWER_STEPS {
+                match tx.try_send(ev) {
+                    Ok(()) => {}
+                    Err(TrySendError::Disconnected(_)) => break,
+                    Err(TrySendError::Full(_)) => return false,
+                }
+                let apps = self.apps.lock().unwrap();
+                let (apps, _) = self
+                    .apps_changed
+                    .wait_timeout_while(apps, step, |a| a.shown.0 == before || a.shown.1 != recording)
+                    .unwrap();
+                if apps.shown.0 != before && apps.shown.1 == recording {
+                    return true;
+                }
+                // tells a closed window from a slow one
+                ev = Event::Status(self.status());
+            }
+            // gone, or it hangs: not asked again
+            self.subs.lock().unwrap().retain(|s| s.app != Some(n));
+        }
     }
 
     fn send(&self, ev: Event) {
@@ -383,6 +480,41 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::Status(s)) if s.overlay == OverlayKind::X11));
         h.config_changed();
         assert_eq!(rx.try_recv().unwrap(), Event::Config);
+    }
+
+    #[test]
+    fn a_click_goes_to_the_open_window_and_starts_the_app_without_one() {
+        let h = hub();
+        let started = AtomicU32::new(0);
+        let start = |h: &Arc<Hub>| {
+            started.fetch_add(1, Ordering::Relaxed);
+            // the started app subscribes; its window closes again at once
+            drop(h.subscribe_as(false, true));
+            Ok(())
+        };
+        // somebody listens (nurvoicectl events), but no window
+        let other = h.subscribe(false);
+        h.open_app(Some(3), None, || start(&h));
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+        // a window that was closed does not swallow the click
+        h.open_app(Some(3), None, || start(&h));
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+        // an open one gets it, with the token, and nothing starts
+        let app = h.subscribe_as(false, true);
+        let h2 = h.clone();
+        let window = thread::spawn(move || {
+            for ev in app {
+                if let Event::Open { id, token } = ev {
+                    h2.shown(id);
+                    return (id, token);
+                }
+            }
+            unreachable!("the window was not asked")
+        });
+        h.open_app(Some(4), Some("t".into()), || start(&h));
+        assert_eq!(window.join().unwrap(), (Some(4), Some("t".into())));
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+        assert!(!other.try_iter().any(|e| matches!(e, Event::Open { .. })), "only the app is asked");
     }
 
     #[test]

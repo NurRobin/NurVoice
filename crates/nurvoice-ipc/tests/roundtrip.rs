@@ -104,6 +104,8 @@ impl Handler for Fake {
             Request::PairedClients => Response::PairedClients(vec![]),
             Request::SyncNow | Request::CancelAi { .. } => Response::Done,
             // the transport answers it through `Handler::subscribe`
+            Request::Recording { .. } => Response::Recordings(serde_json::json!([])),
+            Request::Shown { .. } => Response::Done,
             Request::Subscribe { .. } => return Err(Error::invalid("handle never sees Subscribe")),
         })
     }
@@ -323,7 +325,7 @@ impl Handler for Pusher {
         })
     }
 
-    fn subscribe(&self, levels: bool) -> Result<std::sync::mpsc::Receiver<nurvoice_base::ipc::Event>, Error> {
+    fn subscribe(&self, levels: bool, _app: bool) -> Result<std::sync::mpsc::Receiver<nurvoice_base::ipc::Event>, Error> {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(nurvoice_base::ipc::Event::Status(StatusInfo::default())).unwrap();
         self.subs.lock().unwrap().push((levels, tx));

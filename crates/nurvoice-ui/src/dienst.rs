@@ -149,9 +149,27 @@ impl Dienst {
         }
     }
 
-    /// The daemon's events on a connection of their own.
+    /// The daemon's events on a connection of their own. The one without
+    /// levels is the main window's: clicks on notifications come there.
     pub fn ereignisse(&self, pegel: bool) -> Result<Events> {
-        self.eigene()?.subscribe(pegel)
+        self.eigene()?.subscribe_as(pegel, !pegel)
+    }
+
+    /// One recording as a brief row; None when it was deleted.
+    pub fn aufnahme(&self, id: i64) -> Result<Option<Aufnahme>> {
+        match self.mit(true, |c| c.call(&Request::Recording { id }))? {
+            Response::Recordings(v) => {
+                let zeilen: Vec<Aufnahme> = serde_json::from_value(v).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                Ok(zeilen.into_iter().next())
+            }
+            other => Err(unerwartet(other)),
+        }
+    }
+
+    /// The user sees recording `id` (None: only the window): a notification
+    /// about it goes away.
+    pub fn gezeigt(&self, id: Option<i64>) -> Result<()> {
+        self.erledigt(&Request::Shown { id })
     }
 
     pub fn verlauf(&self, id: i64) -> Result<nurvoice_proto::timeline::Timeline> {
