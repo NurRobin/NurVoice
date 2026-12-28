@@ -143,6 +143,10 @@ pub struct Config {
     /// the service starts.
     pub keyboards_when_locked: bool,
     pub replacements: Vec<Rule>,
+    /// Names and terms Whisper should know when it listens, spelled as they
+    /// are to be written. Unlike `replacements` they take effect before the
+    /// text exists. Models without a prompt ignore them.
+    pub vocabulary: Vec<String>,
     /// AI titles and summaries, section `[ai]` (nurvoice_base::ai). Off unless
     /// `enabled = true` and a provider is set: without it the daemon contacts
     /// no provider and starts no program.
@@ -465,6 +469,7 @@ impl Default for Config {
             keyboards: Vec::new(),
             keyboards_when_locked: false,
             replacements: Vec::new(),
+            vocabulary: Vec::new(),
             ai: AiConfig::default(),
             vault: None,
             snippet_audio_days: None,

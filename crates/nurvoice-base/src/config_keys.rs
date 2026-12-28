@@ -12,7 +12,7 @@ pub const DAEMON: &[&str] = &[
     "unload_after_secs", "gpu_wait", "gpu_idle_threshold_pct", "gpu_idle_minutes", "gpu_min_free_vram_mb", "gpu_poll_secs",
     "memo_now_max_secs", "min_snippet_ms", "notify", "sounds", "sound_volume", "overlay", "tray", "reduce_motion", "mic", "mic_gain_db",
     "mic_denoise", "hotkey_snippet", "hotkey_memo", "hotkey_meeting", "meeting_sink", "my_name", "meeting_echo_cancel", "snippet_paste",
-    "memo_clipboard", "paste_keys", "keyboards", "keyboards_when_locked", "replacements", "ai", "vault", "snippet_audio_days", "vault_dir",
+    "memo_clipboard", "paste_keys", "keyboards", "keyboards_when_locked", "replacements", "vocabulary", "ai", "vault", "snippet_audio_days", "vault_dir",
     "vault_audio", "node",
 ];
 

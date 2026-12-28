@@ -112,8 +112,8 @@ Written on request by the NurVoice service, on this computer only; nothing
 was sent anywhere. Pass it on yourself if you want help with a problem.
 
 Inside: version and platform (info.txt), what the service was doing
-(status.json), the settings without keys, names, replacements, prompt texts
-and program arguments (config.toml), the last lines of the log, crash reports,
+(status.json), the settings without keys, names, replacements, vocabulary,
+prompt texts and program arguments (config.toml), the last lines of the log, crash reports,
 graphics card, microphones and speech models.
 
 Not inside: recordings, transcripts, AI notes, the archive database, API keys.
@@ -130,6 +130,9 @@ pub fn sanitized_config(cfg: &Config) -> String {
     if let toml::Value::Table(t) = &mut value {
         if let Some(toml::Value::Array(rules)) = t.remove("replacements") {
             notes.push(format!("replacements: {} rules, left out", rules.len()));
+        }
+        if let Some(toml::Value::Array(words)) = t.remove("vocabulary") {
+            notes.push(format!("vocabulary: {} words, left out", words.len()));
         }
         if let Some(toml::Value::Table(ai)) = t.get_mut("ai") {
             if let Some(toml::Value::Array(args)) = ai.remove("args") {
@@ -527,7 +530,7 @@ pub mod tests {
     const KEY: &str = "sk-ant-api03-Zq8xV1mN2bC3dE4fG5hJ6kL7"; // gitleaks:allow (made up)
 
     fn inputs(dir: &Path) -> Inputs {
-        let mut cfg = Config { replacements: vec![Rule { from: "Projekt Kranich".into(), to: "Kranich-Plan".into() }], ..Default::default() };
+        let mut cfg = Config { replacements: vec![Rule { from: "Projekt Kranich".into(), to: "Kranich-Plan".into() }], vocabulary: vec!["Projekt Kranich".into()], ..Default::default() };
         cfg.ai.enabled = true;
         cfg.ai.provider = Some(nurvoice_base::ai::ProviderKind::Program);
         cfg.ai.api_key_ref = Some("anthropic-privat".into());
@@ -623,6 +626,7 @@ pub mod tests {
         assert_eq!(cfg["hotkey_snippet"].as_str(), Some(Config::default().hotkey_snippet.as_str()));
         assert_eq!(cfg["paste_keys"].as_str(), Some("ctrl+v"));
         assert!(text("config.toml").contains("# replacements: 1 rules, left out"));
+        assert!(cfg.get("vocabulary").is_none() && text("config.toml").contains("# vocabulary: 1 words, left out"));
         let log = text("log/journal.txt");
         assert!(log.contains("memo 4 saved") && log.contains("Bearer [key removed]"), "{log}");
         assert!(log.contains("AI notes for 5: [details left out]") && log.contains("AI notes for 4: [details left out]"), "{log}");
