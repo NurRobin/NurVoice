@@ -21,7 +21,7 @@ WORK=$(mktemp -d /tmp/nurvoice-config.XXXXXX)
 export WORK TAG=cfg-${WORK##*.}
 trap 'rm -rf "$WORK"' EXIT
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source tests/guard.sh
 source tests/perf-lib.sh

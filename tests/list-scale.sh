@@ -22,7 +22,7 @@ export WORK TAG=lsc-${WORK##*.}
 trap 'rc=$?; if [ $rc -eq 0 ]; then rm -rf "$WORK"; else echo "logs kept in $WORK"; fi' EXIT
 printf 'notify = false\nsounds = false\nmic = "nv_perf_no_such_mic"\nvault = false\n' >"$WORK/config.toml"
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

@@ -7,7 +7,10 @@ After=graphical-session.target pipewire.service wireplumber.service
 ExecStart=/usr/bin/nurvoiced
 Restart=on-failure
 RestartSec=2
-# wl-copy stays behind to serve the clipboard and ignores SIGTERM; do not wait 90 s for it
+# only the daemon: wl-copy stays behind and serves the clipboard, so the last
+# text can still be pasted after a restart; the transcription child ends with
+# the daemon (its input closes)
+KillMode=process
 TimeoutStopSec=5
 
 [Install]

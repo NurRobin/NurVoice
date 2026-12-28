@@ -55,7 +55,7 @@ w.writeframes(b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 *
 PY
 
 export ROOT BIN WORK SINK DESK ROUNDS TAG
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

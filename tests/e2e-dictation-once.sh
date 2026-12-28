@@ -44,7 +44,7 @@ hotkey_snippet = "ctrl+alt+space"
 EOF
 if [ -n "$ASR_LANGUAGE" ]; then echo "language = \"$ASR_LANGUAGE\"" >>"$WORK/config.toml"; fi
 export ST BIN WORK SINK TAG
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

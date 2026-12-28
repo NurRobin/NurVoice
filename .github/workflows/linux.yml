@@ -64,10 +64,13 @@ jobs:
       - name: System libraries
         run: |
           # shellcheck disable=SC2086
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT_PACKAGES pipewire wireplumber
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Tests
+        env:
+          # the gespräch tests run against a PipeWire of their own; no skipping here
+          NURVOICE_NEED_PIPEWIRE: 1
         # nurvoice-asr without CUDA: the runner has no CUDA toolkit
         run: |
           cargo test --locked --workspace --exclude nurvoice-asr

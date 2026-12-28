@@ -32,7 +32,7 @@ mkdir -p "$OUT"
 trap 'rc=$?; if [ $rc -eq 0 ] && [ "$OUT" != "$WORK/shots" ]; then rm -rf "$WORK"; else echo "kept in $WORK"; fi' EXIT
 printf 'notify = false\nsounds = false\nmic = "nv_perf_no_such_mic"\nui_language = "en"\nreduce_motion = true\n' >"$WORK/config.toml"
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

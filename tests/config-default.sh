@@ -23,7 +23,7 @@ printf '# written by hand\nnotify = false\nsounds = false\nmic = "nv_cfgd_no_suc
 user=${XDG_CONFIG_HOME:-$HOME/.config}/nurvoice/config.toml
 [ -f "$user" ] && cp "$user" "$WORK/user.toml"
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

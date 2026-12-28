@@ -59,7 +59,7 @@ hotkey_snippet = "ctrl+alt+space"
 CFG
 cp "$WORK/config.toml" "$WORK/config.before"
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

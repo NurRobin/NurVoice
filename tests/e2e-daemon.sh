@@ -94,7 +94,7 @@ ai_section true >>"$WORK/config-std.toml"
 export ROOT ST BIN WORK SINK DESK TAG W ASR_LOCALE WORD_SHORT WORDS_SHORT_PARAKEET WORD_SNIPPET WORD_MEMO ONSET_CLIPS
 command -v ffmpeg >/dev/null || { echo "FAIL: ffmpeg is needed to read the archived opus audio"; exit 1; }
 # own process group so leftover session helpers (portals) die with the test
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

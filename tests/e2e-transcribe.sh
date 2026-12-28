@@ -11,7 +11,7 @@ WORK=$(mktemp -d /tmp/nurvoice-transcribe.XXXXXX)
 export WORK TAG=file-${WORK##*.}
 trap 'rm -rf "$WORK"' EXIT
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source tests/guard.sh
 source tests/perf-lib.sh
@@ -86,7 +86,7 @@ with wave.open(sys.argv[1], 'wb') as f:
     f.setparams((1, 2, 8000, 0, 'NONE', ''))
     f.writeframes(bytes((20 * 60 * 8000 + 2) * 2))
 PY
-reject '20 minutes' "$WORK/long.wav" --keep
+reject '1200 seconds' "$WORK/long.wav" --keep
 for ext in opus ogg m4a mp3 wav; do
   text=$(ctl transcribe "$file.$ext")
   [[ $text =~ ^stub:\ [1-9][0-9]*\ samples$ ]] || fail "$ext: $text"

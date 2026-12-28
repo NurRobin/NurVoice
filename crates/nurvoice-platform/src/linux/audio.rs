@@ -13,14 +13,14 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 
-use nurvoice_base::audio::{Recording, Source, fill_gap};
+use nurvoice_base::audio::{RATE, Recording, Source, fill_gap};
 use nurvoice_base::dsp::{Chain, Processing};
 use nurvoice_base::ports::{AudioBackend, InputDevice};
 use pipewire as pw;
@@ -32,16 +32,19 @@ use super::aec::{self, EchoCancel};
 use super::apps::{AppLinks, Pick};
 
 enum Cmd {
-    /// `ready` answers whether echo cancellation runs on it.
-    Start { rec: Recording, source: Source, proc: Processing, ready: mpsc::Sender<Result<bool, String>> },
+    Start { rec: Recording, source: Source, proc: Processing, ready: mpsc::Sender<Result<(), String>> },
+    /// The echo cancellation of this recording unloaded itself.
+    EchoGone { id: u64 },
     Stop { id: u64, done: mpsc::Sender<()> },
 }
 
+/// Recording ids, unique in this process.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Audio {
     tx: pw::channel::Sender<Cmd>,
-    next_id: std::sync::atomic::AtomicU64,
     /// recordings whose microphone runs through echo cancellation
-    echo: Mutex<HashSet<u64>>,
+    echo: Arc<Mutex<HashSet<u64>>>,
 }
 
 struct Live {
@@ -51,6 +54,16 @@ struct Live {
     _links: Option<AppLinks>,
     /// dropped after the stream disconnected
     aec: Option<EchoCancel>,
+    /// to go on without echo cancellation: what was started and when
+    origin: (Recording, Source, Processing, Instant),
+}
+
+/// The pipewire thread's connection.
+struct Server {
+    context: pw::context::ContextRc,
+    core: pw::core::CoreRc,
+    /// to this thread's own loop, for [`Cmd::EchoGone`]
+    events: pw::channel::Sender<Cmd>,
 }
 
 /// What the process callback carries.
@@ -60,9 +73,16 @@ struct Capture {
     /// plays, so a pause (the app stopped or went away) is filled with
     /// silence by the clock, which keeps the track in step with the microphone.
     clock: Option<Instant>,
+    /// Set for a microphone: when its last buffer came. One that was away
+    /// (unplugged, or its echo cancellation ended) leaves a pause as long as
+    /// it was gone. None: nothing came yet and the delay does not count.
+    heard: Option<Instant>,
     /// interleaved stereo, averaged to mono before the chain
     stereo: bool,
 }
+
+/// A microphone that delivers nothing for this long was away.
+const AWAY: Duration = Duration::from_secs(1);
 
 /// Mono from interleaved stereo: the mean of both channels.
 fn downmix(input: &[f32]) -> Vec<f32> {
@@ -81,6 +101,11 @@ impl Capture {
         };
         if let Some(t0) = self.clock {
             fill_gap(out, drained, t0.elapsed(), input.len());
+        } else {
+            if let Some(away) = self.heard.map(|t| t.elapsed()).filter(|t| *t > AWAY) {
+                out.resize(out.len() + samples_in(away), 0.0);
+            }
+            self.heard = Some(Instant::now());
         }
         self.chain.push(input, out)
     }
@@ -113,19 +138,29 @@ fn format_param(rate: u32, stereo: bool) -> Vec<u8> {
     .into_inner()
 }
 
+fn samples_in(t: Duration) -> usize {
+    (t.as_secs_f64() * RATE as f64) as usize
+}
+
 /// Opens the capture stream. `echo_reference` is the output the echo
-/// cancellation listens to; only used with `proc.echo_cancel`.
+/// cancellation listens to; only used with `proc.echo_cancel`. `heard`: see
+/// [`Capture::heard`].
 fn start_stream(
-    context: &pw::context::ContextRc,
-    core: &pw::core::CoreRc,
+    server: &Server,
     rec: Recording,
     source: &Source,
     proc: Processing,
     echo_reference: Option<&str>,
+    heard: Option<Instant>,
 ) -> Result<Live> {
+    let Server { context, core, events } = server;
+    let origin = (rec.clone(), source.clone(), proc, Instant::now());
     // the desktop and apps are captured as they play
     let proc = if matches!(source, Source::Mic { .. }) { proc } else { Processing::default() };
-    let node_name = format!("nurvoice-rec-{}", rec.id);
+    // targets and links go by name: no other NurVoice on this sound server
+    // (a second daemon, a test) may have a node of the same one
+    let tag = format!("{}-{}", std::process::id(), rec.id);
+    let node_name = format!("nurvoice-rec-{tag}");
     let mut props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -142,13 +177,24 @@ fn start_stream(
     match source {
         Source::Mic { target } => {
             if proc.echo_cancel {
-                aec = aec::load(context, &rec.id.to_string(), target.as_deref(), echo_reference);
+                let (events, id) = (events.clone(), rec.id);
+                aec = aec::load(context, &tag, target.as_deref(), echo_reference, move || {
+                    let _ = events.send(Cmd::EchoGone { id });
+                });
             }
-            let target = aec.as_ref().map(|a| a.source.as_str()).or(target.as_deref());
-            if let Some(t) = target {
-                props.insert(*pw::keys::TARGET_OBJECT, t);
-                // never fall back to the default microphone when the target is missing
+            let target = match &aec {
+                Some(a) => Some((a.source.as_str(), false)),
+                None => target.as_deref().map(aec::mic_node),
+            };
+            if let Some((node, monitor)) = target {
+                props.insert(*pw::keys::TARGET_OBJECT, node);
+                // never fall back to the default microphone when the target is
+                // missing, but wait for it: it may be plugged in again
                 props.insert("node.dont-fallback", "true");
+                props.insert("node.linger", "true");
+                if monitor {
+                    props.insert(*pw::keys::STREAM_CAPTURE_SINK, "true");
+                }
             }
         }
         Source::Desktop { sink } => pick = Some(Pick::Desktop { sink: sink.clone() }),
@@ -163,7 +209,7 @@ fn start_stream(
     let linked = pick.is_some();
     let clock = linked.then(Instant::now);
     let listener = stream
-        .add_local_listener_with_user_data(Capture { chain: Chain::new(proc), clock, stereo: linked })
+        .add_local_listener_with_user_data(Capture { chain: Chain::new(proc), clock, heard, stereo: linked })
         .process(move |stream, cap| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let datas = buffer.datas_mut();
@@ -187,7 +233,7 @@ fn start_stream(
     }
     stream.connect(spa::utils::Direction::Input, None, flags, &mut params)?;
     let links = pick.map(|p| AppLinks::new(core, p, &node_name)).transpose()?;
-    Ok(Live { stream, _listener: listener, _links: links, aec })
+    Ok(Live { stream, _listener: listener, _links: links, aec, origin })
 }
 
 impl Audio {
@@ -200,6 +246,8 @@ impl Audio {
     pub fn spawn_with(echo_reference: Option<String>) -> Result<Self> {
         let (tx, rx) = pw::channel::channel::<Cmd>();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        let echo = Arc::new(Mutex::new(HashSet::new()));
+        let (events, echo_on) = (tx.clone(), echo.clone());
         thread::Builder::new().name("pipewire".into()).spawn(move || {
             pw::init();
             let setup = || -> Result<(pw::main_loop::MainLoopRc, pw::context::ContextRc, pw::core::CoreRc)> {
@@ -215,19 +263,43 @@ impl Audio {
                     return;
                 }
             };
+            let server = Server { context, core, events };
             let live: Rc<RefCell<HashMap<u64, Live>>> = Default::default();
             let _rx = rx.attach(mainloop.loop_(), move |cmd| match cmd {
                 Cmd::Start { rec, source, proc, ready } => {
                     let id = rec.id;
-                    match start_stream(&context, &core, rec, &source, proc, echo_reference.as_deref()) {
+                    // a gespräch: the microphone's track counts from here, however late it comes
+                    let heard = proc.echo_cancel.then(Instant::now);
+                    match start_stream(&server, rec, &source, proc, echo_reference.as_deref(), heard) {
                         Ok(l) => {
-                            let echo = l.aec.is_some();
+                            if l.aec.is_some() {
+                                echo_on.lock().unwrap().insert(id);
+                            }
                             live.borrow_mut().insert(id, l);
-                            let _ = ready.send(Ok(echo));
+                            let _ = ready.send(Ok(()));
                         }
                         Err(e) => {
                             let _ = ready.send(Err(format!("{e:#}")));
                         }
+                    }
+                }
+                Cmd::EchoGone { id } => {
+                    echo_on.lock().unwrap().remove(&id);
+                    // stopped in the meantime: nothing to go on with
+                    let Some(l) = live.borrow_mut().remove(&id) else { return };
+                    log::warn!("echo cancellation ended (its output is gone); recording the microphone without it");
+                    let _ = l.stream.disconnect();
+                    let (rec, source, proc, started) = l.origin.clone();
+                    drop(l);
+                    // what the track misses until now
+                    let missing = started.elapsed().saturating_sub(Duration::from_secs_f64(rec.len() as f64 / RATE as f64));
+                    let heard = Instant::now().checked_sub(missing);
+                    let proc = Processing { echo_cancel: false, ..proc };
+                    match start_stream(&server, rec, &source, proc, None, heard) {
+                        Ok(l) => {
+                            live.borrow_mut().insert(id, l);
+                        }
+                        Err(e) => log::error!("the microphone stopped recording: {e:#}"),
                     }
                 }
                 Cmd::Stop { id, done } => {
@@ -246,7 +318,7 @@ impl Audio {
             .recv()
             .context("pipewire thread died")?
             .map_err(|e| anyhow!("pipewire init: {e}"))?;
-        Ok(Self { tx, next_id: 1.into(), echo: Mutex::default() })
+        Ok(Self { tx, echo })
     }
 
     pub fn start(&self, source: Source) -> Result<Recording> {
@@ -255,15 +327,12 @@ impl Audio {
 
     /// Microphone recording through gain and noise suppression (dsp.rs).
     pub fn start_with(&self, source: Source, proc: Processing) -> Result<Recording> {
-        let rec = Recording::new(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let rec = Recording::new(NEXT_ID.fetch_add(1, Ordering::Relaxed));
         let (ready_tx, ready_rx) = mpsc::channel();
         self.tx
             .send(Cmd::Start { rec: rec.clone(), source, proc, ready: ready_tx })
             .map_err(|_| anyhow!("pipewire thread gone"))?;
-        let echo = ready_rx.recv()?.map_err(|e| anyhow!("start capture: {e}"))?;
-        if echo {
-            self.echo.lock().unwrap().insert(rec.id);
-        }
+        ready_rx.recv()?.map_err(|e| anyhow!("start capture: {e}"))?;
         Ok(rec)
     }
 

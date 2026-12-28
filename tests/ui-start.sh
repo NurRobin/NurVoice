@@ -27,7 +27,7 @@ export WORK TAG=uist-${WORK##*.}
 trap 'rc=$?; if [ $rc -eq 0 ]; then rm -rf "$WORK"; else echo "logs kept in $WORK"; fi' EXIT
 printf 'notify = false\nsnippet_paste = false\nsounds = false\nmic = "nv_perf_no_such_mic"\nui_language = "en"\n' >"$WORK/config.toml"
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"
