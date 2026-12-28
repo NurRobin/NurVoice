@@ -89,13 +89,19 @@ mod linux {
             .any(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
     }
 
-    /// `wl-copy` forks and keeps serving the selection after this call returns.
+    /// `wl-copy` forks and keeps serving the selection after this call returns,
+    /// also after the daemon ended: the units stop only the daemon itself
+    /// (`KillMode=process`), so a restart does not empty the clipboard.
     pub struct WlCopy;
 
     impl Clipboard for WlCopy {
         fn set_text(&self, text: &str) -> Result<()> {
             use std::io::Write;
-            let mut child = Command::new("wl-copy").stdin(Stdio::piped()).spawn().context("start wl-copy")?;
+            let mut cmd = Command::new("wl-copy");
+            cmd.stdin(Stdio::piped());
+            #[cfg(feature = "backends")]
+            crate::unblock_signals(&mut cmd);
+            let mut child = cmd.spawn().context("start wl-copy")?;
             child.stdin.take().context("wl-copy stdin")?.write_all(text.as_bytes())?;
             let status = child.wait()?;
             if !status.success() {

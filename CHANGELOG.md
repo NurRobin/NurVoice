@@ -22,6 +22,8 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 
 - **Desktop**: a click on a notification opens the recording it is about, in the window that is open or in a new one, and the notification goes away. "Transcript ready" takes the place of the notice that the memo waits for the graphics card, and a notice also goes when its recording is opened or deleted. Notices about memos and conversations stay until then. On Windows a click opens the recording too; replacing works on Linux only.
 - **Linux**: an app started from the tray symbol ends when the session asks it to.
+- **Linux**: a conversation no longer takes the service down when PipeWire cannot find the microphone or the output of the other side, or when one of them is unplugged while it records. The microphone goes on without echo cancellation, and one that comes back is picked up again, with silence for the time it was away. `mic = "<output>.monitor"` in `config.toml` records what that output plays.
+- **Linux**: stopping the service no longer waits five seconds for `wl-copy`, and the last text can still be pasted after a restart.
 
 ### Changed
 

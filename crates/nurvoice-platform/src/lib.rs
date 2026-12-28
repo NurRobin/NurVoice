@@ -180,3 +180,15 @@ mod tests {
         assert_eq!(kinds, [Some("pc"), Some("laptop"), Some("laptop"), Some("laptop"), None, None, None, None]);
     }
 }
+
+/// Gives a program the daemon starts the usual signal mask. The daemon blocks
+/// SIGTERM and SIGINT for its signal thread, and a child inherits that: one
+/// that outlives the call (`wl-copy`, the app) could only be killed.
+#[cfg(all(target_os = "linux", feature = "backends"))]
+pub(crate) fn unblock_signals(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: sigprocmask is async-signal-safe
+    unsafe {
+        cmd.pre_exec(|| nix::sys::signal::SigSet::empty().thread_set_mask().map_err(Into::into));
+    }
+}

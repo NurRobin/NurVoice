@@ -314,16 +314,8 @@ fn launch(program: &std::ffi::OsStr, args: &[&std::ffi::OsStr], env: &[(&str, &s
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    // the daemon blocks SIGTERM and SIGINT for its signal thread; a child
-    // would inherit that and could not be ended
     #[cfg(all(target_os = "linux", feature = "backends"))]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: sigprocmask is async-signal-safe
-        unsafe {
-            cmd.pre_exec(|| nix::sys::signal::SigSet::empty().thread_set_mask().map_err(Into::into));
-        }
-    }
+    crate::unblock_signals(&mut cmd);
     cmd.args(args).envs(env.iter().copied()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("{}: {e}", std::path::Path::new(program).display()))?;
     // reaps it when it ends; the thread sleeps in wait() until then
