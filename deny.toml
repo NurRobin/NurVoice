@@ -53,6 +53,10 @@ ignore = [
     # local time of a recording from it for the names of note files; it goes
     # when that moves to another crate.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, not vulnerable; used for local time in note file names only" },
+    # Fixed in both copies Cargo.lock has (zbus 5.19.1 and 6.9.0), but the
+    # advisory names only 6.9.0 so far. Goes once it lists 5.19.1:
+    # https://github.com/rustsec/advisory-db/pull/3841
+    { id = "RUSTSEC-2026-0724", reason = "fixed in zbus 5.19.1 and 6.9.0; the advisory does not list 5.19.1 yet" },
 ]
 
 [sources]
