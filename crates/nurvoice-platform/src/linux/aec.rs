@@ -12,9 +12,15 @@
 //! disconnected, which the session manager does when the output it listens to
 //! does not exist or is unplugged. [`EchoCancel`] listens for that, so the
 //! module is never destroyed twice, and says so through `on_gone`.
+//!
+//! Taking the module down is a race inside PipeWire (seen in 1.0.5, the same
+//! in 1.6.12): it forgets a stream before it disconnects it, while the data
+//! thread may be about to use it, and the process dies with SIGSEGV. The data
+//! thread therefore stands still from before the module's own cleanup until
+//! after it, whoever destroys the module.
 
 use std::cell::{Cell, UnsafeCell};
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 
 use pipewire as pw;
 use pw::spa::sys::{spa_hook, spa_hook_remove};
@@ -28,6 +34,9 @@ unsafe extern "C" {
         properties: *mut pw::sys::pw_properties,
     ) -> *mut c_void;
     fn pw_impl_module_destroy(module: *mut c_void);
+    fn pw_context_get_data_loop(context: *mut pw::sys::pw_context) -> *mut c_void;
+    fn pw_data_loop_stop(data_loop: *mut c_void) -> c_int;
+    fn pw_data_loop_start(data_loop: *mut c_void) -> c_int;
     fn pw_impl_module_add_listener(module: *mut c_void, listener: *mut spa_hook, events: *const ModuleEvents, data: *mut c_void);
 }
 
@@ -42,25 +51,61 @@ struct ModuleEvents {
 }
 
 static EVENTS: ModuleEvents =
-    ModuleEvents { version: 0, destroy: Some(module_destroyed), free: None, initialized: None, registered: None };
+    ModuleEvents { version: 0, destroy: Some(module_goes), free: Some(module_gone), initialized: None, registered: None };
 
 /// What the listener on the module needs; its address stays the same while
 /// the hook is in the module's list.
 struct Watch {
     hook: UnsafeCell<spa_hook>,
+    data_loop: *mut c_void,
+    /// the module exists and nobody is destroying it
     alive: Cell<bool>,
+    /// EchoCancel is destroying it: no news to anybody
+    dropping: Cell<bool>,
     on_gone: Box<dyn Fn()>,
 }
 
-/// The module unloads itself; its pointer is invalid once this returns.
-unsafe extern "C" fn module_destroyed(data: *mut c_void) {
-    // SAFETY: `data` is the Watch of a living EchoCancel, whose drop takes the
-    // hook out of the list first; PipeWire allows removing a hook while it runs
+/// Before the module's own cleanup, see [`first`].
+unsafe extern "C" fn module_goes(data: *mut c_void) {
+    // SAFETY: `data` is the Watch of a living EchoCancel, whose drop ends the
+    // module first; the loop belongs to the context, which outlives both
     unsafe {
         let watch = &*data.cast::<Watch>();
-        spa_hook_remove(watch.hook.get());
         watch.alive.set(false);
-        (watch.on_gone)();
+        pw_data_loop_stop(watch.data_loop);
+    }
+}
+
+/// After it; the module's pointer is invalid once this returns.
+unsafe extern "C" fn module_gone(data: *mut c_void) {
+    // SAFETY: as above; PipeWire allows removing a hook while it runs
+    unsafe {
+        let watch = &*data.cast::<Watch>();
+        pw_data_loop_start(watch.data_loop);
+        spa_hook_remove(watch.hook.get());
+        if !watch.dropping.get() {
+            (watch.on_gone)();
+        }
+    }
+}
+
+/// Moves a hook that was just added, and so is the last, to the front of its
+/// list: its callbacks run before those of the module itself.
+///
+/// # Safety
+/// `hook` is the last one in a list that nobody walks at the moment.
+unsafe fn first(hook: *mut spa_hook) {
+    // SAFETY: a circular list; behind the last element comes its head
+    unsafe {
+        let link = &raw mut (*hook).link;
+        let (head, prev) = ((*link).next, (*link).prev);
+        (*prev).next = head;
+        (*head).prev = prev;
+        let front = (*head).next;
+        (*link).prev = head;
+        (*link).next = front;
+        (*front).prev = link;
+        (*head).next = link;
     }
 }
 
@@ -77,14 +122,12 @@ impl Drop for EchoCancel {
         if !self.watch.alive.get() {
             return;
         }
+        self.watch.dropping.set(true);
         // SAFETY: the pointer came from pw_context_load_module on this
         // thread's context, which outlives every EchoCancel (both live on
-        // the pipewire thread). The module still exists, or the listener had
-        // cleared `alive`; without its hook the destroy below calls nobody
-        unsafe {
-            spa_hook_remove(self.watch.hook.get());
-            pw_impl_module_destroy(self.module);
-        }
+        // the pipewire thread). The module still exists, or module_goes had
+        // cleared `alive`; the hook is out of its list when this returns
+        unsafe { pw_impl_module_destroy(self.module) }
     }
 }
 
@@ -145,10 +188,15 @@ pub fn load(
     }
     // SAFETY: an all-zero spa_hook is the unused state PipeWire expects
     let hook = UnsafeCell::new(unsafe { std::mem::zeroed() });
-    let watch = Box::new(Watch { hook, alive: Cell::new(true), on_gone: Box::new(on_gone) });
+    // SAFETY: this thread's own context
+    let data_loop = unsafe { pw_context_get_data_loop(context.as_raw_ptr()) };
+    let watch = Box::new(Watch { hook, data_loop, alive: Cell::new(true), dropping: Cell::new(false), on_gone: Box::new(on_gone) });
     // SAFETY: hook and data live in the box, which EchoCancel keeps until the
     // hook is out of the list; EVENTS is static
-    unsafe { pw_impl_module_add_listener(module, watch.hook.get(), &EVENTS, (&raw const *watch).cast_mut().cast()) };
+    unsafe {
+        pw_impl_module_add_listener(module, watch.hook.get(), &EVENTS, (&raw const *watch).cast_mut().cast());
+        first(watch.hook.get());
+    }
     Some(EchoCancel { module, watch, source: format!("nurvoice-aec-{tag}") })
 }
 
