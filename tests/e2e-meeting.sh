@@ -108,6 +108,8 @@ for _ in $(seq 300); do grep -q "nurvoiced ready" "$WORK/daemon.log" && break; s
 grep -q "nurvoiced ready" "$WORK/daemon.log" || fail "daemon did not start"
 pass "daemon up on its own socket"
 # per thread: id, name, context switches (wakeups)
+# not next to config.toml: the daemon watches that folder, and the test would wake it
+mkdir -p "$WORK/threads"
 threads() {
   for t in /proc/$D/task/*; do
     # a thread may end between the listing and the read
@@ -115,7 +117,7 @@ threads() {
   done
   true
 }
-threads >"$WORK/threads-start.txt"
+threads >"$WORK/threads/start.txt"
 
 # waits until the newest gespräch is transcribed; prints its id
 wait_meeting() {
@@ -419,8 +421,8 @@ print(" ".join(o["info"]["props"].get("node.name","") for o in json.load(sys.std
 [ -z "$left" ] || fail "PipeWire nodes left: $left"
 # the note folder writes the last notes and sees its own writes first
 sleep 5
-threads >"$WORK/threads-a.txt"; sleep 10; threads >"$WORK/threads-b.txt"
-python3 -I - "$WORK/threads-start.txt" "$WORK/threads-a.txt" "$WORK/threads-b.txt" <<'PY' || fail "the daemon does not idle after the gespräche"
+threads >"$WORK/threads/a.txt"; sleep 10; threads >"$WORK/threads/b.txt"
+python3 -I - "$WORK/threads/start.txt" "$WORK/threads/a.txt" "$WORK/threads/b.txt" <<'PY' || fail "the daemon does not idle after the gespräche"
 import sys
 # "tid name with spaces count"
 read = lambda f: {p[0]: (" ".join(p[1:-1]), int(p[-1])) for p in (l.split() for l in open(f)) if len(p) >= 3}
@@ -474,7 +476,7 @@ PIDS+=("$D")
 for _ in $(seq 300); do grep -q "nurvoiced ready" "$WORK/daemon2.log" && break; sleep 0.1; done
 grep -q "nurvoiced ready" "$WORK/daemon2.log" || fail "second daemon did not start"
 kbd "grabbed?"; read -r g <&"${KBD[0]}"; [ "$g" = grabbed ] || fail "test keyboard not grabbed"
-threads >"$WORK/threads2-start.txt"
+threads >"$WORK/threads/2-start.txt"
 prev=$(newest)
 ctl meeting-start desktop || fail "meeting-start for three voices"
 sleep 0.5
@@ -581,8 +583,8 @@ pass "a new version keeps the voices and their names without running the model a
 # idle again: the transcription child goes after unload_after_secs, then no thread wakes
 for _ in $(seq 400); do grep -q "unloaded after" "$WORK/daemon2.log" && break; sleep 0.1; done
 sleep 5
-threads >"$WORK/threads2-a.txt"; sleep 10; threads >"$WORK/threads2-b.txt"
-python3 -I - "$WORK/threads2-start.txt" "$WORK/threads2-a.txt" "$WORK/threads2-b.txt" <<'PY' || fail "the daemon does not idle after the speaker separation"
+threads >"$WORK/threads/2-a.txt"; sleep 10; threads >"$WORK/threads/2-b.txt"
+python3 -I - "$WORK/threads/2-start.txt" "$WORK/threads/2-a.txt" "$WORK/threads/2-b.txt" <<'PY' || fail "the daemon does not idle after the speaker separation"
 import sys
 read = lambda f: {p[0]: (" ".join(p[1:-1]), int(p[-1])) for p in (l.split() for l in open(f)) if len(p) >= 3}
 start, a, b = map(read, sys.argv[1:])
