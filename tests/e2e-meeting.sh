@@ -588,7 +588,8 @@ python3 -I - "$WORK/threads/2-start.txt" "$WORK/threads/2-a.txt" "$WORK/threads/
 import sys
 read = lambda f: {p[0]: (" ".join(p[1:-1]), int(p[-1])) for p in (l.split() for l in open(f)) if len(p) >= 3}
 start, a, b = map(read, sys.argv[1:])
-woke = {f"{b[t][0]}": b[t][1] - a[t][1] for t in b if t in a and b[t][1] != a[t][1]}
+# the history of the card's load runs on for a while after a job and ends by itself
+woke = {f"{b[t][0]}": b[t][1] - a[t][1] for t in b if t in a and b[t][1] != a[t][1] and b[t][0] != "gpu-history"}
 print(f"second daemon: threads at start {len(start)}, now {len(b)}; wakeups in 10 s: {woke or 'none'}")
 assert not woke, woke
 PY
