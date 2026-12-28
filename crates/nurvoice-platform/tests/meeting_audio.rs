@@ -1,11 +1,11 @@
 //! The two captures of a gespräch against a PipeWire of its own (private
-//! runtime folder, no sound card, no session bus), never the desktop's:
+//! runtime folder and session bus, no sound card), never the desktop's:
 //! every kind of microphone with every kind of other side, a microphone and
 //! an output that vanish in the middle. PipeWire unloads the echo
 //! cancellation by itself when one of its streams loses its target; the
 //! daemon once freed it a second time and crashed.
 //!
-//! Needs pipewire, wireplumber and pw-loopback; skips without them, unless
+//! Needs pipewire, wireplumber, pw-loopback and dbus-daemon; skips without them, unless
 //! NURVOICE_NEED_PIPEWIRE is set (CI).
 #![cfg(target_os = "linux")]
 
@@ -46,6 +46,9 @@ fn run(program: &str, args: &[&str]) -> Option<Proc> {
 
 struct Server {
     dir: PathBuf,
+    /// WirePlumber 0.4 ignores `node.dont-fallback`: for a target that is
+    /// missing it takes the default device
+    falls_back: bool,
     _procs: Vec<Proc>,
 }
 
@@ -74,7 +77,17 @@ fn server() -> Option<Server> {
     let conf = dir.join("pipewire/pipewire.conf.d");
     std::fs::create_dir_all(&conf).ok()?;
     std::fs::write(conf.join("nodes.conf"), NODES).ok()?;
+    std::fs::write(
+        dir.join("bus.conf"),
+        format!(
+            "<busconfig><type>session</type><listen>unix:path={}/bus</listen><policy context=\"default\">\
+             <allow send_destination=\"*\"/><allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+            dir.display()
+        ),
+    )
+    .ok()?;
     let version = Command::new("wireplumber").arg("--version").output().ok()?;
+    let old = String::from_utf8_lossy(&version.stdout).contains(" 0.4.");
     // SAFETY: the only test of this program, before any other thread exists
     unsafe {
         for k in ["XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "HOME"] {
@@ -83,15 +96,17 @@ fn server() -> Option<Server> {
         for k in ["PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "PULSE_SERVER"] {
             std::env::remove_var(k);
         }
-        for k in ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"] {
-            std::env::set_var(k, "unix:path=/nonexistent");
-        }
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", dir.display()));
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
     }
-    let mut server = Server { dir, _procs: vec![] };
+    let mut server = Server { dir, falls_back: old, _procs: vec![] };
+    // WirePlumber 0.4 ends without a session bus; this one starts no services
+    let bus = format!("--config-file={}/bus.conf", server.dir.display());
+    server._procs.push(run("dbus-daemon", &[&bus, "--nofork", "--nopidfile"])?);
+    wait("the session bus", || server.dir.join("bus").exists());
     server._procs.push(run("pipewire", &[])?);
     wait("the socket of PipeWire", || server.dir.join("pipewire-0").exists());
     // 0.5: linking only, no look at sound cards; 0.4 has no profiles
-    let old = String::from_utf8_lossy(&version.stdout).contains(" 0.4.");
     server._procs.push(run("wireplumber", if old { &[] } else { &["-p", "policy"] })?);
     let wav = tone(&server.dir);
     server._procs.push(run("pw-play", &["--target", "nv_voice", wav.to_str()?])?);
@@ -110,6 +125,21 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
 fn exists(node: &str) -> bool {
     let out = Command::new("pw-cli").args(["ls", "Node"]).output().expect("pw-cli");
     String::from_utf8_lossy(&out.stdout).contains(&format!("node.name = \"{node}\""))
+}
+
+/// Destroys the node whose name starts with `prefix`, as a session manager may.
+fn destroy(prefix: &str) {
+    let out = Command::new("pw-cli").args(["ls", "Node"]).output().expect("pw-cli");
+    let mut id = String::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("id ") {
+            id = rest.split(',').next().unwrap_or_default().to_string();
+        } else if line.starts_with(&format!("node.name = \"{prefix}")) {
+            assert!(Command::new("pw-cli").args(["destroy", &id]).stdout(Stdio::null()).status().expect("pw-cli").success());
+            return;
+        }
+    }
+    panic!("no node {prefix}");
 }
 
 /// A minute of notes that come and go, as speech does.
@@ -182,7 +212,7 @@ fn seconds(n: u64) -> impl FnOnce() {
 #[test]
 fn every_microphone_with_every_other_side() {
     let Some(server) = server() else {
-        assert!(std::env::var_os("NURVOICE_NEED_PIPEWIRE").is_none(), "pipewire, wireplumber or pw-play is missing");
+        assert!(std::env::var_os("NURVOICE_NEED_PIPEWIRE").is_none(), "pipewire, wireplumber, pw-play or dbus-daemon is missing");
         eprintln!("skipped: needs pipewire, wireplumber and pw-play");
         return;
     };
@@ -194,6 +224,15 @@ fn every_microphone_with_every_other_side() {
     });
     // the reported crash, by itself
     gespraech(Some("nv_out.monitor"), Some("nv_out"), seconds(1));
+    // the same on any session manager: a stream of the echo cancellation goes
+    let h = gespraech(Some("nv_mic"), Some("nv_out"), || {
+        sleep(Duration::from_secs(1));
+        destroy("nurvoice-aec-ref-");
+        sleep(Duration::from_secs(2));
+    });
+    assert!(!h.echo && h.whole(), "echo {}, {:.1} s of {:.1} s", h.echo, h.secs(), h.took.as_secs_f32());
+    assert!(peak(&h.mic[2 * RATE as usize..]) > 0.05, "nothing after the echo cancellation went");
+    let falls_back = server.falls_back;
     let mics = [Some("nv_mic"), Some("nv_voice.monitor"), Some("nv_out.monitor"), Some("nv_missing"), Some("nv_missing.monitor"), None];
     let outputs = [Some("nv_out"), Some("nv_voice"), Some("nv_missing"), None];
     thread::scope(|s| {
@@ -203,7 +242,7 @@ fn every_microphone_with_every_other_side() {
                     let h = gespraech(mic, output, seconds(3));
                     let what = format!("microphone {mic:?}, other side {output:?}: {:.1} s, echo {}, peak {}", h.secs(), h.echo, peak(&h.mic));
                     println!("{what}");
-                    let gone = output == Some("nv_missing");
+                    let gone = output == Some("nv_missing") && !falls_back;
                     assert_eq!(h.echo, !gone, "{what}");
                     match mic {
                         Some("nv_mic" | "nv_voice.monitor") => {
@@ -211,7 +250,7 @@ fn every_microphone_with_every_other_side() {
                             // where the other side is the same sound, the cancellation may take it out
                             assert!(output == Some("nv_voice") || output.is_none() || peak(&h.mic) > 0.05, "{what}");
                         }
-                        Some("nv_missing" | "nv_missing.monitor") => assert_eq!(peak(&h.mic), 0.0, "another microphone was recorded: {what}"),
+                        Some("nv_missing" | "nv_missing.monitor") if !falls_back => assert_eq!(peak(&h.mic), 0.0, "another microphone was recorded: {what}"),
                         _ => {}
                     }
                 });
@@ -255,7 +294,7 @@ fn every_microphone_with_every_other_side() {
             });
             println!("unplugged output: {:.1} s of {:.1} s, echo {}", h.secs(), h.took.as_secs_f32(), h.echo);
             assert!(h.whole(), "{:.1} s of {:.1} s", h.secs(), h.took.as_secs_f32());
-            assert!(!h.echo, "echo cancellation without an output");
+            assert!(!h.echo || falls_back, "echo cancellation without an output");
             assert!(peak(&h.mic[4 * RATE as usize..]) > 0.05, "nothing after the output went");
         });
     });
