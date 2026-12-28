@@ -294,8 +294,8 @@ kill "$PLAY" 2>/dev/null || true
 sleep 0.4
 shot failing
 [ "$(dot)" = amber ] || fail "no transcribing state before the error: $LAST"
-for _ in $(seq 60); do grep -q "transcribe .*stub: failed on request" "$WORK/daemon.log" && break; sleep 0.1; done
-grep -q "transcribe .*stub: failed on request" "$WORK/daemon.log" || fail "the stub did not fail"
+for _ in $(seq 60); do grep -q "dictation .*stub: failed on request" "$WORK/daemon.log" && break; sleep 0.1; done
+grep -q "dictation .*stub: failed on request" "$WORK/daemon.log" || fail "the stub did not fail"
 wait_state "$m" hidden || fail "pill not hidden after the error: $(states_since "$m")"
 shot failed
 [ "$(dot)" = none ] || fail "pill still visible after the error: $LAST"
@@ -483,7 +483,8 @@ pass "weston without layer shell: the pill is an X11 window (XWayland) while dic
 
 # 7b) an X11 session: Xvfb, no Wayland at all
 XVFB=:$((90 + $$ % 100))
-Xvfb "$XVFB" -screen 0 800x600x24 -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
+# without RandR: Xvfb 26 reports a monitor of 1280x1024 whatever the screen's size
+Xvfb "$XVFB" -screen 0 800x600x24 -extension RANDR -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
 PIDS+=("$!")
 for _ in $(seq 50); do xwininfo -root -display "$XVFB" >/dev/null 2>&1 && break; sleep 0.1; done
 export WAYLAND_DISPLAY= DISPLAY=$XVFB SHOOT=x11
