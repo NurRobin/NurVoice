@@ -25,7 +25,7 @@ and shows it under Einstellungen › Über › Lizenzen.
 
 ## Overview
 
-- MIT License (MIT): 647
+- MIT License (MIT): 652
 - Apache License 2.0 (Apache-2.0): 32
 - BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License (BSD-3-Clause): 31
 - ISC License (ISC): 28
@@ -9499,7 +9499,7 @@ THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRES
 
 ### MIT License (MIT)
 
-Used by: zbus 5.19.0, zbus 6.6.0, zbus_macros 5.19.0, zbus_macros 6.6.0, zbus_names 4.3.5, zbus_utils 6.2.0, zbus_xml 5.2.1, zvariant 5.15.1, zvariant_derive 5.15.1
+Used by: zbus 5.19.1, zbus 6.9.0, zbus_macros 5.19.1, zbus_macros 6.9.0, zbus_names 4.3.5, zbus_utils 6.2.0, zbus_xml 5.2.1, zvariant 5.15.1, zvariant_derive 5.15.1
 
 ```
 Copyright (c) 2024 Zeeshan Ali Khan &amp; zbus contributors
@@ -9682,6 +9682,39 @@ Used by: zcheapstr 1.4.0
 
 ```
 Copyright (c) 2026 Zeeshan Ali Khan &amp; zcheapstr contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License (MIT)
+
+Used by: zocket 0.2.2
+
+```
+Copyright (c) 2026 Zeeshan Ali Khan &amp; zocket contributors
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -10717,7 +10750,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: field-offset 0.3.6
+Used by: field-offset 0.3.8
 
 ```
 MIT License
@@ -12014,7 +12047,7 @@ SOFTWARE.
 
 ### MIT License (MIT)
 
-Used by: accesskit 0.25.2, accesskit_atspi_common 0.21.1, accesskit_consumer 0.39.2, accesskit_unix 0.24.1, accesskit_windows 0.35.2, anymap3 1.1.0, asn1-rs-impl 0.2.0, chrono 0.4.45, cookie-factory 0.3.3, dasp_sample 0.11.0, dpi 0.1.2, enum-assoc 1.4.2, iroh-base 1.7.0, iroh-dns 1.7.0, iroh-metrics-derive 1.0.1, iroh-relay 1.7.0, iroh 1.6.0, libm 0.2.16, lyon_algorithms 1.0.22, lyon_extra 1.1.0, lyon_geom 1.0.20, lyon_path 1.0.19, minisign-verify 0.3.0, n0-error-macros 1.0.3, netlink-packet-core 0.9.0, netlink-proto 0.13.0, netlink-sys 0.9.0, netwatch 0.20.3, qrcodegen 1.8.0, rcgen 0.14.12, reloadable-core 0.1.0, reloadable-state 0.1.0, rustls-cert-file-reader 0.4.2, rustls-cert-read 0.3.0, rustls-cert-reloadable-resolver 0.7.1, taffy 0.15.1, tauri-winrt-notification 0.8.1, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.101.0, windows-sys 0.52.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.52.6, windows-threading 0.2.1, windows-version 0.1.7, windows 0.62.2, windows_x86_64_gnu 0.52.6, windows_x86_64_msvc 0.52.6
+Used by: accesskit 0.25.2, accesskit_atspi_common 0.21.1, accesskit_consumer 0.39.2, accesskit_unix 0.24.1, accesskit_windows 0.35.2, anymap3 1.1.0, asn1-rs-impl 0.2.0, chrono 0.4.45, cookie-factory 0.3.3, dasp_sample 0.11.0, dpi 0.1.2, enum-assoc 1.4.2, iroh-base 1.7.0, iroh-dns 1.7.0, iroh-metrics-derive 1.0.1, iroh-relay 1.7.0, iroh 1.6.0, libm 0.2.16, lyon_algorithms 1.0.22, lyon_extra 1.1.0, lyon_geom 1.0.20, lyon_path 1.0.19, minisign-verify 0.3.0, n0-error-macros 1.0.3, netlink-packet-core 0.9.0, netlink-proto 0.13.0, netlink-sys 0.9.0, netwatch 0.20.3, qrcodegen 1.8.0, rcgen 0.14.12, reloadable-core 0.1.0, reloadable-state 0.1.0, rustls-cert-file-reader 0.4.2, rustls-cert-read 0.3.0, rustls-cert-reloadable-resolver 0.7.1, taffy 0.15.1, tauri-winrt-notification 0.8.1, windows-collections 0.3.2, windows-core 0.62.2, windows-future 0.3.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-numerics 0.3.1, windows-registry 0.6.1, windows-result 0.4.1, windows-strings 0.5.1, windows-sys 0.101.0, windows-sys 0.48.0, windows-sys 0.52.0, windows-sys 0.59.0, windows-sys 0.61.2, windows-targets 0.48.5, windows-targets 0.52.6, windows-threading 0.2.1, windows-version 0.1.7, windows 0.62.2, windows_x86_64_gnu 0.48.5, windows_x86_64_gnu 0.52.6, windows_x86_64_msvc 0.48.5, windows_x86_64_msvc 0.52.6
 
 ```
 MIT License
