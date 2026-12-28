@@ -4,9 +4,14 @@
 #   flock keeps the lock while the script runs, so the script closes its own
 #   copy of the lock's file descriptor; a helper started later (pw-record,
 #   pw-play, kwin) then cannot inherit it and hold the lock after the test.
+# test_session CMD...: runs CMD in a private D-Bus session (stdin goes
+#   through), the only way a test starts one. Its bus (bus.conf) starts no
+#   services: the desktop's xdg-desktop-portal-kde, ksecretd and
+#   kactivitymanagerd would find no display, crash and be started again with
+#   every request, thousands of core dumps in a day.
 # end_jobs: ends this shell's background jobs (own PIDs only).
 # end_bus_helpers: ends every process of the private session bus of
-#   dbus-run-session except this shell and its parents: the portals
+#   test_session except this shell and its parents: the portals
 #   (xdg-desktop-portal and friends) and whatever else the bus activated
 #   (a KDE helper such as knighttimed), which would otherwise keep the
 #   test's output open. They carry its bus address, which no other process
@@ -29,6 +34,13 @@ export NV_DESKTOP_WAYLAND=${NV_DESKTOP_WAYLAND-${WAYLAND_DISPLAY-}} NV_DESKTOP_X
 case "${WAYLAND_DISPLAY-}" in nv-*) ;; *) export WAYLAND_DISPLAY=nv-no-desktop ;; esac
 case "${DISPLAY-}" in "$NV_DESKTOP_X11") export DISPLAY= ;; esac
 unset WAYLAND_SOCKET
+
+# no core dumps, and no KCrash handler that starts drkonqi
+ulimit -c 0
+export KDE_DEBUG=1
+NV_BUS_CONF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/bus.conf
+
+test_session() { dbus-run-session --config-file="$NV_BUS_CONF" -- "$@"; }
 
 headless_check() {
   if [ -n "$NV_DESKTOP_WAYLAND" ] && [ "${WAYLAND_DISPLAY-}" = "$NV_DESKTOP_WAYLAND" ]; then

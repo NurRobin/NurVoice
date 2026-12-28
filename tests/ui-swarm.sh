@@ -26,7 +26,7 @@ WORK=$(mktemp -d /tmp/nurvoice-swarm.XXXXXX)
 export WORK TAG=swarm-${WORK##*.}
 trap 'rc=$?; if [ $rc -eq 0 ]; then rm -rf "$WORK"; else echo "logs kept in $WORK"; fi' EXIT
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

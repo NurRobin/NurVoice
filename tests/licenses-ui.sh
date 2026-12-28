@@ -19,7 +19,7 @@ WORK=$(mktemp -d /tmp/nurvoice-licenses.XXXXXX)
 export WORK TAG=liz-${WORK##*.}
 trap 'rc=$?; if [ $rc -eq 0 ]; then rm -rf "$WORK"; else echo "logs kept in $WORK"; fi' EXIT
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

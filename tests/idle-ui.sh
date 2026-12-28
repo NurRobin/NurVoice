@@ -46,7 +46,7 @@ hotkey_snippet = "ctrl+alt+space"
 hotkey_memo = "ctrl+alt+shift+space"
 CFG
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

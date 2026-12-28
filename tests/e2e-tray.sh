@@ -57,7 +57,7 @@ hotkey_meeting = ""
 EOF
 sed 's/^overlay = false$/overlay = false\ntray = false/' "$WORK/config.toml" >"$WORK/config-off.toml"
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source tests/perf-lib.sh

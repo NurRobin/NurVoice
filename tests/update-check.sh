@@ -56,7 +56,7 @@ open(portfile, "w").write(str(s.server_address[1]))
 s.serve_forever()
 PY
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

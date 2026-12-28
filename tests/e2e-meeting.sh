@@ -79,7 +79,7 @@ EOF
 
 export ROOT ST BIN WORK SINK DESK TAG WORD_SHORT WORD_MEMO DIAR_SET SPEAKER_MODEL
 export LANG=$ASR_LOCALE LC_ALL= LC_MESSAGES= LANGUAGE=
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

@@ -122,7 +122,7 @@ a, b = (Image.open(f).convert("RGB").crop((x0, 512, x1, 541)) for f in sys.argv[
 print("moved" if list(a.getdata()) != list(b.getdata()) else "same")
 PY
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals
@@ -386,7 +386,7 @@ INNER
 
 # 7) no layer shell: a headless weston (no wlr layer shell, like GNOME's
 # mutter) with XWayland, then a bare X server. A daemon of its own each time.
-dbus-run-session -- bash <<'FALLBACK'
+test_session bash <<'FALLBACK'
 set -euo pipefail
 source "$GUARD"
 trap_signals

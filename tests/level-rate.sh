@@ -52,7 +52,7 @@ memo_now_max_secs = 0
 EOF
 
 export ROOT BIN WORK SINK DESK TAG SECS PILL_MIN_FPS
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

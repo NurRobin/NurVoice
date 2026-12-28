@@ -56,7 +56,7 @@ unload_after_secs = 3600
 hotkey_snippet = "ctrl+alt+space"
 CFG
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 source "$LIB"

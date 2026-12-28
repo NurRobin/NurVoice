@@ -50,7 +50,7 @@ if [ "${NURVOICE_IDLE_AI:-}" = 1 ]; then
   printf '[ai]\nenabled = true\nprovider = "program"\ncommand = "%s/ai-stub"\ntitle_model = "haiku"\n' "$BIN" >> "$WORK/config.toml"
 fi
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

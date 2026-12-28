@@ -59,7 +59,7 @@ done
 PATH="$WORK/path" bash -c 'command -v pw-play' >/dev/null 2>&1 && { echo "pw-play still on the test PATH"; exit 1; }
 export BIN WORK TAG MICSINK OUTS
 
-dbus-run-session -- bash <<'INNER'
+test_session bash <<'INNER'
 set -euo pipefail
 source "$GUARD"
 trap_signals

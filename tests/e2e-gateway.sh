@@ -12,7 +12,7 @@ ROOT=$(mktemp -d /tmp/nurvoice-gateway.XXXXXX)
 export ROOT TAG=gateway-${ROOT##*.}
 trap 'rm -rf "$ROOT"' EXIT
 
-dbus-run-session -- bash -s -- "$@" <<'INNER'
+test_session bash -s -- "$@" <<'INNER'
 set -euo pipefail
 source tests/guard.sh
 source tests/perf-lib.sh
