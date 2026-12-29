@@ -109,7 +109,7 @@ fn build<S: SizedSample + DeviceSample + Send + 'static>(
         move |data: &[S], _| {
             let mut out = rec.samples.lock().unwrap();
             let peak = chain.push(data, &mut out);
-            rec.level.store(peak.to_bits(), Ordering::Relaxed);
+            rec.set_level(peak);
         },
         |e| log::warn!("audio stream: {e}"),
         Some(OPEN_TIMEOUT),

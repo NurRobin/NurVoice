@@ -222,7 +222,7 @@ fn start_stream(
             let input: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let mut out = rec.samples.lock().unwrap();
             let peak = cap.push(&input, &mut out, rec.drained.load(Ordering::Relaxed));
-            rec.level.store(peak.to_bits(), Ordering::Relaxed);
+            rec.set_level(peak);
         })
         .register()?;
     let fmt = format_param(proc.capture_rate(), linked);

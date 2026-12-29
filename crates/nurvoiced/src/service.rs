@@ -33,7 +33,7 @@ use nurvoice_base::keys::Key;
 use nurvoice_base::meeting::{self as mtg, MeetingDefaults, MeetingInfo, MeetingSource, MeetingStatus, NameMemory};
 use nurvoice_base::overlay;
 use nurvoice_base::ports::{
-    AudioBackend, Clipboard, GpuProbe, HotkeySource, InputDevice, Notice, NoticeClick, Notifier, OverlaySink, PasteBlocked, Paster,
+    AudioBackend, Clipboard, GpuProbe, HotkeySource, InputDevice, KeepAwake, Notice, NoticeClick, Notifier, OverlaySink, PasteBlocked, Paster,
     Platform,
 };
 use nurvoice_base::sound::{Sound, Sounds};
@@ -1336,6 +1336,8 @@ pub struct Service {
     /// parameters (and model) of a re-transcription, kept until it finishes;
     /// an aborted one resumes with them
     retranscribe: HashMap<i64, (AsrParams, Option<ChildSpec>)>,
+    awake: crate::awake::Awake,
+    keep_awake: Box<dyn KeepAwake>,
     gpu: Box<dyn GpuProbe>,
     asr_uses_gpu: bool,
     gate: nurvoice_gpu::Gate,
@@ -1501,6 +1503,8 @@ impl Service {
             filing: HashSet::new(),
             dictating,
             overlay: platform.overlay,
+            awake: Default::default(),
+            keep_awake: platform.awake,
             paster: platform.paster.map(|p| Arc::new(Mutex::new(p))),
             events: events_for_paste,
             clipboard: platform.clipboard,
@@ -1765,10 +1769,7 @@ impl Service {
             self.dictating.store(self.short.is_some(), Ordering::Relaxed);
             self.schedule();
             self.publish_status();
-            let wake = match (self.gate.next, self.tapped.as_ref().map(|(_, until)| *until)) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let wake = [self.gate.next, self.tapped.as_ref().map(|(_, until)| *until), self.stay_awake()].into_iter().flatten().min();
             let ev = match wake {
                 Some(t) => match events.recv_timeout(t.saturating_duration_since(Instant::now())) {
                     Ok(ev) => ev,
@@ -2721,6 +2722,20 @@ impl Service {
         }
     }
 
+    /// Holds or releases the lock that keeps the screen on, after everything
+    /// that may start or end a recording; when to look again.
+    fn stay_awake(&mut self) -> Option<Instant> {
+        let (tapped, meeting) = (self.tapped.as_ref().map(|(r, _)| r), self.meeting.as_ref());
+        let loudest = [self.short.as_ref(), self.long.as_ref(), tapped, meeting.map(|m| &m.mic), meeting.and_then(|m| m.live_other())]
+            .into_iter()
+            .flatten()
+            .map(Recording::loudest)
+            .reduce(f32::max);
+        let (on, next) = self.awake.look(Instant::now(), loudest);
+        self.keep_awake.set(on);
+        next
+    }
+
     fn publish_status(&self) {
         self.write_status();
         self.hub.status_changed();
@@ -2753,6 +2768,7 @@ impl Service {
 
     /// Save recordings in progress so a service stop loses nothing.
     fn shutdown(&mut self) {
+        self.keep_awake.set(false);
         // a running memo or gespräch: the spool closes its files, the store files them
         if let Some(rec) = self.long.take() {
             let _ = self.audio.stop(&rec);

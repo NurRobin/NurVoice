@@ -263,7 +263,7 @@ fn run(kind: Kind, rec: Recording, stop: Arc<AtomicBool>, ready: mpsc::Sender<Re
             fill_gap(&mut out, rec.drained.load(Ordering::Relaxed), t0.elapsed(), incoming);
         }
         let peak = chain.push(&frame, &mut out);
-        rec.level.store(peak.to_bits(), Ordering::Relaxed);
+        rec.set_level(peak);
     }
     if let Some((client, ..)) = stream { let _ = client.stop_stream(); }
 }

@@ -6,6 +6,7 @@
 pub mod aec;
 pub mod apps;
 pub mod audio;
+pub mod awake;
 pub mod desktop;
 pub use nurvoice_gpu::linux as gpu;
 pub mod hotkeys;
@@ -54,6 +55,7 @@ pub fn native(opts: &Options) -> Result<Platform> {
         notifier: Box::new(notices::Notices::new(None)),
         gpu: Box::new(gpu::GpuWatch::default()),
         sound: sound(opts),
+        awake: Box::new(awake::Awake::new(None)),
     })
 }
 

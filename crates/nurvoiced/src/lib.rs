@@ -3,6 +3,7 @@ pub mod align;
 pub mod archive;
 pub mod asr;
 pub mod asr_process;
+pub mod awake;
 pub use nurvoice_decode as audio_in;
 pub mod config;
 pub mod config_watch;

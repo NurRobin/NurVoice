@@ -34,11 +34,23 @@ pub struct Recording {
     pub drained: Arc<AtomicUsize>,
     /// Peak of the last buffer as f32 bits, for the level meter.
     pub level: Arc<AtomicU32>,
+    /// Highest peak since [`Recording::loudest`] was last asked, as f32 bits.
+    pub loudest: Arc<AtomicU32>,
 }
 
 impl Recording {
     pub fn new(id: u64) -> Self {
         Self { id, ..Default::default() }
+    }
+    /// Peak of a new buffer, not negative.
+    pub fn set_level(&self, peak: f32) {
+        self.level.store(peak.to_bits(), Ordering::Relaxed);
+        // the bits of floats that are not negative sort like the floats
+        self.loudest.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    }
+    /// The highest peak since the last call.
+    pub fn loudest(&self) -> f32 {
+        f32::from_bits(self.loudest.swap(0, Ordering::Relaxed))
     }
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))

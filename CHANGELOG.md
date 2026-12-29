@@ -14,6 +14,8 @@ All notable changes to NurVoice. The format follows [Keep a Changelog](https://k
 - **iOS**: the devices page shows all your own devices in one list: PCs, iPhones, iPads and servers with what they do, whether they are online, and whether they share and receive. A device's page changes both rules (another device can only be restricted), and removes it from the swarm after a question. The cloud is a row of the same list. Every recording shows whether it is shared or only on this device. A removed device can take a new identity and join again.
 - **iOS**: the app runs on the iPad in full size, with the list of devices and the chosen one side by side in landscape.
 
+- **Linux**: the screen neither dims nor locks and the computer does not go to sleep while NurVoice records, also hands-free. The desktop lists NurVoice for that time. After ten minutes without a sound, or four hours, a recording no longer keeps the computer awake; the recording itself goes on.
+
 ### Removed
 
 - **Breaking, Linux**: the D-Bus interface of the service (`dbus = true`, `org.nurrobin.NurVoice1`) is gone. It reached further than the local socket and was off by default. Scripts use `nurvoicectl`, which offers every call. An old `dbus` line in `config.toml` is ignored and logged.
