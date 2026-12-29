@@ -220,6 +220,9 @@ msgstr "In der Zwischenablage"
 msgid "Memo in the clipboard"
 msgstr "Memo in der Zwischenablage"
 
+msgid "Recording"
+msgstr "Aufnahme läuft"
+
 msgid "Memo recording"
 msgstr "Memo läuft"
 

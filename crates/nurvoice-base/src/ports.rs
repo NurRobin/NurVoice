@@ -241,6 +241,19 @@ pub trait Notifier: Send {
     fn on_click(&mut self, _f: OnNoticeClick) {}
 }
 
+/// Keeps the screen on, unlocked and the computer awake. Never blocks; the
+/// system lets go by itself when the daemon ends in any way.
+pub trait KeepAwake: Send {
+    fn set(&mut self, on: bool);
+}
+
+/// For systems without a backend.
+pub struct NeverAwake;
+
+impl KeepAwake for NeverAwake {
+    fn set(&mut self, _on: bool) {}
+}
+
 /// One utilization sample from the past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuPast {
@@ -329,4 +342,5 @@ pub struct Platform {
     pub notifier: Box<dyn Notifier>,
     pub gpu: Box<dyn GpuProbe>,
     pub sound: Box<dyn SoundSink>,
+    pub awake: Box<dyn KeepAwake>,
 }

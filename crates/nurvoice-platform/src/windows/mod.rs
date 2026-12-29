@@ -59,5 +59,6 @@ pub fn native(opts: &nurvoice_base::ports::Options) -> anyhow::Result<nurvoice_b
         } else {
             Box::new(nurvoice_base::sound::Silent)
         },
+        awake: Box::new(nurvoice_base::ports::NeverAwake),
     })
 }

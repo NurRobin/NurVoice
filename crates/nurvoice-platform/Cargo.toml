@@ -93,3 +93,8 @@ required-features = ["sound"]
 [[example]]
 name = "sni-watcher"
 required-features = ["backends"]
+
+# a stand-in screen saver service for tests/e2e-awake.sh
+[[example]]
+name = "awake-server"
+required-features = ["backends"]
